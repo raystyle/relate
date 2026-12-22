@@ -10,24 +10,10 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq, Default)]
-pub struct Stats {
-    pub nodes_created: u64,
-    pub relationships_created: u64,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct QueryResult {
-    pub columns: Vec<String>,
-    pub rows: Vec<Vec<Value>>,
-    pub stats: Stats,
-}
-
 /// A script's canonical wire output: one ADR-0224/0491 envelope per
 /// statement (the same shape every JSON surface renders — columnTypes,
 /// row-capped rows as objects, stats, notifications, timings, plan).
-/// The MCP relay forwards these verbatim; the legacy `QueryResult`
-/// projection stays for the daemon's older response consumers.
+/// The MCP relay forwards these verbatim.
 #[derive(Debug, Clone, Serialize)]
 pub struct ScriptWire {
     pub envelopes: Vec<Value>,
@@ -113,10 +99,6 @@ fn names(result: &relate::QueryResult) -> Vec<Value> {
         .iter()
         .filter_map(|row| row.first().map(relate::Value::to_json_plain))
         .collect()
-}
-
-fn counter(value: i64) -> Result<u64, RelateError> {
-    u64::try_from(value).map_err(|_| RelateError::new("engine reported a negative update counter"))
 }
 
 fn engine_error(error: relate::Error) -> RelateError {

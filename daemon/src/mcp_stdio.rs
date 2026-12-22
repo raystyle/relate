@@ -197,7 +197,6 @@ fn local_session(database: &str) -> Result<(), RelateError> {
     let server = relate_mcp::McpServer::new_shared(db, config)
         .map_err(|error| RelateError::new(error.to_string()))?;
     let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
     for line in stdin.lock().lines() {
         let line = line.map_err(|error| RelateError::new(error.to_string()))?;
         if line.trim().is_empty() {
