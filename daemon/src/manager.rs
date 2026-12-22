@@ -14,7 +14,7 @@
 //! store; a write-named one adopts or creates
 //! ([`CreateMode::IfMissing`]).
 
-use crate::engine::{QueryResult, Store};
+use crate::engine::{ScriptWire, Store};
 use crate::error::RelateError;
 use crate::parse;
 use relate::{CreateMode, TimeoutPolicy};
@@ -148,7 +148,7 @@ impl StoreManager {
         database: &str,
         cypher: &str,
         read_only: bool,
-    ) -> Result<QueryResult, RelateError> {
+    ) -> Result<ScriptWire, RelateError> {
         let database = normalize(database)?;
         if cypher.trim().is_empty() {
             return Err(RelateError::new("empty query"));
@@ -454,7 +454,7 @@ mod tests {
         let count = manager
             .execute(&unix, "MATCH (n) RETURN count(n)", true)
             .unwrap();
-        assert_eq!(count.rows[0][0], Value::from(1));
+        assert_eq!(count.envelopes[0]["rows"][0]["count(n)"], 1);
         assert_eq!(manager.list().len(), 1);
         let missing = dir.join("missing.rl").to_string_lossy().into_owned();
         let error = manager.execute(&missing, "DELETE n", true).unwrap_err();
@@ -481,11 +481,11 @@ mod tests {
         let count = manager
             .execute(&a, "MATCH (n) RETURN count(n)", true)
             .unwrap();
-        assert_eq!(count.rows[0][0], Value::from(1));
+        assert_eq!(count.envelopes[0]["rows"][0]["count(n)"], 1);
         let names = manager
             .execute(&b, "MATCH (n) RETURN n.name", true)
             .unwrap();
-        assert_eq!(names.rows[0][0], Value::String("Bea".to_string()));
+        assert_eq!(names.envelopes[0]["rows"][0]["n.name"], "Bea");
         drop(manager);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -582,7 +582,7 @@ mod tests {
         let count = manager
             .execute(&database, "MATCH (n:Item) RETURN count(n)", true)
             .unwrap();
-        assert_eq!(count.rows[0][0], Value::from(20));
+        assert_eq!(count.envelopes[0]["rows"][0]["count(n)"], 20);
         drop(manager);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -639,8 +639,9 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert_eq!(created.stats.nodes_created, 2);
-        assert_eq!(created.stats.relationships_created, 1);
+        let envelope = &created.envelopes[0];
+        assert_eq!(envelope["stats"]["nodes_created"], 2);
+        assert_eq!(envelope["stats"]["relationships_created"], 1);
         let found = manager
             .execute(
                 &database,
@@ -648,8 +649,9 @@ mod tests {
                 true,
             )
             .unwrap();
-        assert_eq!(found.rows[0][0], Value::String("Ada".to_string()));
-        assert_eq!(found.rows[0][1], Value::String("Bea".to_string()));
+        let envelope = &found.envelopes[0];
+        assert_eq!(envelope["rows"][0]["a.name"], "Ada");
+        assert_eq!(envelope["rows"][0]["b.name"], "Bea");
         manager
             .execute(
                 &database,
@@ -664,7 +666,8 @@ mod tests {
                 true,
             )
             .unwrap();
-        assert_eq!(incoming.rows[0][0], Value::String("Dee".to_string()));
+        let envelope = &incoming.envelopes[0];
+        assert_eq!(envelope["rows"][0]["b.name"], "Dee");
         let script = manager
             .execute(
                 &database,
@@ -672,9 +675,13 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert_eq!(script.stats.nodes_created, 1);
-        assert_eq!(script.rows[0][0], Value::from(-1));
-        assert_eq!(script.rows[0][1], Value::Null);
+        assert_eq!(script.envelopes.len(), 2);
+        assert_eq!(script.envelopes[0]["stats"]["nodes_created"], 1);
+        assert_eq!(script.envelopes[1]["rows"][0]["n.year"], -1);
+        assert_eq!(
+            script.envelopes[1]["rows"][0]["n.note"],
+            serde_json::Value::Null
+        );
         let schema = manager.schema(&database).unwrap();
         assert!(schema["labels"]
             .as_array()

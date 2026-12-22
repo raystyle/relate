@@ -100,7 +100,7 @@ pub fn dispatch(manager: &StoreManager, line: &str) -> (Value, bool) {
 fn execute(
     manager: &StoreManager,
     params: &Value,
-) -> Result<crate::engine::QueryResult, RelateError> {
+) -> Result<crate::engine::ScriptWire, RelateError> {
     let database = required_database(params)?;
     let cypher = params
         .get("cypher")

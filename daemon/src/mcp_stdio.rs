@@ -119,6 +119,10 @@ fn relay_tool_call(
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             let read_only = name == "read_cypher";
+            // The daemon's execute returns the canonical per-statement
+            // envelope stream; the tool's text payload is the LAST
+            // statement's envelope (the tool contract is one statement,
+            // and the upstream tool renders exactly one envelope).
             daemon::request(
                 runtime,
                 "execute",
@@ -128,6 +132,17 @@ fn relay_tool_call(
                     "read_only": read_only,
                 }),
             )
+            .and_then(|result| {
+                let envelopes = result
+                    .get("envelopes")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                envelopes
+                    .last()
+                    .cloned()
+                    .ok_or_else(|| RelateError::new("the daemon returned no envelope"))
+            })
             .map_err(|error| error.message().to_string())
         }
         "get_schema" => daemon::request(runtime, "get_schema", json!({"database": database}))

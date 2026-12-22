@@ -23,6 +23,16 @@ pub struct QueryResult {
     pub stats: Stats,
 }
 
+/// A script's canonical wire output: one ADR-0224/0491 envelope per
+/// statement (the same shape every JSON surface renders — columnTypes,
+/// row-capped rows as objects, stats, notifications, timings, plan).
+/// The MCP relay forwards these verbatim; the legacy `QueryResult`
+/// projection stays for the daemon's older response consumers.
+#[derive(Debug, Clone, Serialize)]
+pub struct ScriptWire {
+    pub envelopes: Vec<Value>,
+}
+
 pub struct Store {
     db: Arc<Database>,
 }
@@ -49,32 +59,31 @@ impl Store {
         &self,
         cypher: &str,
         timeout: relate::TimeoutPolicy,
-    ) -> Result<QueryResult, RelateError> {
+    ) -> Result<ScriptWire, RelateError> {
         let statements = relate_splitter::split_executable_statements(cypher);
         if statements.is_empty() {
             return Err(RelateError::new("empty query"));
         }
         let mut connection = self.db.connect().map_err(engine_error)?;
         connection.set_statement_limit(timeout.resolve(None));
-        let mut stats = Stats::default();
-        let mut last = QueryResult {
-            columns: Vec::new(),
-            rows: Vec::new(),
-            stats: Stats::default(),
-        };
-        for statement in &statements {
-            let result = connection.query(statement).map_err(engine_error)?;
-            stats.nodes_created += counter(result.stats.nodes_created)?;
-            stats.relationships_created += counter(result.stats.relationships_created)?;
-            last.columns = result.header.columns;
-            last.rows = result
-                .rows
-                .iter()
-                .map(|row| row.iter().map(relate::Value::to_json_plain).collect())
-                .collect();
+        // The canonical per-statement envelope stream (ADR-0224/0491):
+        // the same shape every JSON surface renders, so the daemon's IPC
+        // and the MCP tools (both forms) never present a second shape.
+        // A successful envelope carries `"error": null`; a statement
+        // error ends the run (statements before it stay applied) and
+        // surfaces as this call's typed error.
+        let envelopes = relate::run_script_wire(&mut connection, cypher, None);
+        if envelopes.is_empty() {
+            return Err(RelateError::new("query failed"));
         }
-        last.stats = stats;
-        Ok(last)
+        if let Some(message) = envelopes
+            .last()
+            .and_then(|envelope| envelope.get("error"))
+            .and_then(Value::as_str)
+        {
+            return Err(RelateError::new(message));
+        }
+        Ok(ScriptWire { envelopes })
     }
 
     pub fn schema(&self, timeout: relate::TimeoutPolicy) -> Result<Value, RelateError> {
