@@ -33,15 +33,23 @@ pub struct StoreConfig {
     pub timeout: TimeoutPolicy,
 }
 
+/// Which served face a manager call addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FaceSlot {
+    Bolt,
+    Http,
+}
+
 struct OpenStore {
     store: RwLock<Store>,
     reads: AtomicU64,
     writes: AtomicU64,
     config: StoreConfig,
-    /// The store's Bolt endpoint when its per-store listener is up:
+    /// The store's TCP endpoints when their per-store listeners are up:
     /// OS-assigned address plus the stop-flag handle whose Drop ends the
     /// accept loop within one POLL tick.
-    bolt: RwLock<Option<crate::surface::BoltEndpoint>>,
+    bolt: RwLock<Option<crate::surface::Endpoint>>,
+    http: RwLock<Option<crate::surface::Endpoint>>,
 }
 
 impl OpenStore {
@@ -53,9 +61,52 @@ impl OpenStore {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct StoreManager {
     stores: Arc<RwLock<BTreeMap<String, Arc<OpenStore>>>>,
+    /// The one generated token every served face of this daemon checks
+    /// (Bolt, HTTP; the MCP relay needs none — the daemon authenticates
+    /// the IPC caller by transport). Generated once per process with the
+    /// upstream `serve` semantics (user `relate`, random token), so
+    /// `status` can publish it to the local user.
+    auth: Arc<relate_auth::AuthConfig>,
+}
+
+impl Default for StoreManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StoreManager {
+    pub fn new() -> Self {
+        // One token per daemon process, the unset-`--auth` upstream
+        // serve shape: user `relate`, random token. Arc-shared so every
+        // face checks the same credential.
+        Self {
+            stores: Arc::new(RwLock::new(BTreeMap::new())),
+            auth: Arc::new(relate_auth::AuthConfig::basic("relate", generate_token())),
+        }
+    }
+
+    /// The shared served-face credential (Bolt, HTTP).
+    pub fn serve_auth(&self) -> relate_auth::AuthConfig {
+        (*self.auth).clone()
+    }
+
+    /// The generated token, for `status` to publish to the local user.
+    pub fn auth_token(&self) -> Option<String> {
+        match &*self.auth {
+            relate_auth::AuthConfig::Basic { password, .. } => Some(password.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// A random hex token, the upstream generator's shape.
+fn generate_token() -> String {
+    let bytes: [u8; 16] = rand::random();
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,10 +122,6 @@ pub struct StoreInfo {
 }
 
 impl StoreManager {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     pub fn open(
         &self,
         database: &str,
@@ -100,25 +147,41 @@ impl StoreManager {
             writes: AtomicU64::new(0),
             config,
             bolt: RwLock::new(None),
+            http: RwLock::new(None),
         });
         let info = info_of(&database, &opened);
         guard.insert(database.clone(), opened);
         Ok(info)
     }
 
-    /// Start this store's per-store Bolt listener (OS-assigned port) and
-    /// record the endpoint. Idempotent: an endpoint already up returns
-    /// its address unchanged.
-    pub fn bolt_start(&self, database: &str) -> Result<String, RelateError> {
+    /// Start one face's per-store listener (OS-assigned port) and record
+    /// the endpoint. Idempotent: an endpoint already up returns its
+    /// address unchanged.
+    fn face_start(
+        &self,
+        database: &str,
+        slot: FaceSlot,
+        serve: fn(
+            &StoreManager,
+            &str,
+            std::net::TcpListener,
+        ) -> Result<crate::surface::Endpoint, RelateError>,
+    ) -> Result<String, RelateError> {
         let database = normalize(database)?;
         let store = self
             .entry(&database, true)?
             .ok_or_else(|| RelateError::new("store is not open"))?;
-        let mut bolt = store
-            .bolt
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
-        if let Some(endpoint) = bolt.as_ref() {
+        let mut guard = match slot {
+            FaceSlot::Bolt => store
+                .bolt
+                .write()
+                .unwrap_or_else(|error| error.into_inner()),
+            FaceSlot::Http => store
+                .http
+                .write()
+                .unwrap_or_else(|error| error.into_inner()),
+        };
+        if let Some(endpoint) = guard.as_ref() {
             return Ok(endpoint.address.clone());
         }
         let listener = crate::surface::bind()?;
@@ -126,21 +189,43 @@ impl StoreManager {
             .local_addr()
             .map_err(|e| RelateError::new(e.to_string()))?
             .to_string();
-        let endpoint = crate::surface::serve(self, &database, listener)?;
-        *bolt = Some(endpoint);
+        *guard = Some(serve(self, &database, listener)?);
         Ok(address)
+    }
+
+    /// The store's Bolt listener (OS-assigned port), started if needed.
+    pub fn bolt_start(&self, database: &str) -> Result<String, RelateError> {
+        self.face_start(database, FaceSlot::Bolt, crate::surface::serve_bolt)
+    }
+
+    /// The store's HTTP Query API v2 listener (OS-assigned port), started
+    /// if needed.
+    pub fn http_start(&self, database: &str) -> Result<String, RelateError> {
+        self.face_start(database, FaceSlot::Http, crate::surface::serve_http)
     }
 
     /// The store's Bolt address, if its listener is up.
     pub fn bolt_address(&self, database: &str) -> Option<String> {
+        self.face_address(database, FaceSlot::Bolt)
+    }
+
+    /// The store's HTTP address, if its listener is up.
+    pub fn http_address(&self, database: &str) -> Option<String> {
+        self.face_address(database, FaceSlot::Http)
+    }
+
+    fn face_address(&self, database: &str, slot: FaceSlot) -> Option<String> {
         let database = normalize(database).ok()?;
         let guard = self
             .stores
             .read()
             .unwrap_or_else(|error| error.into_inner());
         let store = guard.get(&database)?;
-        let bolt = store.bolt.read().unwrap_or_else(|error| error.into_inner());
-        bolt.as_ref().map(|endpoint| endpoint.address.clone())
+        let face = match slot {
+            FaceSlot::Bolt => store.bolt.read().unwrap_or_else(|e| e.into_inner()),
+            FaceSlot::Http => store.http.read().unwrap_or_else(|e| e.into_inner()),
+        };
+        face.as_ref().map(|endpoint| endpoint.address.clone())
     }
 
     pub fn execute(
@@ -210,6 +295,7 @@ impl StoreManager {
                     writes: AtomicU64::new(0),
                     config: StoreConfig::default(),
                     bolt: RwLock::new(None),
+                    http: RwLock::new(None),
                 });
                 guard.insert(database.clone(), Arc::clone(&opened));
                 opened
@@ -270,6 +356,7 @@ impl StoreManager {
                     writes: AtomicU64::new(0),
                     config: StoreConfig::default(),
                     bolt: RwLock::new(None),
+                    http: RwLock::new(None),
                 });
                 guard.insert(database.clone(), Arc::clone(&opened));
                 opened
@@ -317,6 +404,7 @@ impl StoreManager {
             writes: AtomicU64::new(0),
             config: StoreConfig::default(),
             bolt: RwLock::new(None),
+            http: RwLock::new(None),
         });
         guard.insert(database.to_string(), Arc::clone(&opened));
         Ok(Some(opened))

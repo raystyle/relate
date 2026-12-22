@@ -3758,8 +3758,11 @@ name = "relate-daemon"
 version = "0.1.0"
 dependencies = [
  "interprocess",
+ "rand 0.9.5",
  "relate",
+ "relate-auth",
  "relate-bolt",
+ "relate-http",
  "relate-mcp",
  "relate-serve",
  "relate-splitter",

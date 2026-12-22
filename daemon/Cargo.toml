@@ -21,6 +21,9 @@ relate-splitter = { path = "../relate/relate-splitter" }
 relate-bolt = { path = "../surfaces/relate-bolt" }
 relate-serve = { path = "../surfaces/relate-serve" }
 relate-mcp = { path = "../surfaces/relate-mcp" }
+relate-http = { path = "../surfaces/relate-http" }
+relate-auth = { path = "../surfaces/relate-auth" }
+rand = "0.9"
 
 [target.'cfg(windows)'.dependencies]
 interprocess = "2.4.11"
