@@ -20,6 +20,6 @@ mod manager;
 mod parse;
 mod protocol;
 
-pub use daemon::{launch, request, serve, shutdown, status, Running};
+pub use daemon::{launch, probe, probe_within, request, serve, shutdown, status, Running};
 pub use error::RelateError;
 pub use manager::StoreManager;

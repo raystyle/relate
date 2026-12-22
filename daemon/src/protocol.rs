@@ -16,7 +16,19 @@ pub fn dispatch(manager: &StoreManager, line: &str) -> (Value, bool) {
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
     let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
     match method {
-        "ping" => (rpc_ok(id, json!({"ok": true})), false),
+        "ping" => {
+            // Echo the caller's nonce back: with named pipes lacking I/O
+            // timeouts, the client bounds a ping with its own deadline and
+            // discards answers that do not name its nonce (a reply from a
+            // previous daemon instance, or a response delayed past the
+            // probe's freshness window).
+            let nonce = params.get("nonce").cloned();
+            let mut result = json!({"ok": true});
+            if let Some(nonce) = nonce {
+                result["nonce"] = nonce;
+            }
+            (rpc_ok(id, result), false)
+        }
         "list_stores" => {
             let stores: Vec<Value> = manager
                 .list()
@@ -121,6 +133,16 @@ mod tests {
         );
         assert!(stop);
         assert_eq!(response["result"]["stopping"], true);
+    }
+
+    #[test]
+    fn ping_echoes_the_callers_nonce_or_omits_it() {
+        let manager = StoreManager::new();
+        let (response, _) = dispatch(&manager, &request(1, "ping", json!({"nonce": 424242u64})));
+        assert_eq!(response["result"]["nonce"], 424242);
+        let (response, _) = dispatch(&manager, &request(2, "ping", json!({})));
+        assert!(response["result"].get("nonce").is_none());
+        assert_eq!(response["result"]["ok"], true);
     }
 
     fn request(id: u64, method: &str, params: Value) -> String {

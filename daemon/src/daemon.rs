@@ -181,7 +181,7 @@ impl Running {
 }
 
 pub fn launch(runtime: &Path) -> Result<(), RelateError> {
-    if request(runtime, "ping", json!({})).is_ok() {
+    if probe(runtime).is_ok() {
         return Ok(());
     }
     fs::create_dir_all(runtime)?;
@@ -215,7 +215,7 @@ pub fn launch(runtime: &Path) -> Result<(), RelateError> {
     command.spawn()?;
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
-        if request(runtime, "ping", json!({})).is_ok() {
+        if probe(runtime).is_ok() {
             return Ok(());
         }
         thread::sleep(Duration::from_millis(20));
@@ -236,7 +236,7 @@ pub fn shutdown(runtime: &Path) -> Result<(), RelateError> {
 
 pub fn status(runtime: &Path) -> Value {
     let endpoint = socket_path(runtime).display().to_string();
-    match request(runtime, "ping", json!({})) {
+    match probe(runtime) {
         Ok(_) => json!({
             "running": true,
             "pid": endpoint::read_pid_file(runtime),
@@ -273,6 +273,50 @@ pub fn request(runtime: &Path, method: &str, params: Value) -> Result<Value, Rel
         return Err(RelateError::new(message));
     }
     Ok(value.get("result").cloned().unwrap_or(Value::Null))
+}
+
+/// A liveness probe the caller can bound in time: a fresh nonce per call,
+/// sent with the ping, and the answer is only accepted when it names the
+/// same nonce. The transport itself carries no timeout on Windows named
+/// pipes, so the deadline runs on the caller's side: the request rides a
+/// helper thread and the caller waits with `recv_timeout`. A delayed or
+/// foreign reply (a previous daemon instance, a response arriving after
+/// the caller moved on) is discarded by nonce identity, and a daemon that
+/// never answers surfaces as a deadline error, not a hang. The abandoned
+/// helper thread stays blocked on its read until the reply arrives or the
+/// process exits — the one-shape cost of timeout-free pipes.
+pub fn probe(runtime: &Path) -> Result<(), RelateError> {
+    probe_within(runtime, PROBE_TIMEOUT)
+}
+
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub fn probe_within(runtime: &Path, deadline: Duration) -> Result<(), RelateError> {
+    let nonce = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0),
+    )
+    .unwrap_or(0);
+    let runtime = runtime.to_path_buf();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let outcome = request(&runtime, "ping", json!({ "nonce": nonce })).and_then(|result| {
+            match result.get("nonce").and_then(Value::as_u64) {
+                Some(seen) if seen == nonce => Ok(()),
+                _ => Err(RelateError::new("probe reply did not name our nonce")),
+            }
+        });
+        let _ = tx.send(outcome);
+    });
+    match rx.recv_timeout(deadline) {
+        Ok(outcome) => outcome,
+        Err(_) => Err(RelateError::new(format!(
+            "daemon did not answer the probe within {} ms",
+            deadline.as_millis()
+        ))),
+    }
 }
 
 #[cfg(all(test, unix))]
