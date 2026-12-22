@@ -62,6 +62,13 @@ fn run(args: Vec<String>) -> Result<String, RelateError> {
         }
     }
 
+    if rest.first().map(String::as_str) == Some("mcp") {
+        let Some(database) = database.clone() else {
+            return Err(RelateError::new("mcp needs --database PATH"));
+        };
+        return relate_daemon::serve_mcp_stdio(&database).map(|_| String::new());
+    }
+
     if rest.first().map(String::as_str) == Some("daemon") {
         let action = rest.get(1).map(String::as_str).unwrap_or("status");
         return match action {
@@ -137,6 +144,7 @@ relate daemon start [--runtime DIR]
 relate daemon stop [--runtime DIR]
 relate daemon status [--runtime DIR]
 relate daemon list [--runtime DIR]
+relate mcp --database PATH [--runtime DIR]
 relate --database PATH [--read-only] [--runtime DIR] CYPHER
 
 One process owns every store. --database is the argument of a call.

@@ -40,10 +40,17 @@ pub fn dispatch(manager: &StoreManager, line: &str) -> (Value, bool) {
                         "writes": store.writes,
                         "mode": store.mode,
                         "timeout_secs": store.config.timeout.default.map(|d| d.as_secs()),
+                        "bolt": manager.bolt_address(&store.database),
                     })
                 })
                 .collect();
             (rpc_ok(id, json!({"stores": stores})), false)
+        }
+        "bolt_start" => {
+            match required_database(&params).and_then(|database| manager.bolt_start(database)) {
+                Ok(address) => (rpc_ok(id, json!({"bolt": address})), false),
+                Err(error) => (rpc_error(id, -32000, error.message()), false),
+            }
         }
         "open" => {
             let create = params

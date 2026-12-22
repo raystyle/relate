@@ -38,6 +38,19 @@ struct OpenStore {
     reads: AtomicU64,
     writes: AtomicU64,
     config: StoreConfig,
+    /// The store's Bolt endpoint when its per-store listener is up:
+    /// OS-assigned address plus the stop-flag handle whose Drop ends the
+    /// accept loop within one POLL tick.
+    bolt: RwLock<Option<crate::surface::BoltEndpoint>>,
+}
+
+impl OpenStore {
+    fn engine_handle(&self) -> std::sync::Arc<relate::Database> {
+        self.store
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .engine_handle()
+    }
 }
 
 #[derive(Clone, Default)]
@@ -86,10 +99,48 @@ impl StoreManager {
             reads: AtomicU64::new(0),
             writes: AtomicU64::new(0),
             config,
+            bolt: RwLock::new(None),
         });
         let info = info_of(&database, &opened);
         guard.insert(database.clone(), opened);
         Ok(info)
+    }
+
+    /// Start this store's per-store Bolt listener (OS-assigned port) and
+    /// record the endpoint. Idempotent: an endpoint already up returns
+    /// its address unchanged.
+    pub fn bolt_start(&self, database: &str) -> Result<String, RelateError> {
+        let database = normalize(database)?;
+        let store = self
+            .entry(&database, true)?
+            .ok_or_else(|| RelateError::new("store is not open"))?;
+        let mut bolt = store
+            .bolt
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(endpoint) = bolt.as_ref() {
+            return Ok(endpoint.address.clone());
+        }
+        let listener = crate::surface::bind()?;
+        let address = listener
+            .local_addr()
+            .map_err(|e| RelateError::new(e.to_string()))?
+            .to_string();
+        let endpoint = crate::surface::serve(self, &database, listener)?;
+        *bolt = Some(endpoint);
+        Ok(address)
+    }
+
+    /// The store's Bolt address, if its listener is up.
+    pub fn bolt_address(&self, database: &str) -> Option<String> {
+        let database = normalize(database).ok()?;
+        let guard = self
+            .stores
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        let store = guard.get(&database)?;
+        let bolt = store.bolt.read().unwrap_or_else(|error| error.into_inner());
+        bolt.as_ref().map(|endpoint| endpoint.address.clone())
     }
 
     pub fn execute(
@@ -158,6 +209,7 @@ impl StoreManager {
                     reads: AtomicU64::new(0),
                     writes: AtomicU64::new(0),
                     config: StoreConfig::default(),
+                    bolt: RwLock::new(None),
                 });
                 guard.insert(database.clone(), Arc::clone(&opened));
                 opened
@@ -217,6 +269,7 @@ impl StoreManager {
                     reads: AtomicU64::new(0),
                     writes: AtomicU64::new(0),
                     config: StoreConfig::default(),
+                    bolt: RwLock::new(None),
                 });
                 guard.insert(database.clone(), Arc::clone(&opened));
                 opened
@@ -236,7 +289,49 @@ impl StoreManager {
             .stores
             .write()
             .unwrap_or_else(|error| error.into_inner());
+        // Removing the entry drops the bolt listener (the accept thread
+        // ends on its next accept) before the store handle — the surface
+        // never outlives the lease it served.
         Ok(guard.remove(&database).is_some())
+    }
+
+    /// The registry's entry for `database`, opening it (writable,
+    /// adopt-or-create) when absent — the one find-or-open read shared
+    /// by the surface starters.
+    fn entry(&self, database: &str, create: bool) -> Result<Option<Arc<OpenStore>>, RelateError> {
+        let mut guard = self
+            .stores
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(store) = guard.get(database) {
+            return Ok(Some(Arc::clone(store)));
+        }
+        let mode = if create {
+            CreateMode::IfMissing
+        } else {
+            CreateMode::MustExist
+        };
+        let opened = Arc::new(OpenStore {
+            store: RwLock::new(Store::open(database, mode)?),
+            reads: AtomicU64::new(0),
+            writes: AtomicU64::new(0),
+            config: StoreConfig::default(),
+            bolt: RwLock::new(None),
+        });
+        guard.insert(database.to_string(), Arc::clone(&opened));
+        Ok(Some(opened))
+    }
+
+    /// The store's engine handle, for a per-store surface thread (Bolt).
+    /// Presence in the registry is the lease being held, so the handle
+    /// this returns is the one holding `.cypherlite.writer`.
+    pub fn database_handle(&self, database: &str) -> Option<std::sync::Arc<relate::Database>> {
+        let database = normalize(database).ok()?;
+        let guard = self
+            .stores
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        guard.get(&database).map(|store| store.engine_handle())
     }
 
     pub fn list(&self) -> Vec<StoreInfo> {
@@ -311,6 +406,37 @@ mod tests {
             std::env::temp_dir().join(format!("relate-store-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn bolt_start_serves_and_close_stops_the_listener() {
+        let dir = scratch();
+        let database = dir.join("bolt.rl").to_string_lossy().into_owned();
+        let manager = StoreManager::new();
+        manager
+            .execute(&database, "CREATE (n:Person {name: 'Ada'})", false)
+            .unwrap();
+        let address = manager.bolt_start(&database).unwrap();
+        assert!(address.starts_with("127.0.0.1:"), "{address}");
+        // OS-assigned: two calls must not collide on one port.
+        let again = manager.bolt_start(&database).unwrap();
+        assert_eq!(again, address);
+        // The listener answers a TCP connect.
+        let port: u16 = address
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.parse().ok())
+            .expect("port");
+        std::net::TcpStream::connect(("127.0.0.1", port))
+            .expect("the per-store Bolt listener accepts");
+        // close removes the entry and the listener with it: the port
+        // stops answering.
+        manager.close(&database).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let refused = std::net::TcpStream::connect(("127.0.0.1", port)).is_err();
+        assert!(refused, "the listener must stop with the store entry");
+        drop(manager);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

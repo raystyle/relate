@@ -18,6 +18,9 @@ serde_json = "1"
 # required for one process to own many stores.
 relate = { path = "../relate/relate", default-features = false }
 relate-splitter = { path = "../relate/relate-splitter" }
+relate-bolt = { path = "../surfaces/relate-bolt" }
+relate-serve = { path = "../surfaces/relate-serve" }
+relate-mcp = { path = "../surfaces/relate-mcp" }
 
 [target.'cfg(windows)'.dependencies]
 interprocess = "2.4.11"

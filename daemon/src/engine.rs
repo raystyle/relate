@@ -8,6 +8,7 @@ use crate::error::RelateError;
 use relate::{CreateMode, Database, OpenOptions};
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq, Default)]
 pub struct Stats {
@@ -23,7 +24,7 @@ pub struct QueryResult {
 }
 
 pub struct Store {
-    db: Database,
+    db: Arc<Database>,
 }
 
 impl Store {
@@ -33,8 +34,15 @@ impl Store {
             ..OpenOptions::default()
         };
         Database::open_with(path, options)
-            .map(|db| Self { db })
+            .map(|db| Self { db: Arc::new(db) })
             .map_err(engine_error)
+    }
+
+    /// The engine handle behind this store, shared with a per-store
+    /// surface thread (Bolt). Cloning the `Arc` shares the lease the
+    /// daemon holds; it does not open a second store.
+    pub fn engine_handle(&self) -> Arc<Database> {
+        Arc::clone(&self.db)
     }
 
     pub fn execute(

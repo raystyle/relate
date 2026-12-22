@@ -17,11 +17,16 @@ mod endpoint;
 mod engine;
 mod error;
 mod manager;
+mod mcp_stdio;
 mod parse;
 mod protocol;
 mod route;
+mod surface;
 
 pub use daemon::{launch, probe, probe_within, request, serve, shutdown, status, Running};
 pub use error::RelateError;
 pub use manager::StoreManager;
 pub use route::{route, QueryCall};
+
+/// The MCP stdio entry (the `.mcp.json` spawn shape).
+pub use mcp_stdio::serve as serve_mcp_stdio;
