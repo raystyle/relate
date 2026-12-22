@@ -68,7 +68,7 @@ enum Direction {
 /// One node-label schema entry, typed so optional empty maps omit through
 /// serde instead of hand-assembled JSON plumbing.
 #[derive(Serialize)]
-pub(super) struct LabelSchema {
+pub struct LabelSchema {
     #[serde(rename = "type")]
     kind: NodeKind,
     count: i64,
@@ -111,7 +111,11 @@ fn merge_sampled_properties<'a>(
 /// server's statement timeout). `sample_size` is the per-label scan bound:
 /// `Some(n)` samples at most n nodes and relationships, `None` is a full scan
 /// (the wire/CLI edge's `-1`, already converted by the caller).
-pub(super) fn collect_schema(
+///
+/// Public for the same contract embedded hosts reuse: the daemon's
+/// `get_schema` IPC method renders this one shape (the reference
+/// server's), never a second schema vocabulary.
+pub fn collect_schema(
     conn: &mut Connection,
     sample_size: Option<u64>,
 ) -> Result<BTreeMap<String, LabelSchema>, ToolError> {

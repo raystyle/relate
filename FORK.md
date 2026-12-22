@@ -1,27 +1,62 @@
 # Fork 说明(raystyle/relate)
 
-上游:[relatedb/relate](https://github.com/relatedb/relate) · 分叉点:`3aa20bf`(perf(executor), 2026-12)
+上游:[relatedb/relate](https://github.com/relatedb/relate) · 分叉点 `3aa20bf`(perf(executor), 2026-12)
+已同步:`upstream/main` @ merge `dd47963`(engine 1.7.1)
 
 ## 为什么 fork
 
 上游是"一个进程一个 store"的四面单库服务。这个 fork 在其上长**多库本地守护**:
 
 - `daemon/` —— relate-daemon:一个进程持 N 个 store(StoreRegistry),唯一可写进程;
-  客户端(CLI/任意进程)经 IPC JSON-RPC(`ping`/`list_stores`/`execute`)访问。
+  客户端(CLI/任意进程)经 IPC JSON-RPC 访问。
 - 复用上游三面(Bolt/HTTP/MCP)作为每库适配器;CLI 探测路由(ping 在则走协议,
   不在则本地开库,`--read-only` 可与 daemon 并存)。
 
 定位:**全平台本地 CLI 工具**,不做远程服务。
 
+## 战役状态(2026-12-23,v0.1.0)
+
+五面架构落地完毕,双平台验收全绿(Windows x64 开发机 + Mac aarch64 验收机):
+
+```text
+relate-daemon CLI(命令面:daemon start/stop/status/list · mcp · 查询)
+  probe 心跳:ping 带 nonce 回显 + 调用侧 deadline(命名管道无超时的两层形)
+  CLI 探测路由五步(probe→协议 / 本地开库 / Locked 盖窗 /
+    陈旧 socket / read-only 并存)
+relate-daemon(机器上唯一可写进程,一 daemon 一 token 三面共用)
+  ├─ control:IPC JSON-RPC(named pipe / unix socket)
+  │    ping · list_stores · open · execute · get_schema · close
+  │    token · bolt_start · http_start · shutdown
+  ├─ StoreRegistry(每库 CreateMode 打开语义 + TimeoutPolicy + 租约在册即持)
+  └─ 每库 TCP 面(OS 分配端口,close 随条目停监听):
+      Bolt 4.4:上游 serve_conn(协议机零自写)
+      HTTP Query API v2:上游 serve_handler(200+Neo4j v2 形状/401 语义)
+  MCP stdio 双形态(.mcp.json 直接 spawn):
+      daemon 在→转发(tools/call 截获走 IPC,失败显式报错不降级)
+      daemon 不在→本地开库(租约到 stdin EOF)
+```
+
+- 输出形状单源:execute 产上游 canonical envelope 流(ADR-0224/0491);
+  get_schema 产上游 reference-server 形状(`relate-mcp` 的 `collect_schema`)。
+  两形态(cloud/relay)逐字节同形
+- 平台实绩:Windows 命名管道句柄继承泄漏(kernel32 SetHandleInformation 剥
+  stdio INHERIT,审计过的单 unsafe 块)、JSON 路径转义、bin 重名全修;
+  Unix 分支零改动即绿
+- 验收记录:Mac aarch64 编译 4min/1 warning;CLI/daemon 生命周期/MCP 双形态/
+  Claude Code stdio 协议面(initialize 2025-06-18/tools/isError)实弹全过;
+  HTTP 200+Neo4j v2 完整形状/401;Bolt 4.4 握手。Basic 用法
+  `base64(relate:<token>)`,token 经 `token` 方法/`daemon status` 取
+
 ## 同步策略
 
 - `git remote add upstream https://github.com/relatedb/relate`,**定期 merge(不 rebase)**
-- 自有改动只在 `daemon/` 内,上游文件零侵入;引擎改动尽量 PR 回上游
+- 自有改动只在 `daemon/` 内;上游文件侵入仅两处窄门(relate-mcp 的
+  `product`/`schema` 模块可见性,daemon 复用 collect_schema),随战役收官回 PR
 - 版本线自有(daemon 0.x),与上游 tag 不混;CHANGELOG 记 `synced upstream@<sha>`
 
 ## 布局
 
 | 目录 | 内容 |
 |---|---|
-| `daemon/` | **自有**:多库守护+IPC control 面(起点 D:\relate-daemon,2026-12-22 收编) |
+| `daemon/` | **自有**:多库守护+IPC control 面+三面适配器(起点 D:\relate-daemon,2026-12-22 收编) |
 | 其余 | 上游镜像(engine/surfaces/extensions/docs/adr) |

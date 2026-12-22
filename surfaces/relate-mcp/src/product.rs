@@ -5,7 +5,7 @@
 mod ontology;
 #[cfg(test)]
 pub(crate) use ontology::MAX_SEARCH_QUERY_BYTES;
-mod schema;
+pub mod schema;
 
 use std::time::Duration;
 

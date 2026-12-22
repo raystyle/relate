@@ -75,30 +75,15 @@ impl Store {
     pub fn schema(&self, timeout: relate::TimeoutPolicy) -> Result<Value, RelateError> {
         let mut connection = self.db.connect().map_err(engine_error)?;
         connection.set_statement_limit(timeout.resolve(None));
-        let labels = connection
-            .query("CALL db.labels() YIELD label RETURN label")
-            .map_err(engine_error)?;
-        let relationships = connection
-            .query("CALL db.relationshipTypes() YIELD relationshipType RETURN relationshipType")
-            .map_err(engine_error)?;
-        let labels = names(&labels)
-            .into_iter()
-            .map(|label| json!({"label": label}))
-            .collect::<Vec<_>>();
-        let relationship_types = names(&relationships);
-        Ok(json!({
-            "labels": labels,
-            "relationshipTypes": relationship_types,
-        }))
+        // The upstream `get_schema` backing, the one reference-server
+        // shape (label-keyed map with counts, sampled property types,
+        // sampled relationships): the daemon's IPC `get_schema` and the
+        // MCP tool (both forms) render exactly this, never a second
+        // schema vocabulary.
+        let schema = relate_mcp::product::schema::collect_schema(&mut connection, None)
+            .map_err(|error| RelateError::new(error.to_string()))?;
+        serde_json::to_value(schema).map_err(|error| RelateError::new(error.to_string()))
     }
-}
-
-fn names(result: &relate::QueryResult) -> Vec<Value> {
-    result
-        .rows
-        .iter()
-        .filter_map(|row| row.first().map(relate::Value::to_json_plain))
-        .collect()
 }
 
 fn engine_error(error: relate::Error) -> RelateError {

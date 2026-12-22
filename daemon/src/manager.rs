@@ -771,16 +771,11 @@ mod tests {
             serde_json::Value::Null
         );
         let schema = manager.schema(&database).unwrap();
-        assert!(schema["labels"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|label| label["label"] == "Person"));
-        assert!(schema["relationshipTypes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|kind| kind == "KNOWS"));
+        assert_eq!(schema["Person"]["type"], "node");
+        assert_eq!(
+            schema["Person"]["relationships"]["KNOWS"]["direction"],
+            "out"
+        );
         drop(manager);
         let _ = std::fs::remove_dir_all(dir);
     }

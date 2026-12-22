@@ -307,7 +307,13 @@ mod tests {
             &manager,
             &request(2, "get_schema", json!({"database": db(&dir, "a.rl")})),
         );
-        assert_eq!(response["result"]["labels"][0]["label"], "Person");
+        // The one reference-server schema shape: label-keyed, counts and
+        // sampled property types — same as the MCP tool's output.
+        assert_eq!(response["result"]["Person"]["type"], "node");
+        assert_eq!(
+            response["result"]["Person"]["properties"]["name"]["type"],
+            "String"
+        );
         let (response, _) = dispatch(
             &manager,
             &request(3, "close", json!({"database": db(&dir, "a.rl")})),

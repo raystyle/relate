@@ -71,7 +71,7 @@ mod cap_boundary_tests;
 mod errors;
 mod exposure;
 mod http;
-mod product;
+pub mod product;
 mod result_cap;
 mod server;
 mod stdio;
