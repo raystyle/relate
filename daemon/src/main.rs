@@ -1,7 +1,7 @@
 //! `relate daemon start | stop | status`
 //! `relate --database ./project-a.rl "MATCH (n) RETURN n"`
 
-use relate_daemon::{launch, request, serve, shutdown, status, RelateError};
+use relate_daemon::{launch, request, serve, shutdown, status, RelateError, StoreManager};
 use serde_json::{json, Value};
 use std::env;
 use std::path::PathBuf;
@@ -97,15 +97,20 @@ fn run(args: Vec<String>) -> Result<String, RelateError> {
         return Err(RelateError::new("pass a Cypher query"));
     }
     let cypher = rest.join(" ");
-    let result = request(
-        &runtime,
-        "execute",
-        json!({
-            "database": database,
-            "cypher": cypher,
-            "read_only": read_only,
-        }),
-    )?;
+    let call = relate_daemon::QueryCall {
+        runtime: &runtime,
+        database: &database,
+        cypher: &cypher,
+        read_only,
+    };
+    let result = relate_daemon::route(&call, |call| {
+        // The local fallback: one in-process StoreManager touch. It takes
+        // the store's writer lease (a write query) or opens beside any
+        // writer (read-only), and drops with the process.
+        let manager = StoreManager::new();
+        let result = manager.execute(call.database, call.cypher, call.read_only)?;
+        serde_json::to_value(result).map_err(|error| RelateError::new(error.to_string()))
+    })?;
     Ok(pretty(&result))
 }
 

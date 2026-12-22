@@ -103,5 +103,11 @@ fn counter(value: i64) -> Result<u64, RelateError> {
 }
 
 fn engine_error(error: relate::Error) -> RelateError {
-    RelateError::new(error.to_string())
+    // The typed Locked family carries over as a typed flag — the routing
+    // re-probe keys on `is_locked`, never on the message text.
+    if matches!(error, relate::Error::Locked(_)) {
+        RelateError::locked(error.to_string())
+    } else {
+        RelateError::new(error.to_string())
+    }
 }

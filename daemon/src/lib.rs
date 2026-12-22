@@ -19,7 +19,9 @@ mod error;
 mod manager;
 mod parse;
 mod protocol;
+mod route;
 
 pub use daemon::{launch, probe, probe_within, request, serve, shutdown, status, Running};
 pub use error::RelateError;
 pub use manager::StoreManager;
+pub use route::{route, QueryCall};

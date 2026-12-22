@@ -4,17 +4,35 @@ use std::fmt;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelateError {
     message: String,
+    /// The engine's `storage locked` family (a writer lease held by
+    /// another opener), preserved from the source error so the routing
+    /// decides on a typed fact instead of string-sniffing the message.
+    locked: bool,
 }
 
 impl RelateError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            locked: false,
+        }
+    }
+
+    pub fn locked(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            locked: true,
         }
     }
 
     pub fn message(&self) -> &str {
         &self.message
+    }
+
+    /// Whether this failure is the store's writer lease being held by
+    /// another opener — the daemon handoff window the routing re-probes.
+    pub fn is_locked(&self) -> bool {
+        self.locked
     }
 }
 

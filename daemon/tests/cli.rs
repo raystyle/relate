@@ -22,18 +22,43 @@ fn run(args: &[&str]) -> std::process::Output {
 }
 
 #[test]
-fn query_without_a_daemon_fails_closed() {
+fn query_without_a_daemon_opens_locally() {
+    // Routing step 2: no daemon, not read-only — the CLI opens the store
+    // in-process (taking the writer lease) instead of failing closed.
     let dir = scratch();
+    let database = dir.join("a.rl");
     let output = run(&[
         "--runtime",
         dir.to_str().unwrap(),
         "--database",
-        dir.join("a.rl").to_str().unwrap(),
-        "MATCH (n) RETURN n",
+        database.to_str().unwrap(),
+        "CREATE (n:Person {name: 'Ada'})",
+    ]);
+    assert!(
+        output.status.success(),
+        "stdout {}\nstderr {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = run(&[
+        "--runtime",
+        dir.to_str().unwrap(),
+        "--database",
+        database.to_str().unwrap(),
+        "MATCH (n) RETURN count(n)",
+    ]);
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains('1'));
+    // read-only against the missing store is still refused (MustExist).
+    let output = run(&[
+        "--runtime",
+        dir.to_str().unwrap(),
+        "--database",
+        dir.join("missing.rl").to_str().unwrap(),
+        "--read-only",
+        "MATCH (n) RETURN count(n)",
     ]);
     assert!(!output.status.success());
-    let err = String::from_utf8_lossy(&output.stderr);
-    assert!(err.contains("not running"), "{err}");
     let _ = fs::remove_dir_all(dir);
 }
 
