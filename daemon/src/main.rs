@@ -66,7 +66,7 @@ fn run(args: Vec<String>) -> Result<String, RelateError> {
         let Some(database) = database.clone() else {
             return Err(RelateError::new("mcp needs --database PATH"));
         };
-        return relate_daemon::serve_mcp_stdio(&database).map(|_| String::new());
+        return relate_daemon::serve_mcp_stdio(&runtime, &database).map(|_| String::new());
     }
 
     if rest.first().map(String::as_str) == Some("daemon") {
