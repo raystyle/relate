@@ -5,7 +5,7 @@
 //! never created.
 
 use crate::error::RelateError;
-use relate::{split_executable_statements, Database};
+use relate::Database;
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -34,7 +34,7 @@ impl Store {
     }
 
     pub fn execute(&self, cypher: &str) -> Result<QueryResult, RelateError> {
-        let statements = split_executable_statements(cypher);
+        let statements = relate_splitter::split_executable_statements(cypher);
         if statements.is_empty() {
             return Err(RelateError::new("empty query"));
         }

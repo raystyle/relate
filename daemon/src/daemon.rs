@@ -200,6 +200,18 @@ pub fn launch(runtime: &Path) -> Result<(), RelateError> {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
+    #[cfg(windows)]
+    {
+        // On Windows the daemon would inherit every inheritable handle
+        // this CLI holds — including the stdout/stderr pipes a native
+        // parent (Rust `Command::output()`, Python `subprocess` with
+        // PIPE) holds open for EOF. The daemon outlives the CLI, so that
+        // read hangs until the daemon exits. Stable std has no
+        // handle-list API, so this clears the inherit flag on the CLI's
+        // own stdio handles right before the spawn: the daemon then
+        // inherits nothing pipe-shaped.
+        crate::endpoint::clear_stdio_inherit()?;
+    }
     command.spawn()?;
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {

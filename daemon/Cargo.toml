@@ -7,7 +7,7 @@ description = "One local daemon process owns many Relate stores. Clients pass --
 publish = false
 
 [[bin]]
-name = "relate"
+name = "relate-daemon"
 path = "src/main.rs"
 
 [dependencies]
@@ -17,12 +17,15 @@ serde_json = "1"
 # JSON snapshots: the parquet feature pulls the columnar stack and is not
 # required for one process to own many stores.
 relate = { path = "../relate/relate", default-features = false }
+relate-splitter = { path = "../relate/relate-splitter" }
 
 [target.'cfg(windows)'.dependencies]
 interprocess = "2.4.11"
 
 [lints.rust]
-unsafe_code = "forbid"
+# `deny` so the single audited kernel32 block in endpoint.rs can be
+# locally allowed; see lib.rs.
+unsafe_code = "deny"
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }

@@ -154,6 +154,9 @@ impl Accepted {
             self.inner
                 .set_write_timeout(Some(std::time::Duration::from_secs(8)))?;
         }
+        // Windows named pipes do not support I/O timeouts (interprocess
+        // surfaces that as an error); reads block until the peer speaks or
+        // disconnects.
         Ok(())
     }
 }
@@ -280,6 +283,52 @@ fn open_pipe(path: &Path) -> io::Result<interprocess::local_socket::Stream> {
     let text = path.to_string_lossy().into_owned();
     let name = text.to_ns_name::<GenericNamespaced>()?;
     StreamExt::connect(name)
+}
+
+/// Clear the `HANDLE_FLAG_INHERIT` flag on this process's own stdio
+/// handles (Windows only). Called immediately before spawning the
+/// detached daemon, whose child would otherwise inherit every
+/// inheritable handle — including the stdout/stderr pipes a native
+/// parent (`Command::output()`, `subprocess.PIPE`) waits on for EOF
+/// while the daemon outlives this CLI.
+#[cfg(windows)]
+pub(crate) fn clear_stdio_inherit() -> io::Result<()> {
+    #[allow(unsafe_code)]
+    // SAFETY: GetStdHandle/GetHandleInformation/SetHandleInformation are
+    // read-only or flag-masking operations on kernel handles owned by the
+    // process; the handles stay valid for the lifetime of the process.
+    unsafe {
+        const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetStdHandle(nStdHandle: u32) -> *mut std::ffi::c_void;
+            fn GetHandleInformation(hObject: *mut std::ffi::c_void, lpdwFlags: *mut u32) -> i32;
+            fn SetHandleInformation(
+                hObject: *mut std::ffi::c_void,
+                dwMask: u32,
+                dwFlags: u32,
+            ) -> i32;
+        }
+        // STD_INPUT/OUTPUT/ERROR_HANDLE
+        for handle in [-10i32, -11, -12]
+            .into_iter()
+            .map(|id| GetStdHandle(id as u32))
+        {
+            if handle.is_null() {
+                continue;
+            }
+            let mut flags = 0u32;
+            if GetHandleInformation(handle, &mut flags) == 0 {
+                continue;
+            }
+            if flags & HANDLE_FLAG_INHERIT != 0
+                && SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

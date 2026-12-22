@@ -123,23 +123,42 @@ mod tests {
         assert_eq!(response["result"]["stopping"], true);
     }
 
+    fn request(id: u64, method: &str, params: Value) -> String {
+        serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }))
+        .unwrap()
+    }
+
     #[test]
     fn execute_uses_the_database_argument() {
         let dir = scratch();
         let manager = StoreManager::new();
         let (response, _) = dispatch(
             &manager,
-            &format!(
-                r#"{{"jsonrpc":"2.0","id":1,"method":"execute","params":{{"database":"{}","cypher":"CREATE (n:Person {{name: 'Ada'}})"}}}}"#,
-                db(&dir, "a.rl")
+            &request(
+                1,
+                "execute",
+                json!({
+                    "database": db(&dir, "a.rl"),
+                    "cypher": "CREATE (n:Person {name: 'Ada'})",
+                }),
             ),
         );
         assert!(response.get("error").is_none(), "{response}");
         let (response, _) = dispatch(
             &manager,
-            &format!(
-                r#"{{"jsonrpc":"2.0","id":2,"method":"execute","params":{{"database":"{}","cypher":"MATCH (n) RETURN count(n)","read_only":true}}}}"#,
-                db(&dir, "b.rl")
+            &request(
+                2,
+                "execute",
+                json!({
+                    "database": db(&dir, "b.rl"),
+                    "cypher": "MATCH (n) RETURN count(n)",
+                    "read_only": true,
+                }),
             ),
         );
         assert_eq!(response["result"]["rows"][0][0], 0);
@@ -163,34 +182,37 @@ mod tests {
         let manager = StoreManager::new();
         let (response, _) = dispatch(
             &manager,
-            &format!(
-                r#"{{"jsonrpc":"2.0","id":1,"method":"execute","params":{{"database":"{}","cypher":"CREATE (n:Person {{name: 'Ada'}})"}}}}"#,
-                db(&dir, "a.rl")
+            &request(
+                1,
+                "execute",
+                json!({
+                    "database": db(&dir, "a.rl"),
+                    "cypher": "CREATE (n:Person {name: 'Ada'})",
+                }),
             ),
         );
         assert!(response.get("error").is_none(), "{response}");
         let (response, _) = dispatch(
             &manager,
-            &format!(
-                r#"{{"jsonrpc":"2.0","id":2,"method":"get_schema","params":{{"database":"{}"}}}}"#,
-                db(&dir, "a.rl")
-            ),
+            &request(2, "get_schema", json!({"database": db(&dir, "a.rl")})),
         );
         assert_eq!(response["result"]["labels"][0]["label"], "Person");
         let (response, _) = dispatch(
             &manager,
-            &format!(
-                r#"{{"jsonrpc":"2.0","id":3,"method":"close","params":{{"database":"{}"}}}}"#,
-                db(&dir, "a.rl")
-            ),
+            &request(3, "close", json!({"database": db(&dir, "a.rl")})),
         );
         assert_eq!(response["result"]["closed"], true);
         assert!(manager.list().is_empty());
         let (response, _) = dispatch(
             &manager,
-            &format!(
-                r#"{{"jsonrpc":"2.0","id":4,"method":"execute","params":{{"database":"{}","cypher":"CREATE (n:X)","read_only":true}}}}"#,
-                db(&dir, "new.rl")
+            &request(
+                4,
+                "execute",
+                json!({
+                    "database": db(&dir, "new.rl"),
+                    "cypher": "CREATE (n:X)",
+                    "read_only": true,
+                }),
             ),
         );
         assert!(response["error"]["message"]

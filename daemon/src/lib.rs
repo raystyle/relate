@@ -7,7 +7,10 @@
 //! passes `--database` inside the request. The process holds one
 //! `relate::Database` per path.
 
-#![forbid(unsafe_code)]
+// `deny` (not `forbid`) so the one audited kernel32 FFI block in
+// endpoint.rs (`clear_stdio_inherit`) can carry a scoped `unsafe` with
+// its SAFETY note; everything else in the crate stays unsafe-free.
+#![deny(unsafe_code)]
 
 mod daemon;
 mod endpoint;

@@ -4,7 +4,7 @@ use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_relate"))
+    PathBuf::from(env!("CARGO_BIN_EXE_relate-daemon"))
 }
 
 fn scratch() -> PathBuf {
