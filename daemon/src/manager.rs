@@ -1,0 +1,431 @@
+//! Many stores, one process.
+//!
+//! `--database` is an argument of the call, not of daemon startup. Each store
+//! is one `relate::Database` with its own write lock, so two databases
+//! proceed together and two writers of one database queue. Other OS
+//! processes never open the store themselves.
+
+use crate::engine::{QueryResult, Store};
+use crate::error::RelateError;
+use crate::parse;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+
+struct OpenStore {
+    store: RwLock<Store>,
+    reads: AtomicU64,
+    writes: AtomicU64,
+}
+
+#[derive(Clone, Default)]
+pub struct StoreManager {
+    stores: Arc<RwLock<BTreeMap<String, Arc<OpenStore>>>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreInfo {
+    pub database: String,
+    pub reads: u64,
+    pub writes: u64,
+}
+
+impl StoreManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn execute(
+        &self,
+        database: &str,
+        cypher: &str,
+        read_only: bool,
+    ) -> Result<QueryResult, RelateError> {
+        let database = normalize(database)?;
+        if cypher.trim().is_empty() {
+            return Err(RelateError::new("empty query"));
+        }
+        if read_only && parse::is_write(cypher) {
+            return Err(RelateError::new(
+                "read-only transaction cannot write; the store was not opened",
+            ));
+        }
+        if parse::is_write(cypher) {
+            return self.with_write_lock(&database, |store| store.execute(cypher))?;
+        }
+        self.with_read_lock(&database, |store| store.execute(cypher))?
+    }
+
+    pub fn schema(&self, database: &str) -> Result<Value, RelateError> {
+        self.with_read_lock(database, |store| store.schema())?
+    }
+
+    pub fn with_read_lock<T>(
+        &self,
+        database: &str,
+        body: impl FnOnce(&Store) -> T,
+    ) -> Result<T, RelateError> {
+        let database = normalize(database)?;
+        let store = self.open(&database)?;
+        let guard = store
+            .store
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        store.reads.fetch_add(1, Ordering::Relaxed);
+        Ok(body(&guard))
+    }
+
+    pub fn with_write_lock<T>(
+        &self,
+        database: &str,
+        body: impl FnOnce(&mut Store) -> T,
+    ) -> Result<T, RelateError> {
+        let database = normalize(database)?;
+        let store = self.open(&database)?;
+        let mut guard = store
+            .store
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        store.writes.fetch_add(1, Ordering::Relaxed);
+        Ok(body(&mut guard))
+    }
+
+    pub fn close(&self, database: &str) -> Result<bool, RelateError> {
+        let database = normalize(database)?;
+        let mut guard = self
+            .stores
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        Ok(guard.remove(&database).is_some())
+    }
+
+    pub fn list(&self) -> Vec<StoreInfo> {
+        let guard = self
+            .stores
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        guard
+            .iter()
+            .map(|(database, store)| StoreInfo {
+                database: database.clone(),
+                reads: store.reads.load(Ordering::Relaxed),
+                writes: store.writes.load(Ordering::Relaxed),
+            })
+            .collect()
+    }
+
+    fn open(&self, database: &str) -> Result<Arc<OpenStore>, RelateError> {
+        let guard = self
+            .stores
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(store) = guard.get(database) {
+            return Ok(Arc::clone(store));
+        }
+        drop(guard);
+        let mut guard = self
+            .stores
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(store) = guard.get(database) {
+            return Ok(Arc::clone(store));
+        }
+        let created = Arc::new(OpenStore {
+            store: RwLock::new(Store::open(database)?),
+            reads: AtomicU64::new(0),
+            writes: AtomicU64::new(0),
+        });
+        guard.insert(database.to_string(), Arc::clone(&created));
+        Ok(created)
+    }
+}
+
+pub fn normalize(database: &str) -> Result<String, RelateError> {
+    let mut text = database.trim().replace('\\', "/");
+    if text.is_empty() {
+        return Err(RelateError::new("database path is empty"));
+    }
+    while text.contains("//") {
+        text = text.replace("//", "/");
+    }
+    if text.len() > 1 && text.ends_with('/') {
+        text.pop();
+    }
+    if text.is_empty() {
+        return Err(RelateError::new("database path is empty"));
+    }
+    Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    fn scratch() -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("relate-store-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn slash_forms_name_one_store_and_read_only_does_not_open() {
+        let dir = scratch();
+        let unix = dir
+            .join("project-a.rl")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let windows = format!("{}\\", unix.replace('/', "\\"));
+        let manager = StoreManager::new();
+        manager
+            .execute(&windows, "CREATE (n:Person {name: 'Ada'})", false)
+            .unwrap();
+        let count = manager
+            .execute(&unix, "MATCH (n) RETURN count(n)", true)
+            .unwrap();
+        assert_eq!(count.rows[0][0], Value::from(1));
+        assert_eq!(manager.list().len(), 1);
+        let missing = dir.join("missing.rl").to_string_lossy().into_owned();
+        let error = manager.execute(&missing, "DELETE n", true).unwrap_err();
+        assert!(error.message().contains("read-only"));
+        let error = manager.execute(&missing, "CREATE (n:X)", true).unwrap_err();
+        assert!(error.message().contains("read-only"));
+        assert_eq!(manager.list().len(), 1);
+        drop(manager);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn databases_do_not_share_nodes() {
+        let dir = scratch();
+        let a = dir.join("a.rl").to_string_lossy().into_owned();
+        let b = dir.join("b.rl").to_string_lossy().into_owned();
+        let manager = StoreManager::new();
+        manager
+            .execute(&a, "CREATE (n:Person {name: 'Ada'})", false)
+            .unwrap();
+        manager
+            .execute(&b, "CREATE (n:Person {name: 'Bea'})", false)
+            .unwrap();
+        let count = manager
+            .execute(&a, "MATCH (n) RETURN count(n)", true)
+            .unwrap();
+        assert_eq!(count.rows[0][0], Value::from(1));
+        let names = manager
+            .execute(&b, "MATCH (n) RETURN n.name", true)
+            .unwrap();
+        assert_eq!(names.rows[0][0], Value::String("Bea".to_string()));
+        drop(manager);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn one_store_admits_one_writer() {
+        let dir = scratch();
+        let database = dir.join("a.rl").to_string_lossy().into_owned();
+        let manager = Arc::new(StoreManager::new());
+        let active = Arc::new(AtomicUsize::new(0));
+        let max = Arc::new(AtomicUsize::new(0));
+        let mut threads = Vec::new();
+        for _ in 0..4 {
+            let manager = Arc::clone(&manager);
+            let active = Arc::clone(&active);
+            let max = Arc::clone(&max);
+            let database = database.clone();
+            threads.push(thread::spawn(move || {
+                manager
+                    .with_write_lock(&database, |_| {
+                        let now = active.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                        max.fetch_max(now, AtomicOrdering::SeqCst);
+                        thread::sleep(Duration::from_millis(40));
+                        active.fetch_sub(1, AtomicOrdering::SeqCst);
+                    })
+                    .unwrap();
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(max.load(AtomicOrdering::SeqCst), 1);
+        drop(manager);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn two_stores_write_at_the_same_time() {
+        let dir = scratch();
+        let databases = [
+            dir.join("a.rl").to_string_lossy().into_owned(),
+            dir.join("b.rl").to_string_lossy().into_owned(),
+        ];
+        let manager = Arc::new(StoreManager::new());
+        let entered = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let barrier = Arc::new(Barrier::new(2));
+        let mut threads = Vec::new();
+        for database in databases {
+            let manager = Arc::clone(&manager);
+            let entered = Arc::clone(&entered);
+            let barrier = Arc::clone(&barrier);
+            threads.push(thread::spawn(move || {
+                barrier.wait();
+                manager
+                    .with_write_lock(&database, |_| {
+                        entered.lock().unwrap().push(Instant::now());
+                        thread::sleep(Duration::from_millis(80));
+                    })
+                    .unwrap();
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let mut times = entered.lock().unwrap().clone();
+        times.sort();
+        assert!(
+            times[1].duration_since(times[0]) < Duration::from_millis(40),
+            "distinct stores must overlap, difference {:?}",
+            times[1].duration_since(times[0])
+        );
+        drop(manager);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn concurrent_creates_all_land() {
+        let dir = scratch();
+        let database = dir.join("a.rl").to_string_lossy().into_owned();
+        let manager = Arc::new(StoreManager::new());
+        let mut threads = Vec::new();
+        for index in 0..20 {
+            let manager = Arc::clone(&manager);
+            let database = database.clone();
+            threads.push(thread::spawn(move || {
+                manager
+                    .execute(&database, &format!("CREATE (n:Item {{i: {index}}})"), false)
+                    .unwrap();
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let count = manager
+            .execute(&database, "MATCH (n:Item) RETURN count(n)", true)
+            .unwrap();
+        assert_eq!(count.rows[0][0], Value::from(20));
+        drop(manager);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reads_of_one_store_overlap() {
+        let dir = scratch();
+        let database = dir.join("a.rl").to_string_lossy().into_owned();
+        let manager = Arc::new(StoreManager::new());
+        manager
+            .execute(&database, "CREATE (n:Person {name: 'Ada'})", false)
+            .unwrap();
+        let entered = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let barrier = Arc::new(Barrier::new(2));
+        let mut threads = Vec::new();
+        for _ in 0..2 {
+            let manager = Arc::clone(&manager);
+            let entered = Arc::clone(&entered);
+            let barrier = Arc::clone(&barrier);
+            let database = database.clone();
+            threads.push(thread::spawn(move || {
+                barrier.wait();
+                manager
+                    .with_read_lock(&database, |_| {
+                        entered.lock().unwrap().push(Instant::now());
+                        thread::sleep(Duration::from_millis(80));
+                    })
+                    .unwrap();
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let mut times = entered.lock().unwrap().clone();
+        times.sort();
+        assert!(
+            times[1].duration_since(times[0]) < Duration::from_millis(40),
+            "shared reads must overlap, difference {:?}",
+            times[1].duration_since(times[0])
+        );
+        drop(manager);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn engine_runs_the_queries_the_subset_used_to_fake() {
+        let dir = scratch();
+        let database = dir.join("friends.rl").to_string_lossy().into_owned();
+        let manager = StoreManager::new();
+        let created = manager
+            .execute(
+                &database,
+                "CREATE (a:Person {name: 'Ada'})-[:KNOWS]->(b:Person {name: 'Bea'})",
+                false,
+            )
+            .unwrap();
+        assert_eq!(created.stats.nodes_created, 2);
+        assert_eq!(created.stats.relationships_created, 1);
+        let found = manager
+            .execute(
+                &database,
+                "MATCH (a:Person)-[r:KNOWS]->(b) WHERE a.name = 'Ada' RETURN a.name, b.name",
+                true,
+            )
+            .unwrap();
+        assert_eq!(found.rows[0][0], Value::String("Ada".to_string()));
+        assert_eq!(found.rows[0][1], Value::String("Bea".to_string()));
+        manager
+            .execute(
+                &database,
+                "CREATE (a:Person {name: 'Cy'})<-[:KNOWS]-(b:Person {name: 'Dee'})",
+                false,
+            )
+            .unwrap();
+        let incoming = manager
+            .execute(
+                &database,
+                "MATCH (a)<-[:KNOWS]-(b) WHERE a.name = 'Cy' RETURN b.name",
+                true,
+            )
+            .unwrap();
+        assert_eq!(incoming.rows[0][0], Value::String("Dee".to_string()));
+        let script = manager
+            .execute(
+                &database,
+                "CREATE (n:Person {year: -1, ok: true, note: null}); MATCH (n) WHERE n.year = -1 AND n.ok = true RETURN n.year, n.note",
+                false,
+            )
+            .unwrap();
+        assert_eq!(script.stats.nodes_created, 1);
+        assert_eq!(script.rows[0][0], Value::from(-1));
+        assert_eq!(script.rows[0][1], Value::Null);
+        let schema = manager.schema(&database).unwrap();
+        assert!(schema["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|label| label["label"] == "Person"));
+        assert!(schema["relationshipTypes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|kind| kind == "KNOWS"));
+        drop(manager);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

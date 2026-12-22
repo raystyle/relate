@@ -1,0 +1,22 @@
+//! Local Relate daemon.
+//!
+//! Relate keeps a store inside one process (`.relate.lock` / `.writer`).
+//! Herdr keeps one background process per user and will not take a socket
+//! that still accepts a connection. This crate is that process:
+//! `relate daemon start` binds the endpoint, and each later invocation
+//! passes `--database` inside the request. The process holds one
+//! `relate::Database` per path.
+
+#![forbid(unsafe_code)]
+
+mod daemon;
+mod endpoint;
+mod engine;
+mod error;
+mod manager;
+mod parse;
+mod protocol;
+
+pub use daemon::{launch, request, serve, shutdown, status, Running};
+pub use error::RelateError;
+pub use manager::StoreManager;

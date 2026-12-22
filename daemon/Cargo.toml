@@ -1,0 +1,29 @@
+﻿[package]
+name = "relate-daemon"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "One local daemon process owns many Relate stores. Clients pass --database per call."
+publish = false
+
+[[bin]]
+name = "relate"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Official engine. crates.io `relate` is a different package.
+# JSON snapshots: the parquet feature pulls the columnar stack and is not
+# required for one process to own many stores.
+relate = { path = "../relate/relate", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+interprocess = "2.4.11"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+

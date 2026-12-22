@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["relate/*", "surfaces/*", "testing/*", "extensions/*"]
+members = ["daemon", "relate/*", "surfaces/*", "testing/*", "extensions/*"]
 # testing/expand-workload is the agent skill (Python tooling, no crate) and
 # testing/jepsen is the standalone Clojure Jepsen harness (LABS-650, deps.edn,
 # never a cargo package) — the testing/* glob would otherwise try to read
@@ -13,6 +13,7 @@ exclude = ["testing/expand-workload", "testing/jepsen"]
 # testing/relate-graph-examples is the Neo4j-docker differential suite
 # (ADR-0144). Build any of them explicitly with `-p`.
 default-members = [
+    "daemon",
     "relate/relate-model",
     "relate/relate-parser",
     "relate/relate-error",
