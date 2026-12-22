@@ -6,6 +6,8 @@
 //! using exact field provenance. Untagged legacy composites are rejected: their
 //! graph-shaped maps and lists cannot be distinguished from actual graph values.
 
+mod vector;
+
 use arrow::array::Array;
 use arrow_array::types::IntervalMonthDayNano;
 use arrow_array::{
@@ -26,9 +28,10 @@ use crate::geo_encoding::wkb_to_cypher_value;
 use crate::record_batch::{
     ENCODING_JSON, ENCODING_TAGGED, ENCODING_TYPED_JSON_V1, GEOARROW_EXTENSION_NAME,
     RELATE_ENCODING_KEY, RELATE_SRID_KEY, RELATE_VALUE_TYPE_KEY, VALUE_TYPE_NODE_V1,
-    VALUE_TYPE_RELATIONSHIP_V1, VALUE_TYPE_VECTOR_V1,
+    VALUE_TYPE_RELATIONSHIP_V1,
 };
 use crate::typed_json;
+use vector::{check_vector_child, fixed_size_list_to_vector, is_vector_marker, vector_marker_kind};
 
 const NANOS_PER_SEC: i64 = 1_000_000_000;
 
@@ -42,7 +45,8 @@ enum PreparedField {
     Timestamp(Option<TimestampZone>),
     TypedJson,
     Spatial(i32),
-    Vector,
+    /// The declared coordinate kind; `None` for the legacy unkinded marker.
+    Vector(Option<VectorCoordKind>),
     Node,
     Relationship,
     List(Box<Self>),
@@ -304,13 +308,14 @@ fn validate_field(field: &Field, array: &dyn Array) -> Result<PreparedField, Arr
         }
     }
     if let Some(value_type) = field.metadata().get(RELATE_VALUE_TYPE_KEY) {
-        let valid = matches!(
-            (value_type.as_str(), dt),
-            (
-                VALUE_TYPE_NODE_V1 | VALUE_TYPE_RELATIONSHIP_V1,
-                DataType::Struct(_)
-            ) | (VALUE_TYPE_VECTOR_V1, DataType::FixedSizeList(..))
-        );
+        let valid = match value_type.as_str() {
+            VALUE_TYPE_NODE_V1 | VALUE_TYPE_RELATIONSHIP_V1 => matches!(dt, DataType::Struct(_)),
+            v if is_vector_marker(v) => {
+                vector_marker_kind(v)?;
+                matches!(dt, DataType::FixedSizeList(..))
+            }
+            _ => false,
+        };
         if !valid {
             return Err(ArrowError::ParseError(format!(
                 "unknown or incompatible Arrow value type '{value_type}' for {dt:?}"
@@ -378,25 +383,12 @@ fn validate_field(field: &Field, array: &dyn Array) -> Result<PreparedField, Arr
             let vector = field
                 .metadata()
                 .get(RELATE_VALUE_TYPE_KEY)
-                .map(String::as_str)
-                == Some(VALUE_TYPE_VECTOR_V1);
-            if vector
-                && !matches!(
-                    item.data_type(),
-                    DataType::Int8
-                        | DataType::Int16
-                        | DataType::Int32
-                        | DataType::Int64
-                        | DataType::Float32
-                        | DataType::Float64
-                )
-            {
-                return Err(ArrowError::CastError(
-                    "unsupported vector coordinate type".into(),
-                ));
-            }
-            if vector {
-                PreparedField::Vector
+                .filter(|v| is_vector_marker(v))
+                .map(|v| vector_marker_kind(v))
+                .transpose()?;
+            if let Some(declared) = vector {
+                check_vector_child(declared, item.data_type())?;
+                PreparedField::Vector(declared)
             } else {
                 PreparedField::List(Box::new(child))
             }
@@ -579,9 +571,9 @@ fn array_value_to_cypher(
             let arr = downcast_array::<BinaryArray>(array)?;
             wkb_to_cypher_value(arr.value(idx), *srid)?
         }
-        (DataType::FixedSizeList(item, _), PreparedField::Vector) => {
+        (DataType::FixedSizeList(item, _), PreparedField::Vector(declared)) => {
             let arr = downcast_array::<FixedSizeListArray>(array)?;
-            fixed_size_list_to_vector(item.data_type(), &arr.value(idx))?
+            fixed_size_list_to_vector(*declared, item.data_type(), &arr.value(idx))?
         }
         (DataType::FixedSizeList(..), PreparedField::List(child)) => {
             let arr = downcast_array::<FixedSizeListArray>(array)?;
@@ -657,74 +649,6 @@ fn interval_to_cypher(iv: IntervalMonthDayNano) -> CypherValue {
         seconds,
         nanoseconds,
     ))
-}
-
-fn fixed_size_list_to_vector(
-    child_dt: &DataType,
-    child: &dyn Array,
-) -> Result<CypherValue, ArrowError> {
-    if (0..child.len()).any(|i| child.is_null(i)) {
-        return Err(ArrowError::ParseError("null vector coordinate".into()));
-    }
-    let dim = child.len();
-    let (coord, values) = match child_dt {
-        DataType::Int8 => {
-            let a = downcast_array::<Int8Array>(child)?;
-            (
-                VectorCoordKind::Int8,
-                (0..dim)
-                    .map(|i| CypherValue::Int(a.value(i) as i64))
-                    .collect(),
-            )
-        }
-        DataType::Int16 => {
-            let a = downcast_array::<Int16Array>(child)?;
-            (
-                VectorCoordKind::Int16,
-                (0..dim)
-                    .map(|i| CypherValue::Int(a.value(i) as i64))
-                    .collect(),
-            )
-        }
-        DataType::Int32 => {
-            let a = downcast_array::<Int32Array>(child)?;
-            (
-                VectorCoordKind::Int32,
-                (0..dim)
-                    .map(|i| CypherValue::Int(a.value(i) as i64))
-                    .collect(),
-            )
-        }
-        DataType::Int64 => {
-            let a = downcast_array::<Int64Array>(child)?;
-            (
-                VectorCoordKind::Int64,
-                (0..dim).map(|i| CypherValue::Int(a.value(i))).collect(),
-            )
-        }
-        DataType::Float32 => {
-            let a = downcast_array::<Float32Array>(child)?;
-            (
-                VectorCoordKind::Float32,
-                (0..dim)
-                    .map(|i| CypherValue::Float(a.value(i) as f64))
-                    .collect::<Vec<_>>(),
-            )
-        }
-        DataType::Float64 => {
-            let a = downcast_array::<Float64Array>(child)?;
-            (
-                VectorCoordKind::Float64,
-                (0..dim).map(|i| CypherValue::Float(a.value(i))).collect(),
-            )
-        }
-        _ => {
-            return Err(ArrowError::CastError(format!(
-                "unsupported vector child type {child_dt:?}"
-            )))
-        }
-    };
-    Ok(CypherValue::Vector { coord, dim, values })
 }
 
 fn labels_at(labels: &ListArray, idx: usize) -> Result<Vec<String>, ArrowError> {

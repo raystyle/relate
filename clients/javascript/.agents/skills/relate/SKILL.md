@@ -10,8 +10,9 @@ typed C ABI v2; no server, no subprocess). `npm install
 @relate/relate` — `require("@relate/relate")` /
 `import { Database } from "@relate/relate"`. `query` is
 synchronous (the engine runs in-process); `queryAsync` is the
-Promise-returning form. Databases are a local directory, `":memory:"`, or
-a `.rl` file. One writer process per database.
+Promise-returning form. Databases are a local directory, `":memory:"`, a
+`.rl` file, or a `.rl` bundle's bytes (`openBytes` / `cloneFromBytes`,
+ADR-0835). One writer process per database.
 
 ## Connect and query
 
@@ -24,6 +25,14 @@ const result = conn.query("CREATE (p:Person {name: $name})", { name: "Alice" });
 const read = conn.query("MATCH (p:Person) RETURN p.name AS name");
 for (const row of read.rows) console.log(row.name);
 ```
+
+A `.rl` bundle's bytes — a download, an attachment, an in-process
+buffer — open with no host file (ADR-0835): `Database.openBytes(bytes)`
+(the bytes as a `Uint8Array`, a `Buffer` is one) is an ephemeral
+read-only view (writes and checkpoints fail with the engine's read-only
+refusal, `kind: "WriteOnReadOnlyAccessDatabase"`), and `Database.cloneFromBytes(bytes, dest)` publishes the
+same bytes into a new writable store at `dest` — `Database.open(dest)`
+afterwards.
 
 Parameters are `$name`, passed as a plain object lowered into the typed
 params builder. Values: `null`, booleans, strings, numbers
@@ -70,8 +79,10 @@ endElementId, startId, endId, properties}`, paths as alternating arrays,
 `CypherDuration` (four lossless components — `PT36H` ≠ `P1DT12H`),
 `CypherVector`. `result.stats` carries the 11 mutation counters
 (snake_case, zeros included). `result.queryType` is `"r"` / `"w"` /
-`"rw"` / `"s"` and `result.namespace` the resolved namespace
-(`"neo4j"`, `"system"`, `"system_ontologies"`). `result.bookmark` is the
+`"rw"` / `"s"`, `result.writeRouted` is the conservative write-routing flag
+(ADR-0937: `true` for writes, schema statements, constant-false dead writes
+and read-only `LOAD CSV`), and `result.namespace` the resolved namespace
+(`"neo4j"` or `"system"`). `result.bookmark` is the
 auto-commit bookmark (`"relate:<n>"`) or null.
 `result.notifications` is the engine-native query
 notification list (ADR-0363) — always an array: `[]` on a plain run, the
@@ -115,9 +126,9 @@ try {
 `conn.queryAsync(cypher, params?)` (and the tag form) runs the call on
 koffi's worker thread; the error rides the result handle back, so the
 rejected promise is fully classified. Overlapping calls on one
-connection are serialized; any sync call (`query`, `begin`, `commit`,
-`rollback`, `setNamespace`) while an async query is in flight on the
-same connection refuses.
+connection are serialized; any sync call while an async query is in
+flight on the same connection refuses with `SyncRefusalError` (caught
+with `instanceof`, like `ClosedError`).
 
 ## Graph extraction
 
@@ -138,8 +149,21 @@ those shapes (`kind`, element ids, labels, type, endpoints, properties).
 ## Gotchas
 
 - A result map key containing an interior NUL is refused with an error (the C ABI looks keys up NUL-terminated); string values keep their NULs.
+- bun/pnpm/deno may report koffi's install script as blocked or
+  ignored — harmless: on the published platforms koffi loads a prebuilt
+  binary at require time; install and query work unchanged, nothing to
+  approve.
 - `":memory:"` vanishes when the process exits — use a path for durable work.
 - One writer per database; open `{ readOnly: true }` for concurrent readers.
+- Release handles with `close()`: `conn.close()` (rolls back an open
+  transaction) and `db.close()` — the one way a file store becomes
+  reopenable in this process; connections hold the engine, so the store
+  releases when the last one closes. Both idempotent; every method but
+  `close()` itself on a closed handle throws `ClosedError`
+  (`instanceof`, like Go's `ErrClosed`); a garbage-collected handle is
+  closed by a finalizer — a safety net, not the prompt path. A sync
+  call while an async query is in flight throws its own type,
+  `SyncRefusalError` (same catch style).
 - Node and relationship values arrive as plain objects keyed by
   `elementId` (the engine's `elementId()` spelling, so
   `WHERE elementId(n) = $id` round-trips), `labels`/`properties` and

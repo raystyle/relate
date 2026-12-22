@@ -8,7 +8,7 @@
 //! where the CIP-262 shape restriction lands: a literal (boolean, string,
 //! integer, float, a list of those, or a map -- a map is a literal shape
 //! that no storable property type accepts, so the *storable* check, not
-//! the shape check, rejects it, CIP-283 NE3) or one of the allowed type
+//! the shape check, rejects it) or one of the allowed type
 //! constructors (`uuid()`, the temporal constructors, `duration()`,
 //! `point()`, `vector()`), each with literal/constructor arguments.
 //! Everything else -- variables, parameters, general function calls,
@@ -27,13 +27,15 @@
 use relate_core::{Error, Result};
 use relate_error::EngineError;
 use relate_model::identifier::quote_identifier_always;
-use relate_names::SmallName;
+use relate_names::{FunctionName, SmallName};
 use relate_parser::type_normalize::{type_expr_to_canon, CanonKind, CanonType};
-use relate_parser::{Expr, FunctionCallExpr, LiteralValue, MapPair, PredefinedKind, TypeExpr};
+use relate_parser::{
+    Expr, ExprKind, FunctionCallExpr, LiteralValue, MapPair, PredefinedKind, TypeExpr,
+};
 use serde::{Deserialize, Serialize};
 
-/// The restricted `<value expression>` of a `DEFAULT ON COMMIT` clause
-/// (CIP-262 Ap1): one typed form for validation, rendering, persistence,
+/// The restricted `<value expression>` of a `DEFAULT ON COMMIT` clause:
+/// one typed form for validation, rendering, persistence,
 /// and evaluation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum DefaultValue {
@@ -58,7 +60,7 @@ pub enum DefaultValue {
     },
 }
 
-/// The allowed type constructors with their return types (CIP-262 Ap1):
+/// The allowed type constructors with their return types:
 /// the one table both the shape check (`from_expr`) and the static typing
 /// (`static_canon`) consult, so a constructor can never be admitted
 /// without a type or typed without being admitted. `vector()` is the one
@@ -106,28 +108,28 @@ fn is_admitted_constructor(name: &str) -> bool {
 impl DefaultValue {
     /// Captures the parser expression's restricted shape (CIP-262): a
     /// literal (a map among them -- a literal *shape* whose storable
-    /// check, not its shape, rejects it, CIP-283 NE3), a list/map of
+    /// check, not its shape, rejects it), a list/map of
     /// allowed values, or an allowed type constructor with allowed
     /// arguments. `null` and every other expression shape are the two
     /// CIP-262 rejection cases, as typed errors (the two CIP texts,
     /// verbatim in message form).
     pub fn from_expr(e: &Expr) -> std::result::Result<Self, EngineError> {
         let expected = "expected a literal or a type constructor expression";
-        match e {
-            Expr::Literal(LiteralValue::Null) => Err(default_shape_error(format!(
+        match &e.kind {
+            ExprKind::Literal(LiteralValue::Null) => Err(default_shape_error(format!(
                 "Invalid input null for default property value. {expected}"
             ))),
-            Expr::Literal(LiteralValue::Bool(b)) => Ok(Self::Bool(*b)),
-            Expr::Literal(LiteralValue::Integer(i)) => Ok(Self::Integer(*i)),
-            Expr::Literal(LiteralValue::Float(f)) => Ok(Self::Float(*f)),
-            Expr::Literal(LiteralValue::String(s)) => Ok(Self::String(s.clone())),
-            Expr::List(items) => Ok(Self::List(
+            ExprKind::Literal(LiteralValue::Bool(b)) => Ok(Self::Bool(*b)),
+            ExprKind::Literal(LiteralValue::Integer(i)) => Ok(Self::Integer(*i)),
+            ExprKind::Literal(LiteralValue::Float(f)) => Ok(Self::Float(*f)),
+            ExprKind::Literal(LiteralValue::String(s)) => Ok(Self::String(s.clone())),
+            ExprKind::List(items) => Ok(Self::List(
                 items
                     .iter()
                     .map(Self::from_expr)
                     .collect::<std::result::Result<_, _>>()?,
             )),
-            Expr::Map(pairs) => Ok(Self::Map(
+            ExprKind::Map(pairs) => Ok(Self::Map(
                 pairs
                     .iter()
                     .map(|MapPair { key, value }| {
@@ -139,7 +141,7 @@ impl DefaultValue {
                     })
                     .collect::<std::result::Result<Vec<_>, EngineError>>()?,
             )),
-            Expr::FunctionCall(call) => {
+            ExprKind::FunctionCall(call) => {
                 let name = call.name.with_str(|n| n.to_ascii_lowercase());
                 if !is_admitted_constructor(&name) {
                     return Err(default_shape_error(format!(
@@ -286,13 +288,19 @@ impl DefaultValue {
     /// value to the engine's own evaluator (and, from the persisted
     /// model, to rebuild the body's parser form).
     pub fn to_expr(&self) -> Expr {
+        Expr::unspanned(self.to_expr_kind())
+    }
+
+    /// The node shape [`DefaultValue::to_expr`] wraps (a rebuilt value has
+    /// no source text, so the node is unspanned).
+    fn to_expr_kind(&self) -> ExprKind {
         match self {
-            Self::Bool(b) => Expr::Literal(LiteralValue::Bool(*b)),
-            Self::Integer(i) => Expr::Literal(LiteralValue::Integer(*i)),
-            Self::Float(f) => Expr::Literal(LiteralValue::Float(*f)),
-            Self::String(s) => Expr::Literal(LiteralValue::String(s.clone())),
-            Self::List(items) => Expr::List(items.iter().map(Self::to_expr).collect()),
-            Self::Map(pairs) => Expr::Map(
+            Self::Bool(b) => ExprKind::Literal(LiteralValue::Bool(*b)),
+            Self::Integer(i) => ExprKind::Literal(LiteralValue::Integer(*i)),
+            Self::Float(f) => ExprKind::Literal(LiteralValue::Float(*f)),
+            Self::String(s) => ExprKind::Literal(LiteralValue::String(s.clone())),
+            Self::List(items) => ExprKind::List(items.iter().map(Self::to_expr).collect()),
+            Self::Map(pairs) => ExprKind::Map(
                 pairs
                     .iter()
                     .map(|(k, v)| MapPair {
@@ -301,8 +309,8 @@ impl DefaultValue {
                     })
                     .collect(),
             ),
-            Self::Constructor { name, args } => Expr::FunctionCall(FunctionCallExpr {
-                name: SmallName::from_name(name.as_str()),
+            Self::Constructor { name, args } => ExprKind::FunctionCall(FunctionCallExpr {
+                name: FunctionName::from_name(name.as_str()),
                 args: args.iter().map(Self::to_expr).collect(),
                 distinct: false,
             }),
@@ -310,7 +318,7 @@ impl DefaultValue {
     }
 }
 
-/// The typed CIP-262 shape error: the message is the CIP's own text,
+/// The typed shape error: the message is the reference engine's wording,
 /// the kind the graph-type layer's (`SyntaxError`, the same class every
 /// other graph-type rejection carries).
 fn default_shape_error(message: String) -> EngineError {

@@ -10,6 +10,7 @@
 use std::sync::Arc;
 
 use relate_ir::RelPattern;
+use relate_names::{RelTypeId, Token};
 
 use super::Interner;
 
@@ -30,11 +31,11 @@ pub(crate) enum RelTypes {
 /// One entry of a resolved [`RelTypes`] filter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RelType {
-    /// The interned catalog id — the key the committed adjacency chunks
-    /// and the stored rel versions carry. `None` when the store never
+    /// The interned relationship-type id — the key the committed adjacency
+    /// chunks and the stored rel versions carry. `None` when the store never
     /// interned the name, so no committed rel has that type (the NFA
     /// compiler's same verdict, `kernels::nfa::Builder::interned`).
-    pub(crate) id: Option<u32>,
+    pub(crate) id: Option<RelTypeId>,
     /// The written name. The write overlay's rel copies carry type
     /// strings, which an id cannot serve (the `node_has_label_id`
     /// precedent), so the overlay's arm keeps comparing the name. An
@@ -50,7 +51,7 @@ impl RelTypes {
     /// to `Any`. Both public entry points are adapters into it, so the
     /// "a type counts once" invariant and the `Any` coercion live here
     /// alone.
-    fn only(entries: impl IntoIterator<Item = (Option<u32>, Arc<str>)>) -> Self {
+    fn only(entries: impl IntoIterator<Item = (Option<RelTypeId>, Arc<str>)>) -> Self {
         let mut only: Vec<RelType> = Vec::new();
         for (id, name) in entries {
             // One canonical identity key: the interned id when there is
@@ -83,29 +84,39 @@ impl RelTypes {
     pub(crate) fn resolve<T: AsRef<str>>(interner: &Interner, names: &[T]) -> Self {
         Self::only(names.iter().map(|name| {
             let name = name.as_ref();
-            Self::entry(interner, name, interner.get_id(name))
+            Self::entry(interner, name, interner.rel_type_id(name))
         }))
     }
 
     /// One filter entry for `name` whose interned id is `id` (`None` for a
-    /// never-interned name): an interned name shares the interner's
+    /// never-interned name): an interned name shares the dictionary's
     /// canonical `Arc<str>`, a never-interned one gets its own copy.
-    fn entry(interner: &Interner, name: &str, id: Option<u32>) -> (Option<u32>, Arc<str>) {
+    fn entry(
+        interner: &Interner,
+        name: &str,
+        id: Option<RelTypeId>,
+    ) -> (Option<RelTypeId>, Arc<str>) {
         (
             id,
-            id.map_or_else(|| Arc::from(name), |id| interner.get(id)),
+            id.map_or_else(|| Arc::from(name), |id| interner.rel_type_name_arc(id)),
         )
     }
 
-    /// [`Self::resolve`] for a planned pattern: the type ids the planner
-    /// resolved onto `rel` (ADR-0541) are read as they are. An unresolved
-    /// plan falls back to the interner lookup; a type the plan saw as never
-    /// interned has no id.
-    pub(crate) fn of_pattern(interner: &Interner, rel: &RelPattern) -> Self {
+    /// [`Self::resolve`] for a planned pattern, with the caller's
+    /// token→id resolution: the planner's resolved ids (ADR-0541) are the
+    /// caller's to interpret — the overlay view's arm re-resolves a
+    /// stale `Absent` token by name (the `prop_key_id_resolved` twin for
+    /// types: a `CALL { … } IN TRANSACTIONS` statement's own batch
+    /// commits intern types mid-statement, after the plan resolved
+    /// them), keeping every other token's documented `id_or_else`
+    /// policy.
+    pub(crate) fn of_pattern_resolved(
+        interner: &Interner,
+        rel: &RelPattern,
+        resolve: impl Fn(&str, Token<RelTypeId>) -> Option<RelTypeId>,
+    ) -> Self {
         Self::only(rel.types.iter().map(|(name, token)| {
-            name.with_str(|name| {
-                Self::entry(interner, name, token.id_or_else(|| interner.get_id(name)))
-            })
+            name.with_str(|name| Self::entry(interner, name, resolve(name, *token)))
         }))
     }
 
@@ -116,7 +127,7 @@ impl RelTypes {
     /// A pattern's `[:R|R]` compiles to two transitions over one id;
     /// the shared constructor's dedup walks the chunk once (the walk
     /// budget pays per visit).
-    pub(crate) fn from_interned(types: impl IntoIterator<Item = (u32, Arc<str>)>) -> Self {
+    pub(crate) fn from_interned(types: impl IntoIterator<Item = (RelTypeId, Arc<str>)>) -> Self {
         Self::only(types.into_iter().map(|(id, name)| (Some(id), name)))
     }
 
@@ -133,7 +144,7 @@ impl RelTypes {
     /// meanings are distinct values, and the `is_any` pre-gate every
     /// reader used to spell folds into the `None` arm. A name the store
     /// never interned contributes no id.
-    pub(crate) fn ids(&self) -> Option<impl Iterator<Item = u32> + Clone + '_> {
+    pub(crate) fn ids(&self) -> Option<impl Iterator<Item = RelTypeId> + Clone + '_> {
         match self {
             RelTypes::Any => None,
             RelTypes::Only(types) => Some(types.iter().filter_map(|t| t.id)),
@@ -152,6 +163,24 @@ impl RelTypes {
             RelTypes::Only(types) => types.iter().any(|t| &*t.name == name),
         }
     }
+
+    /// Whether this filter and `other` admit no common relationship type.
+    ///
+    /// Two [`RelTypes::Only`] filters are disjoint iff no entry in `self`
+    /// matches any entry in `other`, comparing interned ids when both are
+    /// `Some` and written type names otherwise. [`RelTypes::Any`] on either
+    /// side returns `false`.
+    pub(crate) fn is_disjoint(&self, other: &Self) -> bool {
+        let (RelTypes::Only(a), RelTypes::Only(b)) = (self, other) else {
+            return false;
+        };
+        !a.iter().any(|ta| {
+            b.iter().any(|tb| match (ta.id, tb.id) {
+                (Some(ia), Some(ib)) => ia == ib,
+                _ => ta.name == tb.name,
+            })
+        })
+    }
 }
 
 #[cfg(test)]
@@ -161,7 +190,7 @@ mod tests {
     #[test]
     fn rel_types_resolve_dedups_and_marks_unknown() {
         let i = Interner::default();
-        let known = i.intern("KNOWS");
+        let known = i.intern_rel_type("KNOWS");
         let types = RelTypes::resolve(&i, &["KNOWS", "KNOWS", "GHOST"]);
         let RelTypes::Only(entries) = &types else {
             panic!("a non-empty name list resolves to Only");
@@ -180,8 +209,8 @@ mod tests {
         assert!(types.matches_name("KNOWS"));
         assert!(types.matches_name("GHOST"));
         assert!(!types.matches_name("OTHER"));
-        // An interned name's entry shares the interner's canonical unit.
-        assert!(Arc::ptr_eq(&entries[0].name, &i.get(known)));
+        // An interned name's entry shares the dictionary's canonical unit.
+        assert!(Arc::ptr_eq(&entries[0].name, &i.rel_type_name_arc(known)));
     }
 
     #[test]
@@ -190,16 +219,42 @@ mod tests {
         assert!(RelTypes::resolve::<String>(&i, &[]).is_any());
         assert!(RelTypes::Any.matches_name("ANYTHING"));
         assert!(RelTypes::Any.ids().is_none());
-        let id = i.intern("R");
-        let types = RelTypes::from_interned([(id, i.get(id))]);
+        let id = i.intern_rel_type("R");
+        let types = RelTypes::from_interned([(id, i.rel_type_name_arc(id))]);
         assert!(!types.is_any());
         assert_eq!(types.ids().unwrap().collect::<Vec<_>>(), vec![id]);
         assert!(types.matches_name("R"));
         assert!(!types.matches_name("S"));
-        assert!(RelTypes::from_interned(Vec::<(u32, Arc<str>)>::new()).is_any());
+        assert!(RelTypes::from_interned(Vec::<(RelTypeId, Arc<str>)>::new()).is_any());
         // A duplicated id (a `[:R|R]` transition) dedups: the chunk walk
         // and the chunk-length sums count a type once.
-        let dup = RelTypes::from_interned([(id, i.get(id)), (id, i.get(id))]);
+        let dup =
+            RelTypes::from_interned([(id, i.rel_type_name_arc(id)), (id, i.rel_type_name_arc(id))]);
         assert_eq!(dup.ids().unwrap().collect::<Vec<_>>(), vec![id]);
+    }
+
+    #[test]
+    fn rel_types_is_disjoint() {
+        let i = Interner::default();
+        i.intern_rel_type("KNOWS");
+        i.intern_rel_type("HAS_INTEREST");
+        i.intern_rel_type("LIKES");
+
+        let knows = RelTypes::resolve(&i, &["KNOWS"]);
+        let interest = RelTypes::resolve(&i, &["HAS_INTEREST"]);
+        let both = RelTypes::resolve(&i, &["KNOWS", "LIKES"]);
+        let ghost_a = RelTypes::resolve(&i, &["GHOST_A"]);
+        let ghost_b = RelTypes::resolve(&i, &["GHOST_B"]);
+
+        assert!(knows.is_disjoint(&interest));
+        assert!(interest.is_disjoint(&knows));
+        assert!(!knows.is_disjoint(&both));
+        assert!(interest.is_disjoint(&both));
+        assert!(!RelTypes::Any.is_disjoint(&knows));
+        assert!(!knows.is_disjoint(&RelTypes::Any));
+        assert!(!RelTypes::Any.is_disjoint(&RelTypes::Any));
+        assert!(ghost_a.is_disjoint(&ghost_b));
+        assert!(!ghost_a.is_disjoint(&ghost_a));
+        assert!(knows.is_disjoint(&ghost_a));
     }
 }

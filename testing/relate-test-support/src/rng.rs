@@ -26,4 +26,11 @@ impl Rng {
     pub fn unit(&mut self) -> f64 {
         (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
     }
+
+    /// One uniformly drawn element of `items` (an empty slice draws the
+    /// zero policy's word and panics — the differential fixtures this
+    /// serves pick from non-empty vocabularies).
+    pub fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+        &items[self.below(items.len() as u64) as usize]
+    }
 }

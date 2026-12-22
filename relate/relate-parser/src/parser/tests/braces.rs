@@ -78,7 +78,7 @@ fn test_composite_union_arm_with_omitted_result_wraps_with_finish() {
         }
         other => panic!("expected CallSubquery clause, got {other:?}"),
     }
-    assert_eq!(stmt.clauses[1], Clause::Finish);
+    assert!(matches!(stmt.clauses[1], Clause::Finish(_)));
 }
 
 #[test]

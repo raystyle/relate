@@ -1,6 +1,6 @@
 use serde_json::Value as Json;
 
-use crate::typed_value::DecodeError;
+use relate::TypedValueError;
 
 /// Errors from credential parse, shape check, Query API v2, or materialize.
 #[derive(Debug, thiserror::Error)]
@@ -32,7 +32,7 @@ pub enum LoadError {
 /// A typed Query API v2 value that cannot become an engine value, carrying
 /// the owning element id and property key (ADR-0181 item 7).
 ///
-/// This wraps the decoder's `DecodeError` — the decoder itself never sees
+/// This wraps the facade decoder's `TypedValueError` (ADR-0743) — the decoder itself never sees
 /// an element id or a property key — so the position and the reason stay one
 /// value. [`TypedWireError::with_context`] attaches the position; the
 /// `Display` string is the ADR-0181 error contract, literally.
@@ -46,7 +46,7 @@ pub struct TypedWireError {
     /// position (ADR-0181 item 7).
     pub property: String,
     /// Why the value could not be decoded (ADR-0181 item 7).
-    pub error: DecodeError,
+    pub error: TypedValueError,
 }
 
 impl TypedWireError {
@@ -55,7 +55,7 @@ impl TypedWireError {
     pub fn with_context(
         element: impl Into<String>,
         property: impl Into<String>,
-        error: DecodeError,
+        error: TypedValueError,
     ) -> Self {
         Self {
             element: element.into(),
@@ -164,7 +164,7 @@ mod tests {
         let err = LoadError::from(TypedWireError::with_context(
             "4:x:0",
             "blob",
-            DecodeError::Unsupported {
+            TypedValueError::Unsupported {
                 tag: "Base64".into(),
             },
         ));
@@ -181,7 +181,7 @@ mod tests {
         let malformed = TypedWireError::with_context(
             "4:x:0",
             "since",
-            DecodeError::Malformed {
+            TypedValueError::Malformed {
                 tag: "Integer".into(),
                 detail: "\"abc\" is not a decimal i64 string".into(),
             },
@@ -195,7 +195,7 @@ mod tests {
             "typed wire decode failed: property \"since\" on element 4:x:0: malformed Integer value: \"abc\" is not a decimal i64 string"
         );
 
-        let untagged = TypedWireError::with_context("4:x:0", "name", DecodeError::Untagged);
+        let untagged = TypedWireError::with_context("4:x:0", "name", TypedValueError::Untagged);
         assert_eq!(
             untagged.to_string(),
             "property \"name\" on element 4:x:0: untagged value where a $type-tagged value was expected"

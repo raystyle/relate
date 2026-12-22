@@ -6,7 +6,7 @@
 //! per-expression policy and its test battery live here.
 
 use relate_error::{EngineError, ErrorKind};
-use relate_parser::{Expr, LiteralValue};
+use relate_parser::{Expr, ExprKind, LiteralValue};
 
 /// Base sentence of every DELETE-target diagnostic. The HasLabel and
 /// generic arms use it verbatim; the CIP-55 keyword-literal arm appends
@@ -36,16 +36,20 @@ const DELETE_TARGET_MSG: &str = "DELETE requires a node or relationship, not an 
 /// compile-time `InvalidArgumentType` SyntaxError, even against an empty
 /// graph where DELETE never actually runs).
 pub(crate) fn check_delete_expr(expr: &Expr) -> Result<(), EngineError> {
-    match expr {
-        Expr::Variable(_) => Ok(()),
-        Expr::Property(_) => Ok(()),
-        Expr::Subscript(_) => Ok(()),
-        Expr::Paren(inner) => check_delete_expr(inner),
+    super::static_literal::at_node(expr, check_delete_target(expr))
+}
+
+fn check_delete_target(expr: &Expr) -> Result<(), EngineError> {
+    match &expr.kind {
+        ExprKind::Variable(_) => Ok(()),
+        ExprKind::Property(_) => Ok(()),
+        ExprKind::Subscript(_) => Ok(()),
+        ExprKind::Paren(inner) => check_delete_expr(inner),
         // A list target deletes its elements (Delete5 scenarios 1/2/7
         // delete through lists of nodes, relationships, and paths), so each
         // element is a delete target in its own right — the same
         // per-element walk the `CASE` arm runs over its result branches.
-        Expr::List(items) => {
+        ExprKind::List(items) => {
             for item in items {
                 check_delete_expr(item)?;
             }
@@ -58,8 +62,8 @@ pub(crate) fn check_delete_expr(expr: &Expr) -> Result<(), EngineError> {
         // with `FINISH`; the TCK's `DELETE 1 + 1` rejection
         // (Delete5 scenario 9) is unaffected because that is a *numeric*
         // literal, still caught by the catch-all arm below.
-        Expr::Literal(LiteralValue::Null) => Ok(()),
-        Expr::Case(c) => {
+        ExprKind::Literal(LiteralValue::Null) => Ok(()),
+        ExprKind::Case(c) => {
             for w in &c.whens {
                 check_delete_expr(&w.result)?;
             }
@@ -73,21 +77,21 @@ pub(crate) fn check_delete_expr(expr: &Expr) -> Result<(), EngineError> {
         // list of paths from a pattern comprehension, whatever a subquery
         // expression returns — is judged by the runtime fold, the single
         // rejection authority.
-        Expr::FunctionCall(_)
-        | Expr::ExistsSubquery(_)
-        | Expr::CountSubquery(_)
-        | Expr::CollectSubquery(_)
-        | Expr::ListComprehension(_)
-        | Expr::MapComprehension(_)
-        | Expr::PatternComprehension(_)
-        | Expr::Reduce(_)
-        | Expr::AllReduce(_)
-        | Expr::ShortestPath(_) => Ok(()),
+        ExprKind::FunctionCall(_)
+        | ExprKind::ExistsSubquery(_)
+        | ExprKind::CountSubquery(_)
+        | ExprKind::CollectSubquery(_)
+        | ExprKind::ListComprehension(_)
+        | ExprKind::MapComprehension(_)
+        | ExprKind::PatternComprehension(_)
+        | ExprKind::Reduce(_)
+        | ExprKind::AllReduce(_)
+        | ExprKind::ShortestPath(_) => Ok(()),
         // `DELETE n:Person` / `DELETE r:T` parse as a label-predicate boolean
         // expression; Neo4j rejects these as a compile-time `SyntaxError:
         // InvalidDelete` (TCK clauses/delete Delete1 scenario 8, Delete2
         // scenario 5) — a distinct detail from the generic non-entity case.
-        Expr::HasLabel(_) => Err(EngineError::semantic(
+        ExprKind::HasLabel(_) => Err(EngineError::semantic(
             ErrorKind::InvalidDelete,
             DELETE_TARGET_MSG.to_string(),
         )),
@@ -98,7 +102,7 @@ pub(crate) fn check_delete_expr(expr: &Expr) -> Result<(), EngineError> {
         // have come from one of those keyword tokens — name the cause and the
         // backtick-escape workaround (ADR-0280). The error stays a
         // compile-time `InvalidArgumentType`, as TCK Delete5 scenario 9 pins.
-        Expr::Literal(LiteralValue::Float(f)) if !f.is_finite() => Err(EngineError::semantic(
+        ExprKind::Literal(LiteralValue::Float(f)) if !f.is_finite() => Err(EngineError::semantic(
             ErrorKind::InvalidArgumentType,
             format!(
                 "{DELETE_TARGET_MSG}: `inf`, `infinity` and `nan` are CIP-55 float-literal \

@@ -14,7 +14,7 @@ fn catalog_show_schema_database_and_graph_type() {
     assert_eq!(indexes.rows[0][1], Value::String("TEXT".into()));
     assert_eq!(indexes.rows[0][2], Value::String("text-3.0".into()));
 
-    c.query("ALTER DATABASE neo4j SET DEFAULT LANGUAGE CYPHER 5")
+    c.query("ALTER DATABASE neo4j SET DEFAULT LANGUAGE CYPHER 25")
         .unwrap();
     let databases = c
         .query("SHOW DATABASE neo4j YIELD name, defaultLanguage")
@@ -23,7 +23,7 @@ fn catalog_show_schema_database_and_graph_type() {
         databases.rows[0],
         vec![
             Value::String("neo4j".into()),
-            Value::String("CYPHER 5".into())
+            Value::String("CYPHER 25".into())
         ]
     );
 
@@ -154,20 +154,17 @@ fn create_drop_show_index() {
         .unwrap();
     assert_eq!(hit.rows[0][0].as_string(), Some("Ada"));
     let dup = match c.query("CREATE INDEX person_name FOR (n:Person) ON (n.name)") {
-        Ok(_) => panic!("expected IndexAlreadyExists"),
-        Err(e) => e.to_string(),
-    };
-    assert!(dup.contains("IndexAlreadyExists"), "{dup}");
-    c.query("CREATE INDEX IF NOT EXISTS person_name FOR (n:Person) ON (n.name)")
-        .unwrap();
-    let other = match c.query("CREATE INDEX other FOR (n:Person) ON (n.name)") {
         Ok(_) => panic!("expected EquivalentSchemaRuleAlreadyExists"),
         Err(e) => e.to_string(),
     };
-    assert!(
-        other.contains("EquivalentSchemaRuleAlreadyExists"),
-        "{other}"
-    );
+    assert!(dup.contains("EquivalentSchemaRuleAlreadyExists"), "{dup}");
+    c.query("CREATE INDEX IF NOT EXISTS person_name FOR (n:Person) ON (n.name)")
+        .unwrap();
+    let other = match c.query("CREATE INDEX other FOR (n:Person) ON (n.name)") {
+        Ok(_) => panic!("expected IndexAlreadyExists"),
+        Err(e) => e.to_string(),
+    };
+    assert!(other.contains("IndexAlreadyExists"), "{other}");
     c.query("DROP INDEX person_name").unwrap();
     assert_eq!(c.query("SHOW INDEXES").unwrap().rows.len(), 2);
     let missing = match c.query("DROP INDEX person_name") {

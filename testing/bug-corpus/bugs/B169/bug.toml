@@ -1,0 +1,12 @@
+id = "B169"
+prs = [696]
+fix_sha = "3f0d53cd057def7f1df9a06d13465dfbd667e50b"
+class = "ERROR-HANDLING"
+components = ["relate-storage"]
+kind = "switch"
+base_sha = "ddaa520f288d26e4fe572915eb19dcd09c34c678"
+port_tier = 1
+witness = ["relate-storage::native_exists_separates_absence_from_a_denied_stat"]
+fix_tests = ["native_exists_separates_absence_from_a_denied_stat", "probe_sidecar_fails_closed_on_a_denied_stat"]
+predicate_kind = "guard"
+status = "verified"

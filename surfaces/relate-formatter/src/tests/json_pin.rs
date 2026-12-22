@@ -6,6 +6,7 @@
 //! pass unedited after the rewrite.
 
 use super::*;
+use relate_model::VectorCoords;
 
 /// Render one value under `mode` (JSON, JSONL or envelope) and parse the `v` field
 /// back out of the first record.
@@ -87,15 +88,24 @@ fn test_json_pin_scalar_variants() {
     pin_json_family(CypherValue::Float(3.5), serde_json::json!(3.5));
     pin_json_family(CypherValue::Float(1.0), serde_json::json!(1.0));
     pin_json_family(CypherValue::Float(-0.0), serde_json::json!(-0.0));
-    // ADR-0280: non-finite floats render as their Display spellings.
+    // ADR-0858 (updating ADR-0280): non-finite floats render as their
+    // canonical `float_text` / Display spellings.
     pin_json_family(CypherValue::Float(f64::NAN), serde_json::json!("NaN"));
-    pin_json_family(CypherValue::Float(f64::INFINITY), serde_json::json!("Inf"));
+    pin_json_family(
+        CypherValue::Float(f64::INFINITY),
+        serde_json::json!("Infinity"),
+    );
     pin_json_family(
         CypherValue::Float(f64::NEG_INFINITY),
-        serde_json::json!("-Inf"),
+        serde_json::json!("-Infinity"),
     );
     pin_json_family(CypherValue::Str("hello".into()), serde_json::json!("hello"));
     pin_json_family(CypherValue::Str(String::new()), serde_json::json!(""));
+    // ADR-0747: a UUID's wire JSON is its canonical hyphenated string.
+    pin_json_family(
+        CypherValue::Uuid(0x550e8400_e29b_41d4_a716_446655440000),
+        serde_json::json!("550e8400-e29b-41d4-a716-446655440000"),
+    );
 }
 
 #[test]
@@ -178,23 +188,14 @@ fn test_json_pin_point_geometry_vector_wire_forms() {
         serde_json::json!({"type": "LineString", "coordinates": [[0.0, 0.0], [1.0, 1.0]]}),
     );
     pin_json_family(
-        CypherValue::Vector {
-            coord: VectorCoordKind::Float32,
-            dim: 3,
-            values: vec![
-                CypherValue::Float(1.0),
-                CypherValue::Float(2.0),
-                CypherValue::Float(3.0),
-            ],
-        },
+        CypherValue::vector(
+            VectorCoordKind::Float32,
+            VectorCoords::from_f32(vec![1.0, 2.0, 3.0]),
+        ),
         serde_json::json!({"type": "FLOAT32", "values": [1.0, 2.0, 3.0], "dim": 3}),
     );
     pin_json_family(
-        CypherValue::Vector {
-            coord: VectorCoordKind::Int8,
-            dim: 2,
-            values: vec![CypherValue::Int(1), CypherValue::Int(-2)],
-        },
+        CypherValue::vector(VectorCoordKind::Int8, VectorCoords::from_int(vec![1, -2])),
         serde_json::json!({"type": "INTEGER8", "values": [1, -2], "dim": 2}),
     );
 }

@@ -8,19 +8,36 @@
 
 use relate_core::DynamicNameToken;
 use relate_error::{EngineError, ErrorKind};
-use relate_parser::{Clause, Edge, Expr, LocalDefinitionBody, PatternElement, Statement};
+use relate_parser::{Clause, Expr, LocalDefinitionBody, PatternElement, Statement};
 
 use super::stmt_ref::StmtRef;
 
 use super::MAX_NESTING_DEPTH;
 
 mod clause;
+mod expr;
 
 use clause::walk_clause_exprs_tree;
+pub(crate) use expr::{
+    call_named, contains_call_matching, expr_contains, flatten_binary, try_expr_contains, unparen,
+    var_property, walk_expr, walk_expr_with, walk_projection_expr_positions, walk_value_def_exprs,
+};
+use expr::{for_each_projection_slot, walk_expr_at, walk_value_def_exprs_at, ProjectionSlot};
 
 pub(crate) type StmtVisit<'v> = dyn FnMut(StmtRef<'_>) -> Result<(), EngineError> + 'v;
 pub(crate) type ClauseVisit<'v> = dyn FnMut(&Clause) -> Result<(), EngineError> + 'v;
 pub(crate) type ExprVisit<'v> = dyn FnMut(&Expr) -> Result<(), EngineError> + 'v;
+
+/// The AST walker's depth-guard error, flattened to a syntax error: the
+/// one conversion, consulted by every walk boundary — the local-callables
+/// resolver's walks (rewrite and validate), the preview gate's detectors,
+/// the compat-callables injection's collection walk (ADR-0699), and the
+/// depth guards in the parse entries — instead of an ad-hoc closure per
+/// site. It lives here, beside the walk family and the depth errors it
+/// flattens, so no feature module hosts a general-purpose helper.
+pub(crate) fn walker_error(error: EngineError) -> relate_core::Error {
+    relate_core::Error::syntax(error.to_string())
+}
 
 /// A visit for one dynamic name operand and the token namespace its position
 /// implies: the inner expression of a dynamic label/type atom (`Label`), or a
@@ -185,13 +202,25 @@ pub(crate) fn walk_clause_list_tree(
     descend: SubqueryDescent,
     visit_expr: &mut ExprVisit,
 ) -> Result<(), EngineError> {
+    walk_clause_list_tree_with_clauses(clauses, descend, visit_expr, &mut |_: &Clause| Ok(()))
+}
+
+/// [`walk_clause_list_tree`] with the clause visitor the walk reserves:
+/// the visitor fires once per clause of the list — the same single
+/// traversal the expression visitor below it walks — for the checks
+/// decided per clause shape rather than per expression.
+pub(crate) fn walk_clause_list_tree_with_clauses(
+    clauses: &[Clause],
+    descend: SubqueryDescent,
+    visit_expr: &mut ExprVisit,
+    visit_clause: &mut ClauseVisit,
+) -> Result<(), EngineError> {
     let mut skip_stmt = |_: StmtRef<'_>| Ok(());
-    let mut skip_clause = |_: &Clause| Ok(());
     let mut skip_operand = |_: &Expr, _: DynamicNameToken| Ok(());
     let enter_all = |_: &Expr, _: &Expr| true;
     let mut walk = TreeWalk {
         stmt: &mut skip_stmt,
-        clause: &mut skip_clause,
+        clause: visit_clause,
         expr: visit_expr,
         operand: &mut skip_operand,
         descend,
@@ -227,6 +256,111 @@ pub(crate) fn walk_clause_expr_roots(
         enter_expr_child: &enter_none,
     };
     walk_clause_exprs_tree(clause, Depths::ZERO, &mut walk)
+}
+
+/// Which scope view one root expression of a [`Clause`] evaluates against:
+/// - [`Self::Input`]: the scope entering the clause, before the clause's own
+///   projection or binding commits (a `WITH`/`RETURN`'s projection items, a
+///   `CALL procedure`'s arguments, an `UNWIND`/`LOAD CSV`/`FOREACH` source,
+///   a `USE` graph expression, a `WHEN` predicate, or a catalog command's
+///   arguments).
+/// - [`Self::View`]: the clause's post-bind / post-projection expression
+///   view (a `MATCH`/`CREATE`/`MERGE`'s pattern and `WHERE`, a
+///   `WITH`/`RETURN`'s `GROUP BY`/`ORDER BY`/`SKIP`/`LIMIT`, a `WITH` or
+///   `CALL procedure`'s trailing `WHERE`, a catalog command's `WHERE` and
+///   paging stages, and every other expression-bearing clause whose roots
+///   read the current view).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClauseExprPosition {
+    Input,
+    View,
+}
+
+/// Walk a `CALL procedure` clause in its evaluation order: arguments against
+/// the input scope, then the clause's `YIELD` bindings, then the trailing
+/// `WHERE` predicate against the post-yield scope. Shared by every scope-aware
+/// validator so the args → yields → `WHERE` split has one home.
+pub(crate) fn walk_call_procedure_scoped<S>(
+    cp: &relate_parser::CallProcedureClause,
+    state: &mut S,
+    mut on_arg: impl FnMut(&mut S, &Expr) -> Result<(), EngineError>,
+    on_yields: impl FnOnce(&mut S, &relate_parser::YieldList) -> Result<(), EngineError>,
+    on_where: impl FnOnce(&mut S, &Expr) -> Result<(), EngineError>,
+) -> Result<(), EngineError> {
+    for arg in &cp.args {
+        on_arg(state, arg)?;
+    }
+    on_yields(state, &cp.yields)?;
+    if let Some(where_expr) = cp.where_expr.as_ref() {
+        on_where(state, where_expr)?;
+    }
+    Ok(())
+}
+
+/// Visit a clause's expression roots tagged with their evaluation position
+/// ([`ClauseExprPosition`]). Clauses that split input vs view roots (`WITH`,
+/// `RETURN`, `CALL procedure`, and catalog commands via
+/// [`crate::show_columns::catalog_info`]) and pure-input clauses (`UNWIND`,
+/// `LOAD CSV`, `FOREACH`, `USE`, `WHEN`) are classified explicitly; every
+/// remaining clause's roots evaluate against [`ClauseExprPosition::View`] via
+/// [`walk_clause_expr_roots`].
+pub(crate) fn walk_clause_expr_positions(
+    clause: &Clause,
+    visit: &mut impl FnMut(&Expr, ClauseExprPosition) -> Result<(), EngineError>,
+) -> Result<(), EngineError> {
+    match clause {
+        Clause::With(wc) => {
+            walk_projection_expr_positions(
+                &wc.items,
+                wc.group_by.as_ref(),
+                &wc.order_by,
+                wc.skip.as_ref(),
+                wc.limit.as_ref(),
+                visit,
+            )?;
+            if let Some(where_expr) = clause.predicate_where() {
+                visit(where_expr, ClauseExprPosition::View)?;
+            }
+            Ok(())
+        }
+        Clause::Return(rc) => walk_projection_expr_positions(
+            &rc.items,
+            rc.group_by.as_ref(),
+            &rc.order_by,
+            rc.skip.as_ref(),
+            rc.limit.as_ref(),
+            visit,
+        ),
+        Clause::CallProcedure(cp) => walk_call_procedure_scoped(
+            cp,
+            visit,
+            |visit, arg| visit(arg, ClauseExprPosition::Input),
+            |_, _| Ok(()),
+            |visit, where_expr| visit(where_expr, ClauseExprPosition::View),
+        ),
+        Clause::Unwind(_)
+        | Clause::LoadCSV(_)
+        | Clause::Foreach(_)
+        | Clause::Use(_)
+        | Clause::Conditional(_) => {
+            walk_clause_expr_roots(clause, &mut |expr| visit(expr, ClauseExprPosition::Input))
+        }
+        other => {
+            if let Some(info) = crate::show_columns::catalog_info(other) {
+                for argument in &info.arguments {
+                    visit(argument, ClauseExprPosition::Input)?;
+                }
+                if let Some(where_expr) = info.where_expr {
+                    visit(where_expr, ClauseExprPosition::View)?;
+                }
+                for_each_page_stage_expr(info.stages, &mut |expr| {
+                    visit(expr, ClauseExprPosition::View)
+                })
+            } else {
+                walk_clause_expr_roots(other, &mut |expr| visit(expr, ClauseExprPosition::View))
+            }
+        }
+    }
 }
 
 /// [`walk_statement_tree`] with the dynamic name-operand visit. The visit
@@ -305,6 +439,7 @@ fn walk_statement_tree_at(
         return Err(nesting_depth_error());
     }
     (walk.stmt)(stmt)?;
+    walk_value_def_exprs_at(stmt.all_value_defs(), depths, walk)?;
     walk_clauses_tree(stmt.clauses(), depths, walk)?;
     // CIP-231: a `DEFINE` block heads this statement; its definition bodies
     // are nested statements (and expressions) of the same tree, so every
@@ -371,25 +506,36 @@ fn walk_clauses_tree(
 
 fn walk_projection_exprs_tree(
     items: &[relate_parser::ReturnItem],
+    group_by: Option<&relate_parser::GroupBySpec>,
     order_by: &[relate_parser::OrderByItem],
     skip: Option<&Expr>,
     limit: Option<&Expr>,
     depths: Depths,
     walk: &mut TreeWalk<'_, '_>,
 ) -> Result<(), EngineError> {
-    for item in items {
-        if !item.all {
-            walk_expr_at(&item.expr, depths, walk)?;
+    for_each_projection_slot(items, group_by, order_by, skip, limit, &mut |slot| {
+        let expr = match slot {
+            ProjectionSlot::Item(expr) | ProjectionSlot::Tail(expr) => expr,
+        };
+        walk_expr_at(expr, depths, walk)
+    })
+}
+
+fn for_each_page_stage_expr<'a>(
+    stages: &'a [relate_parser::PageStage],
+    on_expr: &mut impl FnMut(&'a Expr) -> Result<(), EngineError>,
+) -> Result<(), EngineError> {
+    for stage in stages {
+        match stage {
+            relate_parser::PageStage::OrderBy(items) => {
+                for ob in items {
+                    on_expr(&ob.expr)?;
+                }
+            }
+            relate_parser::PageStage::Skip(e) | relate_parser::PageStage::Limit(e) => {
+                on_expr(e)?;
+            }
         }
-    }
-    for ob in order_by {
-        walk_expr_at(&ob.expr, depths, walk)?;
-    }
-    if let Some(s) = skip {
-        walk_expr_at(s, depths, walk)?;
-    }
-    if let Some(l) = limit {
-        walk_expr_at(l, depths, walk)?;
     }
     Ok(())
 }
@@ -399,19 +545,7 @@ fn walk_page_stages_tree(
     depths: Depths,
     walk: &mut TreeWalk<'_, '_>,
 ) -> Result<(), EngineError> {
-    for stage in stages {
-        match stage {
-            relate_parser::PageStage::OrderBy(items) => {
-                for ob in items {
-                    walk_expr_at(&ob.expr, depths, walk)?;
-                }
-            }
-            relate_parser::PageStage::Skip(e) | relate_parser::PageStage::Limit(e) => {
-                walk_expr_at(e, depths, walk)?;
-            }
-        }
-    }
-    Ok(())
+    for_each_page_stage_expr(stages, &mut |expr| walk_expr_at(expr, depths, walk))
 }
 
 /// The one write-site property-access descent: walk the owned value, fire
@@ -424,7 +558,7 @@ fn walk_property_access_tree(
     walk: &mut TreeWalk<'_, '_>,
 ) -> Result<(), EngineError> {
     walk_expr_at(&property.expr, depths, walk)?;
-    if let Some(key) = &property.key_expr {
+    if let Some(key) = property.dynamic_key() {
         (walk.operand)(key, DynamicNameToken::PropertyKey)?;
         walk_expr_at(key, depths, walk)?;
     }
@@ -436,24 +570,24 @@ fn walk_set_item_exprs_tree(
     depths: Depths,
     walk: &mut TreeWalk<'_, '_>,
 ) -> Result<(), EngineError> {
-    if let Some(p) = &item.property {
-        walk_property_access_tree(p, depths, walk)?;
-    }
-    // `SET labels(n) = <expr>` is one construct: the function target is an
-    // ordinary expression, and its value resolves through the dynamic-label
-    // rule. Both are visited here, once, so the shape is decided in one
-    // place.
-    if let Some((target, _)) = &item.labels_function {
-        walk_expr_at(target, depths, walk)?;
-        if let Some(value) = &item.value {
-            (walk.operand)(value, DynamicNameToken::Label)?;
+    match &item.kind {
+        relate_parser::SetItemKind::Property { target, value } => {
+            walk_property_access_tree(target, depths, walk)?;
+            walk_expr_at(value, depths, walk)?;
         }
-    }
-    for label in &item.labels {
-        walk_label_expr_tree(label, depths, walk, LabelSite::PatternOrWrite)?;
-    }
-    if let Some(v) = &item.value {
-        walk_expr_at(v, depths, walk)?;
+        relate_parser::SetItemKind::Variable { value, .. } => {
+            walk_expr_at(value, depths, walk)?;
+        }
+        relate_parser::SetItemKind::Labels(set) => {
+            for label in &set.labels {
+                walk_label_expr_tree(label, depths, walk, LabelSite::PatternOrWrite)?;
+            }
+        }
+        relate_parser::SetItemKind::LabelsFunction { target, value, .. } => {
+            walk_expr_at(target, depths, walk)?;
+            (walk.operand)(value, DynamicNameToken::Label)?;
+            walk_expr_at(value, depths, walk)?;
+        }
     }
     Ok(())
 }
@@ -483,34 +617,20 @@ fn walk_element_exprs_tree(
     walk: &mut TreeWalk<'_, '_>,
 ) -> Result<(), EngineError> {
     match elem {
-        PatternElement::Node(np) => {
-            if let Some(le) = &np.label_expr {
-                walk_label_expr_tree(le, depths, walk, LabelSite::PatternOrWrite)?;
-            }
-            for (_, v) in &np.properties {
-                walk_expr_at(v, depths, walk)?;
-            }
-            if let Some(p) = &np.properties_param {
-                walk_expr_at(p, depths, walk)?;
-            }
-            if let Some(w) = &np.where_expr {
-                walk_expr_at(w, depths, walk)?;
-            }
-        }
-        PatternElement::Relationship(rp) => {
-            if let Some(te) = &rp.type_expr {
-                walk_label_expr_tree(te, depths, walk, LabelSite::PatternOrWrite)?;
-            }
-            for (_, v) in &rp.properties {
-                walk_expr_at(v, depths, walk)?;
-            }
-            if let Some(p) = &rp.properties_param {
-                walk_expr_at(p, depths, walk)?;
-            }
-            if let Some(w) = &rp.where_expr {
-                walk_expr_at(w, depths, walk)?;
-            }
-        }
+        PatternElement::Node(np) => walk_element_fields_tree(
+            np.label_expr.as_deref(),
+            &np.properties,
+            np.where_expr.as_ref(),
+            depths,
+            walk,
+        )?,
+        PatternElement::Relationship(rp) => walk_element_fields_tree(
+            rp.type_expr.as_deref(),
+            &rp.properties,
+            rp.where_expr.as_ref(),
+            depths,
+            walk,
+        )?,
         PatternElement::Quantified(qpp) => {
             for inner in &qpp.elements {
                 walk_element_exprs_tree(inner, depths, walk)?;
@@ -519,6 +639,25 @@ fn walk_element_exprs_tree(
                 walk_expr_at(w, depths, walk)?;
             }
         }
+    }
+    Ok(())
+}
+
+/// The three-field descent a node and a relationship element share: the
+/// label (node) or type (relationship) expression, the property spec, and
+/// the element `WHERE`.
+fn walk_element_fields_tree(
+    label_expr: Option<&relate_parser::LabelExpr>,
+    properties: &relate_parser::PatternProperties,
+    where_expr: Option<&Expr>,
+    depths: Depths,
+    walk: &mut TreeWalk<'_, '_>,
+) -> Result<(), EngineError> {
+    if let Some(label) = label_expr {
+        walk_label_expr_tree(label, depths, walk, LabelSite::PatternOrWrite)?;
+    }
+    for expr in properties.exprs().chain(where_expr) {
+        walk_expr_at(expr, depths, walk)?;
     }
     Ok(())
 }
@@ -574,208 +713,6 @@ fn walk_label_expr_tree(
         }
         walk_expr_at(&dynamic.expr, depths, walk)
     })
-}
-
-/// The one expression-walker core: a pre-order walk where `walk.expr` runs
-/// on every node before its children and an `Err` stops the walk.
-/// `walk.descend` selects between the two historical walkers that each
-/// re-encoded this same child-descent boilerplate:
-///
-/// - [`SubqueryDescent::Enter`] (under [`walk_statement_tree`]): the
-///   whole-tree walker. Subquery expressions (`EXISTS`/`COUNT`/`COLLECT
-///   { ... }`) recurse into their nested statement so statement-level
-///   visitors see those bodies too, and the walk descends into the
-///   patterns of pattern comprehensions, pattern predicates and
-///   `shortestPath()` (via [`walk_path_exprs_tree`]), so subquery
-///   statements and rule violations cannot hide inside a pattern embedded
-///   in an expression.
-///
-/// - [`SubqueryDescent::Opaque`] (via [`walk_expr`]): the dialect-family
-///   walker the find-and-check validators build on. It descends into every
-///   *expression* child — including CASE, comprehension, reduce, quantifier
-///   and map-projection bodies — but never into a subquery expression's
-///   nested `Statement` or a pattern-bearing leaf: those validators treat
-///   `EXISTS/COUNT/COLLECT { ... }` as opaque leaves (a validator that must
-///   look inside a subquery, like the dialect gates in [`super::dialect`],
-///   runs on every nested statement through the whole-tree walk instead).
-///
-/// Either way, every expression node along the walk counts one level of
-/// expression nesting against [`MAX_NESTING_DEPTH`]: the parser's postfix
-/// loop builds `.key` property chains, subscripts and map projections
-/// *iteratively*, so its own depth counter never sees them — without this
-/// accounting `lower_expr` recursed one native frame per hop and an
-/// over-cap chain overflowed the stack (a 16000-hop property chain
-/// SIGABRT'd on an 8 MiB release stack). The count starts at 0 for each
-/// clause-level expression of a top-level statement, continues into
-/// expression-embedded patterns and dynamic-label expressions (which
-/// lowering inlines), and — in `Enter` mode — is *carried* into
-/// expression-embedded subquery bodies: `lower_expr` lowers an
-/// `EXISTS`/`COUNT`/`COLLECT { ... }` body from inside its own recursion,
-/// so the body's expressions consume native frames on top of the enclosing
-/// expression's — resetting the count there let statement depth and
-/// per-statement expression depth multiply past the stack budget (see
-/// [`walk_statement_tree_at`]). `Opaque` walks start the count at 0 too,
-/// which keeps every consumer's own recursion bounded by the same cap.
-fn walk_expr_at(
-    expr: &Expr,
-    depths: Depths,
-    walk: &mut TreeWalk<'_, '_>,
-) -> Result<(), EngineError> {
-    if depths.expr > MAX_NESTING_DEPTH {
-        return Err(nesting_depth_error());
-    }
-    (walk.expr)(expr)?;
-    // One pass over the parser's edge table (`Expr::try_for_each_edge`),
-    // which yields edges in the documented visit order: patterns and
-    // subquery statements before the expression children, a label
-    // expression after them. A new pattern- or subquery-bearing variant
-    // cannot be dropped here.
-    let enter = walk.descend == SubqueryDescent::Enter;
-    expr.try_for_each_edge(|edge| match edge {
-        Edge::Pattern(pattern) => {
-            if enter {
-                walk_path_exprs_tree(pattern, depths.deeper_expr(), walk)?;
-            }
-            Ok(())
-        }
-        Edge::Label(label) => {
-            if enter {
-                // A label predicate: the operand is evaluated per row, never
-                // type-checked at compile time (Neo4j's `TypeError`).
-                walk_label_expr_tree(label, depths.deeper_expr(), walk, LabelSite::Predicate)?;
-            }
-            Ok(())
-        }
-        // Expression-embedded subquery: lowering lowers the body from
-        // inside `lower_expr`'s recursion, so the body's expressions sit
-        // one past this node's depth on the same native stack -- carry
-        // the count across the statement boundary instead of resetting.
-        Edge::Subquery(statement) => {
-            enter_substatement(walk, StmtRef::Real(statement), depths.deeper_subquery())
-        }
-        Edge::Expr(child) => walk_expr_child(expr, child, depths.deeper_expr(), walk),
-    })
-}
-
-/// Recurse from `parent` into its expression child `child` when the walk's
-/// [`ExprChildFilter`] admits the edge; otherwise the child's whole subtree
-/// is skipped (but the walk continues with the parent's remaining
-/// children). Only expression→expression edges are filtered; the structural
-/// descents (patterns, label expressions, nested statements) are not.
-fn walk_expr_child(
-    parent: &Expr,
-    child: &Expr,
-    depths: Depths,
-    walk: &mut TreeWalk<'_, '_>,
-) -> Result<(), EngineError> {
-    if (walk.enter_expr_child)(parent, child) {
-        walk_expr_at(child, depths, walk)?;
-    }
-    Ok(())
-}
-
-/// The boolean-operator vocabulary: the binary logical operators and the
-/// unary `NOT`. One table beside the walkers, so the predicate-position
-/// rule, the WHERE walk, the projection prune and the static-operand check
-/// all agree on which operator spellings read a boolean.
-pub(crate) fn is_boolean_operator(op: &str) -> bool {
-    matches!(op, "NOT" | "AND" | "OR" | "XOR")
-}
-
-/// Generic expression walker: one pre-order traversal of an expression tree,
-/// replacing the family of near-identical hand-rolled recursions that each
-/// re-encoded the same child-descent boilerplate. `visit` runs on every node
-/// before its children; an `Err` stops the walk and propagates (early exit).
-///
-/// It descends into every *expression* child — including CASE, comprehension,
-/// reduce, quantifier and map-projection bodies — but never into a subquery
-/// expression's nested `Statement`: the find-and-check validators built on it
-/// treat `EXISTS/COUNT/COLLECT { ... }` as opaque leaves. A validator that
-/// must look inside a subquery (like the dialect gates in [`super::dialect`])
-/// runs on every nested statement through [`walk_statement_tree`] instead, or
-/// keeps a bespoke traversal; a validator that must deliberately *not*
-/// descend into a scope-introducing construct rides [`walk_expr_with`] with
-/// an edge filter matching its historical reach, or keeps its own traversal.
-/// Expression nesting is capped at [`MAX_NESTING_DEPTH`] from the root `expr`
-/// (see [`walk_expr_at`]), so the walk's own recursion stays bounded.
-pub(crate) fn walk_expr<F>(expr: &Expr, visit: &mut F) -> Result<(), EngineError>
-where
-    F: FnMut(&Expr) -> Result<(), EngineError>,
-{
-    walk_expr_with(expr, visit, |_, _| true)
-}
-
-/// Whether any node of `expr` satisfies `admit`, searching the edges
-/// `enter_child` allows. The one find-in-expression scaffolding (the visited
-/// flag, the depth-cap invariant) every `contains_*` predicate rides.
-///
-/// The walk's only failure is the [`MAX_NESTING_DEPTH`] cap, and every call
-/// site runs inside `validate_statement_tree`, whose first pass
-/// ([`validate_nesting_depth`](crate::validate::validate_nesting_depth)) has
-/// already rejected an over-deep statement — so the error is an invariant
-/// violation here, not a policy question. It panics with that invariant
-/// rather than returning an answer the walk never computed (a silent `true`
-/// would make `contains_aggregation` claim an aggregate it did not see).
-pub(crate) fn expr_contains(
-    expr: &Expr,
-    enter_child: impl Fn(&Expr, &Expr) -> bool,
-    admit: impl Fn(&Expr) -> bool,
-) -> bool {
-    try_expr_contains(expr, enter_child, admit)
-        .expect("the depth cap is rejected before validation")
-}
-
-/// [`expr_contains`] for a caller that still propagates the depth-cap error:
-/// a public validator entry point not guaranteed to run after
-/// [`validate_nesting_depth`](crate::validate::validate_nesting_depth). The
-/// same visited-flag scaffolding, one home.
-pub(crate) fn try_expr_contains(
-    expr: &Expr,
-    enter_child: impl Fn(&Expr, &Expr) -> bool,
-    admit: impl Fn(&Expr) -> bool,
-) -> Result<bool, EngineError> {
-    let mut found = false;
-    let mut visit = |node: &Expr| {
-        if admit(node) {
-            found = true;
-        }
-        Ok(())
-    };
-    walk_expr_with(expr, &mut visit, enter_child)?;
-    Ok(found)
-}
-
-/// [`walk_expr`] with an [`ExprChildFilter`]: the walk recurses from an
-/// expression node into one of its expression children only when
-/// `enter_child(parent, child)` returns true, so a find-and-check validator
-/// whose historical hand-rolled recursion stopped at specific node
-/// boundaries (a dynamic property key, a scope-introducing comprehension, a
-/// function's non-expression argument, …) can ride the shared self-capping
-/// walker while visiting exactly the node set its predecessor did. The root
-/// `expr` is always visited; everything else is unchanged from
-/// [`walk_expr`] (pre-order, early exit on `Err`, opaque subqueries,
-/// [`MAX_NESTING_DEPTH`] cap).
-pub(crate) fn walk_expr_with<F, G>(
-    expr: &Expr,
-    visit: &mut F,
-    enter_child: G,
-) -> Result<(), EngineError>
-where
-    F: FnMut(&Expr) -> Result<(), EngineError>,
-    G: Fn(&Expr, &Expr) -> bool,
-{
-    let mut skip_stmt = |_: StmtRef<'_>| Ok(());
-    let mut skip_clause = |_: &Clause| Ok(());
-    let mut skip_operand = |_: &Expr, _: DynamicNameToken| Ok(());
-    let mut walk = TreeWalk {
-        stmt: &mut skip_stmt,
-        clause: &mut skip_clause,
-        expr: visit,
-        operand: &mut skip_operand,
-        descend: SubqueryDescent::Opaque,
-        enter_expr_child: &enter_child,
-    };
-    walk_expr_at(expr, Depths::ZERO, &mut walk)
 }
 
 #[cfg(test)]

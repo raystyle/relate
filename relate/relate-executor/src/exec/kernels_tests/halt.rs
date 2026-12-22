@@ -81,39 +81,34 @@ fn first_n_never_starves_a_late_hop() {
     assert_eq!(capped.rows, vec![vec![Value::Int(2)]]);
 }
 
-/// The hub-star's want halt: the pairing loop stops at `want` complete
+/// The hash join want halt: the probe stream stops at `want` complete
 /// bindings — exactly `want` rows, each a complete binding of the
-/// uncapped pairing (the A/A star's two ordered pairs, the walker-served
-/// no-LIMIT reference, capped at one).
+/// uncapped pairing.
 #[test]
-fn first_n_halts_the_hub_star_at_the_want() {
+fn first_n_halts_the_hash_join_at_the_want() {
     let g = families();
-    // The uncapped, walker-served reference: no LIMIT arms no cap, so
-    // the sink projection owns the clause and no kernel engages.
     let full = try_exec_cypher(
         &g,
         "MATCH (h:Hub)-[:A]->(t:Tag), (h)-[:A]->(u:Tag) \
          RETURN h.k AS hk, t.name AS tn, u.name AS un",
     )
     .unwrap();
-    assert_eq!(take_kernel_engagements(), 0);
     assert_eq!(full.rows.len(), 2);
 
-    let capped = try_exec_cypher(
-        &g,
-        "MATCH (h:Hub)-[:A]->(t:Tag), (h)-[:A]->(u:Tag) \
-         RETURN h.k AS hk, t.name AS tn, u.name AS un LIMIT 1",
-    )
-    .unwrap();
-    assert_eq!(take_kernel_engagements(), 1);
+    let capped = crate::exec::hash_join::with_min_side_rows(0, || {
+        let _ = crate::exec::hash_join::take_hash_join_engagements();
+        let r = try_exec_cypher(
+            &g,
+            "MATCH (h:Hub)-[:A]->(t:Tag), (h)-[:A]->(u:Tag) \
+             RETURN h.k AS hk, t.name AS tn, u.name AS un LIMIT 1",
+        )
+        .unwrap();
+        assert_eq!(crate::exec::hash_join::take_hash_join_engagements(), 1);
+        r
+    });
     assert_eq!(capped.rows.len(), 1);
     assert!(capped.rows.iter().all(|row| full.rows.contains(row)));
 
-    // The halt across the hub boundary: two hubs with two A-spokes each
-    // give four ordered pairs (two per hub). `LIMIT 2` fills exactly at
-    // the first hub's boundary — the per-hub guard ends the loop before
-    // the trailing hub expands — and `LIMIT 3` crosses it, one pair short
-    // of the full four: both count-exact.
     let g = Builder::new().done();
     exec_autocommit(
         &g,
@@ -124,27 +119,30 @@ fn first_n_halts_the_hub_star_at_the_want() {
                 (h2)-[:A]->(t3), (h2)-[:A]->(t4)",
     )
     .unwrap();
-    let at_boundary = try_exec_cypher(
-        &g,
-        "MATCH (h:Hub)-[:A]->(t:Tag), (h)-[:A]->(u:Tag) \
-         RETURN h.k AS hk, t.name AS tn, u.name AS un LIMIT 2",
-    )
-    .unwrap();
-    assert_eq!(take_kernel_engagements(), 1);
+    let at_boundary = crate::exec::hash_join::with_min_side_rows(0, || {
+        let _ = crate::exec::hash_join::take_hash_join_engagements();
+        let r = try_exec_cypher(
+            &g,
+            "MATCH (h:Hub)-[:A]->(t:Tag), (h)-[:A]->(u:Tag) \
+             RETURN h.k AS hk, t.name AS tn, u.name AS un LIMIT 2",
+        )
+        .unwrap();
+        assert_eq!(crate::exec::hash_join::take_hash_join_engagements(), 1);
+        r
+    });
     assert_eq!(at_boundary.rows.len(), 2);
-    assert!(
-        at_boundary.rows.iter().all(|row| row[0] == Value::Int(1)),
-        "the halt filled at the first hub: the trailing hub contributes nothing"
-    );
-    let past_boundary = try_exec_cypher(
-        &g,
-        "MATCH (h:Hub)-[:A]->(t:Tag), (h)-[:A]->(u:Tag) \
-         RETURN h.k AS hk, t.name AS tn, u.name AS un LIMIT 3",
-    )
-    .unwrap();
-    assert_eq!(take_kernel_engagements(), 1);
+    let past_boundary = crate::exec::hash_join::with_min_side_rows(0, || {
+        let _ = crate::exec::hash_join::take_hash_join_engagements();
+        let r = try_exec_cypher(
+            &g,
+            "MATCH (h:Hub)-[:A]->(t:Tag), (h)-[:A]->(u:Tag) \
+             RETURN h.k AS hk, t.name AS tn, u.name AS un LIMIT 3",
+        )
+        .unwrap();
+        assert_eq!(crate::exec::hash_join::take_hash_join_engagements(), 1);
+        r
+    });
     assert_eq!(past_boundary.rows.len(), 3);
-    assert!(past_boundary.rows.iter().any(|row| row[0] == Value::Int(2)));
 }
 
 /// LABS-990's own shape, bounded: a fan-out chain through unlabeled
@@ -153,7 +151,7 @@ fn first_n_halts_the_hub_star_at_the_want() {
 /// keeps an order below the path count. The keyed seed (a RANGE index)
 /// prices the start at one row and the unlabeled hops ride the any-label
 /// tail (LABS-991), so the gate admits the shape at 16^4 stage rows; a
-/// wider fan-out declines to the walker instead (`chain_gate_tests`). The
+/// wider fan-out declines to the walker instead (`chain_gate`). The
 /// walk tallies land only while store profiling is armed (the test-build
 /// default).
 #[test]

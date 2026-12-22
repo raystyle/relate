@@ -19,6 +19,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use crate::extensions::json_file::{read_optional_json, JsonFileError};
 use crate::extensions::provenance::Pin;
 
 /// The trust store's filename under the config dir (ADR-0449). The config
@@ -38,40 +39,31 @@ pub(crate) fn trust_path(config_dir: &Path) -> PathBuf {
 /// bypass the file exists to prevent).
 #[derive(Debug)]
 pub(crate) enum TrustError {
-    /// The store exists but could not be read.
-    Unreadable {
-        /// The store's path, as the refusal names it.
+    File(JsonFileError),
+    Unwritable {
         path: PathBuf,
-        /// The read failure.
         source: std::io::Error,
-    },
-    /// The store's content does not decode.
-    Invalid {
-        /// The store's path, as the refusal names it.
-        path: PathBuf,
-        /// The decode failure, naming the offending entry.
-        source: serde_json::Error,
     },
 }
 
 impl std::fmt::Display for TrustError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unreadable { path, source } => {
+            Self::File(error) => error.display_as(f, "extension trust store"),
+            Self::Unwritable { path, source } => {
                 write!(
                     f,
-                    "cannot read the extension trust store {}: {source}",
-                    path.display()
-                )
-            }
-            Self::Invalid { path, source } => {
-                write!(
-                    f,
-                    "invalid extension trust store {}: {source}",
+                    "cannot write the extension trust store {}: {source}",
                     path.display()
                 )
             }
         }
+    }
+}
+
+impl From<JsonFileError> for TrustError {
+    fn from(error: JsonFileError) -> Self {
+        Self::File(error)
     }
 }
 
@@ -89,35 +81,11 @@ impl TrustStore {
     /// state before the first `--github` install; anything else that
     /// fails to read or decode is a refusal naming the file.
     pub(crate) fn load(path: &Path) -> Result<Self, TrustError> {
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self {
-                    path: path.to_path_buf(),
-                    pins: BTreeMap::new(),
-                })
-            }
-            Err(source) => {
-                return Err(TrustError::Unreadable {
-                    path: path.to_path_buf(),
-                    source,
-                })
-            }
-        };
-        let pins: BTreeMap<String, Pin> =
-            serde_json::from_str(&text).map_err(|source| TrustError::Invalid {
-                path: path.to_path_buf(),
-                source,
-            })?;
+        let pins = read_optional_json::<BTreeMap<String, Pin>>(path)?.unwrap_or_default();
         Ok(Self {
             path: path.to_path_buf(),
             pins,
         })
-    }
-
-    /// The store's own file path.
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
     }
 
     /// The recorded pin for `name`, when one has been approved.
@@ -126,9 +94,51 @@ impl TrustStore {
     }
 
     /// Record an approved pin for `name` (the first install's approval, or
-    /// a re-approval).
-    pub(crate) fn insert(&mut self, name: String, pin: Pin) {
-        self.pins.insert(name, pin);
+    /// a re-approval), persisting the store, and hand back the entry the
+    /// insert replaced (`None` when the name had no pin) so a caller that
+    /// must undo the commit can hand it to [`rollback`]. A write failure
+    /// leaves the in-memory store exactly as it was — the object and the
+    /// file stay in agreement, so a caller that gives up never holds a pin
+    /// the file does not.
+    pub(crate) fn record(&mut self, name: String, pin: Pin) -> Result<Option<Pin>, TrustError> {
+        let prior = self.pins.insert(name.clone(), pin);
+        if let Err(e) = self.write() {
+            self.restore(&name, prior);
+            return Err(self.unwritable(e));
+        }
+        Ok(prior)
+    }
+
+    /// Undo a [`record`]: put `prior` back (or drop the entry when the
+    /// record created it) and persist — the one compensation step the
+    /// install runs when the package's landing fails (ADR-0449: the
+    /// recorded pin and the package land together or not at all).
+    pub(crate) fn rollback(&mut self, name: &str, prior: Option<Pin>) -> Result<(), TrustError> {
+        self.restore(name, prior);
+        self.write().map_err(|e| self.unwritable(e))
+    }
+
+    /// The write side's one failure, named with the store's own path —
+    /// callers never re-supply the file they handed the store.
+    fn unwritable(&self, source: std::io::Error) -> TrustError {
+        TrustError::Unwritable {
+            path: self.path.clone(),
+            source,
+        }
+    }
+
+    /// The one compensation step both [`record`]'s write-failure path and
+    /// [`rollback`] run: put `prior` back, or drop the entry the record
+    /// created. In memory only — the caller decides whether to persist.
+    fn restore(&mut self, name: &str, prior: Option<Pin>) {
+        match prior {
+            Some(entry) => {
+                self.pins.insert(name.to_string(), entry);
+            }
+            None => {
+                self.pins.remove(name);
+            }
+        }
     }
 
     /// Forget `name`'s pin, returning what was there. The one operation
@@ -149,14 +159,8 @@ impl TrustStore {
     /// crash never leaves a half-written store (the same shape the
     /// package landing uses).
     pub(crate) fn write(&self) -> std::io::Result<()> {
-        let mut entries = String::new();
-        for (index, (name, pin)) in self.pins.iter().enumerate() {
-            if index > 0 {
-                entries.push(',');
-            }
-            entries.push_str(&format!("{}:{}", serde_json::json!(name), pin.write_json()));
-        }
-        let text = format!("{{{entries}}}\n");
+        let mut text = serde_json::to_string(&self.pins).expect("trust store serializes to JSON");
+        text.push('\n');
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -191,8 +195,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = trust_path(tmp.path());
         let mut store = TrustStore::load(&path).unwrap();
-        store.insert("greet".to_string(), pin("v1", &"1".repeat(40)));
-        store.write().unwrap();
+        store
+            .record("greet".to_string(), pin("v1", &"1".repeat(40)))
+            .unwrap();
         let mut loaded = TrustStore::load(&path).unwrap();
         assert_eq!(loaded.get("greet"), Some(&pin("v1", &"1".repeat(40))));
         assert!(loaded.remove("greet").is_some());
@@ -210,8 +215,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = trust_path(tmp.path());
         let mut store = TrustStore::load(&path).unwrap();
-        store.insert("greet".to_string(), pin("v1", &"1".repeat(40)));
-        store.write().unwrap();
+        store
+            .record("greet".to_string(), pin("v1", &"1".repeat(40)))
+            .unwrap();
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             format!(

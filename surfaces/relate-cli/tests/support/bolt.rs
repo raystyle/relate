@@ -48,7 +48,7 @@ pub fn read_msg<S: Read>(client: &mut S) -> Pack {
 
 /// Unpack a response struct whose tag is `tag` into its metadata map — the
 /// one unpack policy both [`success_map`] and [`failure_map`] are.
-fn tagged_map(msg: Pack, tag: u8, label: &str) -> Vec<(Pack, Pack)> {
+fn tagged_map(msg: Pack, tag: u8, label: &str) -> Pack {
     let Pack::Struct { tag: got, fields } = msg else {
         panic!("expected {label}, got {msg:?}");
     };
@@ -56,15 +56,27 @@ fn tagged_map(msg: Pack, tag: u8, label: &str) -> Vec<(Pack, Pack)> {
     let Some(Pack::Map(map)) = fields.into_iter().next() else {
         panic!("expected {label} map");
     };
-    map
+    Pack::Map(map)
 }
 
-pub fn success_map(msg: Pack) -> Vec<(Pack, Pack)> {
+/// The SUCCESS metadata as a [`Pack::Map`], so a test reads fields through
+/// [`field`] (or the canonical `Pack::get`) without re-wrapping the pairs.
+pub fn success_map(msg: Pack) -> Pack {
     tagged_map(msg, 0x70, "SUCCESS")
 }
 
-pub fn failure_map(msg: Pack) -> Vec<(Pack, Pack)> {
+/// The FAILURE metadata as a [`Pack::Map`], so a test reads fields through
+/// [`field`] (or the canonical `Pack::get`) without re-wrapping the pairs.
+pub fn failure_map(msg: Pack) -> Pack {
     tagged_map(msg, 0x7F, "FAILURE")
+}
+
+/// A string field of a metadata [`Pack::Map`]; panics when absent or not a
+/// string.
+pub fn field<'a>(map: &'a Pack, key: &str) -> &'a str {
+    map.get(key)
+        .and_then(Pack::as_str)
+        .unwrap_or_else(|| panic!("missing string field {key}"))
 }
 
 pub fn handshake<S: Read + Write>(stream: &mut S) {
@@ -95,24 +107,40 @@ pub fn connect_and_hello(port: u16, auth: &str) -> std::net::TcpStream {
 }
 
 /// On the session [`connect_and_hello`] leaves open (HELLO already
-/// answered): RUN `RETURN 1 AS n`, PULL it, and assert the RECORD carries
-/// the 1. The one copy of the RUN/PULL/RECORD choreography the serve e2e
-/// tests drive.
-pub fn assert_run_pull_returns_one_row<S: Read + Write>(client: &mut S) {
+/// answered): RUN `cypher`, PULL everything, and return each RECORD's
+/// value list. The one copy of the RUN/PULL/RECORD choreography the serve
+/// e2e tests drive.
+pub fn run_and_pull_rows<S: Read + Write>(client: &mut S, cypher: &str) -> Vec<Vec<Pack>> {
     send_struct(
         client,
         0x10, // RUN
         vec![
-            Pack::String("RETURN 1 AS n".into()),
+            Pack::String(cypher.into()),
             Pack::Map(vec![]),
             Pack::Map(vec![]),
         ],
     );
     success_map(read_msg(client));
     send_struct(client, 0x3F, vec![Pack::Map(vec![])]); // PULL
-    let record = read_msg(client);
-    assert!(
-        matches!(&record, Pack::Struct { tag: 0x71, fields } if fields.first() == Some(&Pack::List(vec![Pack::Int(1)]))),
-        "the RECORD carries 1: {record:?}"
+    let mut rows = Vec::new();
+    loop {
+        match read_msg(client) {
+            Pack::Struct { tag: 0x71, fields } => match fields.into_iter().next() {
+                Some(Pack::List(values)) => rows.push(values),
+                other => panic!("a RECORD carries one value list: {other:?}"),
+            },
+            Pack::Struct { tag: 0x70, .. } => return rows,
+            other => panic!("expected RECORD or SUCCESS for {cypher:?}, got {other:?}"),
+        }
+    }
+}
+
+/// [`run_and_pull_rows`] `RETURN 1 AS n`, asserting the one RECORD carries
+/// the 1.
+pub fn assert_run_pull_returns_one_row<S: Read + Write>(client: &mut S) {
+    assert_eq!(
+        run_and_pull_rows(client, "RETURN 1 AS n"),
+        vec![vec![Pack::Int(1)]],
+        "the one RECORD carries 1"
     );
 }

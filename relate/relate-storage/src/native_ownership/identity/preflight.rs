@@ -4,20 +4,23 @@ use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 
+use crate::codec::SnapshotCodecKind;
 use crate::vfs::NativeVfs;
 use relate_core::{Error, Result};
 
 use super::super::LOCK_MARKER;
 use super::evidence::{
-    empty_except_lock, lock_and_read_marker, root_evidence, root_specific_evidence, wal_evidence,
+    empty_except_lock, lock_and_read_marker, lstat_exists, root_evidence, root_holds_no_store_data,
+    root_specific_evidence, wal_evidence,
 };
 use super::{DirectoryRole, RootShape};
 
 /// The one spelling of the foreign-marker refusal — marker bytes that
 /// match neither the role's marker nor the empty (legacy) marker —
-/// shared by every admission site in this module; each keeps only its
-/// own policy layered on the verdict.
-fn wrong_role(marker: &Path) -> Error {
+/// shared by every admission site in this module and the marker
+/// adoption's foreign-legacy-bytes refusal (ADR-0738); each keeps only
+/// its own policy layered on the verdict.
+pub(crate) fn wrong_role(marker: &Path) -> Error {
     Error::storage(format!(
         "wrong or malformed lock role at {}",
         marker.display()
@@ -148,19 +151,42 @@ fn preflight_role_with_lease(path: &Path, check: RoleCheck, locked: Option<&File
         } else {
             root_evidence(path)?
         };
-        // A same-directory segment cannot prove root identity, even
-        // though it proves this directory contains WAL-format bytes.
-        // A vault root adopts with content present: the content is the
-        // vault, not a legacy store's residue (ADR-0406).
-        let adoptable = empty_except_lock(path)? || root_shape == RootShape::Vault;
-        if has_evidence || (!reset && adoptable && !wal_evidence(path)?) {
+        if has_evidence {
             return Ok(false);
         }
+        if reset {
+            return Err(ambiguous_legacy(path));
+        }
+        // A same-directory segment cannot prove root identity, even
+        // though it proves this directory contains WAL-format bytes.
+        let has_wal_segments = wal_evidence(path)?;
+        // A vault root adopts with content present: the content is the
+        // vault, not a legacy store's residue (ADR-0406).
+        let adoptable = root_holds_no_store_data(path)? || root_shape == RootShape::Vault;
+        if adoptable && !has_wal_segments {
+            return Ok(false);
+        }
+        // An ordinary open of a root with no WAL segments, no root
+        // evidence and no `wal/` child holds no store data of any release:
+        // name what was found, not a migration. A `wal/` child, even one
+        // that proves no root, or any entry of that name, may be a legacy
+        // store's data.
+        let has_wal_child = lstat_exists(&path.join(SnapshotCodecKind::Json.wal_dir()))?;
+        if !has_wal_segments && !has_wal_child {
+            return Err(Error::storage(format!(
+                "{} holds files but is not a relate store; to open a folder of markdown notes as a store, use the markdown snapshot format (--snapshot-format markdown, or OpenOptions::snapshot_codec); to create a new store, name an empty or new directory",
+                path.display()
+            )));
+        }
     }
-    Err(Error::storage(format!(
+    Err(ambiguous_legacy(path))
+}
+
+fn ambiguous_legacy(path: &Path) -> Error {
+    Error::storage(format!(
         "ambiguous legacy storage role at {}; explicit offline migration required",
         path.display()
-    )))
+    ))
 }
 
 /// Read-only admission. Does not write the marker.

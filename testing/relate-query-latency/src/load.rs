@@ -10,6 +10,7 @@
 //! 5. every label and type counted against its file's rows, and the totals
 //!    against the published ones.
 
+use crate::rows_param;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
@@ -149,10 +150,6 @@ fn prop_value(cell: &str, ty: PropType, what: &str) -> Result<Option<Value>> {
     }))
 }
 
-fn rows_param(rows: Vec<Value>) -> BTreeMap<String, Value> {
-    BTreeMap::from([("rows".to_string(), Value::List(rows.into()))])
-}
-
 fn load_nodes(
     conn: &mut Connection,
     dataset: &Path,
@@ -202,7 +199,7 @@ fn load_nodes(
             let [Value::Int(id), Value::String(eid)] = &row[..] else {
                 return Err(format!("{}: unexpected row shape {row:?}", nf.label));
             };
-            if ids.insert(*id, eid.clone()).is_some() {
+            if ids.insert(*id, Arc::clone(eid)).is_some() {
                 return Err(format!("{}: id {id} appears twice", nf.label));
             }
         }
@@ -227,7 +224,7 @@ fn load_nodes(
                 props.insert(name.to_string(), v);
             }
         }
-        batch.push(Value::Map(props.into()));
+        batch.push(Value::map(props));
         total += 1;
         if batch.len() == BATCH_ROWS {
             flush(&mut batch, ids)?;
@@ -286,7 +283,7 @@ fn load_rels(
         let endpoint = |map: &HashMap<i64, Arc<str>>, cell: &str, label: &str| -> Result<Value> {
             let id = parse_int(cell, &what(label))?;
             map.get(&id)
-                .map(|eid| Value::String(eid.clone()))
+                .map(|eid| Value::String(Arc::clone(eid)))
                 .ok_or_else(|| format!("{}: no {label} with id {id}", what("endpoint")))
         };
         let mut row = BTreeMap::new();
@@ -298,9 +295,9 @@ fn load_rels(
             if let Some(v) = prop_value(cell, ty, &what(name))? {
                 p.insert(name.to_string(), v);
             }
-            row.insert("p".to_string(), Value::Map(p.into()));
+            row.insert("p".to_string(), Value::map(p));
         }
-        batch.push(Value::Map(row.into()));
+        batch.push(Value::map(row));
         total += 1;
         if batch.len() == BATCH_ROWS {
             flush(&mut batch)?;

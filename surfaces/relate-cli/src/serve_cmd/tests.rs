@@ -4,8 +4,9 @@
 //! they pin (LABS-392); both files follow the skill_cmd dir-module
 //! pattern to stay under the repo's 1k-line file budget.
 
+use super::banner::*;
 #[cfg(feature = "mcp")]
-use super::spawn::mcp_config;
+use super::mcp::{mcp_config, McpOptions};
 use super::*;
 #[cfg(feature = "surface")]
 use crate::args;
@@ -22,8 +23,14 @@ fn bind_reports_the_os_assigned_port_for_port_zero() {
 
 #[test]
 fn non_loopback_warning_only_fires_off_loopback() {
+    // The predicate is `setup`'s hoisted bind-posture fact; the test
+    // derives it the same way and passes the fact, as the caller does.
+    use relate_serve::is_loopback_host;
     for host in ["127.0.0.1", "localhost", "::1", "[::1]", "127.0.1.1"] {
-        assert!(non_loopback_warning(host).is_none(), "{host}");
+        assert!(
+            non_loopback_warning(is_loopback_host(host), &format!("--host {host}")).is_none(),
+            "{host}"
+        );
     }
     // A hostname that merely STARTS with a loopback address is not
     // loopback — the parse-based predicate must not be fooled.
@@ -34,7 +41,8 @@ fn non_loopback_warning_only_fires_off_loopback() {
         "docker0",
         "127.0.0.1.evil.com",
     ] {
-        let warning = non_loopback_warning(host).expect(host);
+        let warning =
+            non_loopback_warning(is_loopback_host(host), &format!("--host {host}")).expect(host);
         assert!(warning.contains("WARNING"), "{warning}");
         assert!(warning.contains("PLAINTEXT"), "{warning}");
         assert!(warning.contains(host), "{warning}");
@@ -58,6 +66,10 @@ fn url_host_brackets_ipv6_literals_for_url_rendering() {
         format!("bolt://{}:7687", url_host("::1")),
         "bolt://[::1]:7687"
     );
+    // A literal beside a bare port needs the brackets just the same, or
+    // the Neo4j-format startup lines name no readable address (the
+    // startup-line text itself is the e2e pin's job).
+    assert_eq!(format!("{}:7687", url_host("::1")), "[::1]:7687");
 }
 
 #[cfg(feature = "http")]
@@ -134,7 +146,9 @@ fn setup_opens_the_store_with_the_parsed_access_mode() {
         let (db, banner) = match setup_with(extra) {
             Ok(ready) => match ready.kind {
                 #[cfg(feature = "mcp")]
-                ReadyKind::StdioOnly => panic!("{extra:?}: a listener serve is not StdioOnly"),
+                ReadyKind::StdioOnly(_) => {
+                    panic!("{extra:?}: a listener serve is not StdioOnly")
+                }
                 ReadyKind::Listening { .. } => (ready.db, ready.banner),
             },
             Err(code) => panic!("{extra:?}: the store should open, got exit {code}"),
@@ -251,7 +265,7 @@ fn setup_resolves_auth_only_after_the_open_and_the_binds() {
 #[cfg(feature = "mcp")]
 #[test]
 fn mcp_config_advertises_the_opened_handles_mode() {
-    // ADR-0306 §3: write-cypher is listed exactly when the store accepts
+    // ADR-0306 §3: write_cypher is listed exactly when the store accepts
     // writes — the config's read_only follows the handle.
     let auth = relate_auth::AuthConfig::None;
     let admission = crate::serve_cmd::Admission {
@@ -260,10 +274,142 @@ fn mcp_config_advertises_the_opened_handles_mode() {
         ws_max_connections: 0,
         header_deadline: relate_serve::DEFAULT_HEADER_DEADLINE,
         body_deadline: relate_serve::DEFAULT_BODY_DEADLINE,
+        statement_timeout: relate::TimeoutPolicy::SERVED,
+    };
+    let options = McpOptions {
+        result_cap: relate_mcp::ResultCap::shipped(),
+        ontology_tools: relate_mcp::OntologyToolsMode::Off,
     };
     let writable = Arc::new(relate::Database::open(":memory:").expect("memory open"));
-    assert!(!mcp_config(&writable, &auth, &admission).read_only);
+    let http_cfg = mcp_config(
+        &writable,
+        relate_mcp::Transport::Http {
+            host: "127.0.0.1".to_owned(),
+            port: 8000,
+        },
+        &auth,
+        &admission,
+        options,
+    );
+    assert!(!http_cfg.read_only);
+    assert!(matches!(
+        http_cfg.transport,
+        relate_mcp::Transport::Http { port: 8000, .. }
+    ));
     let read_only =
         Arc::new(relate::Database::open_read_only(":memory:").expect("read-only memory open"));
-    assert!(mcp_config(&read_only, &auth, &admission).read_only);
+    assert!(
+        mcp_config(
+            &read_only,
+            relate_mcp::Transport::Stdio,
+            &auth,
+            &admission,
+            options,
+        )
+        .read_only
+    );
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn tools_flag_setup_requires_ontology_tools_preview() {
+    relate::test_opts::assert_preview_unset();
+    for mode in relate_mcp::OntologyToolsMode::ALL {
+        let expected_ok =
+            relate_mcp::resolve_ontology_tools_mode(relate::PreviewFeatures::none(), Some(mode))
+                .is_ok();
+        for extra in [&[][..], &["--preview", "ontology"][..]] {
+            let mut argv = vec![
+                "--database",
+                ":memory:",
+                "--mcp",
+                "stdio",
+                "--tools",
+                mode.as_str(),
+            ];
+            argv.extend_from_slice(extra);
+            let cmd = crate::serve_args::parse_serve_args(&crate::args(&argv)).expect("parses");
+            if expected_ok {
+                assert!(crate::serve_cmd::setup(&cmd).is_ok());
+            } else {
+                let code = crate::serve_cmd::setup(&cmd)
+                    .err()
+                    .expect("setup must fail without ontology-tools preview");
+                assert_eq!(code, 2);
+            }
+        }
+    }
+
+    let with_preview = crate::serve_args::parse_serve_args(&crate::args(&[
+        "--database",
+        ":memory:",
+        "--mcp",
+        "stdio",
+        "--preview",
+        "ontology-tools",
+        "--tools",
+        "search",
+    ]))
+    .expect("parses");
+    assert!(crate::serve_cmd::setup(&with_preview).is_ok());
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn tools_flag_refusal_rolls_back_durable_target_loaded_from_bundle() {
+    relate::test_opts::assert_preview_unset();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bundle = dir.path().join("source.rl");
+    let target = dir.path().join("fresh-target");
+    {
+        let db = relate::Database::open(bundle.to_str().unwrap()).expect("create bundle");
+        db.checkpoint().expect("checkpoint bundle");
+    }
+    let cmd = crate::serve_args::parse_serve_args(&crate::args(&[
+        "--database",
+        target.to_str().unwrap(),
+        "--load",
+        bundle.to_str().unwrap(),
+        "--mcp",
+        "stdio",
+        "--tools",
+        "list",
+    ]))
+    .expect("parses");
+    let code = crate::serve_cmd::setup(&cmd)
+        .err()
+        .expect("bundle without ontology-tools must fail --tools list");
+    assert_eq!(code, 2);
+    assert!(
+        !target.exists(),
+        "failed post-open --tools gate must remove the newly created target {}",
+        target.display()
+    );
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn result_cap_flags_resolve_and_zero_lifts_a_bound() {
+    // ADR-0880: a flag wins over the environment; `0` is unlimited. The
+    // flags are set on both values so the process environment cannot move
+    // the assertion.
+    let mut cmd = crate::serve_args::parse_serve_args(&crate::args(&[
+        "--database",
+        ":memory:",
+        "--mcp",
+        "stdio",
+        "--max-rows",
+        "7",
+        "--max-output-bytes",
+        "0",
+    ]))
+    .expect("parses");
+    let cap = crate::serve_cmd::resolve_result_cap(&cmd).expect("resolves");
+    assert_eq!(cap.max_rows, Some(7));
+    assert_eq!(cap.max_bytes, None);
+    cmd.max_rows = Some(0);
+    cmd.max_output_bytes = Some(4096);
+    let cap = crate::serve_cmd::resolve_result_cap(&cmd).expect("resolves");
+    assert_eq!(cap.max_rows, None);
+    assert_eq!(cap.max_bytes, Some(4096));
 }

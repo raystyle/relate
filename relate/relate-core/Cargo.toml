@@ -7,6 +7,9 @@ description = "Core values, errors, and IDs for Relate"
 license.workspace = true
 repository.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 relate-model = { workspace = true }
 thiserror = { workspace = true }
@@ -14,6 +17,15 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }
+# The polled statement deadline's clock (ADR-0815): std Instant on native,
+# performance.now() on wasm32.
+web-time = { workspace = true }
+
+# The host's cancel flag (ADR-0870) reads a SharedArrayBuffer through
+# Atomics; web-time already links js-sys on wasm32.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+wasm-bindgen = "0.2"
 
 # Physical file identity (ADR-0097, moved here by ADR-0108).
 [target.'cfg(unix)'.dependencies]
@@ -23,4 +35,9 @@ libc = { workspace = true }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+# The week-form control rows the parse-level unit tests share with the
+# end-to-end layer (`temporal::WEEK_FORM_DATE_CONTROLS`).
+relate-test-support = { workspace = true }
 tempfile = { workspace = true }
+proptest = { workspace = true }
+kla = { workspace = true }

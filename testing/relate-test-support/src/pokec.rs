@@ -284,12 +284,11 @@ fn count(conn: &mut Connection, cypher: &str) -> relate::Result<i64> {
 
 /// One row map from key/value pairs — the parameter rows' one spelling.
 fn map<'a>(pairs: impl IntoIterator<Item = (&'a str, Value)>) -> Value {
-    Value::Map(
+    Value::map(
         pairs
             .into_iter()
             .map(|(k, v)| (k.to_string(), v))
-            .collect::<BTreeMap<_, _>>()
-            .into(),
+            .collect::<BTreeMap<_, _>>(),
     )
 }
 

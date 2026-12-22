@@ -12,101 +12,146 @@ use relate_core::{NodeId, Value};
 
 use super::DrainState;
 
-/// Sorted, deduplicated node ids posted under one trigram.
 #[derive(Debug, Default)]
-pub(super) struct PostingList {
-    ids: Vec<NodeId>,
-    /// False while a bulk build is appending. [`PostingList::ensure_sorted`]
-    /// sorts and dedups once; later edits keep that order.
-    sorted: bool,
-}
+pub(crate) struct SortedPostingList(Vec<NodeId>);
 
-impl PostingList {
-    fn push_bulk(&mut self, id: NodeId) {
-        self.ids.push(id);
-        self.sorted = false;
-    }
-
-    fn ensure_sorted(&mut self) {
-        if self.sorted {
-            return;
-        }
-        self.ids.sort_unstable();
-        self.ids.dedup();
-        self.sorted = true;
+impl SortedPostingList {
+    fn from_unsorted(mut ids: Vec<NodeId>) -> Self {
+        ids.sort_unstable();
+        ids.dedup();
+        Self(ids)
     }
 
     fn insert_one(&mut self, id: NodeId) {
-        self.ensure_sorted();
-        if let Err(at) = self.ids.binary_search(&id) {
-            self.ids.insert(at, id);
+        if let Err(at) = self.0.binary_search(&id) {
+            self.0.insert(at, id);
         }
     }
 
     fn remove_one(&mut self, id: NodeId) {
-        self.ensure_sorted();
-        if let Ok(at) = self.ids.binary_search(&id) {
-            self.ids.remove(at);
+        if let Ok(at) = self.0.binary_search(&id) {
+            self.0.remove(at);
         }
     }
 
-    /// Used by the gram-removal test. Release builds do not call it.
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn as_slice(&self) -> &[NodeId] {
+        &self.0
+    }
+
     #[cfg(test)]
-    pub(super) fn holds(&self, id: NodeId) -> bool {
-        if self.sorted {
-            self.ids.binary_search(&id).is_ok()
-        } else {
-            self.ids.contains(&id)
-        }
+    fn holds(&self, id: NodeId) -> bool {
+        self.0.binary_search(&id).is_ok()
     }
 }
 
 #[derive(Debug)]
-pub(crate) struct GramIndex {
-    pub(super) grams: HashMap<u64, PostingList>,
-    /// Source strings posted for this node. Removal recomputes trigrams
-    /// from these arcs.
-    by_node: HashMap<NodeId, Vec<Arc<str>>>,
-    pub(super) dirty: HashSet<NodeId>,
-    /// True until the pair's seal ([`DrainState::seal`]). Bulk insert
-    /// appends; after seal, each edit binary-searches a sorted list.
-    bulk: bool,
+enum GramPostings {
+    BulkLoading(HashMap<u64, Vec<NodeId>>),
+    Sealed(HashMap<u64, SortedPostingList>),
 }
 
-impl Default for GramIndex {
+impl Default for GramPostings {
     fn default() -> Self {
-        Self {
-            grams: HashMap::new(),
-            by_node: HashMap::new(),
-            dirty: HashSet::new(),
-            bulk: true,
+        Self::BulkLoading(HashMap::new())
+    }
+}
+
+impl GramPostings {
+    #[cfg(any(test, feature = "research"))]
+    fn len(&self) -> usize {
+        match self {
+            Self::BulkLoading(grams) => grams.len(),
+            Self::Sealed(grams) => grams.len(),
+        }
+    }
+
+    #[cfg(test)]
+    fn any_holds(&self, id: NodeId) -> bool {
+        match self {
+            Self::BulkLoading(grams) => grams.values().any(|ids| ids.contains(&id)),
+            Self::Sealed(grams) => grams.values().any(|list| list.holds(id)),
+        }
+    }
+
+    fn insert_id(&mut self, gram: u64, id: NodeId) {
+        match self {
+            Self::BulkLoading(grams) => {
+                grams.entry(gram).or_default().push(id);
+            }
+            Self::Sealed(grams) => {
+                grams.entry(gram).or_default().insert_one(id);
+            }
+        }
+    }
+
+    fn remove_id(&mut self, gram: u64, id: NodeId) {
+        match self {
+            Self::BulkLoading(grams) => {
+                if grams.get_mut(&gram).is_some_and(|ids| {
+                    ids.retain(|&existing| existing != id);
+                    ids.is_empty()
+                }) {
+                    grams.remove(&gram);
+                }
+            }
+            Self::Sealed(grams) => {
+                if grams.get_mut(&gram).is_some_and(|list| {
+                    list.remove_one(id);
+                    list.is_empty()
+                }) {
+                    grams.remove(&gram);
+                }
+            }
+        }
+    }
+
+    fn seal(&mut self) {
+        if let Self::BulkLoading(grams) = self {
+            let sealed = std::mem::take(grams)
+                .into_iter()
+                .map(|(gram, ids)| (gram, SortedPostingList::from_unsorted(ids)))
+                .collect();
+            *self = Self::Sealed(sealed);
         }
     }
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct GramIndex {
+    /// Lookups this index served (ADR-0957).
+    reads: super::super::index_reads::IndexReads,
+    grams: GramPostings,
+    by_node: HashMap<NodeId, Vec<Arc<str>>>,
+    dirty: HashSet<NodeId>,
+}
+
 impl GramIndex {
-    fn insert_id(&mut self, gram: u64, id: NodeId) {
-        let list = self.grams.entry(gram).or_default();
-        if self.bulk {
-            list.push_bulk(id);
-        } else {
-            list.insert_one(id);
-        }
+    #[cfg(any(test, feature = "research"))]
+    pub(super) fn gram_count(&self) -> usize {
+        self.grams.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn dirty_len(&self) -> usize {
+        self.dirty.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn any_gram_holds(&self, id: NodeId) -> bool {
+        self.grams.any_holds(id)
     }
 }
 
 impl DrainState for GramIndex {
-    fn dirty(&self) -> &HashSet<NodeId> {
-        &self.dirty
-    }
     fn dirty_mut(&mut self) -> &mut HashSet<NodeId> {
         &mut self.dirty
     }
     fn seal(&mut self) {
-        self.bulk = false;
-        for list in self.grams.values_mut() {
-            list.ensure_sorted();
-        }
+        self.grams.seal();
     }
     fn insert(&mut self, id: NodeId, value: &Value) {
         if let Value::String(s) = value {
@@ -129,16 +174,7 @@ pub(super) fn gram_remove_node(st: &mut GramIndex, id: NodeId) {
     keys.sort_unstable();
     keys.dedup();
     for key in keys {
-        let empty = match st.grams.get_mut(&key) {
-            Some(list) => {
-                list.remove_one(id);
-                list.ids.is_empty()
-            }
-            None => false,
-        };
-        if empty {
-            st.grams.remove(&key);
-        }
+        st.grams.remove_id(key, id);
     }
 }
 
@@ -155,7 +191,7 @@ pub(super) fn gram_insert(st: &mut GramIndex, s: &Arc<str>, id: NodeId) {
         sources.push(Arc::clone(s));
     }
     for key in keys {
-        st.insert_id(key, id);
+        st.grams.insert_id(key, id);
     }
 }
 
@@ -212,30 +248,48 @@ pub(super) fn query_grams(needle: &str) -> Option<Vec<u64>> {
 /// A missing gram matches nothing. Published pairs are always sealed
 /// ([`DrainState::seal`] runs before publish), so the lists are sorted.
 pub(super) fn intersect_grams(st: &GramIndex, grams: &[u64]) -> HashSet<NodeId> {
-    let mut lists: Vec<&[NodeId]> = Vec::with_capacity(grams.len());
-    for gram in grams {
-        match st.grams.get(gram) {
-            Some(list) => lists.push(&list.ids),
-            None => return HashSet::new(),
-        }
-    }
-    let Some(shortest) = lists
+    gram_candidates(st, grams).collect()
+}
+
+/// The size of [`intersect_grams`]'s answer, counted without building the
+/// set — the plan's pricing read, whose memory must not scale with the
+/// candidate count.
+pub(super) fn count_grams(st: &GramIndex, grams: &[u64]) -> usize {
+    gram_candidates(st, grams).count()
+}
+
+/// The ids every gram's posting list holds, streamed from the shortest list.
+fn gram_candidates<'a>(st: &'a GramIndex, grams: &[u64]) -> impl Iterator<Item = NodeId> + 'a {
+    let GramPostings::Sealed(map) = &st.grams else {
+        panic!("GramIndex must be sealed before seek");
+    };
+    let mut lists: Vec<&'a [NodeId]> = grams
+        .iter()
+        .map(|gram| map.get(gram).map(SortedPostingList::as_slice))
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default();
+    if let Some(shortest) = lists
         .iter()
         .enumerate()
         .min_by_key(|(_, list)| list.len())
         .map(|(index, _)| index)
-    else {
-        return HashSet::new();
-    };
-    lists.swap(0, shortest);
-    let Some((first, rest)) = lists.split_first() else {
-        return HashSet::new();
+    {
+        lists.swap(0, shortest);
+    }
+    let (first, rest): (&'a [NodeId], Vec<&'a [NodeId]>) = match lists.split_first() {
+        Some((first, rest)) => (first, rest.to_vec()),
+        None => (&[], Vec::new()),
     };
     first
         .iter()
         .copied()
-        .filter(|id| rest.iter().all(|list| list.binary_search(id).is_ok()))
-        .collect()
+        .filter(move |id| rest.iter().all(|list| list.binary_search(id).is_ok()))
+}
+
+impl crate::graph::index_reads::CountedIndex for GramIndex {
+    fn reads(&self) -> &crate::graph::index_reads::IndexReads {
+        &self.reads
+    }
 }
 
 #[cfg(test)]
@@ -253,7 +307,10 @@ mod tests {
         let mut st = GramIndex::default();
         gram_insert(&mut st, &Arc::from("abcd"), 1);
         st.seal();
-        let keys: HashSet<u64> = st.grams.keys().copied().collect();
+        let GramPostings::Sealed(grams) = &st.grams else {
+            panic!("expected sealed GramIndex");
+        };
+        let keys: HashSet<u64> = grams.keys().copied().collect();
         assert_eq!(
             keys,
             HashSet::from([pack_trigram('a', 'b', 'c'), pack_trigram('b', 'c', 'd')])
@@ -264,7 +321,10 @@ mod tests {
     fn short_string_posts_nothing() {
         let mut st = GramIndex::default();
         gram_insert(&mut st, &Arc::from("ab"), 1);
-        assert!(st.grams.is_empty());
+        let GramPostings::BulkLoading(grams) = &st.grams else {
+            panic!("expected BulkLoading GramIndex");
+        };
+        assert!(grams.is_empty());
         assert!(st.by_node.is_empty());
     }
 
@@ -283,8 +343,31 @@ mod tests {
         gram_insert(&mut st, &text, 7);
         gram_insert(&mut st, &text, 7);
         st.seal();
-        assert!(st.grams.values().all(|list| list.ids == vec![7]));
+        let GramPostings::Sealed(grams) = &st.grams else {
+            panic!("expected sealed GramIndex");
+        };
+        assert!(grams.values().all(|list| list.as_slice() == [7]));
         assert_eq!(st.by_node[&7].len(), 1);
+    }
+
+    #[test]
+    fn sealed_incremental_insert_and_remove_stay_sorted() {
+        let mut st = GramIndex::default();
+        gram_insert(&mut st, &Arc::from("abcd"), 10);
+        gram_insert(&mut st, &Arc::from("abcd"), 2);
+        st.seal();
+        st.seal();
+        gram_insert(&mut st, &Arc::from("abcd"), 5);
+        gram_insert(&mut st, &Arc::from("abcd"), 5);
+        assert_eq!(
+            intersect_grams(&st, &query_grams("abc").unwrap()),
+            HashSet::from([2, 5, 10])
+        );
+        gram_remove_node(&mut st, 5);
+        assert_eq!(
+            intersect_grams(&st, &query_grams("abc").unwrap()),
+            HashSet::from([2, 10])
+        );
     }
 
     #[test]

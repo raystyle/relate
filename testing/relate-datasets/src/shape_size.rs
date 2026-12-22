@@ -7,7 +7,10 @@
 //! node count, so a given `(shape, scale, indexes, attributes)` always
 //! charges the same logical bytes as the statements build.
 
-use crate::shapes::{validate, GraphShape, IndexCounts, ShapeCensus, ShapeScale};
+use crate::shapes::{
+    mid_degree_hops, validate, GraphShape, IndexCounts, ShapeCensus, ShapeScale, MID_DEGREE_AVG,
+    MID_DEGREE_GROUP,
+};
 
 /// Nodes in every filled `Small` pin. `Base` stays empty.
 pub(crate) const SMALL_NODES: u32 = 1_000;
@@ -19,13 +22,15 @@ const STRING_RECORD: u64 = 36;
 const POINT_RECORD: u64 = 36;
 /// `size_of::<Value>()`. The property-value vector charges this, not the
 /// payload inside the value. `Node`, `Relationship`, and `Path` sit behind
-/// `Arc`, so the slot is 48 rather than the 80 of the inline payloads.
-const VALUE_SLOT: u64 = 48;
+/// `Arc` and `Temporal` and `Point` are boxed (ADR-0904), so the slot is
+/// 32 rather than the 48 it was before the boxing.
+const VALUE_SLOT: u64 = std::mem::size_of::<relate_core::Value>() as u64;
 /// `size_of` of a node version record (`xmin`, `xmax`, live node).
 const NODE_STRIDE: u64 = 88;
 /// `size_of` of a relationship version record. The record holds a `Value`,
-/// so it shrank with that enum when entity payloads moved behind `Arc`.
-const REL_STRIDE: u64 = 144;
+/// so it shrank with that enum when entity payloads moved behind `Arc` and
+/// again by 16 bytes when `Value` went from 48 to 32 (ADR-0904).
+const REL_STRIDE: u64 = 128;
 /// `size_of::<AdjHop>()`.
 const HOP_STRIDE: u64 = 24;
 /// `size_of<(u32, Vec<AdjHop>)>()`. The inner hop-vector header is inside it.
@@ -88,6 +93,13 @@ pub fn census(
             ShapeCensus {
                 nodes: u64::from(nodes),
                 relationships: u64::from(nodes) * u64::from(degree),
+            }
+        }
+        GraphShape::MidDegree => {
+            let nodes = mid_degree_counts(scale, attributes, indexes)?;
+            ShapeCensus {
+                nodes: u64::from(nodes),
+                relationships: mid_degree_hops(nodes),
             }
         }
     })
@@ -173,12 +185,19 @@ fn rel_record_bytes() -> u64 {
     44 + version_chain(REL_STRIDE)
 }
 
+/// One typed adjacency entry's fixed frame — the map slot, the version-list
+/// header, and the chunk — stated once so every hop-charge spelling shares
+/// it.
+fn endpoint_adj_frame() -> u64 {
+    MAP_ENTRY + VEC_HEADER + vec_heap(1, CHUNK_STRIDE)
+}
+
 /// One typed adjacency entry of `degree` hops.
 fn endpoint_adj(degree: u64) -> u64 {
     if degree == 0 {
         0
     } else {
-        MAP_ENTRY + VEC_HEADER + vec_heap(1, CHUNK_STRIDE) + vec_heap(degree, HOP_STRIDE)
+        endpoint_adj_frame() + vec_heap(degree, HOP_STRIDE)
     }
 }
 
@@ -274,6 +293,50 @@ pub(crate) fn dense_counts(
                 fit_u32(nodes, "dense ring nodes")?,
                 fit_u32(DEGREE, "dense ring degree")?,
             ))
+        }
+    }
+}
+
+/// One mid-degree *out* endpoint's adjacency charge. Every ladder rung is a
+/// power of two, so `reserved(rung) == rung` and the average hop charge is
+/// exactly [`MID_DEGREE_AVG`] hops — no capacity padding term.
+fn mid_degree_out_adj() -> u64 {
+    endpoint_adj_frame() + MID_DEGREE_AVG * HOP_STRIDE
+}
+
+/// One mid-degree *in* endpoint's adjacency charge: the *average* in-degree
+/// (exactly [`MID_DEGREE_AVG`] over whole groups — it must match the out
+/// average) with its [`reserved()`] padding. An approximation, stated as
+/// one: the actual in-degree is skewed, not uniform — the fill's early
+/// groups wrap their forward references over the nodes committed so far, so
+/// early nodes accumulate more in-hops, and the pin's trailing partial group
+/// breaks the period. The out side is the exact one; it escapes `reserved()`
+/// because every rung is a power of two.
+fn mid_degree_in_adj() -> u64 {
+    endpoint_adj(MID_DEGREE_AVG)
+}
+
+pub(crate) fn mid_degree_counts(
+    scale: ShapeScale,
+    attributes: u32,
+    indexes: IndexCounts,
+) -> Result<u32, String> {
+    match scale {
+        // 1,000 nodes like every filled pin; the trailing partial group
+        // carries the ladder's head, so the pin's relationship count is
+        // whatever `mid_degree_hops` sums from the ladder — never a
+        // hand-typed constant.
+        ShapeScale::Small => Ok(SMALL_NODES),
+        // `:MidDegree` is 9 bytes. Whole groups only: the group unit keeps
+        // the average-degree charge exact at any size.
+        ShapeScale::Large { logical_bytes } => {
+            let group = u64::from(MID_DEGREE_GROUP);
+            let per = node_bytes(9, attributes, indexes)
+                + MID_DEGREE_AVG * rel_record_bytes()
+                + mid_degree_out_adj()
+                + mid_degree_in_adj();
+            let groups = nearest(target_bytes(logical_bytes)?, group * per).max(1);
+            fit_u32(group * groups, "mid degree nodes")
         }
     }
 }

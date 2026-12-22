@@ -1,4 +1,7 @@
-//! `UNWIND` row carry.
+//! `UNWIND` row carry: the strip decision and the feed wiring. The
+//! element sources themselves (the `range()` counter, the walked list,
+//! the per-element comprehension pull) live in the eval layer
+//! (`crate::eval::items`, REL8-1372).
 //!
 //! Expanding a list copies the input row once per element. When that row
 //! still holds the list (`UNWIND file.symbols AS row` while `file` contains
@@ -8,25 +11,21 @@
 //! A later read of the list keeps the copy, so `RETURN file.symbols` is
 //! unchanged.
 
-use std::cell::Cell;
-use std::collections::BTreeMap;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use relate_core::{Result, Value};
-use relate_ir::{var_prop_owned, walk_clauses, Clause, Expr, MapProjectionItem};
+use relate_ir::{
+    call_scope_imports, var_prop_owned, walk_clauses, Clause, Expr, MapProjectionItem,
+};
 use relate_names::SmallName;
-// `web_time` on wasm32: `std::time::Instant::now()` traps there (see
-// `dispatch.rs`).
-use web_time::Instant;
 
 use crate::ctx::ExecCtx;
-use crate::eval::{eval, into_items, lazy_range, rows_logical_bytes, Items, RangeValues};
-use crate::overlay::ExecGraph;
+use crate::eval::{open_source, Elements};
+use crate::metrics::ParkedRecord;
 use crate::row::Row;
 
-use super::aggregate::Aggregation;
-use super::scope::call_scope_reads;
+use super::feed::{FeedSource, StreamedFeed};
+use super::stream::RowStream;
 
 pub(super) enum Source {
     /// `UNWIND xs AS x`: drop the `xs` column.
@@ -116,10 +115,10 @@ fn clear_key(value: &mut Value, key: &str) {
         // Shared with another row (the value is an `Arc`). Copy the entity
         // only when this removal is not the sole owner.
         Value::Node(node) => {
-            Arc::make_mut(&mut Arc::make_mut(node).properties).remove(key);
+            Arc::make_mut(Arc::make_mut(node).properties_arc_mut()).remove(key);
         }
         Value::Relationship(rel) => {
-            Arc::make_mut(&mut Arc::make_mut(rel).properties).remove(key);
+            Arc::make_mut(Arc::make_mut(rel).properties_arc_mut()).remove(key);
         }
         _ => {}
     }
@@ -139,19 +138,20 @@ fn suffix_keeps(source: &Source, suffix: &[Clause]) -> bool {
         suffix,
         &mut |clause| row_read |= call_scope_reads_row(clause, source),
         &mut |expr| note(expr, source, &mut hits),
+        &mut |_| {},
     );
     row_read || hits.reads || hits.vars > hits.bases
 }
 
 /// Whether a clause reads the row without an expression naming it: the
 /// naked and `(*)` `CALL { … }` scopes take the whole row, and an import
-/// list must find every name it names — the one [`call_scope_reads`] rule
-/// [`super::pushdown::live_from`] applies to the same clause.
+/// list must find every name it names — the one [`call_scope_imports`]
+/// rule [`super::pushdown::live_from`] applies to the same clause.
 fn call_scope_reads_row(clause: &Clause, source: &Source) -> bool {
-    let Clause::CallSubquery { scope, .. } = clause else {
+    let Clause::CallSubquery { .. } = clause else {
         return false;
     };
-    call_scope_reads(scope).is_none_or(|vars| vars.iter().any(|name| name == source.var()))
+    call_scope_imports(clause).is_none_or(|vars| vars.iter().any(|name| name == source.var()))
 }
 
 fn note(expr: &Expr, source: &Source, hits: &mut Hits) {
@@ -198,300 +198,104 @@ fn note_base(expr: &Expr, var: &str, hits: &mut Hits) -> bool {
     }
 }
 
-/// The elements one input row's `UNWIND` source yields, walked one at a
-/// time: a `range(...)` call is a counter (no list is ever built), an
-/// evaluated list moves or clones its elements as the walk reaches them, and
-/// a non-list scalar is its own single element.
-pub(super) enum Elements {
-    Range(RangeValues),
-    List(Items),
-    One(Option<Value>),
-}
-
-impl Elements {
-    /// Elements not yet yielded.
-    pub(super) fn remaining(&self) -> usize {
-        match self {
-            Elements::Range(range) => usize::try_from(range.remaining()).unwrap_or(usize::MAX),
-            Elements::List(items) => items.len(),
-            Elements::One(value) => usize::from(value.is_some()),
-        }
-    }
-}
-
-impl Iterator for Elements {
-    type Item = Result<Value>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Elements::Range(range) => range.next(),
-            Elements::List(items) => items.next().map(Ok),
-            Elements::One(value) => value.take().map(Ok),
-        }
-    }
-}
-
-/// Evaluate `expression` for one input row without materializing a
-/// generator source: `range(...)` becomes a counter, everything else is
-/// evaluated once (a list is then walked, never copied wholesale).
-pub(super) fn open_source(
-    graph: &ExecGraph<'_>,
-    row: &Row,
-    expression: &Expr,
-    params: &BTreeMap<String, Value>,
-    cypher_version: Option<u32>,
-) -> Result<Elements> {
-    if let Expr::Function { name, args, .. } = expression {
-        let plan =
-            name.with_str(|text| lazy_range(graph, row, params, text, args, cypher_version))?;
-        if let Some(plan) = plan {
-            return Ok(Elements::Range(plan.values()));
-        }
-    }
-    Ok(
-        match eval(graph, row, expression, params, cypher_version)? {
-            Value::List(xs) => Elements::List(into_items(xs)),
-            // A null source yields no rows; any other scalar is its own
-            // single element.
-            Value::Null => Elements::One(None),
-            other => Elements::One(Some(other)),
-        },
-    )
-}
-
-/// What a streamed `UNWIND` reports to PROFILE once its consumer drained it.
-/// The feed yields one row at a time, so the memory it holds is one row: the
-/// row's size is recorded (batch of one × row size), not a retained total.
-/// The generation time is measured only when PROFILE asked for it, so the
-/// plain path never reads a clock per row.
-#[derive(Default)]
-pub(crate) struct UnwindStats {
-    rows: Cell<u64>,
-    /// Logical bytes of one generated row: the in-flight working set.
-    row_bytes: Cell<u64>,
-    time_ns: Cell<u128>,
-    timed: bool,
-}
-
-impl UnwindStats {
-    pub(super) fn new(timed: bool) -> Self {
-        Self {
-            timed,
-            ..Self::default()
-        }
-    }
-
-    pub(super) fn rows(&self) -> u64 {
-        self.rows.get()
-    }
-
-    pub(super) fn row_bytes(&self) -> u64 {
-        self.row_bytes.get()
-    }
-
-    /// Nanoseconds spent generating rows (zero unless timed).
-    pub(super) fn time_ns(&self) -> u128 {
-        self.time_ns.get()
-    }
-}
-
-/// The rows of an `UNWIND`, produced one at a time and never retained: the
-/// generator form of the clause. A consumer that folds rows as they arrive
-/// (an aggregation) holds constant state however long the source is, and a
-/// consumer that stops early never generates the rest.
-pub(crate) struct UnwindFeed<'a> {
-    ctx: ExecCtx<'a>,
-    inputs: std::vec::IntoIter<Row>,
+/// The `UNWIND` producer: the [`FeedSource`](super::feed::FeedSource) the
+/// shared spine drives — the generator form of the clause, its rows
+/// produced one at a time and never retained, so a consumer that folds
+/// rows as they arrive (an aggregation) holds constant state however long
+/// the source is, and a consumer that stops early never generates the
+/// rest. Owns the expanded expression, the alias, the strip decision (the
+/// row carry this module's head documents), and the input row being
+/// expanded with its remaining elements.
+pub(crate) struct UnwindSource<'a> {
     expression: &'a Expr,
     alias: &'a SmallName,
     strip: Option<Source>,
-    /// The input row being expanded, with its remaining elements.
-    current: Option<(Row, Elements)>,
-    /// Shared with the dispatcher so the PROFILE record of this clause can
-    /// report after a consumer drained the feed.
-    stats: Rc<UnwindStats>,
+    /// The input row being expanded, with its remaining elements. The
+    /// elements borrow the comprehension's fields out of `expression`'s
+    /// pointee (`'a`), never out of `self`.
+    current: Option<(Row, Elements<'a>)>,
 }
 
-impl<'a> UnwindFeed<'a> {
-    pub(super) fn new(
-        ctx: ExecCtx<'a>,
-        tail: &[Clause],
-        inputs: Vec<Row>,
-        expression: &'a Expr,
-        alias: &'a SmallName,
-        stats: Rc<UnwindStats>,
-    ) -> Self {
+impl<'a> UnwindSource<'a> {
+    pub(super) fn new(tail: &[Clause], expression: &'a Expr, alias: &'a SmallName) -> Self {
         Self {
-            ctx,
-            inputs: inputs.into_iter(),
             expression,
             alias,
             strip: Source::plan(expression, tail),
             current: None,
-            stats,
         }
     }
+}
 
-    /// Open the next input row's source as the current expansion. `None`
-    /// when the inputs are exhausted. A list source sheds the source column
-    /// from the carried row; a scalar keeps its row whole.
-    fn open_next_input(&mut self) -> Option<Result<()>> {
-        let row = self.inputs.next()?;
-        let elements = match open_source(
-            self.ctx.graph,
-            &row,
-            self.expression,
-            self.ctx.params,
-            self.ctx.cypher_version,
-        ) {
-            Ok(elements) => elements,
-            Err(error) => return Some(Err(error)),
+impl FeedSource for UnwindSource<'_> {
+    fn open(&mut self, ctx: ExecCtx<'_>, mut row: Row) -> Result<bool> {
+        self.abandon();
+        let elements = match open_source(ctx.graph, &row, self.expression, ctx.params)? {
+            Elements::Empty => return Ok(false),
+            // A scalar keeps its row whole.
+            elements @ Elements::One(_) => elements,
+            // A list source sheds the source column from the carried row.
+            elements @ (Elements::Range(_) | Elements::List(_) | Elements::Comp(_)) => {
+                if let Some(source) = &self.strip {
+                    source.strip(&mut row);
+                }
+                elements
+            }
         };
-        let mut template = row;
-        if !matches!(elements, Elements::One(_)) {
-            if let Some(source) = &self.strip {
-                source.strip(&mut template);
-            }
-        }
-        self.current = Some((template, elements));
-        Some(Ok(()))
+        self.current = Some((row, elements));
+        Ok(true)
     }
 
-    /// The next row of the source being expanded, `None` once it is spent.
-    fn pull_current(&mut self) -> Option<Result<Row>> {
-        let (template, elements) = self.current.as_mut()?;
-        match elements.next() {
-            Some(Ok(value)) => {
-                if let Err(error) = self.ctx.graph.cancel_tick() {
-                    return Some(Err(error));
-                }
-                let mut row = template.clone();
-                row.insert(self.alias.to_string(), value);
-                self.stats.rows.set(self.stats.rows.get() + 1);
-                if self.stats.timed && self.stats.rows.get() == 1 {
-                    self.stats
-                        .row_bytes
-                        .set(rows_logical_bytes(std::slice::from_ref(&row)));
-                }
-                Some(Ok(row))
-            }
-            Some(Err(error)) => {
-                self.current = None;
-                Some(Err(error))
-            }
-            None => {
-                self.current = None;
-                None
-            }
-        }
+    fn charge_facts(&self) -> Result<(usize, usize)> {
+        let (template, elements) = self
+            .current
+            .as_ref()
+            .expect("charge_facts is read on an open source");
+        Ok((elements.pending_bound()?, template.len().saturating_add(1)))
     }
 
-    /// Drain the feed into a held vector, charging each source's output to
-    /// the running total before its first row is built: the clause's
-    /// materializing form, for a consumer that cannot fold as rows arrive.
-    pub(super) fn materialize(mut self) -> Result<Vec<Row>> {
-        // ADR-0463: the output vector is one retaining container; its
-        // running total is the guard's.
-        let mut retained = self.ctx.graph.retain_bytes(0)?;
-        let mut rows = Vec::new();
-        while let Some(opened) = self.open_next_input() {
-            opened?;
-            if let Some((template, elements)) = &self.current {
-                let added = crate::workspace::retained_rows_bytes(
-                    elements.remaining(),
-                    template.len().saturating_add(1),
-                );
-                retained.add_allocation(self.ctx.graph, added)?;
+    fn pull(&mut self, ctx: ExecCtx<'_>) -> Result<Option<Row>> {
+        let Some((template, elements)) = self.current.as_mut() else {
+            return Ok(None);
+        };
+        let value = match elements.next(ctx, template) {
+            Ok(Some(value)) => value,
+            // Exhausted or failed: the source is spent either way, so a
+            // later pull answers `None` rather than re-driving it.
+            spent => {
+                self.abandon();
+                return spent.map(|_| None);
             }
-            while let Some(row) = self.pull_current() {
-                rows.push(row?);
-            }
-        }
-        Ok(rows)
+        };
+        ctx.graph.cancel_tick()?;
+        let mut row = template.clone();
+        row.insert(self.alias.to_string(), value);
+        Ok(Some(row))
+    }
+
+    /// Release the open expansion so an empty open, error, exhaustion or early
+    /// stop leaves no prior input row retained.
+    fn abandon(&mut self) {
+        self.current = None;
     }
 }
 
-impl Iterator for UnwindFeed<'_> {
-    type Item = Result<Row>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if !self.stats.timed {
-            return self.generate();
-        }
-        let started = Instant::now();
-        let row = self.generate();
-        self.stats
-            .time_ns
-            .set(self.stats.time_ns.get() + started.elapsed().as_nanos());
-        row
-    }
-}
-
-impl UnwindFeed<'_> {
-    fn generate(&mut self) -> Option<Result<Row>> {
-        loop {
-            if let Some(row) = self.pull_current() {
-                return Some(row);
-            }
-            if let Err(error) = self.open_next_input()? {
-                return Some(Err(error));
-            }
-        }
-    }
-}
-
-/// The rows a projection consumes: held in a vector, or generated one at a
-/// time by an `UNWIND` the projection is fused with. The aggregation walks
-/// either through the same loop, so a fused `UNWIND` never materializes the
-/// rows it feeds.
-pub(crate) enum RowFeed<'a> {
-    Held(Vec<Row>),
-    Unwind(UnwindFeed<'a>),
-    /// Rows already folded into an [`Aggregation`] by the producer: the
-    /// projection only finishes it. Built by the streaming match sink.
-    Folded(Box<Aggregation<'a>>),
-}
-
-impl RowFeed<'_> {
-    /// The rows already in hand, for the decisions that read the row shape
-    /// before the walk starts. A generated feed has none yet.
-    pub(crate) fn probe(&self) -> &[Row] {
-        match self {
-            RowFeed::Held(rows) => rows,
-            RowFeed::Unwind(_) | RowFeed::Folded(_) => &[],
-        }
-    }
-}
-
-/// The walk over a [`RowFeed`].
-pub(crate) enum FeedRows<'a> {
-    Held(std::vec::IntoIter<Row>),
-    Unwind(UnwindFeed<'a>),
-}
-
-impl<'a> IntoIterator for RowFeed<'a> {
-    type Item = Result<Row>;
-    type IntoIter = FeedRows<'a>;
-
-    fn into_iter(self) -> FeedRows<'a> {
-        match self {
-            RowFeed::Held(rows) => FeedRows::Held(rows.into_iter()),
-            RowFeed::Unwind(feed) => FeedRows::Unwind(feed),
-            // No rows left to walk: the aggregation holds them all.
-            RowFeed::Folded(_) => FeedRows::Held(Vec::new().into_iter()),
-        }
-    }
-}
-
-impl Iterator for FeedRows<'_> {
-    type Item = Result<Row>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            FeedRows::Held(rows) => rows.next().map(Ok),
-            FeedRows::Unwind(feed) => feed.next(),
-        }
-    }
+/// The clause's feed over its source: the constructor both the parked
+/// (fused) and the materializing form build (`load_csv_feed`'s shape).
+pub(super) fn unwind_feed<'a>(
+    ctx: ExecCtx<'a>,
+    tail: &'a [Clause],
+    inputs: RowStream<'a>,
+    expression: &'a Expr,
+    alias: &'a SmallName,
+    record: Option<ParkedRecord<'a>>,
+) -> StreamedFeed<'a> {
+    StreamedFeed::over_stream(
+        ctx,
+        inputs,
+        Box::new(UnwindSource::new(tail, expression, alias)),
+        record,
+    )
 }
 
 #[cfg(test)]
@@ -502,14 +306,19 @@ mod strip_plan_tests {
     fn call(scope: CallScope) -> Clause {
         Clause::CallSubquery {
             query: Box::new(Query {
-                parts: vec![SingleQuery { clauses: vec![] }],
+                value_defs: vec![],
+                parts: vec![SingleQuery {
+                    value_defs: vec![],
+                    clauses: vec![],
+                }],
                 union_all: vec![],
                 next: None,
-                cypher_version: None,
+                authored_alias_calls: Vec::new(),
             }),
             optional: false,
             scope,
             in_transactions: None,
+            origin: relate_ir::CallOrigin::Written,
         }
     }
 
@@ -540,5 +349,101 @@ mod strip_plan_tests {
         let suffix = [call(CallScope::Vars(vec!["other".into()]))];
         let plan = Source::plan(&Expr::Variable("xs".into()), &suffix);
         assert!(matches!(plan, Some(Source::Column(name)) if name == "xs"));
+    }
+}
+
+/// REL8-1374: an `UNWIND` over an upstream stream pulls its outer rows as
+/// its own rows are pulled — one row out costs one upstream row, never the
+/// whole upstream. (The workspace pool does not charge a drained stream of
+/// tiny rows, so laziness is pinned by counting the upstream's pulls.)
+#[cfg(test)]
+mod input_stream_tests {
+    use std::cell::Cell;
+    use std::collections::BTreeMap;
+
+    use relate_core::Value;
+    use relate_ir::Expr;
+    use relate_names::SmallName;
+
+    use super::*;
+    use crate::{ExecGraph, Graph};
+
+    const UPSTREAM_ROWS: usize = 10_000;
+
+    /// The counting upstream both tests pull from: `UPSTREAM_ROWS` rows
+    /// binding `i`, `pulled` bumped as each is produced.
+    fn counting_rows(pulled: &Cell<usize>) -> impl Iterator<Item = relate_core::Result<Row>> + '_ {
+        (0..).take(UPSTREAM_ROWS).map(move |i: i64| {
+            pulled.set(pulled.get() + 1);
+            let mut row = Row::new();
+            row.insert("i".to_owned(), Value::Int(i));
+            Ok(row)
+        })
+    }
+
+    /// The first output row of an `UNWIND [1, 2]` over `upstream`, and how
+    /// many upstream rows had been pulled to produce it.
+    fn first_output_over(pulled: &Cell<usize>, upstream: RowStream<'_>) -> (usize, Value) {
+        let graph = Graph::default();
+        let view = ExecGraph::read(&graph);
+        let params = BTreeMap::new();
+        let ctx = ExecCtx::new(&view, &params);
+        let expression = Expr::List(vec![Expr::Int(1), Expr::Int(2)]);
+        let alias = SmallName::from_name("j");
+        let mut stream =
+            RowStream::profiled(unwind_feed(ctx, &[], upstream, &expression, &alias, None));
+        let first = stream
+            .next_row()
+            .expect("the unwind evaluates")
+            .expect("a first row");
+        (
+            pulled.get(),
+            first.get("i").cloned().expect("the outer binding"),
+        )
+    }
+
+    #[test]
+    fn one_unwound_row_costs_one_upstream_row() {
+        let pulled = Cell::new(0usize);
+        let upstream = RowStream::emitting(counting_rows(&pulled));
+        let (pulled, outer) = first_output_over(&pulled, upstream);
+        assert_eq!(pulled, 1, "the unwind pulls its input lazily");
+        assert_eq!(outer, Value::Int(0));
+    }
+
+    /// The A/B control: the same feed over the same upstream drained first
+    /// (what the clause arm did before) has already pulled every row.
+    #[test]
+    fn a_drained_upstream_is_pulled_whole_first() {
+        let pulled = Cell::new(0usize);
+        let mut upstream = RowStream::emitting(counting_rows(&pulled));
+        let held = RowStream::held(
+            upstream
+                .drain()
+                .expect("the counting upstream is infallible"),
+        );
+        let (pulled, _) = first_output_over(&pulled, held);
+        assert_eq!(pulled, UPSTREAM_ROWS);
+    }
+
+    /// A consumer's early stop on the expanding stream reaches the upstream:
+    /// a completing upstream (a write barrier) runs out its remaining work,
+    /// the consumer stops the rows, not the writes.
+    #[test]
+    fn stopping_the_expanding_stream_completes_a_lazy_upstream() {
+        let graph = Graph::default();
+        let view = ExecGraph::read(&graph);
+        let params = BTreeMap::new();
+        let ctx = ExecCtx::new(&view, &params);
+        let pulled = Cell::new(0usize);
+        let upstream = RowStream::emitting_to_completion(counting_rows(&pulled), None);
+        let expression = Expr::List(vec![Expr::Int(1)]);
+        let alias = SmallName::from_name("j");
+        let mut stream =
+            RowStream::profiled(unwind_feed(ctx, &[], upstream, &expression, &alias, None));
+        stream.next_row().expect("pulls").expect("a first row");
+        assert_eq!(pulled.get(), 1, "only the first outer row is pulled so far");
+        stream.stop().expect("the stop completes the upstream");
+        assert_eq!(pulled.get(), UPSTREAM_ROWS, "the stop ran out the upstream");
     }
 }

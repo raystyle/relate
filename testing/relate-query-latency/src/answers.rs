@@ -24,6 +24,48 @@ pub struct Expected {
     pub order_sensitive: bool,
 }
 
+/// Why a JSON entry is not an [`Expected`] answer; `Display` is the
+/// message tail each caller prefixes with its own context (a query key, a
+/// file path and oracle id).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExpectedShape {
+    RowsNotList,
+    RowNotObject,
+    OrderSensitiveNotBool,
+}
+
+impl std::fmt::Display for ExpectedShape {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::RowsNotList => "rows is not a list",
+            Self::RowNotObject => "a row is not an object",
+            Self::OrderSensitiveNotBool => "order_sensitive is not a bool",
+        })
+    }
+}
+
+impl Expected {
+    /// Read one `{"rows": [...], "order_sensitive": bool, ...}` entry — the
+    /// one reader of the `expected-sf<SF>.json` entry shape, shared by the
+    /// graph-benchmark-ldbc lane's expected answers and the corpus lanes'
+    /// rows checks so the formats cannot drift apart.
+    pub(crate) fn from_json(v: &serde_json::Value) -> Result<Self, ExpectedShape> {
+        let rows = v["rows"]
+            .as_array()
+            .ok_or(ExpectedShape::RowsNotList)?
+            .iter()
+            .map(|r| r.as_object().cloned().ok_or(ExpectedShape::RowNotObject))
+            .collect::<Result<Vec<_>, _>>()?;
+        let order_sensitive = v["order_sensitive"]
+            .as_bool()
+            .ok_or(ExpectedShape::OrderSensitiveNotBool)?;
+        Ok(Self {
+            rows,
+            order_sensitive,
+        })
+    }
+}
+
 /// A value reduced to what the comparison sees. `Float` holds the bit
 /// pattern so the type is totally ordered; the suite's answers hold no NaN.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -61,7 +103,7 @@ impl Norm {
         }
     }
 
-    pub fn from_json(v: &serde_json::Value) -> Self {
+    pub(crate) fn from_json(v: &serde_json::Value) -> Self {
         use serde_json::Value as J;
         match v {
             J::Null => Self::Null,
@@ -322,7 +364,7 @@ mod tests {
             &["l", "m"],
             vec![vec![
                 Value::List(vec![Value::Int(1), Value::String("a".into()), Value::Null].into()),
-                Value::Map(m.into()),
+                Value::map(m),
             ]],
         );
         assert!(compare(&got, &e).is_none());

@@ -37,8 +37,11 @@ fn main() -> Result<()> {
         other => panic!("expected a string, got {other:?}"),
     }
     match (embedding, embedding.clone()) {
-        (Value::Vector { values: a, .. }, Value::Vector { values: b, .. }) => {
-            assert!(Arc::ptr_eq(a, &b))
+        // ADR-0706: the packed family's buffer is the shared payload —
+        // one address comparison, every family (the query builds a
+        // FLOAT32 vector, so naming a family here was also wrong).
+        (Value::Vector { coords: a, .. }, Value::Vector { coords: b, .. }) => {
+            assert_eq!(a.arc_id(), b.arc_id())
         }
         other => panic!("expected a vector, got {other:?}"),
     }
@@ -54,13 +57,13 @@ fn main() -> Result<()> {
     // Take an owned payload: `Arc::unwrap_or_clone` moves it when the Arc is
     // unique and copies it once when it is shared, as here. Values are
     // immutable, so editing the copy leaves the result row unchanged.
-    let mut owned: BTreeMap<String, Value> = Arc::unwrap_or_clone(Arc::clone(fields));
+    let mut owned: BTreeMap<String, Value> = Arc::unwrap_or_clone(Arc::clone(fields)).into();
     owned.insert("city".into(), Value::String("Malmö".into()));
     assert_eq!(fields.len(), 2);
 
-    // Build parameters with `.into()` or `Arc::new(..)`; they come back equal.
+    // Build parameters with `.into()` or `Value::map(..)`; they come back equal.
     let tags = Value::List(vec![Value::String("a".into()), Value::Int(1)].into());
-    let person = Value::Map(Arc::new(owned));
+    let person = Value::map(owned);
     let params = BTreeMap::from([
         ("tags".to_string(), tags.clone()),
         ("person".to_string(), person.clone()),

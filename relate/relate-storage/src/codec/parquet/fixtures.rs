@@ -1,7 +1,7 @@
-//! Shard files for tests, malformed ones included, a part loader and a
-//! commit helper. A file of the shard schema is written as a checkpoint
-//! writes it: over [`Kind::schema`] — the wide schema with no promoted
-//! columns (ADR-0534) — through [`with_wide_shard_writer`].
+//! Parquet test-support module: canonical and deliberately malformed shard files,
+//! the part loader/commit helper, and the shared refusal assertions. A file of the
+//! shard schema is written as a checkpoint writes it: over [`Kind::schema`] — the
+//! wide schema with no promoted columns (ADR-0534) — through [`with_wide_shard_writer`].
 
 use std::sync::Arc;
 
@@ -93,10 +93,32 @@ pub(crate) fn write_rel_table(
     )
 }
 
+/// A `Kind::Node` wide schema with one extra middle field (e.g. for malformed or monolith tests).
+pub(super) fn node_schema_with(extra: Field) -> Arc<Schema> {
+    let base = super::wide::wide_schema(Kind::Node, &[]);
+    let mut fields = base.fields().to_vec();
+    fields.insert(super::wide::reserved_width(Kind::Node), Arc::new(extra));
+    Arc::new(Schema::new(fields))
+}
+
 /// A node file holding `ids`, in that order, with no labels or properties.
 pub(crate) fn write_bare_table(ids: Vec<i64>) -> Result<Vec<u8>> {
     let n = ids.len();
     write_table(ids, vec![Some(Vec::new()); n], vec![Some("{}".into()); n])
+}
+
+/// Write a raw Parquet table from `columns` under `schema` with default writer properties.
+fn write_raw_parquet(schema: Arc<Schema>, columns: Vec<ArrayRef>) -> Result<Vec<u8>> {
+    let batch = RecordBatch::try_new(Arc::clone(&schema), columns)
+        .map_err(|e| Error::storage(e.to_string()))?;
+    let mut bytes = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut bytes, schema, None)
+        .map_err(|e| Error::storage(e.to_string()))?;
+    writer
+        .write(&batch)
+        .map_err(|e| Error::storage(e.to_string()))?;
+    writer.close().map_err(|e| Error::storage(e.to_string()))?;
+    Ok(bytes)
 }
 
 /// A node file whose `labels` column is `List<Int64>`, every value null:
@@ -114,21 +136,51 @@ pub(crate) fn write_int_label_table(ids: Vec<i64>) -> Result<Vec<u8>> {
         labels.append(false);
     }
     let props = StringArray::from(vec!["{}"; ids.len()]);
-    let batch = RecordBatch::try_new(
-        schema.clone(),
+    write_raw_parquet(
+        schema,
         vec![
             Arc::new(Int64Array::from(ids)),
             Arc::new(labels.finish()),
             Arc::new(props),
         ],
     )
-    .map_err(|e| Error::storage(e.to_string()))?;
-    let mut bytes = Vec::new();
-    let mut writer = ArrowWriter::try_new(&mut bytes, schema, None)
-        .map_err(|e| Error::storage(e.to_string()))?;
-    writer
-        .write(&batch)
-        .map_err(|e| Error::storage(e.to_string()))?;
-    writer.close().map_err(|e| Error::storage(e.to_string()))?;
-    Ok(bytes)
+}
+
+/// A raw node file holding `num_rows` of `middle_cols` under `schema`.
+pub(super) fn write_raw_node_parquet(
+    schema: Arc<Schema>,
+    middle_cols: Vec<ArrayRef>,
+    num_rows: usize,
+) -> Result<Vec<u8>> {
+    let mut labels = ListBuilder::new(StringBuilder::new());
+    for _ in 0..num_rows {
+        labels.append(true);
+    }
+    let ids: Vec<i64> = (0..num_rows as i64).collect();
+    let mut batch_cols = vec![
+        Arc::new(Int64Array::from(ids)) as ArrayRef,
+        Arc::new(labels.finish()) as ArrayRef,
+    ];
+    batch_cols.extend(middle_cols);
+    batch_cols.push(Arc::new(StringArray::from(vec![
+        Option::<&str>::None;
+        num_rows
+    ])));
+    write_raw_parquet(schema, batch_cols)
+}
+
+/// Assert that `err` is a storage error whose message contains `needle`.
+pub(super) fn assert_refused(err: Error, needle: &str, context: &str) {
+    assert!(
+        matches!(err, Error::Storage(_)) && err.to_string().contains(needle),
+        "{context}: expected refusal containing {needle:?}, got {err}"
+    );
+}
+
+/// Assert that `res` is an error whose message contains `needle`.
+pub(super) fn assert_err<T>(res: Result<T>, needle: &str, context: &str) {
+    match res {
+        Err(err) => assert_refused(err, needle, context),
+        Ok(_) => panic!("{context}: expected refusal containing {needle:?}"),
+    }
 }

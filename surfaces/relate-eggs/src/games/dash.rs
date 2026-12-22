@@ -3,8 +3,11 @@
 //! `.dash` handler. `.dash demo` plays itself. The best score lasts for the
 //! session only; nothing is written to disk.
 
+use std::num::NonZeroU32;
+use std::sync::OnceLock;
 use std::time::Duration;
 
+use super::mode::{tick_down, ModeAction, PlayMode, TurnState};
 use super::style::{Glyphs, Style};
 use super::term::{self, fit, Flow, Game, Key};
 use crate::rng::Rng;
@@ -21,8 +24,7 @@ const AX: i32 = 3;
 const AW: i32 = 6;
 /// Height above the ground per tick of a jump; the jump ends after the last.
 const JUMP: [i32; 12] = [1, 3, 4, 5, 6, 6, 6, 6, 5, 4, 3, 1];
-const DUCK_TICKS: u32 = 10;
-const DEMO_RESTART_TICKS: u32 = 15;
+const DUCK_TICKS: NonZeroU32 = NonZeroU32::new(10).expect("DUCK_TICKS is non-zero");
 /// Flying hazards appear after this many ticks of running.
 const FLYERS_FROM: u32 = 150;
 const NODE: Rgb = Rgb(0xe0, 0x8a, 0x2e);
@@ -34,10 +36,67 @@ const RUN2: &str = include_str!("../../assets/archie-xs/run2.txt");
 const JUMP_POSE: &str = include_str!("../../assets/archie-xs/jump.txt");
 const DUCK_POSE: &str = include_str!("../../assets/archie-xs/duck.txt");
 
+static POSES: OnceLock<Poses> = OnceLock::new();
+
+fn poses() -> &'static Poses {
+    POSES.get_or_init(Poses::load)
+}
+
+fn sprite_rows(pose: &Sprite) -> i32 {
+    i32::try_from(pose.height()).expect("shipped sprite height fits i32")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum State {
-    Playing,
-    Dead,
+enum Action {
+    Jump,
+    Duck,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Posture {
+    Running,
+    Jumping { height: i32, rest: &'static [i32] },
+    Ducking { ticks_left: NonZeroU32 },
+}
+
+impl Posture {
+    fn start_jump() -> Posture {
+        let (&height, rest) = JUMP.split_first().expect("JUMP is non-empty");
+        Posture::Jumping { height, rest }
+    }
+
+    fn height(self) -> i32 {
+        match self {
+            Posture::Jumping { height, .. } => height,
+            Posture::Running | Posture::Ducking { .. } => 0,
+        }
+    }
+
+    fn apply(self, action: Action) -> Posture {
+        if matches!(self, Posture::Jumping { .. }) {
+            return self;
+        }
+        match action {
+            Action::Jump => Posture::start_jump(),
+            Action::Duck => Posture::Ducking {
+                ticks_left: DUCK_TICKS,
+            },
+        }
+    }
+
+    fn advance(self) -> Posture {
+        match self {
+            Posture::Running => Posture::Running,
+            Posture::Jumping { rest, .. } => match rest.split_first() {
+                Some((&height, rest)) => Posture::Jumping { height, rest },
+                None => Posture::Running,
+            },
+            Posture::Ducking { ticks_left } => tick_down(ticks_left)
+                .map_or(Posture::Running, |ticks_left| Posture::Ducking {
+                    ticks_left,
+                }),
+        }
+    }
 }
 
 /// A hazard: a node on the ground, or a relationship flying at chest height.
@@ -66,16 +125,22 @@ impl Poses {
             duck: parse(DUCK_POSE),
         }
     }
+
+    fn for_posture(&self, posture: Posture, dist: u32) -> &Sprite {
+        match posture {
+            Posture::Ducking { .. } => &self.duck,
+            Posture::Jumping { .. } => &self.jump,
+            Posture::Running => &self.run[(dist as usize / 3) % self.run.len()],
+        }
+    }
 }
 
 struct Run {
     obstacles: Vec<Obstacle>,
-    /// Index into [`JUMP`] while airborne.
-    jump: Option<usize>,
-    duck: u32,
+    posture: Posture,
     dist: u32,
     gap: i32,
-    state: State,
+    state: TurnState,
     rng: Rng,
 }
 
@@ -83,11 +148,10 @@ impl Run {
     fn new(rng: Rng) -> Run {
         Run {
             obstacles: Vec::new(),
-            jump: None,
-            duck: 0,
+            posture: Posture::Running,
             dist: 0,
             gap: 10,
-            state: State::Playing,
+            state: TurnState::Playing,
             rng,
         }
     }
@@ -96,37 +160,19 @@ impl Run {
         self.dist / 5
     }
 
-    fn height(&self) -> i32 {
-        self.jump.map_or(0, |i| JUMP[i])
+    fn pose(&self) -> &'static Sprite {
+        poses().for_posture(self.posture, self.dist)
     }
 
-    fn ducking(&self) -> bool {
-        self.duck > 0 && self.jump.is_none()
-    }
-
-    fn sprite_rows(&self) -> i32 {
-        if self.ducking() {
-            2
-        } else {
-            4
-        }
-    }
-
-    fn press_jump(&mut self) {
-        if self.jump.is_none() && self.state == State::Playing {
-            self.duck = 0;
-            self.jump = Some(0);
-        }
-    }
-
-    fn press_duck(&mut self) {
-        if self.jump.is_none() && self.state == State::Playing {
-            self.duck = DUCK_TICKS;
+    fn apply(&mut self, action: Action) {
+        if self.state == TurnState::Playing {
+            self.posture = self.posture.apply(action);
         }
     }
 
     fn hits(&self, o: &Obstacle) -> bool {
-        let (lo, hi) = (self.height(), self.height() + self.sprite_rows());
+        let lo = self.posture.height();
+        let hi = lo + sprite_rows(self.pose());
         o.x < AX + AW && o.x + o.w > AX && o.base < hi && o.base + o.h > lo
     }
 
@@ -158,21 +204,18 @@ impl Run {
 
     /// One tick: the world moves one pixel left.
     fn step(&mut self) {
-        if self.state != State::Playing {
+        if self.state != TurnState::Playing {
             return;
         }
         self.dist += 1;
-        self.jump = self
-            .jump
-            .and_then(|i| (i + 1 < JUMP.len()).then_some(i + 1));
-        self.duck = self.duck.saturating_sub(1);
+        self.posture = self.posture.advance();
         for o in &mut self.obstacles {
             o.x -= 1;
         }
         self.obstacles.retain(|o| o.x + o.w > 0);
         self.spawn();
         if self.obstacles.iter().any(|o| self.hits(o)) {
-            self.state = State::Dead;
+            self.state = TurnState::Over;
         }
     }
 
@@ -182,58 +225,55 @@ impl Run {
         let Some(next) = self.obstacles.iter().find(|o| o.x + o.w > AX) else {
             return;
         };
-        let dx = next.x - front;
-        if next.flying && dx == 0 {
-            self.press_duck();
-        } else if !next.flying && dx == 2 {
-            self.press_jump();
+        let (action, trigger) = if next.flying {
+            (Action::Duck, 0)
+        } else {
+            (Action::Jump, 2)
+        };
+        if next.x - front == trigger {
+            self.apply(action);
         }
     }
 }
 
 struct Dash {
     run: Run,
-    poses: Poses,
     style: Style,
-    demo: bool,
+    mode: PlayMode,
     best: u32,
-    dead_ticks: u32,
 }
 
 impl Dash {
-    fn new(demo: bool, style: Style) -> Dash {
+    fn new(mode: PlayMode, style: Style) -> Dash {
         Dash {
             run: Run::new(Rng::from_clock()),
-            poses: Poses::load(),
             style,
-            demo,
+            mode,
             best: 0,
-            dead_ticks: 0,
         }
     }
 
     fn restart(&mut self) {
         self.best = self.best.max(self.run.score());
         self.run = Run::new(Rng::from_clock());
-        self.dead_ticks = 0;
     }
 
-    fn pose(&self) -> &Sprite {
-        if self.run.ducking() {
-            &self.poses.duck
-        } else if self.run.jump.is_some() {
-            &self.poses.jump
-        } else {
-            &self.poses.run[(self.run.dist / 3 % 2) as usize]
+    fn apply_action(&mut self, action: ModeAction) {
+        match action {
+            ModeAction::Autopilot => self.run.autopilot(),
+            ModeAction::Restart => self.restart(),
+            ModeAction::Steer(Key::Up | Key::Char(' ')) => self.run.apply(Action::Jump),
+            ModeAction::Steer(Key::Down) => self.run.apply(Action::Duck),
+            ModeAction::Steer(_) => {}
         }
     }
 
     /// The pixel at column `x`, `height` rows above the ground.
     fn pixel(&self, x: i32, height: i32) -> String {
-        let pose = self.pose();
-        let row = self.run.height() + self.run.sprite_rows() - 1 - height;
-        if (AX..AX + AW).contains(&x) && (0..self.run.sprite_rows()).contains(&row) {
-            if let Some(tone) = pose.tone((x - AX) as usize, row as usize) {
+        let pose = self.run.pose();
+        let row = self.run.posture.height() + sprite_rows(pose) - 1 - height;
+        if let (Ok(px), Ok(py)) = (usize::try_from(x - AX), usize::try_from(row)) {
+            if let Some(tone) = pose.tone(px, py) {
                 let mono: String = [tone.shade, tone.shade].iter().collect();
                 return self.style.cell(tone.rgb, &mono);
             }
@@ -262,36 +302,25 @@ impl Game for Dash {
     }
 
     fn tick(&mut self) {
-        if self.demo {
-            if self.run.state == State::Playing {
-                self.run.autopilot();
-            } else {
-                self.dead_ticks += 1;
-                if self.dead_ticks >= DEMO_RESTART_TICKS {
-                    self.restart();
-                }
-            }
+        if let Some(action) = self.mode.tick(self.run.state) {
+            self.apply_action(action);
         }
         self.run.step();
     }
 
     fn key(&mut self, key: Key) -> Flow {
-        match key {
-            Key::Char('q') | Key::Esc => return Flow::Quit,
-            Key::Char('r') if self.run.state == State::Dead && !self.demo => self.restart(),
-            _ if self.demo => {}
-            Key::Up | Key::Char(' ') | Key::Char('w') => self.run.press_jump(),
-            Key::Down | Key::Char('s') => self.run.press_duck(),
-            _ => {}
-        }
-        Flow::Continue
+        self.mode
+            .route_key(key, self.run.state, |a| self.apply_action(a))
     }
 
     fn render(&self) -> Vec<String> {
-        let note = match (self.run.state, self.demo) {
-            (State::Dead, false) => "  GAME OVER - r restart, q quit",
-            (_, true) => "  demo - q quit",
-            (State::Playing, false) => "  up/space jump, down duck, q quit",
+        let note = if self.mode.is_demo() {
+            "  demo - q quit"
+        } else {
+            match self.run.state {
+                TurnState::Over => "  GAME OVER - r restart, q quit",
+                TurnState::Playing => "  up/space jump, down duck, q quit",
+            }
         };
         let status = format!(
             " ARCHIE DASH  score {}  best {}{note}",
@@ -310,18 +339,16 @@ impl Game for Dash {
 
 /// The `.dash` handler.
 pub(crate) fn run(ctx: &mut Ctx<'_>, args: &[&str]) -> Result<(), Refusal> {
-    let demo = match args {
-        [] => false,
-        ["demo"] => true,
-        _ => return Err(Refusal::Usage(USAGE)),
-    };
-    let mut game = Dash::new(demo, Style::for_game(ctx.caps, Glyphs::Ascii)?);
+    let mode = PlayMode::from_args(args, USAGE)?;
+    let mut game = Dash::new(mode, Style::for_game(ctx.caps, Glyphs::Ascii)?);
     term::play(ctx, &mut game)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::mode::DEMO_RESTART_TICKS;
     use super::*;
+    use crate::test_support::assert_usage_refusal;
 
     fn run_with(obstacles: &[Obstacle]) -> Run {
         let mut r = Run::new(Rng::seeded(7));
@@ -362,53 +389,93 @@ mod tests {
     #[test]
     fn a_jump_rises_and_lands_after_the_table() {
         let mut r = run_with(&[]);
-        r.press_jump();
-        assert_eq!(r.height(), 1);
+        r.apply(Action::Jump);
+        assert_eq!(r.posture.height(), 1);
         let mut peak = 0;
         for _ in 0..JUMP.len() {
             r.step();
-            peak = peak.max(r.height());
+            peak = peak.max(r.posture.height());
         }
-        assert_eq!((peak, r.height(), r.jump), (6, 0, None));
+        assert_eq!(
+            (peak, r.posture.height(), r.posture),
+            (6, 0, Posture::Running)
+        );
     }
 
     #[test]
     fn a_node_on_the_ground_kills_a_runner() {
         let mut r = run_with(&[node(AX + AW)]);
         r.step();
-        assert_eq!(r.state, State::Dead);
+        assert_eq!(r.state, TurnState::Over);
     }
 
     #[test]
     fn jumping_clears_a_node_and_ducking_clears_a_flyer() {
         let mut r = run_with(&[node(AX + AW + 2)]);
         r.step();
-        r.press_jump();
+        r.apply(Action::Jump);
         for _ in 0..16 {
             r.step();
         }
-        assert_eq!(r.state, State::Playing);
+        assert_eq!(r.state, TurnState::Playing);
         let mut r = run_with(&[flyer(AX + AW)]);
-        r.press_duck();
+        r.apply(Action::Duck);
         for _ in 0..10 {
             r.step();
         }
-        assert_eq!(r.state, State::Playing);
+        assert_eq!(r.state, TurnState::Playing);
         let mut r = run_with(&[flyer(AX + AW)]);
         r.step();
-        assert_eq!(r.state, State::Dead, "standing up into a flyer hurts");
+        assert_eq!(r.state, TurnState::Over, "standing up into a flyer hurts");
     }
 
     #[test]
     fn jumping_cancels_a_duck_and_the_air_blocks_both() {
         let mut r = run_with(&[]);
-        r.press_duck();
-        assert!(r.ducking());
-        r.press_jump();
-        assert!(!r.ducking());
-        r.press_duck();
-        r.press_jump();
-        assert_eq!(r.duck, 0);
+        r.apply(Action::Duck);
+        assert_eq!(
+            r.posture,
+            Posture::Ducking {
+                ticks_left: DUCK_TICKS
+            }
+        );
+        r.apply(Action::Jump);
+        let jump_start = Posture::start_jump();
+        assert_eq!(r.posture, jump_start);
+        r.apply(Action::Duck);
+        r.apply(Action::Jump);
+        assert_eq!(r.posture, jump_start);
+    }
+
+    #[test]
+    fn posture_duck_counts_down_refreshes_and_ignores_input_when_dead() {
+        let mut r = run_with(&[]);
+        r.apply(Action::Duck);
+        r.step();
+        assert_eq!(
+            r.posture,
+            Posture::Ducking {
+                ticks_left: NonZeroU32::new(DUCK_TICKS.get() - 1).expect("non-zero"),
+            }
+        );
+        r.apply(Action::Duck);
+        assert_eq!(
+            r.posture,
+            Posture::Ducking {
+                ticks_left: DUCK_TICKS
+            }
+        );
+        for _ in 0..DUCK_TICKS.get() - 1 {
+            r.step();
+            assert!(matches!(r.posture, Posture::Ducking { .. }));
+        }
+        r.step();
+        assert_eq!(r.posture, Posture::Running);
+
+        r.state = TurnState::Over;
+        r.apply(Action::Jump);
+        r.apply(Action::Duck);
+        assert_eq!(r.posture, Posture::Running);
     }
 
     #[test]
@@ -417,7 +484,7 @@ mod tests {
         let mut saw_flyer = false;
         for _ in 0..400 {
             r.step();
-            r.state = State::Playing; // immortal: this tests spawning only
+            r.state = TurnState::Playing; // immortal: this tests spawning only
             for pair in r.obstacles.windows(2) {
                 assert!(pair[1].x - (pair[0].x + pair[0].w) >= 14);
             }
@@ -430,36 +497,46 @@ mod tests {
     #[test]
     fn the_demo_survives_a_long_run() {
         for seed in 1..6u64 {
-            let mut g = Dash::new(true, Style { color: false });
+            let mut g = Dash::new(PlayMode::demo(), Style { color: false });
             g.run = Run::new(Rng::seeded(seed));
             for _ in 0..3000 {
                 g.tick();
-                assert_eq!(g.run.state, State::Playing, "seed {seed} died");
+                assert_eq!(g.run.state, TurnState::Playing, "seed {seed} died");
             }
         }
     }
 
     #[test]
     fn keys_jump_duck_restart_and_quit() {
-        let mut g = Dash::new(false, Style { color: false });
+        let mut g = Dash::new(PlayMode::Interactive, Style { color: false });
         g.run = run_with(&[]);
         assert_eq!(g.key(Key::Char(' ')), Flow::Continue);
-        assert!(g.run.jump.is_some());
-        g.run.jump = None;
+        assert_eq!(g.run.posture, Posture::start_jump());
+        g.run.posture = Posture::Running;
         g.key(Key::Down);
-        assert!(g.run.ducking());
-        g.run.state = State::Dead;
+        assert_eq!(
+            g.run.posture,
+            Posture::Ducking {
+                ticks_left: DUCK_TICKS
+            }
+        );
+        g.key(Key::Char('r'));
+        assert_eq!(g.run.state, TurnState::Playing);
+        g.run.state = TurnState::Over;
         g.run.dist = 100;
         g.key(Key::Char('r'));
-        assert_eq!((g.run.state, g.run.dist, g.best), (State::Playing, 0, 20));
+        assert_eq!(
+            (g.run.state, g.run.dist, g.best),
+            (TurnState::Playing, 0, 20)
+        );
         assert_eq!(g.key(Key::Char('q')), Flow::Quit);
     }
 
     #[test]
-    fn the_demo_ignores_steering_and_the_frame_fits() {
-        let mut g = Dash::new(true, Style { color: false });
+    fn the_demo_ignores_steering_restarts_after_dying_and_fits_the_frame() {
+        let mut g = Dash::new(PlayMode::demo(), Style { color: false });
         g.key(Key::Up);
-        assert!(g.run.jump.is_none());
+        assert_eq!(g.run.posture, Posture::Running);
         for color in [false, true] {
             g.style = Style { color };
             let lines = g.render();
@@ -471,5 +548,19 @@ mod tests {
             .render()
             .iter()
             .all(|l| l.chars().count() <= MIN_SIZE.0 as usize));
+
+        g.run.state = TurnState::Over;
+        g.run.dist = 50;
+        for _ in 0..DEMO_RESTART_TICKS.get() - 1 {
+            g.tick();
+            assert_eq!(g.run.state, TurnState::Over);
+        }
+        g.tick();
+        assert_eq!((g.run.state, g.best), (TurnState::Playing, 10));
+    }
+
+    #[test]
+    fn handler_refuses_unexpected_arguments() {
+        assert_usage_refusal(run, " nope", USAGE);
     }
 }

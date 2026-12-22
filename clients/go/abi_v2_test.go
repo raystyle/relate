@@ -159,12 +159,12 @@ func TestWalkerVector(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	iv, ok := res.Rows[0][0].(relate.Vector)
-	if !ok || iv.DType != "INTEGER" || !reflect.DeepEqual(iv.Ints, []int64{1, 2, 3}) || iv.Floats != nil {
+	iv, ok := res.Rows[0][0].(relate.IntVector)
+	if !ok || iv.DType != "INTEGER" || !reflect.DeepEqual(iv.Ints, []int64{1, 2, 3}) {
 		t.Fatalf("integer vector: got %#v", res.Rows[0][0])
 	}
-	fv, ok := res.Rows[0][1].(relate.Vector)
-	if !ok || fv.DType != "FLOAT32" || !reflect.DeepEqual(fv.Floats, []float64{0.5, 1.5}) || fv.Ints != nil {
+	fv, ok := res.Rows[0][1].(relate.FloatVector)
+	if !ok || fv.DType != "FLOAT32" || !reflect.DeepEqual(fv.Floats, []float64{0.5, 1.5}) {
 		t.Fatalf("float vector: got %#v", res.Rows[0][1])
 	}
 }
@@ -212,20 +212,21 @@ func TestCallErrorIsTyped(t *testing.T) {
 	}
 }
 
-// The error shape (ADR-0502 §2) is total: every field is required, so a
-// payload missing one — "retryable" above all, whose zero value would make
-// a retry loop decline to retry — is an ABI contract violation naming the
-// field, never a zero-value *Error. A mistyped field and an unknown stage
-// are violations too.
+// The error shape (ADR-0502 §2, ADR-0745) is total: every field is
+// required, so a payload missing one — "retryable" above all, whose zero
+// value would make a retry loop decline to retry — is an ABI contract
+// violation naming the field, never a zero-value *Error. A mistyped field
+// and an unknown stage are violations too.
 func TestErrorShapeIsTotal(t *testing.T) {
 	full := `{"code":"Neo.TransientError.Transaction.Outdated","gql_status":"40N00",` +
-		`"stage":"runtime","retryable":true,"message":"write-write conflict"}`
+		`"stage":"runtime","retryable":true,"kind":"WriteConflict","message":"write-write conflict"}`
 	e, err := relate.DecodeErrorForTest(full)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if e.Code != "Neo.TransientError.Transaction.Outdated" || e.GQLStatus != "40N00" ||
-		e.Stage != relate.StageRuntime || !e.Retryable || e.Message != "write-write conflict" {
+		e.Stage != relate.StageRuntime || !e.Retryable || e.Kind != "WriteConflict" ||
+		e.Message != "write-write conflict" {
 		t.Fatalf("full shape: got %#v", e)
 	}
 	// "retryable": false present decodes as false; only absence is a violation.
@@ -243,6 +244,8 @@ func TestErrorShapeIsTotal(t *testing.T) {
 		strings.Replace(full, `"stage":"runtime",`, "", 1))
 	requireMissingKey(t, relate.DecodeErrorForTest, "retryable",
 		strings.Replace(full, `"retryable":true,`, "", 1))
+	requireMissingKey(t, relate.DecodeErrorForTest, "kind",
+		strings.Replace(full, `"kind":"WriteConflict",`, "", 1))
 	requireMissingKey(t, relate.DecodeErrorForTest, "message",
 		strings.Replace(full, `,"message":"write-write conflict"`, "", 1))
 
@@ -284,19 +287,19 @@ func TestQueryTypeVocabularyIsClosed(t *testing.T) {
 }
 
 // The namespace vocabulary is closed (ADR-0117): the decoder accepts the
-// three fixed names, typed, and refuses everything else.
+// listed names, typed, and refuses everything else — a hidden namespace's
+// name included (ADR-0830).
 func TestNamespaceVocabularyIsClosed(t *testing.T) {
 	for raw, want := range map[string]relate.Namespace{
-		"neo4j":             relate.NamespaceNeo4j,
-		"system":            relate.NamespaceSystem,
-		"system_ontologies": relate.NamespaceSystemOntologies,
+		"neo4j":  relate.NamespaceNeo4j,
+		"system": relate.NamespaceSystem,
 	} {
 		ns, err := relate.DecodeNamespaceForTest(raw)
 		if err != nil || ns != want {
 			t.Fatalf("decoding namespace %q: got (%q, %v), want %q", raw, ns, err, want)
 		}
 	}
-	for _, raw := range []string{"", "Neo4j", "main"} {
+	for _, raw := range []string{"", "Neo4j", "main", "system_ontologies"} {
 		if ns, err := relate.DecodeNamespaceForTest(raw); err == nil {
 			t.Fatalf("decoding namespace %q: got %q, want an error", raw, ns)
 		}
@@ -409,42 +412,6 @@ func TestPlanDecodeContract(t *testing.T) {
 	}
 }
 
-// The struct binding rules are this client's own where they part from
-// encoding/json, pinned here: omitempty drops a field at reflect's zero
-// value — IsZero, which drops a zero-valued struct field that encoding/json
-// would keep — and an embedded struct binds as a nested MAP under its field
-// name, where encoding/json flattens untagged embedded fields.
-func TestStructBindingRules(t *testing.T) {
-	conn := openConn(t)
-	type Inner struct {
-		B int64 `json:"b"`
-	}
-	type optStruct struct {
-		Opt Inner `json:"opt,omitempty"`
-	}
-	res, err := conn.QueryParams("RETURN keys($s) AS ks", map[string]any{"s": optStruct{Opt: Inner{}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ks, ok := res.Rows[0][0].([]any); !ok || len(ks) != 0 {
-		t.Fatalf("a zero struct field with omitempty is dropped: got %#v", res.Rows[0][0])
-	}
-	type embedded struct {
-		Inner
-	}
-	res, err = conn.QueryParams("RETURN keys($s) AS ks, $s.Inner.b AS b", map[string]any{"s": embedded{Inner{B: 2}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	row := res.Rows[0]
-	if ks, ok := row[0].([]any); !ok || len(ks) != 1 || ks[0] != "Inner" {
-		t.Fatalf("an embedded struct binds nested under its name: got %#v", row[0])
-	}
-	if b, ok := row[1].(int64); !ok || b != 2 {
-		t.Fatalf("the nested embedded field reads through: got %#v", row[1])
-	}
-}
-
 // Commit returns the transaction's bookmark; an auto-commit write carries its
 // bookmark on the result; a commit that wrote nothing has no bookmark.
 func TestBookmarks(t *testing.T) {
@@ -547,88 +514,6 @@ func TestCommitFailureCarriesConflictClassification(t *testing.T) {
 	}
 }
 
-// Parameters bind through the typed builder: every scalar kind, nested lists
-// and maps, json-tagged structs, and a NUL-carrying string round-trip whole.
-func TestParamsRoundTrip(t *testing.T) {
-	conn := openConn(t)
-	type pt struct {
-		X    int64  `json:"x"`
-		Skip string `json:"-"`
-		Opt  string `json:"opt,omitempty"`
-	}
-	params := map[string]any{
-		"i":  int64(9007199254740993),
-		"f":  2.5,
-		"s":  "a\x00b",
-		"b":  true,
-		"n":  nil,
-		"l":  []any{int64(1), "two", []int{3}},
-		"m":  map[string]any{"k": map[string]any{"deep": int64(7)}},
-		"st": pt{X: 1, Skip: "gone"},
-		"by": []byte{1, 2},
-	}
-	res, err := conn.QueryParams(
-		"RETURN $i AS i, $f AS f, $s AS s, $b AS b, $n AS n, $l AS l, $m AS m, $st AS st, $by AS by",
-		params)
-	if err != nil {
-		t.Fatal(err)
-	}
-	row := res.Rows[0]
-	want := []any{
-		int64(9007199254740993), 2.5, "a\x00b", true, nil,
-		[]any{int64(1), "two", []any{int64(3)}},
-		map[string]any{"k": map[string]any{"deep": int64(7)}},
-		map[string]any{"x": int64(1)},
-		[]any{int64(1), int64(2)},
-	}
-	for i := range want {
-		if !reflect.DeepEqual(row[i], want[i]) {
-			t.Fatalf("column %s: got %#v, want %#v", res.Columns[i], row[i], want[i])
-		}
-	}
-}
-
-// A parameter the builder cannot bind is refused before the statement runs,
-// with the Go value named.
-func TestParamsRefusals(t *testing.T) {
-	conn := openConn(t)
-	if _, err := conn.QueryParams("RETURN $c AS c", map[string]any{"c": make(chan int)}); err == nil ||
-		!strings.Contains(err.Error(), "unsupported parameter type") {
-		t.Fatalf("chan parameter: got %v", err)
-	}
-	if _, err := conn.QueryParams("RETURN $u AS u", map[string]any{"u": uint64(1) << 63}); err == nil ||
-		!strings.Contains(err.Error(), "exceeds the INT range") {
-		t.Fatalf("oversized unsigned parameter: got %v", err)
-	}
-	// The struct refusal boundary is the type itself, not the filtered
-	// field list: no exported fields refuses, while a struct whose every
-	// field the json rules skip binds as an empty MAP — the {} encoding/json
-	// produces for it.
-	type onlyUnexported struct{ x int }
-	if _, err := conn.QueryParams("RETURN $s AS s", map[string]any{"s": onlyUnexported{}}); err == nil ||
-		!strings.Contains(err.Error(), "no exported fields") {
-		t.Fatalf("unexported-only struct: got %v", err)
-	}
-	type allSkipped struct {
-		A string `json:"-"`
-		B int    `json:"-"`
-	}
-	res, err := conn.QueryParams("RETURN size(keys($s)) AS n", map[string]any{"s": allSkipped{}})
-	if err != nil {
-		t.Fatalf("all-skipped struct must bind an empty map: %v", err)
-	}
-	got, ok := res.Rows[0][0].(int64)
-	if !ok || got != 0 {
-		t.Fatalf("all-skipped struct binds an empty map: got %#v, want 0 keys", res.Rows[0][0])
-	}
-	// A name holding an interior NUL is refused — the C builder takes
-	// names as NUL-terminated strings, so binding would silently truncate.
-	if _, err := conn.QueryParams("RETURN $v AS v", map[string]any{"a\x00b": 1}); err == nil ||
-		!strings.Contains(err.Error(), "interior NUL") {
-		t.Fatalf("interior-NUL parameter name: got %v", err)
-	}
-}
-
 // The statement's own precondition: text that crosses into C
 // NUL-terminated is refused before the engine sees a truncated prefix.
 func TestStatementRefusals(t *testing.T) {
@@ -636,5 +521,50 @@ func TestStatementRefusals(t *testing.T) {
 	if _, err := conn.QueryParams("RETURN 1 AS\x00 n", nil); err == nil ||
 		!strings.Contains(err.Error(), "interior NUL") {
 		t.Fatalf("interior-NUL statement: got %v", err)
+	}
+}
+
+// The optional position keys (ADR-0824) decode as one: all absent is a nil
+// Position, all three present is the located place, and a partial or
+// mistyped set is an ABI contract violation, never a zero Position.
+func TestErrorShapePosition(t *testing.T) {
+	base := `"code":"Neo.ClientError.Statement.SyntaxError","gql_status":"42001",` +
+		`"stage":"compile","retryable":false,"kind":"SyntaxError","message":"m"`
+	e, err := relate.DecodeErrorForTest(`{` + base + `}`)
+	if err != nil || e.Position != nil {
+		t.Fatalf("no position keys: got (%#v, %v)", e, err)
+	}
+	e, err = relate.DecodeErrorForTest(`{` + base + `,"line":2,"column":7,"offset":19}`)
+	if err != nil || e.Position == nil || *e.Position != (relate.Position{Line: 2, Column: 7, Offset: 19}) {
+		t.Fatalf("full position: got (%#v, %v)", e, err)
+	}
+	for _, bad := range []string{`,"line":2,"column":7`, `,"line":"2","column":7,"offset":19`} {
+		if _, err := relate.DecodeErrorForTest(`{` + base + bad + `}`); err == nil {
+			t.Fatalf("%s: want an ABI contract violation", bad)
+		}
+	}
+}
+
+// A located statement error carries its position from the engine
+// (ADR-0824); an unlocated one carries none.
+func TestLocatedErrorPositionFromTheEngine(t *testing.T) {
+	db, err := relate.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	conn, err := db.Connect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_, err = conn.Query("MATCH (n)\nRETURN 1 AND 2")
+	var e *relate.Error
+	if !errors.As(err, &e) || e.Position == nil || *e.Position != (relate.Position{Line: 2, Column: 8, Offset: 17}) {
+		t.Fatalf("located error: got %#v (%v)", e, err)
+	}
+	_, err = conn.Query("CREATE DATABASE foo")
+	if !errors.As(err, &e) || e.Position != nil {
+		t.Fatalf("unlocated error: got %#v (%v)", e, err)
 	}
 }

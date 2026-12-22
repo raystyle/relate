@@ -3,6 +3,8 @@
 //! round-trips).
 
 use super::*;
+use crate::escape::{control_escape, ControlEscape};
+use relate_core::is_unsafe_output_char;
 
 // ---- 8.8: `.mode cypher` scalar-only restriction ----
 
@@ -37,7 +39,7 @@ fn test_cypher_mode_node_column_is_commented_not_garbage() {
     );
     // The NODE column is dropped with a clear comment, never emitted as an
     // unparseable `{n: (:Person) [id=0]}`.
-    assert!(s.contains("// column n (NODE) omitted"), "{s}");
+    assert!(s.contains("// column n (NODE) NOT WRITTEN, skipped"), "{s}");
     assert!(!s.contains("[id=0]"), "leaked node display form: {s}");
     assert!(s.contains("CREATE ({name: 'Ada'})"), "{s}");
     // Every emitted line is valid Cypher (comments included).
@@ -100,14 +102,100 @@ fn test_cypher_mode_comment_alias_newline_cannot_break_out() {
     assert!(s.starts_with("// column "), "{s}");
 }
 
+/// Every name class the dump must carry or refuse: each C0 control, DEL, each
+/// C1 control, a bidi override, a zero-width mark, a tag format character,
+/// and the ordinary names (space, backtick, backslash, the text `\u{A}`,
+/// non-ASCII, empty) that must replay exactly.
+fn hostile_names() -> Vec<String> {
+    let mut names: Vec<String> = (0u32..=0x1f)
+        .chain(0x7f..=0x9f)
+        .chain([0x200b, 0x202e, 0xfeff, 0xe0001])
+        .filter_map(char::from_u32)
+        .flat_map(|c| [format!("a{c}b"), c.to_string(), format!("{c}tail")])
+        .collect();
+    names.extend(
+        [
+            "odd key", "a`b", "a\\b", "a\\u{A}b", "naïve", "名前", "", "``", "a\\nb",
+        ]
+        .map(String::from),
+    );
+    names
+}
+
+/// The key the lexer reads back from the first `{key: …}` of a `CREATE` line.
+fn replayed_key(create: &str) -> String {
+    let toks = relate_parser::lexer::tokenize(create);
+    let at = toks
+        .iter()
+        .position(|t| t.ty == relate_parser::TokenType::Colon)
+        .expect("a key: value pair");
+    toks[at - 1].literal.to_string()
+}
+
 #[test]
-fn test_cypher_mode_create_identifier_newline_stays_one_statement() {
-    let alias = "c\nx";
-    let cols = vec![alias.to_string()];
-    let s = render(Mode::Cypher, &cols, &[vec![CypherValue::Int(1)]]);
-    assert_eq!(s.lines().count(), 1, "statement split: {s:?}");
-    assert!(s.contains("\\u{A}"), "{s}");
+fn test_cypher_mode_replay_never_stores_a_different_key() {
+    for name in hostile_names() {
+        let s = render(
+            Mode::Cypher,
+            std::slice::from_ref(&name),
+            &[vec![CypherValue::Int(1)]],
+        );
+        if let Some(c) = name.chars().find(|c| is_unsafe_output_char(*c)) {
+            assert_eq!(s.lines().count(), 2, "{name:?} split the dump: {s:?}");
+            // Refused: no pair is written, and the comment says so by name.
+            assert_eq!(s.lines().nth(1), Some("CREATE ()"), "{name:?}: {s}");
+            let comment = s.lines().next().unwrap();
+            assert!(comment.starts_with("// column "), "{name:?}: {s}");
+            assert!(comment.contains("NOT WRITTEN, skipped"), "{name:?}: {s}");
+            assert!(
+                comment.contains(&control_escape(c, ControlEscape::Braced)),
+                "{name:?} not named in the comment: {s}"
+            );
+            assert!(!comment.chars().any(is_unsafe_output_char), "{s:?}");
+        } else {
+            assert_eq!(s.lines().count(), 1, "{name:?} split the dump: {s:?}");
+            let create = s.lines().next().unwrap();
+            assert!(create.starts_with("CREATE ({"), "{name:?}: {s}");
+            assert_eq!(replayed_key(create), name, "{name:?} replayed differently");
+        }
+    }
+}
+
+#[test]
+fn test_cypher_mode_skips_only_the_unwritable_column() {
+    let cols = vec!["ok".to_string(), "c\nx".to_string(), "fine".to_string()];
+    let s = render(
+        Mode::Cypher,
+        &cols,
+        &[vec![
+            CypherValue::Int(1),
+            CypherValue::Int(2),
+            CypherValue::Int(3),
+        ]],
+    );
+    assert!(s.contains("NOT WRITTEN, skipped"), "{s}");
+    assert!(s.contains("CREATE ({ok: 1, fine: 3})"), "{s}");
     assert!(relate_parser::parse(s.trim()).is_ok(), "unparseable: {s}");
+}
+
+#[test]
+fn test_cypher_mode_refuses_a_nested_map_key_with_a_control_char() {
+    let mut m = IndexMap::new();
+    m.insert("k\u{1b}v".to_string(), CypherValue::Int(1));
+    let cols = vec!["m".to_string()];
+    for val in [
+        CypherValue::Map(m.clone()),
+        CypherValue::List(vec![CypherValue::Map(m)]),
+    ] {
+        let s = render(Mode::Cypher, &cols, &[vec![val]]);
+        assert!(s.starts_with("// column m ("), "{s}");
+        assert!(s.contains("NOT WRITTEN, skipped"), "{s}");
+        assert!(s.contains("CREATE ()"), "{s}");
+        assert!(
+            !s.lines().any(|l| l.chars().any(is_unsafe_output_char)),
+            "{s:?}"
+        );
+    }
 }
 
 #[test]

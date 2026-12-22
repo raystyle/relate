@@ -7,6 +7,9 @@ description = "Label, relationship-type, and named-index catalog"
 license.workspace = true
 repository.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 relate-core = { workspace = true }
 relate-model = { workspace = true }

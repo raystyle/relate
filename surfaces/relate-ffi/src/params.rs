@@ -28,7 +28,10 @@
 //! internal-stage error shape in the trailing `error_json` out-param, and
 //! leaves the builder unchanged and usable.
 
-#![allow(non_camel_case_types)]
+#![expect(
+    non_camel_case_types,
+    reason = "the C ABI types keep their relate_* names from relate.h"
+)]
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -38,12 +41,14 @@ use std::ptr::{self, NonNull};
 use std::rc::Rc;
 
 use chrono::{TimeZone, Utc};
-use relate::{cypher_to_value, Value, MAX_VALUE_DEPTH};
-use relate_core::temporal::{zone_offset_at, zone_offset_at_utc};
+use relate::{cypher_to_value, Value, ValueMap, MAX_VALUE_DEPTH};
+use relate_core::temporal::{canonical_zone_id, zone_offset_at, zone_offset_at_utc};
 use relate_model::value::{IsoDuration, PointValue, VectorCoordKind};
-use relate_model::{CypherValue, IndexMap};
+use relate_model::{CypherValue, IndexMap, VectorCoords};
 
-use crate::abi::{boundary_error_json, panic_message, read_cstr_bounded, relate_status, report};
+use crate::abi::{
+    boundary_error_json, panic_message, read_bytes, read_cstr_bounded, relate_status, report,
+};
 
 mod decode;
 use self::decode::{
@@ -90,6 +95,11 @@ fn pre_copy_bound(bytes: usize, what: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The bytes one vector coordinate charges against the builder budget (an
+/// `f64`/`i64` slot): the one fact the vector pre-copy bound and the
+/// vector entry's charge both read.
+const VECTOR_COORD_BYTES: usize = 8;
+
 /// One params builder (ADR-0502 §4): a MAP or LIST under construction.
 /// Opaque to C.
 pub struct relate_params {
@@ -125,15 +135,17 @@ impl Container {
     }
 
     /// The container as the engine value it stands for.
-    fn lower(&self) -> CypherValue {
+    fn lower(&self) -> Value {
         match self {
-            Container::Map(entries) => CypherValue::Map(
+            Container::Map(entries) => Value::map(
                 entries
                     .iter()
                     .map(|(name, entry)| (name.clone(), entry.lower()))
-                    .collect(),
+                    .collect::<ValueMap>(),
             ),
-            Container::List(items) => CypherValue::List(items.iter().map(Entry::lower).collect()),
+            Container::List(items) => {
+                Value::List(items.iter().map(Entry::lower).collect::<Vec<_>>().into())
+            }
         }
     }
 }
@@ -227,9 +239,9 @@ impl relate_params {
 }
 
 impl Entry {
-    fn lower(&self) -> CypherValue {
+    fn lower(&self) -> Value {
         match self {
-            Entry::Value(v) => v.clone(),
+            Entry::Value(v) => cypher_to_value(v),
             // SAFETY: a child pointer is live for as long as its entry
             // (see `Child`).
             Entry::Child(child) => unsafe { child.0.as_ref() }.container.lower(),
@@ -256,7 +268,7 @@ pub(crate) unsafe fn statement_params(
     match &builder.container {
         Container::Map(entries) => Ok(entries
             .iter()
-            .map(|(name, entry)| (name.clone(), cypher_to_value(&entry.lower())))
+            .map(|(name, entry)| (name.clone(), entry.lower()))
             .collect()),
         Container::List(_) => Err("params must be a map builder, not a list builder".to_string()),
     }
@@ -346,6 +358,7 @@ pub unsafe extern "C" fn relate_params_free(p: *mut relate_params) {
 /// See the C header: `p` null or live, `name` null or NUL-terminated,
 /// `error_json` null or writable.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_params_put_null(
     p: *mut relate_params,
     name: *const c_char,
@@ -357,6 +370,7 @@ pub unsafe extern "C" fn relate_params_put_null(
 /// # Safety
 /// See [`relate_params_put_null`].
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_params_put_bool(
     p: *mut relate_params,
     name: *const c_char,
@@ -369,6 +383,7 @@ pub unsafe extern "C" fn relate_params_put_bool(
 /// # Safety
 /// See [`relate_params_put_null`].
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_params_put_int(
     p: *mut relate_params,
     name: *const c_char,
@@ -381,6 +396,7 @@ pub unsafe extern "C" fn relate_params_put_int(
 /// # Safety
 /// See [`relate_params_put_null`].
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_params_put_float(
     p: *mut relate_params,
     name: *const c_char,
@@ -395,6 +411,8 @@ pub unsafe extern "C" fn relate_params_put_float(
 /// # Safety
 /// See [`relate_params_put_null`]; `v` null or `len` readable bytes.
 #[no_mangle]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_params_put_string(
     p: *mut relate_params,
     name: *const c_char,
@@ -404,22 +422,40 @@ pub unsafe extern "C" fn relate_params_put_string(
 ) -> relate_status {
     unsafe {
         put(p, name, error_json, |_| {
-            // A NULL buffer with no bytes is the canonical C spelling of the
-            // empty STRING — a marshalling layer may hand a
-            // zero-length buffer over as NULL. Bytes to read at NULL stays
-            // the refusal; an explicit null is `relate_params_put_null`.
-            if v.is_null() {
-                if len == 0 {
-                    return value(CypherValue::Str(String::new()));
-                }
-                return Err("null string value".to_string());
-            }
+            // The budget check refuses before the caller's buffer is
+            // touched; the NULL rule is the one buffer decode's — NULL
+            // with no bytes binds the empty STRING, an explicit null is
+            // `relate_params_put_null`.
             pre_copy_bound(len, "string parameter")?;
-            // SAFETY: `v` is non-null and points to `len` bytes per the
-            // contract.
-            let bytes = std::slice::from_raw_parts(v.cast::<u8>(), len);
+            // SAFETY: `v` is null or points to `len` bytes per the contract.
+            let bytes = read_bytes(v.cast::<u8>(), len, "string value")?;
             let s = std::str::from_utf8(bytes).map_err(|_| "invalid utf-8".to_string())?;
-            value(CypherValue::Str(s.to_string())).map(|(entry, _)| (entry, len))
+            Ok((Entry::Value(CypherValue::Str(s.to_string())), len))
+        })
+    }
+}
+
+/// A BYTES value of `len` bytes (ADR-0915); an interior zero byte crosses
+/// whole, and a NULL `v` with no bytes binds the empty byte array.
+///
+/// # Safety
+/// See [`relate_params_put_null`]; `v` null or `len` readable bytes.
+#[no_mangle]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
+pub unsafe extern "C" fn relate_params_put_bytes(
+    p: *mut relate_params,
+    name: *const c_char,
+    v: *const u8,
+    len: usize,
+    error_json: *mut *mut c_char,
+) -> relate_status {
+    unsafe {
+        put(p, name, error_json, |_| {
+            pre_copy_bound(len, "bytes parameter")?;
+            // SAFETY: `v` is null or points to `len` bytes per the contract.
+            let bytes = read_bytes(v, len, "bytes value")?;
+            Ok((Entry::Value(CypherValue::Bytes(bytes.into())), len))
         })
     }
 }
@@ -427,6 +463,7 @@ pub unsafe extern "C" fn relate_params_put_string(
 /// # Safety
 /// See [`relate_params_put_null`].
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_params_put_date(
     p: *mut relate_params,
     name: *const c_char,
@@ -449,7 +486,8 @@ pub unsafe extern "C" fn relate_params_put_date(
 /// # Safety
 /// See [`relate_params_put_null`]; `zone` null or NUL-terminated.
 #[no_mangle]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_params_put_time(
     p: *mut relate_params,
     name: *const c_char,
@@ -481,6 +519,7 @@ pub unsafe extern "C" fn relate_params_put_time(
 /// # Safety
 /// See [`relate_params_put_null`].
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_params_put_local_time(
     p: *mut relate_params,
     name: *const c_char,
@@ -509,7 +548,8 @@ pub unsafe extern "C" fn relate_params_put_local_time(
 /// # Safety
 /// See [`relate_params_put_null`]; `zone` null or NUL-terminated.
 #[no_mangle]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_params_put_datetime(
     p: *mut relate_params,
     name: *const c_char,
@@ -539,6 +579,15 @@ pub unsafe extern "C" fn relate_params_put_datetime(
                 .from_local_datetime(&local)
                 .single()
                 .ok_or_else(|| "datetime out of range".to_string())?;
+            // The stored zone id is the canonical spelling — the gate
+            // proved the named set, so the canonicalizer answers — so a
+            // mixed-case argument renders and travels as the id a peer
+            // decodes.
+            let zone = zone.map(|z| {
+                canonical_zone_id(&z)
+                    .expect("the gate proved a valid zone")
+                    .expect("the gate proved a named zone")
+            });
             value(CypherValue::DateTime(instant, zone))
         })
     }
@@ -547,7 +596,7 @@ pub unsafe extern "C" fn relate_params_put_datetime(
 /// # Safety
 /// See [`relate_params_put_null`].
 #[no_mangle]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_params_put_local_datetime(
     p: *mut relate_params,
     name: *const c_char,
@@ -575,6 +624,7 @@ pub unsafe extern "C" fn relate_params_put_local_datetime(
 /// # Safety
 /// See [`relate_params_put_null`].
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_params_put_duration(
     p: *mut relate_params,
     name: *const c_char,
@@ -600,6 +650,8 @@ pub unsafe extern "C" fn relate_params_put_duration(
 /// # Safety
 /// See [`relate_params_put_null`]; `z` null or readable.
 #[no_mangle]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_params_put_point(
     p: *mut relate_params,
     name: *const c_char,
@@ -631,8 +683,15 @@ pub unsafe extern "C" fn relate_params_put_point(
 
 /// Build a VECTOR entry from checked coordinates.
 fn vector(coord: VectorCoordKind, values: Vec<CypherValue>) -> Result<(Entry, usize), String> {
-    let dim = values.len();
-    value(CypherValue::Vector { coord, dim, values }).map(|(entry, _)| (entry, dim * 8))
+    // The one construction policy (ADR-0706): checked coordinates pack
+    // per family through the model helper.
+    let coords = VectorCoords::from_cypher_values(coord, &values)
+        .ok_or_else(|| format!("{coord:?} coordinates do not conform to the dtype"))?;
+    let dim = coords.len();
+    Ok((
+        Entry::Value(CypherValue::vector(coord, coords)),
+        dim * VECTOR_COORD_BYTES,
+    ))
 }
 
 /// A VECTOR of one of the four floating dtypes (`FLOAT16`, `BFLOAT16`,
@@ -643,6 +702,8 @@ fn vector(coord: VectorCoordKind, values: Vec<CypherValue>) -> Result<(Entry, us
 /// See [`relate_params_put_null`]; `dtype` null or NUL-terminated,
 /// `values` null or `dim` readable doubles.
 #[no_mangle]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_params_put_vector_float(
     p: *mut relate_params,
     name: *const c_char,
@@ -660,7 +721,7 @@ pub unsafe extern "C" fn relate_params_put_vector_float(
                     coord.canonical_name()
                 ));
             }
-            pre_copy_bound(dim.saturating_mul(8), "vector dimension")?;
+            pre_copy_bound(dim.saturating_mul(VECTOR_COORD_BYTES), "vector dimension")?;
             let mut out = Vec::with_capacity(dim);
             for (i, f) in coordinates(values, dim)?.iter().enumerate() {
                 if !coord.is_exact(*f) {
@@ -684,6 +745,8 @@ pub unsafe extern "C" fn relate_params_put_vector_float(
 /// See [`relate_params_put_vector_float`]; `values` null or `dim`
 /// readable int64s.
 #[no_mangle]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_params_put_vector_int(
     p: *mut relate_params,
     name: *const c_char,
@@ -701,7 +764,7 @@ pub unsafe extern "C" fn relate_params_put_vector_int(
                     coord.canonical_name()
                 ));
             }
-            pre_copy_bound(dim.saturating_mul(8), "vector dimension")?;
+            pre_copy_bound(dim.saturating_mul(VECTOR_COORD_BYTES), "vector dimension")?;
             let mut out = Vec::with_capacity(dim);
             for (i, n) in coordinates(values, dim)?.iter().enumerate() {
                 if !coord.holds_int(*n) {
@@ -721,6 +784,8 @@ pub unsafe extern "C" fn relate_params_put_vector_int(
 ///
 /// # Safety
 /// See [`relate_params_put_null`]; `child` null or writable.
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 unsafe fn put_child(
     p: *mut relate_params,
     name: *const c_char,
@@ -779,6 +844,7 @@ unsafe fn put_child(
 /// # Safety
 /// See [`relate_params_put_null`]; `child` null or writable.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_params_put_list(
     p: *mut relate_params,
     name: *const c_char,
@@ -793,6 +859,7 @@ pub unsafe extern "C" fn relate_params_put_list(
 /// # Safety
 /// See [`relate_params_put_null`]; `child` null or writable.
 #[no_mangle]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "C ABI, see relate.h")]
 pub unsafe extern "C" fn relate_params_put_map(
     p: *mut relate_params,
     name: *const c_char,

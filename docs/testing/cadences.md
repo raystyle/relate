@@ -3,7 +3,7 @@
 Implementation notes for ADR-0251 §6. Continuous CI (`.github/workflows/ci.yml`)
 keeps a representative fast slice of every heavy gate; the full versions run on
 timed cadences in `.github/workflows/background-cadences.yml` (plus the
-pre-existing `proptest-nightly.yml` and `graph-examples-nightly.yml`). Coverage
+pre-existing `proptest-nightly.yml`, `graph-examples-nightly.yml`, `metamorphic-nightly.yml` and `plan-work-fuzz-nightly.yml`). Coverage
 never shrinks: every cadenced lane is a fuller form of a continuous slice, not
 a replacement for it.
 
@@ -21,15 +21,20 @@ merge.
 
 | Lane | Continuous slice (ci.yml, blocks PRs) | Background full version | Cadence |
 | --- | --- | --- | --- |
-| TCK | — (retired with the in-repo harness, ADR-0520; language coverage is the spec-harness lane, ADR-0482) | — | — |
+| TCK | — (retired with the in-repo harness, ADR-0520; language coverage is the spec-harness lane, ADR-0482, with the ADR-0661 regression gate as its own required check) | — | — |
 | Loadtest baselines | `loadtest-baselines` job: fraud + identity in the pinned ADR-0070 Docker env | — (stays continuous, see below) | continuous |
+| Baseline image pins (REL8-2081) | `test-baseline-scripts`: the pins' one-home and shape guards | `baseline-image-drift`: Docker Hub vs the pinned pair; files, or comments on, one issue per moved image | nightly 03:30 UTC |
 | Loadtest / large fixtures | `loadtest-smoke`: dataset suites at `ci()` scale (0.05), comparator + install.sh harness tests | `large-fixtures`: full-scale (scale=1.0) fraud + identity fixtures (`RELATE_FULL_DATA=1`, release profile) | nightly 03:30 UTC |
 | LDBC query latency (ADR-0243/ADR-0244) | `corpus` job step: SF0.1 answer gate (`RELATE_QUERY_LATENCY=1`, answers only, no latency judgement) | `ldbc-sf01`: all 30 queries, `--min-time 5`, p50/mean/p99 report uploaded as an artifact | nightly 03:30 UTC |
 | Docker image smoke (ADR-0128) | — (the smoke itself moved fully off the merge path, LABS-310; the `relate-bolt` job keeps the driver smokes, which run against the crate's in-process `serve(&Args)` listener, ADR-0368. The `jepsen` lane does build the stock image per ready PR — see below) | `docker-smoke`: full in-container `make docker` musl build + `docker_smoke.py` | nightly 03:30 UTC |
 | wasm | `wasm` job: the two wasm32 `cargo check`s | `wasm-full`: headless-Firefox browser smokes, release-wasm bundle (ADR-0100), API examples | 6-hourly (:17) |
 | Multi-OS sweep | `os-smoke` (macOS), `os-filesystem` + `os-surface` (Windows): the OS-dependent delta — storage filesystem depth + one-query surface smokes | `os-sweep` (macOS + Windows): storage depth plus the **complete** surface harness suites (MCP stdio, Bolt, HTTP, CLI e2e bundles) | 6-hourly (:17) |
 | Proptest elevated counts | `test` job: storage property suites at the default 256 cases | `proptest-nightly.yml`: 10000 in-memory / 1024 recovery cases (ADR-0268) | nightly 03:00 UTC |
+| Open churn peak RSS (ADR-0664) | the fixed-budget `open_peak_transient_bytes` test in the shared integration binary (deterministic) | `open-peak-rss`: `open_peak_rss_churn`, `#[ignore]`d per PR, run with `-- --ignored` (process RSS peak varies run to run, so it cannot gate) | nightly 03:30 UTC |
+| Unchecked invariants (ADR-0983) | — (the per-PR `check-invariants` xtask guards the call sites; the checks-on tests are the normal suites) | `unchecked-invariants.yml`: the core, executor and facade tests with the switchable checks compiled out, failing set diffed against a committed list | weekly, Sundays 02:20 UTC |
 | Graph examples | (docs lanes) | `graph-examples-nightly.yml` | nightly |
+| Metamorphic query mutation | none (new lane; nothing was trimmed from a PR gate) | `metamorphic-nightly.yml`: pinned regression seeds gate, the daily seed explores (ADR-0962) | nightly 03:40 UTC |
+| Planning-work fuzzing | `plan_work_fuzz` test: four fixed seeds plus the replay corpus, allocation count per statement byte | `plan-work-fuzz-nightly.yml`: one run-id seed for 20 minutes, first finding fails the lane, files nothing (ADR-0978) | nightly 04:10 UTC |
 
 Runner choice: `os-sweep` runs on the free-tier `macos-latest` /
 `windows-latest` runners, not the `windows-16-core` runners the continuous
@@ -69,13 +74,51 @@ out (recorded as a Later-references note on ADR-0251, which is immutable):
   compile, and the TCK run itself is seconds, so the merge gate kept the full
   3892/3892 check on every PR. The corpus job's TCK and cip-eval steps and
   the in-repo harness have since retired (ADR-0520): the corpora live in the
-  spec harness (ADR-0482), which reports language coverage without blocking.
+  spec harness (ADR-0482), which reports language coverage and blocks PRs on
+  failing-id regressions (ADR-0661).
 - **Loadtest baselines stay continuous.** §6 listed them as nightly, but the
   `loadtest-baselines` job is the ADR-0070/ADR-0071 CI-owned freeze gate —
   envelope comparison only means something on the merge path. Demoting it
   would let a regression land and be discovered a night later, after merge.
   ADR-0070's pinned environment and ADR-0071's freeze workflow are
   untouched.
+- **A same-host pair is available per PR, opt-in (REL8-3534).** The frozen
+  envelope can sit on a different EPYC SKU than the PR run (ADR-0831), so
+  its delta mixes the PR with the hardware. Adding the `loadtest-pair` label
+  to a same-repository PR (or dispatching `loadtest-pair.yml` with a PR
+  number) runs the fraud and identity loadtests for the merge commit's first
+  parent and then for the merge commit in ONE job on one runner, and posts
+  the head-against-base tables as one comment. It reports, never gates; a
+  missing side or a host that differs between the two runs renders "not
+  comparable" with no verdict. `rounds` alternates base and head for
+  drift. The frozen gate above is unchanged.
+- **A benchmark run per PR is available, opt-in (REL8-4093).** Adding the
+  `bench` label to a same-repository, non-draft PR dispatches the private
+  benchmarks workflow (nightly tier: scorecard, LDBC, social-network, LSQB,
+  SNAP) twice, for the PR head and for its merge base with main, and comments
+  the run links, once per label event: a later push does not re-run it, remove
+  and re-add the label for the new head. The records are compared with `dashboard/run.sh compare`; a
+  pair that landed on different runner CPUs reads NOT COMPARABLE. The job runs
+  under `pull_request_target`, so the workflow on main is the one that runs,
+  and it checks out no PR code: the PR is built only in the benchmarks
+  repository, after the guard (same repository, not a draft, labelled) passes
+  again against the live PR. It needs the `BENCHMARKS_DISPATCH_TOKEN` secret
+  (fine-grained, Actions: write on the benchmarks repository only) and warns
+  and stops without it. Reporting, never gating.
+- **The image pins are checked on a cadence, not gated (REL8-2081).** The
+  pins in `scripts/baseline-env.sh` keep the ADR-0071 class stable, so a
+  moved upstream tag is not a build failure — the lanes still resolve the
+  pinned bytes. It is a security signal: Debian republishes
+  `bookworm-slim` every 1-3 weeks (8 repushes in the 16 weeks to
+  2026-11-24, security-driven), and a pin left alone accumulates CVEs. The
+  nightly `baseline-image-drift` job compares the pinned images (the
+  baseline pair and the release workflow's fedora packaging container,
+  which `release.yml` spells literally and `test_baseline_image_pins.sh`
+  holds equal to the pin) with Docker Hub and files, or comments on, one issue per image (the title names the
+  image, not the digest that moved); the re-pin is deliberate — edit the
+  home, keep the dated-tag form, dispatch `create-loadtest-baselines`, and
+  land both together so the envelopes and the pins describe one
+  environment.
 
 ## Runtime notes (the ≤ 60 s ambition)
 

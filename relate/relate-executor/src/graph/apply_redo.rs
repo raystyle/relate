@@ -1,33 +1,102 @@
 use super::*;
+use crate::redo::PullKind;
+
+#[derive(Clone, Copy)]
+enum ReplayClose {
+    Commit,
+    Abort,
+}
+
+struct ReplayGuard<'a> {
+    graph: &'a Graph,
+    commit_ts: u64,
+    close: ReplayClose,
+}
+
+impl<'a> ReplayGuard<'a> {
+    fn enter(graph: &'a Graph, commit_ts: u64) -> Result<Self> {
+        graph.begin_replay(commit_ts)?;
+        Ok(Self {
+            graph,
+            commit_ts,
+            close: ReplayClose::Abort,
+        })
+    }
+
+    fn commit(mut self) {
+        self.close = ReplayClose::Commit;
+    }
+}
+
+impl Drop for ReplayGuard<'_> {
+    fn drop(&mut self) {
+        match self.close {
+            ReplayClose::Commit => self.graph.end_write(self.commit_ts),
+            ReplayClose::Abort => self.graph.abort_write_at(self.commit_ts),
+        }
+    }
+}
 
 impl Graph {
     pub fn apply_redo(&self, ops: Vec<RedoOp>, commit_ts: u64) -> Result<()> {
-        self.apply_redo_inner(ops, commit_ts, false)
+        self.validate_redo_applicability(&ops, commit_ts)?;
+        self.apply_redo_inner(ops, commit_ts, None)
+    }
+
+    /// Apply preflighted `ops` at `commit_ts` and, when `pin` is `Some`,
+    /// advance that snapshot pin to `commit_ts` right after publication and
+    /// before commit-time relationship and label reclamation.
+    ///
+    /// Internal commit-pipeline seam: the caller must already have validated
+    /// the group with [`Graph::validate_redo_group_applicability`] under the
+    /// WAL mutex and publication boundary, and any caller passing `Some(pin)`
+    /// (`CALL … IN TRANSACTIONS`) must rebase its `WriteScratch::snapshot_ts`
+    /// to `commit_ts` before any further read.
+    #[doc(hidden)]
+    pub fn apply_redo_preflighted(
+        &self,
+        ops: Vec<RedoOp>,
+        commit_ts: u64,
+        pin: Option<PinHandle>,
+    ) -> Result<()> {
+        // Group ops were already validated before WAL append under the WAL
+        // mutex and publication lock; re-check only that `commit_ts` still
+        // advances and that the pin handle is live.
+        redo_preflight::check_commit_ts_advances(commit_ts, self.commit_ts())?;
+        if let Some(pin) = pin {
+            self.validate_pin_advance(pin)?;
+        }
+        self.apply_redo_inner(ops, commit_ts, pin)
     }
 
     /// Replay historical WAL under the old admission policy, preserving unknown
     /// enforcement as legacy rather than inventing a typed checkpoint image.
     #[doc(hidden)]
     pub fn apply_replayed_redo(&self, ops: Vec<RedoOp>, commit_ts: u64) -> Result<()> {
-        self.apply_redo_inner(ops, commit_ts, true)
+        self.validate_legacy_redo(&ops, commit_ts)?;
+        let legacy_created = ops
+            .iter()
+            .any(|op| matches!(op, RedoOp::CreateConstraint { .. }));
+        self.apply_redo_inner(ops, commit_ts, None)?;
+        if legacy_created {
+            self.mark_legacy_unenforced();
+        }
+        Ok(())
     }
 
-    pub(super) fn apply_redo_inner(
+    fn apply_redo_inner(
         &self,
         ops: Vec<RedoOp>,
         commit_ts: u64,
-        legacy_replay: bool,
+        advance_pin: Option<PinHandle>,
     ) -> Result<()> {
-        self.validate_redo_group(std::iter::once((ops.as_slice(), commit_ts)), !legacy_replay)?;
-        let legacy_created = if legacy_replay {
-            ops.iter()
-                .any(|op| matches!(op, RedoOp::CreateConstraint { .. }))
-        } else {
-            false
-        };
-        self.in_write.store(true, Ordering::Release);
-        self.write_ts.store(commit_ts, Ordering::Release);
-        self.record_redo.store(false, Ordering::Release);
+        let guard = ReplayGuard::enter(self, commit_ts)?;
+        // ADR-0850: the commit's relationship deletes are collected for
+        // the reclaim pass below. Replay takes it too: a replayed
+        // delete's chain is dead at the replay's own horizon, and
+        // reclaiming it keeps a WAL-replayed adjacency identical to the
+        // live writer's (and to a checkpoint rebuild's).
+        let mut deleted = Vec::new();
         for op in ops {
             match op {
                 RedoOp::CreateNode {
@@ -65,18 +134,19 @@ impl Graph {
                 RedoOp::DeleteRel { id } => {
                     self.delete_rel(id);
                     self.drop_pull_identity(PullKind::Rel, id);
+                    deleted.push(id);
                 }
                 RedoOp::SetNodeProp { id, key, value } => {
-                    self.set_property_node(id, &key, value);
+                    self.set_property_node(id, &key, value)?;
                 }
                 RedoOp::RemoveNodeProp { id, key } => {
-                    self.set_property_node(id, &key, Value::Null);
+                    self.set_property_node(id, &key, Value::Null)?;
                 }
                 RedoOp::SetRelProp { id, key, value } => {
-                    self.set_property_rel(id, &key, value);
+                    self.set_property_rel(id, &key, value)?;
                 }
                 RedoOp::RemoveRelProp { id, key } => {
-                    self.set_property_rel(id, &key, Value::Null);
+                    self.set_property_rel(id, &key, Value::Null)?;
                 }
                 RedoOp::AddLabels { id, labels } => {
                     self.add_labels(id, &labels);
@@ -89,6 +159,9 @@ impl Graph {
                     label,
                     property,
                 } => {
+                    // ADR-0687: schema DDL moves the full-invalidation
+                    // epoch — no token footprint describes an index.
+                    self.note_schema_change();
                     self.install_named_index(IndexDef {
                         name,
                         label,
@@ -96,17 +169,8 @@ impl Graph {
                     })?;
                 }
                 RedoOp::DropIndex { name } => {
-                    self.catalog.lock().unwrap().drop_index(&name);
-                    let removed = {
-                        let mut theater = self.theater.lock().unwrap();
-                        theater.index_options.remove(&name);
-                        theater.index_details.remove(&name)
-                    };
-                    if let Some(detail) = removed {
-                        self.drop_detail(&detail);
-                        self.refresh_index_charge();
-                        self.recompute_used();
-                    }
+                    self.note_schema_change();
+                    self.drop_named_index(&name);
                 }
                 RedoOp::CreateConstraint {
                     name,
@@ -117,7 +181,8 @@ impl Graph {
                     property_type,
                     enforced_label,
                 } => {
-                    let def = ConstraintDef {
+                    self.note_schema_change();
+                    self.apply_create_constraint(ConstraintDef {
                         name,
                         relationship,
                         label,
@@ -125,28 +190,14 @@ impl Graph {
                         kind,
                         property_type,
                         enforced_label,
-                    };
-                    // ADR-0439: a uniqueness constraint backfills its
-                    // committed tuple map from the live graph. The catalog
-                    // validates the kind first (its vocabulary is closed), so
-                    // the spec builds before the insert moves the def.
-                    let spec = super::constraint_keys::spec_from_def(&self.interner, &def);
-                    self.catalog.lock().unwrap().insert_constraint(def)?;
-                    if let Some(spec) = spec {
-                        self.constraint_keys_install(spec);
-                    }
+                    })?
                 }
                 RedoOp::DropConstraint { name } => {
-                    self.catalog.lock().unwrap().drop_constraint(&name);
-                    self.theater
-                        .lock()
-                        .unwrap()
-                        .derived_constraints
-                        .remove(&name);
-                    self.legacy_unenforced.lock().unwrap().remove(&name);
-                    self.constraint_keys_drop(&name);
+                    self.note_schema_change();
+                    self.drop_named_constraint(&name);
                 }
                 RedoOp::CatalogDerivedConstraint { constraint } => {
+                    self.note_schema_change();
                     if let Some(enforced) = &constraint.enforced_label {
                         // An enforced label is always a node label (even on a
                         // relationship constraint, `sourceLabel`/`targetLabel`
@@ -171,6 +222,7 @@ impl Graph {
                         .unwrap()
                         .derived_constraints
                         .insert(constraint.name.clone(), constraint);
+                    self.invalidate_schema_snapshot();
                     // No install here: the load-bearing invariant is that
                     // no durable image carries a uniqueness kind in this
                     // record. Witness 1: its only production constructor
@@ -190,18 +242,8 @@ impl Graph {
                     // Decode before mutating: a corrupted op is an error,
                     // never a silently dropped index detail/options entry.
                     let options = redo::props_from_json(&options)?;
-                    // The typed detail is the only op that knows whether its
-                    // labels are node labels or relationship types; the
-                    // catalog's `CreateIndex` row is entity-kind-blind.
-                    self.record_schema_names(detail.relationship, detail.labels.iter().cloned());
-                    {
-                        let mut theater = self.theater.lock().unwrap();
-                        theater.index_details.insert(name.clone(), detail.clone());
-                        theater.index_options.insert(name, options);
-                    }
-                    self.refresh_index_charge();
-                    self.materialize_detail(&detail);
-                    self.recompute_used();
+                    self.note_schema_change();
+                    self.install_index_detail(name, detail, options);
                 }
                 RedoOp::PutDatabase {
                     name,
@@ -221,70 +263,13 @@ impl Graph {
                     // a no-op.
                 }
                 RedoOp::PutGraphType { name, body } => {
+                    self.note_schema_change();
                     self.theater.lock().unwrap().graph_types.insert(name, body);
+                    self.invalidate_schema_snapshot();
                 }
                 RedoOp::SetCurrentGraphType { body } => {
-                    let (previous, derived) = {
-                        let mut theater = self.theater.lock().unwrap();
-                        let previous = theater.derived_constraints.clone();
-                        super::theater::set_current_graph_type(&mut theater, &body)?;
-                        (previous, theater.derived_constraints.clone())
-                    };
-                    // A record written before a generated-name or derivation
-                    // change installs rows under names this binary no longer
-                    // derives. Re-keying them here is what keeps a replayed
-                    // store's catalog equal to its re-derived index (a stale
-                    // row would otherwise survive every purge and turn the
-                    // next `ALTER CURRENT GRAPH TYPE` into a conflict). This
-                    // record replaces the set wholesale — the statement's own
-                    // purge already dropped every record it named — so a
-                    // record the new derivation does not produce goes. Each
-                    // half runs under its own lock: schema capture takes the
-                    // catalog without waiting for the theater, so no path may
-                    // hold both.
-                    let migration = (!previous.is_empty() && previous != derived).then(|| {
-                        super::derived_migration::plan_derived_migration(
-                            &previous,
-                            &derived,
-                            super::derived_migration::UnmatchedRecords::Drop,
-                        )
-                    });
-                    let installed = match &migration {
-                        Some(migration) => {
-                            migration.apply_to_theater(&mut self.theater.lock().unwrap());
-                            migration.apply_to_catalog(&mut self.catalog.lock().unwrap())?
-                        }
-                        None => Vec::new(),
-                    };
-                    {
-                        let catalog = self.catalog.lock().unwrap();
-                        self.legacy_unenforced.lock().unwrap().retain(|name, _| {
-                            !catalog.constraints.get(name).is_some_and(|def| {
-                                derived.get(name).is_some_and(|constraint| {
-                                    matching_enforced_label(def, constraint)
-                                })
-                            })
-                        });
-                    }
-                    if let Some(migration) = migration {
-                        migration
-                            .install_theater_details(&mut self.theater.lock().unwrap(), &installed);
-                        self.refresh_index_charge();
-                        self.recompute_used();
-                    }
-                    // ADR-0439: this arm is the constraint-key map's fourth
-                    // rebuild trigger. The derived set was just replaced
-                    // wholesale from the persisted body, and the per-op row
-                    // stream does not mirror it in every reachable shape:
-                    // a legacy replay record may carry `SetCurrentGraphType`
-                    // alone, without the `CreateConstraint` rows a current
-                    // statement emits first, and a current statement's
-                    // `sync_derived_constraints` skips a derived constraint
-                    // that is schema-equivalent to a surviving catalog one,
-                    // so that derived name has no row either. Rebuild from
-                    // the committed catalog + the re-derived set so the map
-                    // still covers both.
-                    self.rebuild_constraint_keys();
+                    self.note_schema_change();
+                    self.apply_current_graph_type(&body)?
                 }
                 RedoOp::PullIdentityPut {
                     source,
@@ -302,13 +287,21 @@ impl Graph {
                 }
             }
         }
-        self.pending_redo.lock().unwrap().clear();
-        self.set_commit_ts(commit_ts);
-        self.in_write.store(false, Ordering::Release);
-        self.record_redo.store(true, Ordering::Release);
-        if legacy_created {
-            self.mark_legacy_unenforced();
-        }
-        Ok(())
+        guard.commit();
+        // Defer any pin-advance error until after both reclaim passes finish so
+        // commit-time deletes and label suspects are still drained before
+        // surfacing the failure (ADR-0595, ADR-0850).
+        let pin_result = advance_pin.map_or(Ok(()), |pin| self.pin_slots.advance(pin, commit_ts));
+        // ADR-0850: reclaim this commit's relationship deletes no pinned
+        // snapshot can still see — after the window's end published the
+        // commit ts, so the horizon reads it.
+        self.reclaim_unpinned_rel_deletes(&deleted);
+        // ADR-0595: reclaim the label postings the removal sites
+        // suspected — here, the single-writer apply's tail, after every
+        // op of this commit is installed, so no concurrent `index_add`
+        // can race the removal. An empty candidate set is one horizon
+        // read.
+        self.drain_label_suspects();
+        pin_result
     }
 }

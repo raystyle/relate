@@ -3,7 +3,7 @@
 
 use relate::Value;
 
-use crate::common::{err_text, scalar};
+use crate::common::rows::{err_text, scalar};
 use crate::support::UNIQUE;
 
 /// ADR-0174 protocol: an open transaction whose `earlier` writes violate a
@@ -41,7 +41,7 @@ fn a_constraint_committed_by_another_session_applies_at_the_next_statement() {
     committed_by_another_session_fails_the_next_statement(
         "CREATE (:P {id: 1}), (:P {id: 1})",
         UNIQUE,
-        "`p_id` uniqueness",
+        "`p_id` uniqueness (label `P`, properties `id`)",
     );
 }
 

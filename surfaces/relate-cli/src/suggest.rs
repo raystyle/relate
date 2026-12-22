@@ -50,7 +50,7 @@ pub(crate) fn suggest_command(statement: &str) -> Option<&'static CommandSpec> {
 /// [`command_line`], the one renderer, shared with the CLI's usage-error
 /// exits (ADR-0518).
 pub(crate) fn command_suggestion_line(e: &relate::Error, statement: &str) -> Option<String> {
-    if !matches!(e, relate::Error::Syntax(_)) {
+    if !matches!(e.unlocated(), relate::Error::Syntax(_)) {
         return None;
     }
     suggest_command(statement).map(command_line)
@@ -106,6 +106,14 @@ fn fold_word(s: &str) -> Vec<char> {
 /// enough to be a plausible typo. Dashes and underscores are ignored and case
 /// is folded, so `--readonly` and `--read_only` match `--read-only`. An
 /// argument that does not start with `-` is not a flag and gets no suggestion.
+/// A candidate spelled exactly like the rejected flag never is one either:
+/// the parser refused that very text, so suggesting it back corrects nothing
+/// — the candidate list is a command's whole table, and the action that
+/// rejected the flag does not take it (`skill list --force`; only `install`
+/// and `remove` do). The comparison is raw text, not the fold: a candidate
+/// that differs even by case or separator is a real correction (`--read_only`
+/// to `--read-only` is folded-equal and must stay suggestable), so only the
+/// identical spelling is dropped.
 /// `aliases` are exact-match suggestions for spellings the edit distance
 /// cannot reach (ADR-0239); the table lives with the flag data in
 /// [`crate::help`], passed in like `candidates`, so this stays a pure string
@@ -139,6 +147,12 @@ pub(crate) fn suggest_flag<'a>(
     let limit = near_miss_limit(needle.len());
     candidates
         .iter()
+        // A candidate spelled exactly like the rejected flag is no fix: the
+        // parser refused that very text (the flag belongs to a sibling
+        // action — `skill list --force`). Raw text, never the fold, because
+        // a candidate that differs even by case or separator is a real
+        // correction: `--read_only` must keep matching `--read-only`.
+        .filter(|&&c| c != unknown)
         .map(|&c| (edit_distance(&needle, &fold_word(c)), c))
         .filter(|&(d, _)| d <= limit)
         .min_by_key(|&(d, _)| d)
@@ -217,6 +231,19 @@ mod tests {
         // Not a flag: no suggestion, however close the spelling.
         assert_eq!(s("json"), None);
         assert_eq!(s("read-only"), None);
+    }
+
+    #[test]
+    fn suggest_flag_never_suggests_the_rejected_flag_itself() {
+        // The skill command's table carries `--force` (install and remove
+        // take it); `list` rejects it. The exact rejected text is no fix,
+        // while a spelling that differs — a near miss, or a case variant —
+        // still corrects (the fold's documented purpose, which is why the
+        // filter compares raw text, not folded).
+        let s = |u| suggest_flag(u, &["--agent", "--force"], &[]);
+        assert_eq!(s("--force"), None);
+        assert_eq!(s("--forse"), Some("--force"));
+        assert_eq!(s("--FORCE"), Some("--force"));
     }
 
     #[test]

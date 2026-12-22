@@ -134,3 +134,48 @@ fn an_ephemeral_open_of_a_missing_store_leaves_nothing_behind() {
     );
     assert!(!missing.exists(), "nothing was created");
 }
+
+#[test]
+fn an_unbootstrapped_markdown_vault_opens_ephemeral_with_zero_disk_mutations_and_survives_removal()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let vault = relate_test_support::markdown_vault::seed_markdown_wikilink_vault(dir.path());
+    let before = relate_test_support::fs_snapshot::snapshot_tree(&vault);
+
+    // Ephemeral open loads the unbootstrapped vault directly into memory,
+    // writes nothing on disk, refuses writes, and survives source removal.
+    let eph = Database::open_ephemeral(vault.to_str().unwrap()).unwrap();
+    assert_eq!(
+        relate_test_support::fs_snapshot::snapshot_tree(&vault),
+        before,
+        "ephemeral open must not mutate the unbootstrapped vault"
+    );
+    std::fs::remove_dir_all(&vault).unwrap();
+
+    let mut conn = eph.connect().unwrap();
+    let rows = conn
+        .execute("MATCH (a:Person {name: 'Ada'})-[:KNOWS]->(b:Person) RETURN b.name")
+        .unwrap();
+    assert_eq!(rows.rows[0][0], crate::Value::String("Grace".into()));
+    let write_err = conn
+        .execute("CREATE (:Person {name: 'Denied'})")
+        .expect_err("ephemeral open must refuse writes");
+    assert!(
+        matches!(
+            write_err,
+            crate::Error::Semantic(ref msg) if msg.contains("WriteOnReadOnlyAccessDatabase")
+        ),
+        "expected WriteOnReadOnlyAccessDatabase, got: {write_err}"
+    );
+    let promote_err = eph
+        .promote()
+        .expect_err("ephemeral open must refuse promote()");
+    assert!(
+        matches!(
+            promote_err,
+            crate::Error::Semantic(ref msg)
+                if msg.contains("promote cannot make a read-only open the writer")
+        ),
+        "expected promote refusal, got: {promote_err}"
+    );
+}

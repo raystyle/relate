@@ -1,0 +1,14 @@
+# The rows `relate --help` must lose against the pre-feature golden
+# (pre-feature-top-level-help.txt), one line each, byte for byte.
+
+  lab            Import a directory tree or a git history into a graph (experimental)
+  --snapshot-format F  Snapshot codec (parquet|json); empty directory only
+  --durability-mode MODE  WAL durability (full|everysecond|snapshot; default full)
+  --max-traversal-depth N  Largest explicit traversal hop bound (1-2000; default 500)
+                       A query whose explicit hop bound exceeds this fails at
+                       admission with TraversalDepthExceeded. This is a safety
+                       limit, not a database limit: raising it risks a stack
+                       overflow on small-stack platforms.
+                       refused for .rl and :memory:). Attach the value
+                       (--read-only=live); once per run.
+  --namespace NAME     Session namespace (neo4j|system|system_ontologies; default neo4j)

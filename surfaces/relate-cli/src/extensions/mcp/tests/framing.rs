@@ -15,14 +15,15 @@ fn a_silent_child_fails_the_session_on_the_read_deadline() {
     let (reader, _writer) = std::io::pipe().expect("a test pipe opens");
     let db = Database::open(":memory:").unwrap();
     let mut conn = db.connect_typed(Namespace::Neo4j).unwrap();
-    let mut session = Session::new(
+    let session = Session::new(
         BufReader::new(reader),
         Vec::new(),
         caps(),
         &command("per-batch", false),
     )
     .with_read_deadline(Duration::from_millis(50));
-    let error = session.drive(&db, &mut conn).unwrap_err();
+    let (result, _) = session.drive_capturing(&db, &mut conn);
+    let error = result.unwrap_err();
     assert_eq!(
         error.to_string(),
         "the extension wrote no MCP request within 50ms"
@@ -58,16 +59,16 @@ fn a_child_may_exceed_the_deadline_after_the_handshake() {
     });
     let db = Database::open(":memory:").unwrap();
     let mut conn = db.connect_typed(Namespace::Neo4j).unwrap();
-    let mut session = Session::new(
+    let session = Session::new(
         BufReader::new(reader),
         Vec::new(),
         caps(),
         &command("per-batch", false),
     )
     .with_read_deadline(deadline);
-    let result = session.drive(&db, &mut conn);
+    let (result, out) = session.drive_capturing(&db, &mut conn);
     assert!(result.is_ok(), "{result:?}");
-    let responses: Vec<Value> = String::from_utf8(session.into_out())
+    let responses: Vec<Value> = String::from_utf8(out)
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -185,28 +186,68 @@ fn a_failed_exit_is_classified_inside_the_frame() {
     script.push('\n');
     let db = Database::open(":memory:").unwrap();
     let mut conn = db.connect_typed(Namespace::Neo4j).unwrap();
-    let mut session = Session::new(
+    let session = Session::new(
         BufReader::new(Cursor::new(script.into_bytes())),
         Vec::new(),
         Caps::MOUNT,
         &command("whole-import", false),
     );
-    session.set_end(Box::new(|end| {
-        assert_eq!(
-            end,
-            SessionEnd::Complete,
-            "a clean stream classifies its exit"
-        );
-        Err(crate::extensions::protocol::ProtocolError::ExitFailed {
+    let result = session.drive_with_complete(&db, &mut conn, |_out| {
+        Err(relate_codec_host::child::ChildError::ExitFailed {
             code: 1,
             stderr: String::new(),
         }
         .into())
-    }));
-    let result = session.drive(&db, &mut conn);
+    });
     assert_eq!(
         result.unwrap_err().to_string(),
         "the extension child exited with 1"
     );
     assert_eq!(node_count(&db), 0);
+}
+
+// ---------------------------------------------------------------------
+// The whole-run stream budget the framing decides (ADR-0598)
+// ---------------------------------------------------------------------
+
+/// Under whole-import framing a session whose request bytes cross the
+/// whole-run stream cap fails the run, and the refusal names the framing
+/// it guards and the remedy.
+#[test]
+fn the_stream_cap_is_fatal_under_whole_import_framing() {
+    let tight = Caps {
+        stream_bytes: 16,
+        ..Caps::MOUNT
+    };
+    let mut input = opened();
+    input.push(request(2, mcp::METHOD_TOOLS_LIST, json!({})));
+    let outcome = run_with(input, "whole-import", tight);
+    assert_eq!(
+        outcome.result.unwrap_err().to_string(),
+        "the extension MCP request stream exceeds the 16-byte whole-import \
+         stream cap; window the import or move the package to per-batch framing"
+    );
+}
+
+/// A per-batch session retains nothing between calls, so the whole-run
+/// stream cap does not apply to it (ADR-0598): however tight, every call
+/// streams — the per-call caps and the store's live-graph limit are that
+/// session's bounds, never a whole-run byte count.
+#[test]
+fn the_stream_cap_does_not_bound_a_per_batch_session() {
+    let tight = Caps {
+        stream_bytes: 16,
+        ..Caps::MOUNT
+    };
+    let mut input = opened();
+    for id in 2..12 {
+        input.push(request(id, mcp::METHOD_TOOLS_LIST, json!({})));
+    }
+    let outcome = run_with(input, "per-batch", tight);
+    assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+    assert_eq!(
+        outcome.responses.len(),
+        11,
+        "the initialize answer and every tools/list answer streamed"
+    );
 }

@@ -1,0 +1,9 @@
+# A standalone crate pair the api-stability lane runs cargo-semver-checks over:
+# `head` removes a public function from `base`, so the check must fail (ADR-0960).
+[package]
+name = "semver-canary"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]

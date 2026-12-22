@@ -38,7 +38,9 @@ use relate_core::{NodeId, Value};
 
 use super::research::{live_neighbors, with_node};
 use super::Graph;
+use crate::store::ValueRef;
 use relate_ir::Direction;
+use relate_names::PropKeyId;
 
 /// One kernel's answer in the engine-result shape the answers checker
 /// already compares: column names plus rows of values.
@@ -49,53 +51,64 @@ pub struct SolRows {
 
 /// The label index's candidate ids for interned label `lid`, copied out
 /// under one short guard — the same set the engine's label scan copies.
-fn label_candidates(graph: &Graph, lid: u32) -> Vec<NodeId> {
+fn label_candidates(graph: &Graph, lid: relate_names::LabelId) -> Vec<NodeId> {
     match graph.indexes.label_index.get(&lid) {
-        Some(set) => set.iter().copied().collect(),
+        Some(set) => set.to_sorted_vec(),
         None => Vec::new(),
     }
 }
 
 /// Whether `node` carries interned label `lid` and its `kid` property is a
-/// string containing `needle` (the engine's `CONTAINS`: a missing or
-/// non-string property is null, which filters the row out). The string
-/// discrimination is core's canonical `Value::as_string` accessor.
+/// string `holds` accepts. A missing or non-string property is null, which
+/// filters the row out; the string discrimination is a `ValueRef::Str`
+/// match.
+fn carries_label_and_str(
+    graph: &Graph,
+    node: NodeId,
+    lid: relate_names::LabelId,
+    kid: PropKeyId,
+    holds: impl FnOnce(&str) -> bool,
+) -> bool {
+    with_node(graph, node, |n| {
+        n.has_label(&graph.interner, lid)
+            && n.props
+                .view()
+                .get(kid)
+                .is_some_and(|v| matches!(v, ValueRef::Str(s) if holds(&s)))
+    })
+    .unwrap_or(false)
+}
+
+/// [`carries_label_and_str`] for a string containing `needle` (the
+/// engine's `CONTAINS`).
 fn carries_label_and_contains(
     graph: &Graph,
     node: NodeId,
-    lid: u32,
-    kid: u32,
+    lid: relate_names::LabelId,
+    kid: PropKeyId,
     needle: &str,
 ) -> bool {
-    with_node(graph, node, |n| {
-        n.labels.contains(&lid)
-            && n.props
-                .get(kid)
-                .and_then(Value::as_string)
-                .is_some_and(|s| s.contains(needle))
-    })
-    .unwrap_or(false)
+    carries_label_and_str(graph, node, lid, kid, |s| s.contains(needle))
 }
 
 /// Whether `node` carries interned label `lid` and its `kid` property is a
 /// padded-ISO string strictly after `cutoff` (the engine's
 /// `date(p.birthday) > date("1990-01-01")` on this data set).
-fn birthday_after(graph: &Graph, node: NodeId, lid: u32, kid: u32, cutoff: &str) -> bool {
-    with_node(graph, node, |n| {
-        n.labels.contains(&lid)
-            && n.props
-                .get(kid)
-                .and_then(Value::as_string)
-                .is_some_and(|s| s > cutoff)
-    })
-    .unwrap_or(false)
+fn birthday_after(
+    graph: &Graph,
+    node: NodeId,
+    lid: relate_names::LabelId,
+    kid: PropKeyId,
+    cutoff: &str,
+) -> bool {
+    carries_label_and_str(graph, node, lid, kid, |s| s > cutoff)
 }
 
 /// Whether `node` carries interned label `lid` — the engine's candidate
 /// recheck, the one label check the kernels' walked endpoints apply (an
 /// absent node fails it, like every other check).
-fn carries_label(graph: &Graph, node: NodeId, lid: u32) -> bool {
-    with_node(graph, node, |n| n.labels.contains(&lid)).unwrap_or(false)
+fn carries_label(graph: &Graph, node: NodeId, lid: relate_names::LabelId) -> bool {
+    with_node(graph, node, |n| n.has_label(&graph.interner, lid)).unwrap_or(false)
 }
 
 fn empty(columns: &[&str]) -> SolRows {
@@ -126,12 +139,12 @@ struct Q19Groups {
 /// empty-string key: the walk reached the place through live,
 /// endpoint-checked adjacency in a quiescent store, so a missing node
 /// is an invariant violation.
-fn place_name(graph: &Graph, place: NodeId, name_kid: u32) -> Option<String> {
+fn place_name(graph: &Graph, place: NodeId, name_kid: PropKeyId) -> Option<String> {
     with_node(graph, place, |n| {
-        n.props
-            .get(name_kid)
-            .and_then(Value::as_string)
-            .map(str::to_string)
+        n.props.view().get(name_kid).and_then(|v| match v {
+            ValueRef::Str(s) => Some(s.to_string()),
+            _ => None,
+        })
     })
     .expect("q19 kernel: a walked place is live (adjacency is endpoint-checked)")
 }
@@ -140,7 +153,13 @@ fn place_name(graph: &Graph, place: NodeId, name_kid: u32) -> Option<String> {
 /// candidate recheck — a non-Place endpoint produces no row, it is not
 /// a null-name group), then the memoized NAME grouping key bumped in
 /// the insertion-ordered count map (first sighting = first-seen order).
-fn bump(graph: &Graph, place: NodeId, place_lid: u32, name_kid: u32, groups: &mut Q19Groups) {
+fn bump(
+    graph: &Graph,
+    place: NodeId,
+    place_lid: relate_names::LabelId,
+    name_kid: PropKeyId,
+    groups: &mut Q19Groups,
+) {
     if !carries_label(graph, place, place_lid) {
         return;
     }
@@ -243,7 +262,7 @@ pub fn q19(graph: &Graph, tag_first: bool) -> SolRows {
         .map(|(name, count)| (name.clone(), *count))
         .collect();
     // ORDER BY comment_count DESC; ties keep first-seen order.
-    ranked.sort_by(|a, b| b.1.cmp(&a.1));
+    ranked.sort_by_key(|a| std::cmp::Reverse(a.1));
 
     SolRows {
         columns: Q19_COLUMNS.iter().map(|c| c.to_string()).collect(),
@@ -270,7 +289,7 @@ const Q8_COLUMNS: &[&str] = &["p.ID"];
 fn record_person_id(
     graph: &Graph,
     person: NodeId,
-    id_kid: u32,
+    id_kid: PropKeyId,
     seen: &mut HashSet<NodeId>,
     distinct: &mut Vec<i64>,
 ) {
@@ -282,8 +301,8 @@ fn record_person_id(
         // a toInteger-ish coercion (an integral Float coerces to Int),
         // while the kernel must discriminate the exact variant the
         // engine projects.
-        n.props.get(id_kid).and_then(|v| match v {
-            Value::Int(i) => Some(*i),
+        n.props.view().get(id_kid).and_then(|v| match v {
+            ValueRef::Int(i) => Some(i),
             _ => None,
         })
     })

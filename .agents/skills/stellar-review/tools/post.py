@@ -22,23 +22,41 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import base64
 import contextlib
 import json
 import os
-import re
 import subprocess
 import sys
 import tempfile
 import zlib
+from collections.abc import Callable
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import briefs as briefs_mod  # noqa: E402
 import facts as facts_mod  # noqa: E402
 import ledger as ledger_mod  # noqa: E402
 from fileout import ensure_parent  # noqa: E402
+# The summary comment's renderer and the rendering vocabulary the poster
+# and the renderer share — summary.py, imported here so post.py stays the
+# gh client + findings policy + commands (REL8-1769); the ledger blob
+# codec and the split helper live in ledger.py. The per-kind posters read verdict_comment
+# through this module's namespace (their `import post`).
+from ledger import (  # noqa: E402
+    LEDGER_RE,
+    decode_ledger,
+    encode_ledger,
+    end_line,
+    partition,
+)
+from summary import (  # noqa: E402
+    SEVERITY_TO_GH,
+    SUMMARY_MARKER,
+    Disposition,
+    build_summary,
+    round_outcome,
+    verdict_comment,
+)
 
-SEVERITY_TO_GH = {"blocker": "High", "medium": "Medium", "nit": "Low"}
 FAIL_SEVERITIES = {"blocker", "medium"}
 
 
@@ -48,40 +66,6 @@ def is_fail_severity(finding: dict) -> bool:
     severity-vocabulary change touches one site."""
     return finding["severity"] in FAIL_SEVERITIES
 NIT_CAP = 8
-SUMMARY_MARKER = "**Stellar review:**"
-LEDGER_RE = re.compile(r"<!--\s*stellar-ledger:\s*(\{.*?\}|z:[A-Za-z0-9+/=]+)\s*-->", re.DOTALL)
-# The comment-embedded ledger is ALWAYS zlib+base64 ("z:" arm): the
-# plaintext arm would embed unit ids (attacker-controlled filenames)
-# verbatim, and a crafted filename could smuggle a forged
-# `<!-- stellar-ledger: z:... -->` block into the comment. Base64 never
-# contains the HTML comment markers.
-LEDGER_COMPRESS_OVER = 0
-
-
-LEDGER_BUDGET = 48000  # leave room for the summary text under 65536
-
-
-def encode_ledger(led: dict) -> str:
-    def enc(d: dict) -> str:
-        raw = json.dumps(d, sort_keys=True, separators=(",", ":"))
-        return raw if len(raw) <= LEDGER_COMPRESS_OVER else _compressed(raw)
-
-    out = enc(led)
-    if len(out) > LEDGER_BUDGET and led.get("units"):
-        # extreme PR: drop the unit map (see trim_for_comment docstring)
-        led = dict(led, units={}, dropped_units=len(led["units"]))
-        out = enc(led)
-    return out
-
-
-def _compressed(raw: str) -> str:
-    return "z:" + base64.b64encode(zlib.compress(raw.encode(), 9)).decode()
-
-
-def decode_ledger(blob: str) -> dict:
-    if blob.startswith("z:"):
-        blob = zlib.decompress(base64.b64decode(blob[2:])).decode()
-    return json.loads(blob)
 
 # ---------------------------------------------------------------------------
 # gh helpers
@@ -100,12 +84,23 @@ def gh(*args: str, input_path: str | None = None) -> str:
     return out.stdout.decode()
 
 
-def find_summary_comment(repo: str, pr: str) -> dict | None:
+def find_summary_comment(repo: str, pr: str, marker: str = SUMMARY_MARKER) -> dict | None:
+    """The bot's own summary comment carrying `marker` (the stellar
+    marker by default; the per-kind posters pass their kind's — one
+    discovery implementation for every review lane). A comment counts
+    only when one of its lines starts with the marker — the same
+    anchored contract the enforce gate's tier 3 parses — so a marker
+    quoted mid-sentence inside model prose (routine when a stellar
+    review quotes these very scripts) is not a summary claim and can
+    never redirect another lane's upsert."""
     raw = gh(f"repos/{repo}/issues/{pr}/comments", "--paginate")
     comments = json.loads(raw)
+    # leading whitespace is trimmed exactly as the gate's tier 3 trims it
     mine = [
         c for c in comments
-        if c["user"]["login"] == "github-actions[bot]" and SUMMARY_MARKER in c.get("body", "")
+        if c["user"]["login"] == "github-actions[bot]"
+        and any(line.lstrip().startswith(marker)
+                for line in c.get("body", "").splitlines())
     ]
     mine.sort(key=lambda c: c["created_at"])
     return mine[-1] if mine else None
@@ -134,7 +129,7 @@ def extract_ledger_from_comment(body: str) -> dict:
         print(f"post: warning: stellar-ledger version {led.get('version')} != "
               f"{ledger_mod.VERSION} — gate state resets to a full round", file=sys.stderr)
         return ledger_mod.empty_ledger()
-    return led
+    return ledger_mod.normalize_ledger(led)
 
 
 # ---------------------------------------------------------------------------
@@ -148,11 +143,18 @@ FINDING_AREAS = frozenset(briefs_mod.PASS_LAYOUT)
 def sanitize(text: str) -> str:
     """Model-written text lands in the summary comment; HTML comment
     markers would let it forge a stellar-ledger block or break the
-    verdict marker parsing downstream. Loops to a fixpoint: a single
-    pass can reassemble a marker across the seam (`<!---->`)."""
+    verdict marker parsing downstream, and a line break would let it
+    open its own line — a lane marker at line start is the summary
+    discovery key (find_summary_comment) and the enforce gate's tier-3
+    parse, so model text must never be able to start one. Every line
+    boundary str.splitlines sees — newline, carriage return, and the
+    Unicode separators, the same boundary set discovery splits on — is
+    flattened to a space, so a marker survives only mid-line, where
+    neither discovery nor the gate matches it. Loops to a fixpoint: a
+    single pass can reassemble a marker across the seam (`<!---->`)."""
     while "<!--" in text or "-->" in text:
         text = text.replace("<!--", "").replace("-->", "")
-    return text
+    return " ".join(text.splitlines())
 
 
 class FindingsError(SystemExit):
@@ -204,8 +206,8 @@ def dedupe(findings: list[dict]) -> list[dict]:
         for k in kept:
             if k["path"] != f["path"] or k["checklist_id"] != f["checklist_id"]:
                 continue
-            a = (k["start_line"], k.get("end_line") or k["start_line"])
-            b = (f["start_line"], f.get("end_line") or f["start_line"])
+            a = finding_span(k)
+            b = finding_span(f)
             if a[0] <= b[1] and b[0] <= a[1]:
                 dupe = True
                 break
@@ -227,26 +229,35 @@ def cap_nits(findings: list[dict]) -> tuple[list[dict], int]:
     return keep + kept_nits, dropped
 
 
-def partition(items: list[dict], pred) -> tuple[list[dict], list[dict]]:
-    """One complementary split of `items` on `pred`: both halves of the
-    partition in a single pass, so the halves cannot drift apart. The
-    module's canonical split shape — every two-bucket site routes through
-    it."""
-    yes, no = [], []
-    for item in items:
-        (yes if pred(item) else no).append(item)
-    return yes, no
+def anchor_line(f: dict, hunks_by_path: dict[str, list[list[int]]]) -> int | None:
+    """The diff line an inline comment anchors to, or `None` when the
+    finding has no anchor in the diff. GitHub rejects the whole review
+    (HTTP 422, `could not be resolved`) when any one comment's `line` is
+    not part of the diff at `commit_id` — and `intersects_hunks` only
+    proves the finding's *range* overlaps a hunk, while the anchor is the
+    range's end line, which can sit past the hunk's last changed line
+    (observed on PR #390 round 30: a 587-593 finding against a 580-592
+    hunk anchored at 593 and lost the whole four-comment batch). The
+    anchor clamps into the intersecting hunks; a finding whose range
+    misses every hunk — the 1k-crossing exemption admits those — has **no**
+    inline anchor, and returning its end line unclamped is exactly the 422
+    above, so it resolves to `None` and the caller threads it through the
+    summary instead."""
+    lo, hi = finding_span(f)
+    ends = facts_mod.intersecting_hunk_ends(f["path"], lo, hi, hunks_by_path)
+    # The hunk containing `end` wins — min(hi, e) is `hi` for it and below
+    # `hi` for every hunk under it, so the maximum is the clamp.
+    return max((min(hi, e) for e in ends), default=None)
 
 
 def intersects_hunks(f: dict, hunks_by_path: dict[str, list[list[int]]]) -> bool:
-    """The one canonical on-diff predicate (ADR-0275, ADR-0346): a finding
-    is on the diff when its whole line *range* intersects a hunk —
-    flag-1k-crossing is exempt because file growth is a whole-file fact
-    whose natural quote (the file span) never intersects a hunk."""
+    """The one on-diff policy (ADR-0275, ADR-0346): a finding is on the
+    diff when its whole line *range* intersects a hunk — flag-1k-crossing
+    is exempt because file growth is a whole-file fact whose natural quote
+    (the file span) never intersects a hunk."""
     if f.get("checklist_id") == ONE_K_CROSSING:
         return True
-    lo = f["start_line"]
-    hi = f.get("end_line") or lo
+    lo, hi = finding_span(f)
     return facts_mod.range_in_hunks(f["path"], lo, hi, hunks_by_path)
 
 
@@ -291,11 +302,18 @@ def filter_incremental(findings: list[dict],
     return partition(findings, lambda f: intersects_hunks(f, hunks_by_path))
 
 
+def finding_span(f: dict) -> tuple[int, int]:
+    """A finding's line span — `start_line`, with the optional `end_line`
+    resolved to it. The one statement of what a finding's range is; the
+    anchoring, incremental-filter and dedupe paths all read it."""
+    return f["start_line"], f.get("end_line") or f["start_line"]
+
+
 def finding_doc(entry: dict) -> dict:
     """Ledger entry → finding-doc shape (the one adapter — anchoring and
     comment rendering both consume this)."""
-    end = entry["lines"][1] or entry["lines"][0]
-    return {"path": entry["path"], "start_line": entry["lines"][0], "end_line": end,
+    return {"path": entry["path"], "start_line": entry["lines"][0],
+            "end_line": end_line(entry["lines"]),
             "severity": entry["severity"], "area": entry["area"],
             "checklist_id": entry["checklist_id"], "why": entry["summary"],
             "remedy": entry.get("remedy", "")}
@@ -308,137 +326,46 @@ def inline_body(f: dict, fid: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# summary
-
-
-def fmt_summary_line(f: dict) -> str:
-    sev = SEVERITY_TO_GH[f["severity"]]
-    end = f["lines"][1] or f["lines"][0]
-    fix = f" _Fix:_ {f['remedy']}" if f.get("remedy") else ""
-    return (f"- **[{sev}] {f['area']} ({f['checklist_id']}) {f['id']}:** "
-            f"`{f['path']}:{f['lines'][0]}-{end}` — {f['summary']}{fix}")
-
-
-def build_summary(facts: dict, scope_stats: dict | None, round_no: int, head: str,
-                  verdict: str, led: dict, disposition: dict) -> str:
-    """Render the summary comment. `disposition` bundles the round's
-    outcome — every key the body reads is declared here exactly once:
-    fail_new, low_new (the severity halves of the round's new findings),
-    carried, anchored_carried, unanchored, resolved, waived,
-    dropped_nits, dropped_scope, degraded, timeout_partial. New summary
-    elements grow the bundle, not the parameter list; the degraded
-    re-bucketing and its heading are decided here, in one place."""
-    # ADR-0346: "New findings" shows the diff-anchored round findings only;
-    # context-unit findings appear exactly once, in their own section below,
-    # never merged into the degraded bucket — "context" (by design, never
-    # posted inline) and "the review API rejected inline for" (degraded —
-    # counts in the verdict) are different facts with different headings.
-    # ADR-0354: the severity halves shipped in the disposition — computed
-    # once in cmd_post. Fail-severity (blocker/medium) findings render in
-    # the New-findings / degraded sections and thread inline; nits render
-    # once, in the collapsed appendix, and never thread.
-    fail_new = disposition["fail_new"]
-    low_new = disposition["low_new"]
-    carried = disposition["carried"]
-    degraded_new: list[dict] = fail_new if disposition["degraded"] else []
-    shown_new: list[dict] = [] if degraded_new else fail_new
-    total = scope_stats["units_total"] if scope_stats else len(facts["units"])
-    in_scope = scope_stats["units_in_scope"] if scope_stats else total
-    lines = [
-        "**Stellar review** (stellar-review skill)",
-        "",
-        f"Round {round_no} · head `{head[:8]}` · scope: {in_scope}/{total} units "
-        f"({total - in_scope} sealed from earlier rounds).",
-        "",
-    ]
-    def section(title: str, note: str, items: list[dict],
-                collapsed: str = "") -> None:
-        """One titled finding list. `collapsed` renders the list as an HTML
-        <details> block with that summary note instead of a bold heading
-        (ADR-0354's Low appendix shape)."""
-        if not items:
-            return
-        lines.append("")
-        if collapsed:
-            lines.append("<details>")
-            lines.append(f"<summary>{title} — {collapsed}</summary>")
-            lines.append("")
-            lines.extend(fmt_summary_line(f) for f in items)
-            lines.append("")
-            lines.append("</details>")
-            return
-        lines.append(f"**{title}**" + (f" ({note})" if note else ""))
-        lines.extend(fmt_summary_line(f) for f in items)
-
-    section("New findings", "", shown_new)
-    section("Findings the review API rejected inline for",
-            "summary only — they still count in the verdict; see run log",
-            degraded_new)
-    section("Findings on context units",
-            "not on the current diff — summary only; night-shift backlog, "
-            "never inline, never verdict blockers",
-            disposition["unanchored"])
-    # carried entries keep their one rendering difference: no remedy line
-    section("Still open from earlier rounds", "",
-            [{**f, "remedy": None} for f in carried])
-    # ADR-0354: anchored nits never open inline threads — they print once,
-    # collapsed; the next round's list supersedes them automatically
-    section("Low findings", "", low_new,
-            collapsed="collapsed, no inline threads (ADR-0354); "
-                      "superseded by the next round's list")
-    trail = []
-    if disposition["resolved"]:
-        trail.append("**Resolved:** " + ", ".join(disposition["resolved"]))
-    if disposition["waived"]:
-        trail.append("**Waived:** " + ", ".join(
-            f"{w['id']} ({w.get('waive_reason', '')})" for w in disposition["waived"]))
-    if disposition["dropped_nits"]:
-        trail.append(f"**Nits dropped by the cap:** {disposition['dropped_nits']}")
-    if disposition["dropped_scope"]:
-        trail.append(f"**Findings dropped by the scope/incremental filter:** "
-                     f"{disposition['dropped_scope']}"
-                     " (out-of-scope unit, or unchanged lines in an incremental round — "
-                     "see run log)")
-    if trail:
-        lines += ["", " · ".join(trail)]
-    # 'Open' is decided once, from every set that can hold an open
-    # finding, spelled from the authoritative lists the outcome logic
-    # reads: shown_new/degraded_new are complementary render buckets of
-    # fail_new (a degraded round's findings are open even though
-    # shown_new is empty), and unanchored context findings are open in
-    # the ledger.
-    has_open = bool(fail_new or low_new or carried
-                    or disposition["anchored_carried"]
-                    or disposition["unanchored"])
-    # a clean salvage round is not "No open issues." — the partial
-    # outcome line below is that round's outcome, unqualified
-    if not has_open and not disposition["timeout_partial"]:
-        lines.append("No open issues.")
-    lines.append("")
-    n_open = len(fail_new) + len(low_new) + len(disposition["anchored_carried"])
-    if verdict == "pass":
-        lines.append(f"{SUMMARY_MARKER} ✅ no issues found")
-    elif disposition["timeout_partial"]:
-        # LABS-635 salvage mode, the fail arm's own outcome: the
-        # findings above are the passes a timed-out round completed; the
-        # uncovered passes could still hold blockers, so the check fails
-        # regardless of the count above.
-        lines.append(f"{SUMMARY_MARKER} ⚠️ partial round — the model run hit "
-                     f"the review timeout; the passes not covered could "
-                     f"still hold blockers, so this check fails and the "
-                     f"next push or re-run reviews fresh")
-    else:
-        lines.append(f"{SUMMARY_MARKER} ⚠️ {n_open} issue(s) open "
-                     f"({len(fail_new)} + {len(low_new)} anchored new (fail/low) + "
-                     f"{len(disposition['anchored_carried'])} carried)")
-    lines.append(f"<!-- opencode-verdict: {verdict} -->")
-    trimmed = ledger_mod.trim_for_comment(led)
-    lines.append(f"<!-- stellar-ledger: {encode_ledger(trimmed)} -->")
-    return "\n".join(lines) + "\n"
-
-
-# ---------------------------------------------------------------------------
 # post command
+
+
+def dry_run_dump(review_doc: dict, verdict: str, summary: str) -> None:
+    """The one dry-run dump for every posting command — stellar's post
+    and the per-kind lanes' (consumed by import): the review payload,
+    the verdict, the summary. Printed, nothing landed."""
+    print(json.dumps(review_doc, indent=2, sort_keys=True))
+    print("--- verdict:", verdict)
+    print(summary)
+
+
+def inline_batch(fail_new: list[dict],
+                 hunks: dict[str, list[list[int]]]) -> tuple[list[dict], set[str]]:
+    """Attempt one inline comment per fail-severity finding (the ADR-0354
+    split's threading half — context findings ride the summary once, nits
+    the collapsed appendix). Returns the comment payloads and the set of
+    finding ids it attempted (every finding it built a comment for). A
+    finding whose range misses every hunk (the 1k-crossing exemption's
+    whole-file findings) has no line to anchor to — an off-diff line is the
+    422 that loses the batch — so it is not attempted and rides the
+    summary's new-findings section instead. cmd_post turns the attempted
+    set into the rejected set once, after the post."""
+    comments: list[dict] = []
+    attempted: set[str] = set()
+    for f in fail_new:
+        fdoc = finding_doc(f)
+        line = anchor_line(fdoc, hunks)
+        if line is None:
+            print(f"post: {f['id']} has no diff anchor; summary only",
+                  file=sys.stderr)
+            continue
+        attempted.add(f["id"])
+        comments.append({
+            "path": fdoc["path"],
+            "line": line,
+            "side": "RIGHT",
+            "body": inline_body(fdoc, f["id"]),
+        })
+    return comments, attempted
 
 
 def cmd_post(args: argparse.Namespace) -> None:
@@ -517,20 +444,15 @@ def cmd_post(args: argparse.Namespace) -> None:
     # summary) so the killed round's work is not lost — but a partial
     # review can never green the gate: the uncovered passes might have
     # found blockers.
-    verdict = "fail" if failing or args.timeout_partial else "pass"
+    outcome = round_outcome(bool(failing), args.timeout_partial)
+    verdict = outcome.verdict
 
     # inline comments: the fail-severity half of the ADR-0354 split above;
     # context findings ride in the summary deterministically (once —
-    # ADR-0346), and nits ride the collapsed Low appendix
-    comments = []
-    for f in fail_new:
-        fdoc = finding_doc(f)
-        comments.append({
-            "path": fdoc["path"],
-            "line": fdoc["end_line"],
-            "side": "RIGHT",
-            "body": inline_body(fdoc, f["id"]),
-        })
+    # ADR-0346), and nits ride the collapsed Low appendix. The rejected
+    # set is minted once, after the post: what was attempted, if the batch
+    # was refused, else nothing.
+    comments, attempted = inline_batch(fail_new, hunks)
 
     review_doc = {
         "commit_id": args.head_sha,
@@ -548,19 +470,15 @@ def cmd_post(args: argparse.Namespace) -> None:
     degraded = False
     if comments and not args.dry_run:
         degraded = post_review(args.repo, args.pr, review_doc)
-    summary = build_summary(facts, scope_stats, round_no, args.head_sha, verdict, led,
-                            {**disp, "fail_new": fail_new, "low_new": low_new,
-                             "unanchored": unanchored,
-                             "anchored_carried": anchored_carried,
-                             "dropped_nits": dropped_nits,
-                             "dropped_scope": len(dropped_scope),
-                             "degraded": degraded,
-                             "timeout_partial": args.timeout_partial})
+    summary = build_summary(
+        facts, scope_stats, round_no, args.head_sha, outcome, led,
+        Disposition(**disp, fail_new=fail_new, low_new=low_new,
+                    unanchored=unanchored, anchored_carried=anchored_carried,
+                    dropped_nits=dropped_nits, dropped_scope=len(dropped_scope),
+                    rejected=attempted if degraded else set()))
 
     if args.dry_run:
-        print(json.dumps(review_doc, indent=2, sort_keys=True))
-        print("--- verdict:", verdict)
-        print(summary)
+        dry_run_dump(review_doc, verdict, summary)
         return
 
     # LABS-615: the posting choreography (dead-path dump, forced-fail
@@ -577,15 +495,20 @@ def tempfile_payload(doc: dict) -> str:
     return path
 
 
-def upsert_summary(repo: str, pr: str, body: str) -> None:
+def upsert_summary(repo: str, pr: str, body: str, marker: str = SUMMARY_MARKER,
+                   carry_ledger: bool = True) -> None:
     """The one summary-comment choreography: discover-then-edit, so the PR
-    keeps exactly one stellar summary. When the new body carries no ledger
-    block of its own (noop/fail summaries), the old block is carried
-    forward — dropping it would wipe sealed-unit state and human waivers."""
-    existing = find_summary_comment(repo, pr)
-    if existing and not LEDGER_RE.search(body):
-        # carry the old block forward, re-encoded to canonical z: form
-        # (never verbatim) — dropping it would wipe sealed-unit state
+    keeps exactly one summary per review lane (the stellar marker by
+    default; the per-kind posters pass their kind's). `carry_ledger` is
+    the explicit stellar-lane boundary: stellar's commands keep the
+    default — when the new body carries no ledger block of its own
+    (noop/fail summaries), the old block is carried forward, because
+    dropping it would wipe sealed-unit state and human waivers — while
+    the per-kind lanes decline it: their comments own no ledger state,
+    so no stellar policy runs on their path."""
+    existing = find_summary_comment(repo, pr, marker)
+    if carry_ledger and existing and not LEDGER_RE.search(body):
+        # re-encode to the canonical z: form, never verbatim
         decoded = last_ledger(existing["body"])
         if decoded is not None:
             body += f"<!-- stellar-ledger: {encode_ledger(decoded)} -->\n"
@@ -650,15 +573,19 @@ def write_verdict(path: str, verdict: str) -> None:
 
 
 def land_round(repo: str, pr: str, summary: str, verdict: str,
-               verdict_file: str) -> None:
+               verdict_file: str, marker: str = SUMMARY_MARKER,
+               carry_ledger: bool = True) -> None:
     """The one posting choreography for every summary-carrying command
-    (LABS-615): upsert the summary, then write the verdict. A dead
-    upsert must not cost the round its findings OR green the gate — the
-    built summary goes to the run log, the verdict is forced to fail
-    (tier 1 of the enforce gate would otherwise trust the verdict file
-    alone), and the error re-raises so the step stays red."""
+    (LABS-615), shared by the stellar commands and the per-kind posters:
+    `marker` selects which lane's summary is discovered and
+    `carry_ledger` is that lane's ledger-carry boundary (upsert_summary's
+    docstring). Upsert the summary, then write the verdict. A dead upsert
+    must not cost the round its findings OR green the gate — the built
+    summary goes to the run log, the verdict is forced to fail (tier 1
+    of the enforce gate would otherwise trust the verdict file alone),
+    and the error re-raises so the step stays red."""
     try:
-        upsert_summary(repo, pr, summary)
+        upsert_summary(repo, pr, summary, marker, carry_ledger)
     except subprocess.CalledProcessError:
         print("post: summary upsert failed; round summary follows "
               "(verdict forced to fail)", file=sys.stderr)
@@ -668,38 +595,43 @@ def land_round(repo: str, pr: str, summary: str, verdict: str,
     write_verdict(verdict_file, verdict)
 
 
-def land_fixed_round(args: argparse.Namespace, summary: str, verdict: str) -> None:
-    """The fixed-verdict commands' (noop, fail) full choreography: the
-    dry-run escape — print the summary, land nothing — has exactly one
-    spelling, and the posting path is land_round's."""
+def land_fixed_round(args: argparse.Namespace, summary: str, verdict: str,
+                     marker: str = SUMMARY_MARKER, carry_ledger: bool = True) -> None:
+    """The fixed-verdict commands' (noop, fail) full choreography, shared
+    by the stellar commands and the per-kind posters (`marker` selects
+    the lane, `carry_ledger` its ledger-carry boundary): the dry-run
+    escape — print the summary, land nothing — has exactly one spelling,
+    and the posting path is land_round's."""
     if args.dry_run:
         print(summary)
         return
-    land_round(args.repo, args.pr, summary, verdict, args.verdict_file)
+    land_round(args.repo, args.pr, summary, verdict, args.verdict_file,
+               marker, carry_ledger)
 
 
 def cmd_noop(args: argparse.Namespace) -> None:
     """Docs/CI-only PRs: no model run at all, verdict pass, tidy summary."""
-    summary = ("**Stellar review:** no review-relevant changes (docs/CI-only diff). ✅\n"
-               "<!-- opencode-verdict: pass -->\n")
+    summary = (f"{SUMMARY_MARKER} no review-relevant changes (docs/CI-only diff). ✅\n"
+               f"{verdict_comment('pass')}\n")
     land_fixed_round(args, summary, "pass")
 
 
-def cmd_check(args: argparse.Namespace) -> None:
-    """The one findings-document gate (LABS-615, LABS-582): print
-    'valid' and exit 0 when the file is a version-1 findings document;
-    otherwise print a distinct diagnosis — missing file, empty file,
-    unparseable JSON (with the parser's error and position), or wrong
-    shape (with the offending key) — and exit 1, so a no-findings round
-    names its cause instead of the conflated generic message. The
-    workflow's poster consults this one implementation for both the
-    gate decision and the fail reason."""
+def check_findings_file(path: str, validate: Callable[[object], str | None]) -> None:
+    """The shared read-and-diagnose entry point for every findings gate —
+    stellar's check and the per-kind lanes' (consumed by import): print
+    'valid' and exit 0 when the file parses and passes `validate` (the
+    lane's own document contract — stellar's findings_doc_shape_error,
+    the per-kind lanes' composed kind ruling); otherwise print the
+    distinct diagnosis (missing / empty / unparseable / the validator's
+    ruling) and exit 1, so a no-findings round names its cause instead
+    of a conflated generic message. One spelling of the failure
+    classes: the two lanes can never name them differently."""
     def reject(detail: str) -> None:
-        print(f"{args.findings}: {detail}", file=sys.stderr)
+        print(f"{path}: {detail}", file=sys.stderr)
         raise SystemExit(1)
 
     try:
-        with open(args.findings, "rb") as fh:
+        with open(path, "rb") as fh:
             raw = fh.read()
     except FileNotFoundError:
         reject("missing — the model run wrote no file")
@@ -711,10 +643,19 @@ def cmd_check(args: argparse.Namespace) -> None:
         reject("unparseable — not UTF-8 text (a half-flushed document)")
     except json.JSONDecodeError as e:
         reject(f"unparseable JSON — {e.msg} at line {e.lineno} column {e.colno}")
-    shape = findings_doc_shape_error(doc)
-    if shape is not None:
-        reject(shape)
+    error = validate(doc)
+    if error is not None:
+        reject(error)
     print("valid")
+
+
+def cmd_check(args: argparse.Namespace) -> None:
+    """The one findings-document gate (LABS-615, LABS-582): 'valid' +
+    exit 0, or a distinct diagnosis + exit 1. The read-and-diagnose
+    ladder is check_findings_file's (shared with the per-kind lanes);
+    stellar's own document contract is the shape ruling,
+    findings_doc_shape_error."""
+    check_findings_file(args.findings, findings_doc_shape_error)
 
 
 def cmd_fail(args: argparse.Namespace) -> None:
@@ -725,9 +666,9 @@ def cmd_fail(args: argparse.Namespace) -> None:
     # values) — sanitize() at this one boundary closes the forged
     # stellar-ledger/verdict-marker path (an unsanitized marker would
     # suppress the real ledger's carry-forward in upsert_summary)
-    summary = (f"**Stellar review:** ⚠️ review failed to produce valid findings. "
+    summary = (f"{SUMMARY_MARKER} ⚠️ review failed to produce valid findings. "
                f"Details: {sanitize(args.reason)}\n"
-               "<!-- opencode-verdict: fail -->\n")
+               f"{verdict_comment('fail')}\n")
     land_fixed_round(args, summary, "fail")
 
 

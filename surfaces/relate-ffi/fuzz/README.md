@@ -33,3 +33,13 @@ link) fails with `symbol(s) not found`; run with `--sanitizer none` or
 from a Linux box if that happens — the harness itself is toolchain-
 agnostic. The caps (ADR-0514) guarantee a runaway putter sequence
 terminates in a defined refusal rather than unbounded growth.
+
+## CI lane and the seeded defect
+
+The `ffi-fuzz` job of `.github/workflows/plan-work-fuzz-nightly.yml` runs both
+targets nightly for 600 s each, with cargo-fuzz 0.13.2 and a pinned nightly
+toolchain installed for that job only, and a corpus cached from `main` runs
+(a branch dispatch restores it, never saves). A third target, `seeded_defect`,
+builds only with `--features seeded-defect` and panics on three leading bytes;
+its leg must crash within 120 s, which proves the install, the toolchain and
+the time-boxed run can catch a crash. Never enable that feature anywhere else.

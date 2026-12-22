@@ -2,9 +2,11 @@
 //! `relate run <name>` (ADR-0429) and speak MCP stdio to a host that
 //! alone owns the store (ADR-0442, ADR-0447).
 //!
-//! The module tree lands in slices. `protocol` — the mount's wire:
-//! spawning the child over std pipes, the JSON-RPC framing, the host-side
-//! caps, and the runtime-failure exit mapping — the registry (`manifest`:
+//! The module tree lands in slices. The extension child's lifecycle —
+//! spawning it over std pipes, the request envelope, the reap and the
+//! runtime-failure exit mapping — is `relate_codec_host::child`'s, shared
+//! with the codec bridge. `protocol` — the command mount's
+//! read deadline and host-side caps — the registry (`manifest`:
 //! the `extension.json` model, strict and fail-closed; `registry`: the XDG
 //! discovery walk, the load-time collision refusals, and the
 //! installed-action enumeration) — `host` — the host that parses `run
@@ -20,7 +22,11 @@
 //! install flow (`install`, its typed failure in the `install::error` leaf
 //! the channel and unpack peers import downward). The host's write layer
 //! (`write`) serves the mount's `write_cypher` and `batch_cypher` calls
-//! and nothing else.
+//! and nothing else. `codec` is the second kind's open-time resolution
+//! (ADR-0834): the `--snapshot-format` value, or the codec a folder store
+//! names, resolved through `relate_codec_host` — the bridge that drives an
+//! installed `kind: codec` child as the engine's folder codec, the
+//! codec-only registry walk and the store's pin.
 //!
 //! The tree's visibility policy: modules and items are `pub(crate)`, the
 //! CLI binary is the only consumer.
@@ -31,7 +37,9 @@
 /// gate, sharing the registry's loader, the `run` grammar's manifest
 /// checks, the mount's handshake facts and the wire kit's tool table.
 pub(crate) mod check;
+pub(crate) mod codec;
 pub(crate) mod host;
+pub(crate) mod json_file;
 /// The canonical bash MCP client kit a bash package inlines (ADR-0447 §4):
 /// one reader of `docs/api/extensions/examples/mcp-client.sh`, shared by the
 /// `extension init` scaffold and the fixture kit.
@@ -92,35 +100,4 @@ pub(crate) fn is_package_name(name: &str) -> bool {
         && !name.contains('/')
         && !name.contains('\\')
         && !name.contains('\0')
-}
-
-/// Whether a package-declared path escapes the package directory
-/// (ADR-0429 §2): an absolute path, a rooted or prefixed path, or any
-/// parent-directory component. Only a relative path that stays under the
-/// package dir resolves.
-///
-/// The one canonical package-dir containment predicate, consulted at
-/// every site the rule applies: the registry's load-time check of a
-/// manifest's executable (ADR-0429 §2) and the installer's unpack check
-/// of every tarball member name (ADR-0431 §2 — the rule extended to
-/// every member). Consumer-neutral by design — the paths it judges are
-/// executables, tarball members, whatever a package declares — so it
-/// lives at the extensions root, not in one consumer's module.
-///
-/// A lexical, load-time check of the declared path — deliberately not
-/// a runtime containment check: such a policy canonicalizes an
-/// existing root for file IO (symlink-aware, the file must exist);
-/// this one validates a manifest declaration before anything exists
-/// to canonicalize. The run mount's spawn is where existence checks
-/// belong.
-pub(crate) fn escapes_package_dir(path: &std::path::Path) -> bool {
-    path.is_absolute()
-        || path.components().any(|component| {
-            matches!(
-                component,
-                std::path::Component::ParentDir
-                    | std::path::Component::Prefix(_)
-                    | std::path::Component::RootDir
-            )
-        })
 }

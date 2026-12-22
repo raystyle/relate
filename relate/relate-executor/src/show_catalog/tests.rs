@@ -6,13 +6,14 @@ use super::*;
 use crate::function_registry::FunctionCategory;
 use crate::procedure_registry::is_ontology_procedure;
 use crate::Graph;
+use relate_core::{PreviewFeature, PreviewSources};
 
 /// The one required-cell reader: a missing or non-STRING cell panics
 /// naming the row and column.
-fn text<'a>(row: &'a Row, column: &str, name: &str) -> &'a str {
+fn text<'a>(row: &'a Row, column: &str) -> &'a str {
     row[column]
         .as_str()
-        .unwrap_or_else(|| panic!("{name} has no {column} cell"))
+        .unwrap_or_else(|| panic!("{} has no {column} cell", name_of(row)))
 }
 
 fn name_of(row: &Row) -> &str {
@@ -22,7 +23,8 @@ fn name_of(row: &Row) -> &str {
 }
 
 /// A role column's list cell as strings.
-fn roles<'a>(row: &'a Row, column: &str, name: &str) -> Vec<&'a str> {
+fn roles<'a>(row: &'a Row, column: &str) -> Vec<&'a str> {
+    let name = name_of(row);
     let cell = &row[column];
     cell.as_list()
         .unwrap_or_else(|| panic!("{name}.{column} is not a list: {cell:?}"))
@@ -44,7 +46,7 @@ fn is_ontology_row(row: &Row) -> bool {
 /// row carries two names.
 fn assert_signature_names_row(row: &Row) {
     let name = name_of(row);
-    let signature = text(row, "signature", name);
+    let signature = text(row, "signature");
     assert!(
         signature.starts_with(&format!("{name}(")),
         "{name} renders `{signature}`"
@@ -66,9 +68,9 @@ fn flag(row: &Row, column: &str) -> bool {
 /// cell is a catalogue gap, not a display detail.
 fn assert_row_carries_catalog_metadata(row: &Row) {
     let name = name_of(row);
-    let description = text(row, "description", name);
+    let description = text(row, "description");
     assert!(!description.is_empty(), "{name} has an empty description");
-    let signature = text(row, "signature", name);
+    let signature = text(row, "signature");
     assert!(
         !signature.contains("(...) :: ANY"),
         "{name} keeps the placeholder signature `{signature}`"
@@ -91,46 +93,37 @@ fn mixed_case_names(rows: &[Row]) -> Vec<&str> {
 }
 
 #[test]
-fn show_functions_hides_the_preview_gated_names_while_their_flags_are_disabled() {
-    // ADR-0497 §4: the catalogue and the admission gate read the one
-    // `function_preview_feature` table, so a disabled name is listed
-    // nowhere.
-    let disabled: Vec<String> = function_catalog_rows(Graph::default().preview())
+fn show_functions_lists_the_shipped_collection_functions_with_no_opt_in() {
+    // The reference release 2026.11 ships `coll.zip` and the `coll.has*`
+    // family: a default executor graph lists them, and the name-gate
+    // table is empty, so opening every name gate changes no row.
+    let listed: Vec<String> = function_catalog_rows(Graph::default().preview())
         .iter()
         .map(|row| name_of(row).to_ascii_lowercase())
         .collect();
-    // Derived from the one table, never hand-copied: `SHOW FUNCTIONS`
-    // renders display spellings (`coll.hasAnyOf`), so the lowercased
-    // row names are compared against the accessor's lowercase entries.
-    let gated: Vec<&str> = relate_front::validate::gated_function_names().collect();
-    for name in &gated {
+    for name in [
+        "coll.zip",
+        "coll.hasanyof",
+        "coll.hasallof",
+        "coll.hasnoneof",
+    ] {
         assert!(
-            !disabled.contains(&name.to_string()),
-            "{name} must not be listed without its opt-in"
+            listed.iter().any(|listed| listed == name),
+            "{name} must be listed with no opt-in"
         );
     }
+    assert_eq!(relate_front::validate::gated_function_names().count(), 0);
 
-    let mut enabled = Graph::default();
-    enabled.configure_preview(relate_front::validate::every_name_gate());
-    let listed: Vec<String> = function_catalog_rows(enabled.preview())
+    let mut every_gate = Graph::default();
+    every_gate.configure_preview(PreviewSources {
+        env: relate_front::validate::every_name_gate(),
+        ..PreviewSources::default()
+    });
+    let with_every_gate: Vec<String> = function_catalog_rows(every_gate.preview())
         .iter()
         .map(|row| name_of(row).to_ascii_lowercase())
         .collect();
-    for name in &gated {
-        assert!(
-            listed.contains(&name.to_string()),
-            "{name} must be listed with its opt-in"
-        );
-    }
-    // Enabling the gates adds exactly the gated names and leaves every
-    // other row identical and in order.
-    assert_eq!(listed.len(), disabled.len() + gated.len());
-    let other_rows: Vec<String> = listed
-        .iter()
-        .filter(|name| !gated.contains(&name.as_str()))
-        .cloned()
-        .collect();
-    assert_eq!(other_rows, disabled);
+    assert_eq!(with_every_gate, listed);
 }
 
 #[test]
@@ -144,7 +137,10 @@ fn show_procedures_hides_the_ontology_family_while_the_preview_is_disabled() {
     );
 
     let mut enabled = Graph::default();
-    enabled.configure_preview(PreviewFeatures::parse("ontology").unwrap());
+    enabled.configure_preview(PreviewSources {
+        env: PreviewFeatures::none().with_feature(PreviewFeature::Ontology),
+        ..PreviewSources::default()
+    });
     let listed = procedure_catalog_rows(enabled.preview());
     // Enabling the gate adds exactly the registry's ontology-family rows
     // that the catalog lists — the count applies the catalog's own
@@ -171,7 +167,10 @@ fn show_procedures_hides_the_ontology_family_while_the_preview_is_disabled() {
             .iter()
             .find(|row| name_of(row) == signature.name)
             .unwrap_or_else(|| panic!("{} must be listed while enabled", signature.name));
-        assert_eq!(row["mode"], CypherValue::Str(signature.mode.to_string()));
+        assert_eq!(
+            row["mode"],
+            CypherValue::Str(signature.mode.as_str().to_string())
+        );
         assert_eq!(
             row["description"],
             CypherValue::Str(signature.description.to_string())
@@ -213,12 +212,6 @@ fn every_function_catalog_row_carries_full_metadata() {
     assert!(!rows.is_empty());
     for row in &rows {
         assert_row_carries_catalog_metadata(row);
-        let name = name_of(row);
-        let signature = text(row, "signature", name);
-        assert!(
-            !signature.contains("(...) :: ANY"),
-            "{name} keeps the placeholder signature `{signature}`"
-        );
     }
 }
 
@@ -227,15 +220,18 @@ fn every_function_catalog_row_carries_full_metadata() {
 /// category and with the engine's aggregate vocabulary, so a registry row
 /// cannot claim a classification the aggregation machinery does not fold
 /// (or miss one it does). The aggregate rows are the aggregate catalogue,
-/// gated aliases included.
+/// every alias spelling included.
 #[test]
 fn the_aggregating_cell_is_the_rows_own_aggregate_category() {
     let mut every_gate = Graph::default();
-    every_gate.configure_preview(relate_front::validate::every_name_gate());
+    every_gate.configure_preview(PreviewSources {
+        env: relate_front::validate::every_name_gate(),
+        ..PreviewSources::default()
+    });
     let rows = function_catalog_rows(every_gate.preview());
     for row in &rows {
         let name = name_of(row);
-        let category = text(row, "category", name);
+        let category = text(row, "category");
         let aggregating = flag(row, "aggregating");
         assert_eq!(
             aggregating,
@@ -294,26 +290,23 @@ fn function_metadata_matches_the_recorded_corpus_rows() {
     };
 
     let abs = one("abs");
-    assert_eq!(text(abs, "category", name_of(abs)), "Numeric");
+    assert_eq!(text(abs, "category"), "Numeric");
     assert_eq!(
-        text(abs, "description", name_of(abs)),
+        text(abs, "description"),
         "Returns the absolute value of an `INTEGER` or `FLOAT`."
     );
 
     let from_element_id = one("db.nameFromElementId");
+    assert_eq!(text(from_element_id, "category"), "Database");
     assert_eq!(
-        text(from_element_id, "category", name_of(from_element_id)),
-        "Database"
-    );
-    assert_eq!(
-        text(from_element_id, "description", name_of(from_element_id)),
+        text(from_element_id, "description"),
         "Resolves the database name for the given element id"
     );
 
     let tail = one("tail");
-    assert_eq!(text(tail, "category", name_of(tail)), "List");
+    assert_eq!(text(tail, "category"), "List");
     assert_eq!(
-        text(tail, "description", name_of(tail)),
+        text(tail, "description"),
         "Returns all but the first element in a `LIST<ANY>`."
     );
 
@@ -321,10 +314,7 @@ fn function_metadata_matches_the_recorded_corpus_rows() {
     // descriptions, transcribed verbatim from the corpus (the second
     // cell really does end in `....`).
     let flatten = named("coll.flatten");
-    let mut descriptions: Vec<&str> = flatten
-        .iter()
-        .map(|row| text(row, "description", name_of(row)))
-        .collect();
+    let mut descriptions: Vec<&str> = flatten.iter().map(|row| text(row, "description")).collect();
     descriptions.sort_unstable();
     assert_eq!(
         descriptions,
@@ -338,7 +328,7 @@ fn function_metadata_matches_the_recorded_corpus_rows() {
     // family, with `round` repeated per arity row.
     let mut numeric: Vec<&str> = rows
         .iter()
-        .filter(|row| text(row, "category", name_of(row)) == "Numeric")
+        .filter(|row| text(row, "category") == "Numeric")
         .map(name_of)
         .collect();
     numeric.sort_unstable();
@@ -351,9 +341,8 @@ fn function_metadata_matches_the_recorded_corpus_rows() {
 /// The display-spelling contract (ADR-0497 §11): the catalog's mixed-case
 /// names are exactly the reference catalogue's. The reference is the
 /// Cypher-25 corpus's generated `ShowFunctions*` tables, live-verified
-/// against Neo4j 2026.10.1 (`SHOW FUNCTIONS YIELD name`): 42 default
-/// rows, plus the three preview-gated `coll.has*` rows, which render
-/// their CIP camelCase. Every other row renders its lowercase spelling,
+/// against Neo4j 2026.11.0 (`SHOW FUNCTIONS YIELD name`): 45 default
+/// rows, the three `coll.has*` rows among them. Every other row renders its lowercase spelling,
 /// so a name that loses or gains a spelling — or gains a typo'd one —
 /// fails here instead of silently rendering lowercase. That every
 /// rendered spelling is still callable in its own casing is the
@@ -361,11 +350,14 @@ fn function_metadata_matches_the_recorded_corpus_rows() {
 /// `canonical_registries::catalog_display_spellings_are_callable_in_their_own_casing`.
 #[test]
 fn the_catalog_renders_the_reference_display_spellings() {
-    /// The 42 default-surface names the reference catalogue spells in
+    /// The 45 default-surface names the reference catalogue spells in
     /// mixed case.
     const DEFAULT: &[&str] = &[
         "allReduce",
         "allShortestPaths",
+        "coll.hasAllOf",
+        "coll.hasAnyOf",
+        "coll.hasNoneOf",
         "coll.indexOf",
         "db.nameFromElementId",
         "duration.inDays",
@@ -407,21 +399,18 @@ fn the_catalog_renders_the_reference_display_spellings() {
         "uuid.mostSignificantBits",
         "valueType",
     ];
-    /// The preview-gated names, rendered in their CIP camelCase: they
-    /// join the default set exactly while their flags are on.
-    const GATED: &[&str] = &["coll.hasAllOf", "coll.hasAnyOf", "coll.hasNoneOf"];
-
     let mut default_expected = DEFAULT.to_vec();
     default_expected.sort_unstable();
     let default_rows = function_catalog_rows(Graph::default().preview());
     assert_eq!(mixed_case_names(&default_rows), default_expected);
 
-    let mut every_expected: Vec<&str> = DEFAULT.iter().chain(GATED).copied().collect();
-    every_expected.sort_unstable();
     let mut every_gate = Graph::default();
-    every_gate.configure_preview(relate_front::validate::every_name_gate());
+    every_gate.configure_preview(PreviewSources {
+        env: relate_front::validate::every_name_gate(),
+        ..PreviewSources::default()
+    });
     let gated_rows = function_catalog_rows(every_gate.preview());
-    assert_eq!(mixed_case_names(&gated_rows), every_expected);
+    assert_eq!(mixed_case_names(&gated_rows), default_expected);
 
     // A row's `signature` cell starts with its own `name` cell: the only
     // hand-written signature text (`special_signature` tails, e.g.
@@ -448,7 +437,7 @@ fn function_catalog_renders_the_reference_name_order() {
 
     let numeric: Vec<&str> = rows
         .iter()
-        .filter(|row| text(row, "category", name_of(row)) == "Numeric")
+        .filter(|row| text(row, "category") == "Numeric")
         .map(name_of)
         .collect();
     assert_eq!(
@@ -475,7 +464,7 @@ fn role_cells_match_live_neo4j() {
     for row in &rows {
         let name = name_of(row);
         assert_eq!(
-            roles(row, "rolesExecution", name),
+            roles(row, "rolesExecution"),
             [
                 "PUBLIC",
                 "admin",
@@ -486,10 +475,7 @@ fn role_cells_match_live_neo4j() {
             ],
             "{name}"
         );
-        assert!(
-            roles(row, "rolesBoostedExecution", name).is_empty(),
-            "{name}"
-        );
+        assert!(roles(row, "rolesBoostedExecution").is_empty(), "{name}");
     }
 
     let procedures = procedure_catalog_rows(Graph::default().preview());
@@ -526,11 +512,7 @@ fn role_cells_match_live_neo4j() {
         } else {
             &["PUBLIC", "admin"]
         };
-        assert_eq!(roles(row, "rolesExecution", name), expected, "{name}");
-        assert_eq!(
-            roles(row, "rolesBoostedExecution", name),
-            ["admin"],
-            "{name}"
-        );
+        assert_eq!(roles(row, "rolesExecution"), expected, "{name}");
+        assert_eq!(roles(row, "rolesBoostedExecution"), ["admin"], "{name}");
     }
 }

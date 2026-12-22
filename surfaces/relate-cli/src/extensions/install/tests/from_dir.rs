@@ -15,20 +15,14 @@ fn from_dir_installs_the_accounted_set_with_the_marker_and_the_loud_line() {
     let manifest: Manifest =
         serde_json::from_str(&std::fs::read_to_string(target.join("extension.json")).unwrap())
             .unwrap();
-    let Manifest::Command(command) = &manifest;
-    assert_eq!(command.version, "1.2.3");
+    assert_eq!(manifest.version(), "1.2.3");
     // The loud line (§6's shape, the local tier's source reference): the
     // version read back from what landed, the source as named.
+    let provenance = Provenance::read(&target)
+        .unwrap()
+        .expect("the install records a provenance marker");
     assert_eq!(
-        loud_line(
-            "greet",
-            "1.2.3",
-            &Provenance {
-                tier: Tier::Local,
-                source: source.display().to_string(),
-                pin: None
-            }
-        ),
+        loud_line("greet", manifest.version(), &provenance),
         format!(
             "installed local extension greet 1.2.3 from {}",
             source.display()
@@ -59,8 +53,7 @@ fn from_dir_reinstalls_the_same_tier_cleanly_on_a_version_change() {
             .unwrap(),
     )
     .unwrap();
-    let Manifest::Command(command) = &manifest;
-    assert_eq!(command.version, "2.0.0");
+    assert_eq!(manifest.version(), "2.0.0");
 }
 
 #[test]
@@ -108,8 +101,7 @@ fn from_dir_refuses_each_manifest_problem_with_its_class() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("extension.json"),
-        manifest_text("greet", "1.0.0")
-            .replace("\"protocol\":\"2025-06-18\"", "\"protocol\":\"1999-01-01\""),
+        manifest_with("greet", "1.0.0", "run.sh", "1999-01-01"),
     )
     .unwrap();
     std::fs::write(dir.join("run.sh"), "#!/bin/sh\n").unwrap();

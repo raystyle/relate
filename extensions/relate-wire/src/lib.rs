@@ -1,7 +1,7 @@
 //! The extension mount's shared kit (ADR-0447): the one crate both sides of
-//! the MCP stdio wire link.
+//! the MCP stdio wire and the folder codec wire link.
 //!
-//! Three parts, one home each:
+//! The parts, one home each:
 //!
 //! - [`read_cap`] — the bounded-read mechanism ([`read_cap::read_capped`],
 //!   [`read_cap::read_line_capped`], [`read_cap::DeadlineReader`],
@@ -16,7 +16,9 @@
 //!   [`MAX_ROWS_PER_STATEMENT`], [`MAX_STATEMENTS`], [`MAX_STREAM_BYTES`]),
 //!   the vocabulary the `initialize` result and the write layer share
 //!   ([`WHOLE_IMPORT`], [`PER_BATCH`]), and the one path rendering both
-//!   importer children store through ([`display`], [`file_name`]). The
+//!   importer children store through ([`display`], [`file_name`]) with the
+//!   one-component predicate both guard a name with
+//!   ([`is_single_path_component`]). The
 //!   host's `extensions::protocol` builds its `Caps` from the numbers; the
 //!   child kit chunks and refuses against them, and both importer children
 //!   render their stored paths through the one rendering.
@@ -29,6 +31,12 @@
 //!   with their strict decode, and the child-side [`mcp::McpChild`] client
 //!   kit ([`mcp::serve`] owns the whole bootstrap). The host side of that
 //!   wire stays in the CLI.
+//! - `jsonrpc` — the JSON-RPC 2.0 records, strict decode and error codes
+//!   both wires speak, published through [`mcp`].
+//! - [`codec`] — the folder codec wire (ADR-0834): `relate-codec/1`
+//!   JSON-RPC records over the `relate_model::folder_codec` exchange
+//!   types, the host's typed response decode, and the codec child's
+//!   [`codec::serve`] loop.
 //!
 //! The host side of the wire — spawning, the request envelope, the session
 //! loop, the commit framing and the exit classification — stays in the CLI
@@ -41,7 +49,13 @@
 //! `sh` fixture child links nothing); the kit exists so the first-party
 //! importers never fork the emission logic.
 
+#![forbid(unsafe_code)]
+
+use std::ffi::OsStr;
+
+pub mod codec;
 pub mod envelope;
+mod jsonrpc;
 pub mod mcp;
 pub mod read_cap;
 
@@ -68,12 +82,16 @@ pub const MAX_ROWS_PER_STATEMENT: usize = 1000;
 /// cap set has one home.
 pub const MAX_STATEMENTS: usize = 4096;
 
-/// The total stream cap (ADR-0430 §4): 128 MiB of JSON-RPC across the whole
-/// session — the same bound ADR-0377 caps `git log`'s untrusted stdout at,
-/// one bound for every child stream the host reads. The host refuses the
-/// stream past it; the child kit counts what it writes and refuses first
-/// with an importer-flavored message, so a legitimate-but-oversized import
-/// fails before the host kills the child mid-call.
+/// The whole-run stream cap (ADR-0430 §4, scoped by ADR-0598): 128 MiB of
+/// JSON-RPC across a `whole-import` session — the framing that retains
+/// every call in one transaction until its single commit, the one thing
+/// the per-call caps cannot bound. A `per-batch` session has no whole-run
+/// cap: its bounds are the per-call caps and the host store's live-graph
+/// limit, so a long per-batch import streams every chunk they admit. The
+/// host refuses the stream past it; the child kit counts what it writes
+/// against the published cap and refuses first with an importer-flavored
+/// message, so a legitimate-but-oversized whole-import fails before the
+/// host kills the child mid-call.
 pub const MAX_STREAM_BYTES: u64 = 128 * 1024 * 1024;
 
 /// The `whole-import` commit intent's wire spelling (ADR-0430 §1: one
@@ -107,4 +125,39 @@ pub fn file_name(path: &std::path::Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| display(path))
+}
+
+/// Whether `name` is exactly one platform `Normal` path component — the
+/// predicate both importer children need before they push a name onto a
+/// path (the fs importer's `--ignore-patterns` guard, the git importer's
+/// ADR-0377 §5 path guard). The whole input must be that component, so an
+/// empty input, a separator (interior or trailing — the path model
+/// normalizes a trailing one away), `.`/`..`, a root or a prefix all fail,
+/// and `\` counts as a separator exactly where the platform says it does.
+/// One home, so the two guards cannot drift on what a component is.
+pub fn is_single_path_component(name: &str) -> bool {
+    let mut components = std::path::Path::new(name).components();
+    matches!(components.next(), Some(std::path::Component::Normal(component))
+        if component == OsStr::new(name))
+        && components.next().is_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The whole input is one `Normal` component and nothing else — every
+    /// spelling both importer guards refuse. The `\` and drive-prefix
+    /// spellings are deliberately absent: whether they are separators is
+    /// the platform's answer, and the git guard's own extra checks cover
+    /// the Windows-only cases on every host.
+    #[test]
+    fn one_component_means_the_whole_input_is_one_normal_component() {
+        for name in ["target", "debug.log", "with space", "å.txt"] {
+            assert!(is_single_path_component(name), "{name}");
+        }
+        for name in ["", ".", "..", "a/b", "a/", "a//", "/a", "./a"] {
+            assert!(!is_single_path_component(name), "{name}");
+        }
+    }
 }

@@ -115,6 +115,27 @@ fn test_scoped_when_union_arm_counts_as_returning_in_exists_body() {
     }
 }
 
+#[test]
+fn test_collect_subquery_accepts_single_column_conditional_and_rejects_multi_column() {
+    for q in [
+        "UNWIND [1] AS x RETURN x NEXT RETURN x ORDER BY COLLECT { WHEN true THEN WITH * LIMIT 1 RETURN x AS z ELSE RETURN 2 AS z } UNION RETURN 2 AS x",
+        "RETURN COLLECT { WHEN true THEN RETURN 1 AS z ELSE RETURN 2 AS z } AS c",
+    ] {
+        parse(q).unwrap_or_else(|e| panic!("{q}: {e:?}"));
+    }
+    for bad in [
+        "RETURN COLLECT { WHEN true THEN RETURN 1 AS a, 2 AS b ELSE RETURN 1 AS a, 2 AS b } AS c",
+        "RETURN COLLECT { WHEN true THEN RETURN 1 AS z ELSE WITH 1 AS z RETURN * } AS c",
+    ] {
+        let err = parse(bad).expect_err(&format!("{bad} must be rejected"));
+        assert!(
+            err.message
+                .contains("A COLLECT subquery must end with a single return column"),
+            "{bad}: {err:?}"
+        );
+    }
+}
+
 /// LABS-712: an error raised inside a recognised `CASE` must propagate as
 /// itself. The old backtracking swallowed it, re-read `CASE` as a variable
 /// and reported `unexpected token "WHEN"` instead of the real error.

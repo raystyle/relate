@@ -1,0 +1,34 @@
+# Code-shape allowlist (ADR-0958), read by `cargo xtask shape`.
+#
+#   file-length <path> <max-lines> -- <reason>
+#   double-path <file>::<module> -- <reason>
+#
+# The list only shrinks: CI compares it with the merge base and fails a new
+# entry or a raised line count. A file-length entry is the line count the
+# file may not grow past; delete the entry once the file is within 1000.
+
+file-length relate/relate-executor/src/graph/tests/mod.rs 1634 -- graph-layout test aggregate, split pending
+file-length relate/relate-model/src/value.rs 1444 -- CypherValue model and its impls, split pending
+file-length relate/relate/tests/storage_lock.rs 1033 -- storage lock scenarios in one test binary, split pending
+double-path relate/relate-core/src/lib.rs::temporal -- predates the one-public-path rule; drop the re-export or the `pub mod`
+double-path relate/relate-core/src/lib.rs::tokens -- predates the one-public-path rule; drop the re-export or the `pub mod`
+double-path relate/relate-engine-api/src/lib.rs::graph_type -- predates the one-public-path rule; drop the re-export or the `pub mod`
+double-path relate/relate-engine-api/src/lib.rs::redo -- predates the one-public-path rule; drop the re-export or the `pub mod`
+double-path relate/relate-engine-api/src/redo/mod.rs::wal_format_json -- predates the one-public-path rule; drop the re-export or the `pub mod`
+double-path relate/relate-front/src/lib.rs::validate -- predates the one-public-path rule; drop the re-export or the `pub mod`
+double-path relate/relate-model/src/lib.rs::schema -- predates the one-public-path rule; drop the re-export or the `pub mod`
+double-path relate/relate-model/src/lib.rs::value -- predates the one-public-path rule; drop the re-export or the `pub mod`
+double-path relate/relate-parser/src/lib.rs::ast -- predates the one-public-path rule; drop the re-export or the `pub mod`
+double-path relate/relate-parser/src/lib.rs::error -- predates the one-public-path rule; drop the re-export or the `pub mod`
+double-path relate/relate-parser/src/lib.rs::parser -- predates the one-public-path rule; drop the re-export or the `pub mod`
+double-path relate/relate-parser/src/lib.rs::token -- predates the one-public-path rule; drop the re-export or the `pub mod`
+double-path relate/relate-parser/src/lib.rs::type_normalize -- predates the one-public-path rule; drop the re-export or the `pub mod`
+double-path surfaces/relate-bolt/src/lib.rs::server -- predates the one-public-path rule; drop the re-export or the `pub mod`
+double-path testing/relate-datasets/src/lib.rs::bulk -- predates the one-public-path rule; drop the re-export or the `pub mod`
+double-path testing/relate-datasets/src/lib.rs::checkpoint -- predates the one-public-path rule; drop the re-export or the `pub mod`
+double-path testing/relate-datasets/src/lib.rs::fraud -- predates the one-public-path rule; drop the re-export or the `pub mod`
+double-path testing/relate-datasets/src/lib.rs::identity -- predates the one-public-path rule; drop the re-export or the `pub mod`
+double-path testing/relate-datasets/src/lib.rs::load -- predates the one-public-path rule; drop the re-export or the `pub mod`
+double-path testing/relate-datasets/src/lib.rs::loadtest -- predates the one-public-path rule; drop the re-export or the `pub mod`
+double-path testing/relate-datasets/src/loadtest.rs::fraud -- predates the one-public-path rule; drop the re-export or the `pub mod`
+double-path testing/relate-datasets/src/loadtest.rs::identity -- predates the one-public-path rule; drop the re-export or the `pub mod`

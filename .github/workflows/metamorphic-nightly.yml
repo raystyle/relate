@@ -1,0 +1,133 @@
+name: metamorphic nightly
+
+# Metamorphic query-mutation lane (ADR-0962). Seed queries are mutated by the
+# expand-workload operators and the engine's answers to base and mutant are
+# compared under each operator's relation (dir-flip, opt-wrap, distinct,
+# limit-page, param-lift). Tier T3: a scheduled lane, never a PR gate.
+#
+# Seeds: the pinned seeds in testing/expand-workload/metamorphic/pinned-seeds.txt
+# are regression seeds; a divergence there that is not listed in
+# known-divergences.txt fails the lane. The daily seed (the UTC date as
+# YYYYMMDD) explores; its divergences never fail the lane and open or append
+# to one tracking issue instead. A divergence reproduces from
+# (seed, query id, operator): see the report line.
+
+on:
+  schedule:
+    # 03:40 UTC daily, off the other nightlies.
+    - cron: "40 3 * * *"
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: "Rotating seed override (default: today's UTC date as YYYYMMDD)"
+        required: false
+      count:
+        description: "Seed queries per seed"
+        required: false
+        default: "300"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # CI is not a user session: the CLI's usage metrics (ADR-0079) are
+  # opted out on every relate spawn of this lane.
+  DO_NOT_TRACK: "1"
+
+jobs:
+  metamorphic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # The tracking issue is the only write; everything else reads.
+    permissions:
+      contents: read
+      issues: write
+    env:
+      SCRIPTS: testing/expand-workload/skill/scripts
+      DATA: testing/expand-workload/metamorphic
+      COUNT: ${{ github.event.inputs.count || '300' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The canonical Rust preamble (pinned toolchain, mold,
+      # rust-cache), not a hand-copied block.
+      - uses: ./.github/actions/setup-rust-ci
+
+      - name: Build the CLI
+        run: cargo build --release -p relate-cli --bin relate
+
+      - name: Oracle unit tests and canary
+        run: |
+          set -euo pipefail
+          (cd "$SCRIPTS" && python3 -m unittest test_metamorphic)
+          python3 "$SCRIPTS/metamorphic_oracle.py" canary --relate target/release/relate
+
+      - name: Pinned seeds
+        id: pinned
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          seeds=$(grep -v '^#' "$DATA/pinned-seeds.txt" | tr '\n' ' ')
+          python3 "$SCRIPTS/metamorphic_oracle.py" run --relate target/release/relate \
+            --seed $seeds --count "$COUNT" --out pinned.jsonl
+          python3 "$SCRIPTS/metamorphic_oracle.py" triage pinned.jsonl --known "$DATA/known-divergences.txt"
+
+      - name: Rotating seed
+        id: rotating
+        continue-on-error: true
+        env:
+          SEED_INPUT: ${{ github.event.inputs.seed }}
+        run: |
+          set -euo pipefail
+          seed="${SEED_INPUT:-$(date -u +%Y%m%d)}"
+          echo "seed=$seed" >> "$GITHUB_OUTPUT"
+          python3 "$SCRIPTS/metamorphic_oracle.py" run --relate target/release/relate \
+            --seed "$seed" --count "$COUNT" --out rotating.jsonl
+          python3 "$SCRIPTS/metamorphic_oracle.py" triage rotating.jsonl \
+            --known "$DATA/known-divergences.txt" | tee rotating-triage.txt
+
+      # Rotating-seed divergences are exploration findings, not a red lane:
+      # one open issue collects them, one comment per night.
+      - name: Tracking issue
+        if: steps.rotating.outcome == 'failure' && hashFiles('rotating-triage.txt') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SEED: ${{ steps.rotating.outputs.seed }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          title="Metamorphic nightly: divergences on rotating seeds"
+          {
+            echo "Rotating seed $SEED, run $RUN_URL (report in the run's artifacts)."
+            echo
+            echo '```'
+            head -c 6000 rotating-triage.txt
+            echo '```'
+          } > issue-body.md
+          open=$(gh issue list --state open --limit 50 --json number,title \
+            --jq "[.[] | select(.title == \"$title\") | .number][0] // empty" || true)
+          if [ -n "$open" ]; then
+            gh issue comment "$open" --body-file issue-body.md
+          else
+            gh issue create --title "$title" --body-file issue-body.md
+          fi
+
+      - name: Upload the divergence reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: metamorphic-reports
+          path: |
+            pinned.jsonl
+            rotating.jsonl
+          if-no-files-found: ignore
+
+      # Only the pinned lane decides the job's colour.
+      - name: Fail on pinned-seed divergences
+        if: steps.pinned.outcome == 'failure'
+        run: |
+          echo "::error::pinned-seed divergence not in known-divergences.txt (see the Pinned seeds step)"
+          exit 1

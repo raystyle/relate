@@ -6,20 +6,19 @@ use super::{FunctionCategory, FunctionMeta};
 use crate::catalog_meta::{DeprecatedBy, ProcArgMeta};
 
 pub(super) const ENTRIES: &[FunctionMeta] = &[
-    FunctionMeta {
-        name: "id",
-        category: FunctionCategory::Scalar,
-        description: "Returns the id of a `NODE` or `RELATIONSHIP`.",
-        special_signature: None,
-        args: &[
+    FunctionMeta::described(
+        "id",
+        FunctionCategory::Scalar,
+        "Returns the id of a `NODE` or `RELATIONSHIP`.",
+        &[
             ProcArgMeta::described("input", "A node or a relationship.", "NODE | RELATIONSHIP"),
         ],
-        return_type: "INTEGER",
-        deprecated_by: Some(DeprecatedBy::identified(
-            "elementId",
-            "elementId or consider using an application-generated id",
-        )),
-    },
+        "INTEGER",
+    )
+    .deprecated(DeprecatedBy::identified(
+        "elementId",
+        "elementId or consider using an application-generated id",
+    )),
     FunctionMeta::described(
         "elementId",
         FunctionCategory::Scalar,
@@ -325,7 +324,7 @@ pub(super) const ENTRIES: &[FunctionMeta] = &[
     FunctionMeta::described(
         "file",
         FunctionCategory::Scalar,
-        "Returns the absolute path of the file that LOAD CSV is using.",
+        "Returns the source the LOAD CSV clause is reading, as the query spelled it without a local `file:` scheme.",
         &[],
         "STRING",
     ),

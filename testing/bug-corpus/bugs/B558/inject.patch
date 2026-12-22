@@ -1,0 +1,14 @@
+diff --git a/relate/relate-storage/src/snapshot/native/mod.rs b/relate/relate-storage/src/snapshot/native/mod.rs
+index 98f2a72a4..85f6cc204 100644
+--- a/relate/relate-storage/src/snapshot/native/mod.rs
++++ b/relate/relate-storage/src/snapshot/native/mod.rs
+@@ -388,6 +388,9 @@ pub(super) fn empty_without_manifest<G: relate_engine_api::SnapshotGraph>(
+         .into_iter()
+         .chain([ONTOLOGY_DIR])
+         .collect();
++    if relate_core::corpus_trigger!("B558", true) && relate_core::corpus_on!("B558") {
++        return Ok(LoadedSnapshot::empty(0));
++    }
+     let Some(path) = stray_snapshot_object(target, &dirs)? else {
+         return Ok(LoadedSnapshot::empty(0));
+     };

@@ -12,7 +12,7 @@ mod vault_support;
 use std::path::PathBuf;
 
 use relate_storage::{checkpoint, open_store, parse_uri_with_options, SnapshotCodecKind};
-use vault_support::{copy_dir, vault_signature};
+use vault_support::{assert_idempotent_recheckpoint, copy_dir};
 
 fn vault_dirs() -> Vec<PathBuf> {
     // Unset (or empty) is the intended vacuous pass; a set but non-UTF-8
@@ -53,12 +53,8 @@ fn public_vaults_load_checkpoint_and_recheckpoint_stably() {
             "{}: stable across checkpoint",
             dir.display()
         );
-        // Idempotent re-checkpoint: the guarded-file signature is
-        // unchanged, asserted whole (`BTreeMap` equality) like the
-        // odyssey sibling test.
-        let before = vault_signature(&store);
-        checkpoint(&store, &reloaded, None).unwrap();
-        let after = vault_signature(&store);
-        assert_eq!(before, after, "{}: idempotent re-checkpoint", dir.display());
+        // Idempotent re-checkpoint: the one policy spelling the vault
+        // e2e suites share.
+        assert_idempotent_recheckpoint(&store, &reloaded, &dir.display().to_string());
     }
 }

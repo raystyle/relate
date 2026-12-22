@@ -8,6 +8,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use arrow::array::Int64Array;
+use arrow::datatypes::Schema;
 use arrow::record_batch::RecordBatch;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReader;
 use relate_core::{Error, Result};
@@ -17,7 +18,7 @@ use crate::vfs::Vfs;
 
 use super::encode::{ShardError, ShardWriter};
 use super::wide::{self, ColumnType};
-use super::{preflight, source_error, ShardRules, VfsChunkReader, DECODE_BATCH_ROWS};
+use super::{preflight, source_error, IdWindow, ShardRules, VfsChunkReader};
 
 /// A forward cursor over one previous shard's rows, in ascending id order.
 /// Every failure to read the shard is fatal: fewer rows do not avoid it.
@@ -25,8 +26,9 @@ pub(crate) struct ShardCursor {
     /// The shard's path, which every failure names.
     path: String,
     source: VfsChunkReader,
+    source_schema: Arc<Schema>,
     reader: ParquetRecordBatchReader,
-    rules: ShardRules,
+    window: IdWindow,
     held: Option<Held>,
 }
 
@@ -97,16 +99,18 @@ impl ShardCursor {
     ) -> Result<Self> {
         let fail = |error| source_error(path, error);
         let previous = open_previous_shard(vfs, path, kind, range)?;
+        let source_schema = Arc::clone(previous.builder.schema());
         let reader = previous
             .builder
-            .with_batch_size(DECODE_BATCH_ROWS)
+            .with_batch_size(previous.rules.decode_batch_rows())
             .build()
             .map_err(|e| fail(Error::storage(e.to_string())))?;
         Ok(Self {
             path: path.to_owned(),
             source: previous.source,
+            source_schema,
             reader,
-            rules: previous.rules,
+            window: previous.rules.restart(),
             held: None,
         })
     }
@@ -135,6 +139,7 @@ impl ShardCursor {
         ids: &[i64],
         writer: &mut ShardWriter<W>,
     ) -> std::result::Result<Self, ShardError> {
+        let run_cap = wide::max_copied_batch_rows(&self.source_schema, writer.schema());
         let mut rest = ids;
         while let Some(&want) = rest.first() {
             let Some(held) = self.ahead()? else {
@@ -155,6 +160,7 @@ impl ShardCursor {
             if run == 0 {
                 return Err(self.missing(want).into());
             }
+            let run = run.min(run_cap);
             let start = held.next + skip;
             held.next = start + run;
             let rows = held.batch.slice(start, run);
@@ -197,7 +203,7 @@ impl ShardCursor {
             let batch =
                 batch.map_err(|e| source_error(&self.path, Error::storage(e.to_string())))?;
             let ids = self
-                .rules
+                .window
                 .ids(&batch)
                 .map_err(|e| source_error(&self.path, e))?;
             self.held = Some(Held {

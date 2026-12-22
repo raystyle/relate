@@ -1,0 +1,10 @@
+{
+  "name": "@acme/api",
+  "version": "0.9.1",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2"
+  }
+}

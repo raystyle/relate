@@ -18,6 +18,8 @@
 //! wording on stderr and exits 1, so the host renders it under its `Error:`
 //! line.
 
+#![forbid(unsafe_code)]
+
 use relate_git_to_graph::plan;
 use relate_git_to_graph::{git_log, starters, Caps, Envelope};
 use relate_wire::envelope::resolve_dir;
@@ -46,13 +48,7 @@ fn run(child: &mut StdioChild, envelope: Envelope) -> Result<(), String> {
     // reading, the path rule and the pair cap while building the plan
     // (ADR-0392) — an import that would refuse has written nothing.
     let caps = Caps::ADR;
-    let history = git_log::read_history(
-        &dir,
-        opts.max_commits,
-        opts.since.as_deref(),
-        caps.log_bytes,
-    )
-    .map_err(|e| e.to_string())?;
+    let history = git_log::read_history(&dir, &opts, caps.log_bytes).map_err(|e| e.to_string())?;
     let built =
         plan::build(&dir, history, opts.max_changeset, caps.pairs).map_err(|e| e.to_string())?;
     let stats = built.stats();

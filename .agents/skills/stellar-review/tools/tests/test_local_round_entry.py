@@ -32,7 +32,8 @@ MANUAL_MARKER = re.compile(r"^TOOLS=", re.M)
 QUICK_PREFILTER = re.compile(r"Quick is a PRE-FILTER, never a gate")
 QUICK_FULL_ROUND_MANDATORY = re.compile(
     r"the full round \(carried ledger \+ expansion \+ shards\) "
-    r"is still mandatory before every push"
+    r"is still mandatory before the push that opens a PR\. Once the PR "
+    r"is open, skip local rounds: CI's round reviews every push"
 )
 # The mode-choice comparison, same words on both docs surfaces (SKILL.md
 # full version, AGENTS.md one line) — an agent chooses modes by it. The
@@ -59,6 +60,12 @@ def local_branch():
     return region_between(
         read(PREP), r'^if \[ "\$MODE" = "local" \]; then', r"^else$", PREP
     )
+
+
+def merge_base_calls(region):
+    """Every `git merge-base ...` call in a shell region, outside comment
+    lines, in order — one scanner for the guard and its self-test."""
+    return [c.strip() for c in MERGE_BASE_CALL.findall(COMMENT_LINE.sub("", region))]
 
 
 def unwrapped(text):
@@ -134,7 +141,7 @@ class TestLocalRoundEntry(unittest.TestCase):
                     text,
                     QUICK_FULL_ROUND_MANDATORY,
                     f"{label}: the full round must be stated as still "
-                    "mandatory before every push",
+                    "mandatory before the push that opens a PR",
                 )
 
     def test_prep_local_cites_the_step0_scope_rule(self):
@@ -152,28 +159,12 @@ class TestLocalRoundEntry(unittest.TestCase):
         # LABS-955: a rebased branch's stale last_head must not widen the
         # scope via merge-base(LAST, HEAD)
         branch = local_branch()
-        calls = [
-            c.strip() for c in MERGE_BASE_CALL.findall(COMMENT_LINE.sub('', branch))
-        ]
+        calls = merge_base_calls(branch)
         self.assertEqual(
             calls,
             ['merge-base --is-ancestor "$LAST" "$HEAD_SHA" 2>/dev/null',
              "merge-base HEAD origin/main"],
         )
-
-    def test_merge_base_scan_catches_a_call_after_a_semicolon(self):
-        # a forbidden call appended after `;` on an allowed line must
-        # surface as its own extracted call
-        line = (
-            'git merge-base --is-ancestor "$LAST" "$HEAD_SHA" 2>/dev/null'
-            '; git merge-base "$LAST" "$HEAD_SHA"\n'
-        )
-        self.assertEqual(
-            [c.strip() for c in MERGE_BASE_CALL.findall(COMMENT_LINE.sub('', line))],
-            ['merge-base --is-ancestor "$LAST" "$HEAD_SHA" 2>/dev/null',
-             'merge-base "$LAST" "$HEAD_SHA"'],
-        )
-        self.assertEqual(MERGE_BASE_CALL.findall(COMMENT_LINE.sub("", "# git merge-base x\n")), [])
 
     def test_agents_md_leads_with_the_entry_point(self):
         text = read(AGENTS)
@@ -185,9 +176,15 @@ class TestLocalRoundEntry(unittest.TestCase):
         )
         self.assertRegex(
             text,
-            r"the mandatory pre-push gate, not optional",
+            r"the mandatory pre-PR gate, not optional",
             "AGENTS.md: the full local round must stay the mandatory "
-            "pre-push gate",
+            "gate before the push that opens a PR",
+        )
+        self.assertRegex(
+            unwrapped(text),
+            r"Once the PR is open, skip local stellar rounds",
+            "AGENTS.md: once a PR is open, CI's round reviews every push "
+            "and local rounds are skipped",
         )
 
     def test_comparison_sentence_on_both_docs_surfaces(self):
@@ -210,6 +207,26 @@ class TestLocalRoundEntry(unittest.TestCase):
                     f"opencode-review-reusable.yml: CI must keep calling "
                     f"stellar-prep.sh {mode}",
                 )
+
+
+class TestMergeBaseScanner(unittest.TestCase):
+    """Self-test of the scanner the guard above relies on."""
+
+    def test_catches_a_call_after_a_semicolon(self):
+        # a forbidden call appended after `;` on an allowed line must
+        # surface as its own extracted call
+        line = (
+            'git merge-base --is-ancestor "$LAST" "$HEAD_SHA" 2>/dev/null'
+            '; git merge-base "$LAST" "$HEAD_SHA"\n'
+        )
+        self.assertEqual(
+            merge_base_calls(line),
+            ['merge-base --is-ancestor "$LAST" "$HEAD_SHA" 2>/dev/null',
+             'merge-base "$LAST" "$HEAD_SHA"'],
+        )
+
+    def test_ignores_comment_lines(self):
+        self.assertEqual(merge_base_calls("# git merge-base x\n"), [])
 
 
 if __name__ == "__main__":

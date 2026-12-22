@@ -1,0 +1,12 @@
+id = "B468"
+prs = [1574]
+fix_sha = "fa18d255dd26f2b4a40a4713417218151f98e4e8"
+class = "WRONG-RESULT"
+components = ["relate-executor"]
+kind = "switch"
+base_sha = "ddaa520f288d26e4fe572915eb19dcd09c34c678"
+port_tier = 1
+witness = ["relate::a_literal_beside_an_empty_grouping_aggregate_answers_the_literal"]
+fix_tests = ["a_literal_beside_an_empty_grouping_aggregate_answers_the_literal", "compound_constants_beside_an_empty_grouping_aggregate_answer_their_values", "a_parameter_beside_an_empty_grouping_aggregate_answers_its_value", "the_with_projection_and_the_non_empty_input_answer_the_same_constant", "an_empty_non_empty_grouping_still_yields_no_row"]
+predicate_kind = "guard"
+status = "verified"

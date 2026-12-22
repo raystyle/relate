@@ -13,6 +13,7 @@
 //! wording, and those texts keep their meaning there.
 
 use super::*;
+use relate_codec_host::child::*;
 
 // ---------------------------------------------------------------------
 // Pinned authored texts (every platform)
@@ -21,30 +22,30 @@ use super::*;
 #[test]
 fn every_refusal_renders_its_pinned_text() {
     assert_eq!(
-        ProtocolError::NotExecutable {
+        ChildError::NotExecutable {
             exe: "/no/such/exe".to_string()
         }
         .to_string(),
         "the extension executable /no/such/exe was not found or is not executable"
     );
     assert_eq!(
-        ProtocolError::SpawnFailed("no memory".to_string()).to_string(),
+        ChildError::SpawnFailed("no memory".to_string()).to_string(),
         "failed to spawn the extension child: no memory"
     );
     assert_eq!(
-        ProtocolError::EnvelopeWriteFailed("broken pipe".to_string()).to_string(),
+        ChildError::EnvelopeWriteFailed("broken pipe".to_string()).to_string(),
         "failed to send the request envelope to the extension child: broken pipe"
     );
     assert_eq!(
-        ProtocolError::WaitFailed("no child".to_string()).to_string(),
+        ChildError::WaitFailed("no child".to_string()).to_string(),
         "failed to wait for the extension child: no child"
     );
     assert_eq!(
-        ProtocolError::StderrJoinFailed.to_string(),
+        ChildError::StderrJoinFailed.to_string(),
         "failed to collect the extension child's stderr"
     );
     assert_eq!(
-        ProtocolError::ExitFailed {
+        ChildError::ExitFailed {
             code: 3,
             stderr: "boom".to_string()
         }
@@ -52,7 +53,7 @@ fn every_refusal_renders_its_pinned_text() {
         "the extension child exited with 3: boom"
     );
     assert_eq!(
-        ProtocolError::ExitFailed {
+        ChildError::ExitFailed {
             code: 4,
             stderr: String::new()
         }
@@ -60,28 +61,28 @@ fn every_refusal_renders_its_pinned_text() {
         "the extension child exited with 4"
     );
     assert_eq!(
-        ProtocolError::KilledBySignal {
+        ChildError::KilledBySignal {
             signal: Some(9),
             stderr: String::new()
         }
         .to_string(),
-        "the extension child was killed by signal 9 before finishing its MCP session"
+        "the extension child was killed by signal 9 before finishing its session"
     );
     assert_eq!(
-        ProtocolError::KilledBySignal {
+        ChildError::KilledBySignal {
             signal: Some(9),
             stderr: "dying gasp".to_string()
         }
         .to_string(),
-        "the extension child was killed by signal 9 before finishing its MCP session: dying gasp"
+        "the extension child was killed by signal 9 before finishing its session: dying gasp"
     );
     assert_eq!(
-        ProtocolError::KilledBySignal {
+        ChildError::KilledBySignal {
             signal: None,
             stderr: String::new()
         }
         .to_string(),
-        "the extension child was killed before finishing its MCP session"
+        "the extension child was killed before finishing its session"
     );
 }
 
@@ -123,8 +124,10 @@ mod child {
     // language-agnosticism proof).
     use std::path::Path;
 
-    use super::super::*;
+    use serde_json::{Map, Value};
+
     use crate::extensions::testkit::{mcp_child_body, sh_fixture};
+    use relate_codec_host::child::*;
 
     /// The request envelope the tests resolve for the child: two flag
     /// values, the shape the manifest flag table produces.
@@ -139,7 +142,7 @@ mod child {
     /// child reads one envelope line and sees end-of-input, which ends its
     /// session before it sends a request. Returns the outcome of the read
     /// side plus the reaped exit classification.
-    fn run_in(exe: &Path, cwd: &Path) -> Result<String, ProtocolError> {
+    fn run_in(exe: &Path, cwd: &Path) -> Result<(), ChildError> {
         let mut piped = spawn_piped(exe, Some(cwd))?;
         write_envelope_line(&mut piped.stdin, &envelope())?;
         drop(piped.stdin);
@@ -151,7 +154,7 @@ mod child {
     }
 
     /// Write `body` to a fixture script and run it.
-    fn run(body: &str) -> Result<String, ProtocolError> {
+    fn run(body: &str) -> Result<(), ChildError> {
         let dir = tempfile::tempdir().unwrap();
         let exe = sh_fixture(dir.path(), "child.sh", body);
         run_in(&exe, dir.path())
@@ -180,14 +183,12 @@ mod child {
     fn no_argv_reaches_the_child() {
         // The child exits 7 on any argument at all: a clean exit proves the
         // spawn handed it no argv (ADR-0430 §6).
-        let stderr = run("if [ \"$#\" -gt 0 ]; then exit 7; fi").expect("no argv arrives");
-        assert_eq!(stderr, "");
+        run("if [ \"$#\" -gt 0 ]; then exit 7; fi").expect("no argv arrives");
     }
 
     #[test]
     fn a_clean_exit_classifies_as_success() {
-        let stderr = run("exit 0").expect("a clean exit is a clean run");
-        assert_eq!(stderr, "");
+        run("exit 0").expect("a clean exit is a clean run");
     }
 
     #[test]
@@ -195,14 +196,14 @@ mod child {
         let err = run("kill -9 $$").unwrap_err();
         assert_eq!(
             err,
-            ProtocolError::KilledBySignal {
+            ChildError::KilledBySignal {
                 signal: Some(9),
                 stderr: String::new(),
             }
         );
         assert_eq!(
             err.to_string(),
-            "the extension child was killed by signal 9 before finishing its MCP session"
+            "the extension child was killed by signal 9 before finishing its session"
         );
     }
 
@@ -211,7 +212,7 @@ mod child {
         let err = run("echo 'boom' >&2\nexit 3").unwrap_err();
         assert_eq!(
             err,
-            ProtocolError::ExitFailed {
+            ChildError::ExitFailed {
                 code: 3,
                 stderr: "boom".to_string(),
             }
@@ -247,10 +248,7 @@ mod child {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("no-such-child");
         let err = run_in(&missing, dir.path()).unwrap_err();
-        assert!(
-            matches!(err, ProtocolError::NotExecutable { .. }),
-            "{err:?}"
-        );
+        assert!(matches!(err, ChildError::NotExecutable { .. }), "{err:?}");
         assert_eq!(
             err.to_string(),
             format!(
@@ -267,9 +265,6 @@ mod child {
         std::fs::write(&plain, "#!/bin/sh\n").unwrap();
         // Mode 644: present but not executable — the same typed refusal.
         let err = run_in(&plain, dir.path()).unwrap_err();
-        assert!(
-            matches!(err, ProtocolError::NotExecutable { .. }),
-            "{err:?}"
-        );
+        assert!(matches!(err, ChildError::NotExecutable { .. }), "{err:?}");
     }
 }

@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "relate-db"
-version = "1.0.0"
+version = "1.7.1"
 description = "A lightweight, embeddable graph database with Cypher queries"
 readme = "README.md"
 requires-python = ">=3.9"

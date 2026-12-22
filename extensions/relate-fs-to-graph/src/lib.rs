@@ -11,20 +11,23 @@
 //! overflow the call stack — that never follows symlinks. The three write
 //! phases ([`WRITE_FOLDERS`], [`WRITE_FILES`], [`WRITE_EDGES`]) are the
 //! statements the child sends as `write_cypher` calls, each framed by the
-//! manifest's `whole-import` commit policy (ADR-0157): one explicit
-//! transaction around the whole import, so a mid-import failure rolls the
-//! entire graph back. Nodes are `MERGE`d on `path`, so re-importing the
-//! same tree leaves the node and edge counts unchanged. The
-//! `file_content` full-text index ([`INDEX_FILE_CONTENT`]) is the session's
-//! one `update_schema` call, executed at the import's index-creation point
-//! after the write phases.
+//! manifest's `per-batch` commit policy (ADR-0602, ADR-0392's framing):
+//! every writing call commits as its own transaction, so a mid-import
+//! failure leaves the batches that already committed and a re-run of the
+//! import completes the graph. Nodes are `MERGE`d on `path`, so
+//! re-importing the same tree leaves the node and edge counts unchanged.
+//! The `file_content` full-text index ([`INDEX_FILE_CONTENT`]) is the
+//! session's one `update_schema` call, executed at the import's
+//! index-creation point after the write phases.
+
+#![forbid(unsafe_code)]
 
 use std::path::Path;
 
 use serde_json::Value;
 
 use relate_wire::read_cap::{read_capped, CappedRead};
-use relate_wire::{display, file_name};
+use relate_wire::{display, file_name, is_single_path_component};
 
 /// Byte prefix inspected to decide whether a file is text (ADR-0157).
 const PROBE_BYTES: usize = 8 * 1024;
@@ -46,10 +49,12 @@ pub const WRITE_EDGES: &str = "UNWIND $rows AS row \
      MATCH (c) WHERE c.path = row.child \
      MERGE (p)-[:CONTAINS]->(c)";
 
-/// The post-commit index call (ADR-0157): the `file_content` full-text
-/// index over `:File(name, content)`, created after the write phases. `IF
-/// NOT EXISTS` keeps a re-import idempotent; the host executes it at the
-/// point in the session this child places it — after the last write call.
+/// The import's index-creation call (ADR-0157): the `file_content`
+/// full-text index over `:File(name, content)`, created after the write
+/// phases — every batch already committed under the per-batch policy
+/// (ADR-0602). `IF NOT EXISTS` keeps a re-import idempotent; the host
+/// executes it at the point in the session this child places it — after
+/// the last write call.
 pub const INDEX_FILE_CONTENT: &str = "CREATE FULLTEXT INDEX file_content IF NOT EXISTS \
      FOR (f:File) ON EACH [f.name, f.content]";
 
@@ -66,7 +71,12 @@ pub struct IgnorePattern {
 impl IgnorePattern {
     /// Classify a `--ignore-patterns` value: a trailing `/` marks the pattern
     /// directory-only. An empty value, or one that is empty after trimming a
-    /// trailing slash (`/`), is a refusal.
+    /// trailing slash (`/`), is a refusal — and so is a name that is not one
+    /// path component: [`Self::matches`] compares a single component exactly,
+    /// so a separator, the `.`/`..` directory entries, or a root/prefix could
+    /// never match and is refused rather than kept as a silent no-op. The
+    /// path model decides, so `\` counts as a separator exactly where the
+    /// platform says it does.
     pub fn parse(value: &str) -> Result<Self, String> {
         let (name, dir_only) = match value.strip_suffix('/') {
             Some(stripped) => (stripped, true),
@@ -75,6 +85,13 @@ impl IgnorePattern {
         if name.is_empty() {
             return Err(format!(
                 "invalid --ignore-patterns value: '{value}' is empty"
+            ));
+        }
+        // The shared predicate owns the whole rule, trailing separators
+        // included, so there is no second spelling of "one component" here.
+        if !is_single_path_component(name) {
+            return Err(format!(
+                "invalid --ignore-patterns value: '{value}' is not a single path component"
             ));
         }
         Ok(Self {

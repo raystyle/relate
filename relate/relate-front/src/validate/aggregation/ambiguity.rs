@@ -1,18 +1,20 @@
 //! RETURN/WITH grouping-key ambiguity: in an expression that mixes
 //! aggregation with non-aggregation, every non-aggregation variable must be
-//! a grouping-key variable, and the non-aggregation parts must be simple
-//! (variables, property accesses, literals, lists/maps of grouped vars, or
-//! an expression that *is* one of the grouping keys) — anything more
-//! complex is ambiguous.
+//! a grouping-key variable — anything else is ambiguous. The *shape*
+//! discipline over those variables (each leaf an exact key or a property of
+//! a bare-variable key, so `RETURN n.x, n.y + count(n.x)` is ambiguous while
+//! `RETURN n.x, n.x[0] + count(*)` is not) is the planner's
+//! `check_item_grouping`, which sees the clause's grouping keys and the
+//! leaves a nested scope contributes; this module owns the variable-coverage
+//! gate that runs before lowering.
 
 use crate::ident_hash::IdentHashSet;
 use relate_names::SmallName;
 
-use relate_parser::{Expr, ReturnItem};
+use relate_parser::{Expr, ExprKind};
 
-use super::{collect_non_agg_variables, is_projected_item};
 use crate::agg::contains_aggregation;
-use crate::ast::collect::{collect_expr_variables, interp_embeds};
+use crate::ast::collect::collect_expr_variables;
 
 /// The grouping keys of a projection clause, bundled with the derived
 /// facts the ambiguity checks need about them: the variables the key
@@ -21,35 +23,34 @@ use crate::ast::collect::{collect_expr_variables, interp_embeds};
 /// Bundling them keeps the ADR-0198 ruling-1 policy in one place and
 /// collapses the per-leaf pass-through plumbing to a single
 /// `&GroupingKeys` parameter.
-pub(super) struct GroupingKeys<'a> {
-    /// The clause's projection items — the set the shared
-    /// [`is_projected_item`] predicate answers the projected-key question
-    /// against.
-    items: &'a [ReturnItem],
-    /// The grouping-key expressions themselves.
-    keys: &'a [&'a Expr],
-    /// The keys no projected item restates: an explicit `GROUP BY <expr>`
-    /// may name one (this dialect accepts it), and a `*` item never
-    /// answers the item question, so such a key is a key in its own right.
-    bare_keys: Vec<&'a Expr>,
-    vars: IdentHashSet<SmallName>,
-    star: bool,
+#[cfg_attr(test, derive(Clone))]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum GroupingKeys {
+    Star,
+    Vars(IdentHashSet<SmallName>),
 }
 
-impl<'a> GroupingKeys<'a> {
-    pub(super) fn new(items: &'a [ReturnItem], key_exprs: &'a [&'a Expr]) -> Self {
-        Self {
-            items,
-            keys: key_exprs,
-            bare_keys: key_exprs
-                .iter()
-                .copied()
-                .filter(|key| !is_projected_item(items, key))
-                .collect(),
-            vars: grouping_key_vars(key_exprs),
-            // ADR-0198 ruling 1: a `*` item carries every in-scope variable
-            // as a grouping key.
-            star: key_exprs.iter().any(|k| matches!(k, Expr::Star)),
+#[cfg(test)]
+impl std::hash::Hash for GroupingKeys {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Star => 0u8.hash(state),
+            Self::Vars(set) => {
+                1u8.hash(state);
+                let mut names: Vec<&SmallName> = set.iter().collect();
+                names.sort();
+                names.hash(state);
+            }
+        }
+    }
+}
+
+impl GroupingKeys {
+    pub(super) fn new(key_exprs: &[&Expr]) -> Self {
+        if key_exprs.iter().any(|k| matches!(&k.kind, ExprKind::Star)) {
+            Self::Star
+        } else {
+            Self::Vars(grouping_key_vars(key_exprs))
         }
     }
 
@@ -58,39 +59,23 @@ impl<'a> GroupingKeys<'a> {
     /// NAMES extend the model's key variables — an alias behaves exactly
     /// like a key variable (coverage and property-target rule).
     pub(super) fn with_aliases(&self, aliases: impl IntoIterator<Item = SmallName>) -> Self {
-        let mut vars = self.vars.clone();
-        vars.extend(aliases);
-        Self {
-            items: self.items,
-            keys: self.keys,
-            bare_keys: self.bare_keys.clone(),
-            vars,
-            star: self.star,
+        match self {
+            Self::Star => Self::Star,
+            Self::Vars(existing) => {
+                let mut vars = existing.clone();
+                vars.extend(aliases);
+                Self::Vars(vars)
+            }
         }
     }
 
     /// ADR-0198 ruling 1: a `*` item covers every in-scope variable;
     /// otherwise the exact-variable rule decides.
     pub(super) fn covers_variable(&self, v: &SmallName) -> bool {
-        self.star || self.key_variable(v)
-    }
-
-    /// The variable appears in a grouping key expression (or is an
-    /// extended alias) — `*` coverage does NOT apply here: `*` projects
-    /// the variables, not their property expressions, so property
-    /// targets keep the exact-variable rule.
-    fn key_variable(&self, v: &SmallName) -> bool {
-        self.vars.contains(v)
-    }
-
-    /// The expression is structurally identical to one of the clause's
-    /// grouping keys: either a projected item the key list names (the
-    /// shared item predicate's question, restricted to the keys) or a key
-    /// the projection never restates. Being a projected item alone is not
-    /// enough — only a projected *key* is a key.
-    fn matches_key(&self, expr: &Expr) -> bool {
-        (is_projected_item(self.items, expr) && self.keys.iter().any(|key| **key == *expr))
-            || self.bare_keys.iter().any(|key| **key == *expr)
+        match self {
+            Self::Star => true,
+            Self::Vars(vars) => vars.contains(v),
+        }
     }
 }
 
@@ -107,130 +92,41 @@ fn grouping_key_vars(grouping_key_exprs: &[&Expr]) -> IdentHashSet<SmallName> {
 /// Check if an expression that mixes aggregation and non-aggregation is ambiguous.
 /// Returns true if the expression is ambiguous (invalid).
 ///
-/// The rule: in a mixed expression, the non-aggregation variables must all be
-/// grouping key variables (i.e., variables that appear in non-aggregation projection items).
-/// However, the non-agg sub-expression itself must not be a "complex" expression
-/// (i.e., more than a simple variable, property access, literal, or list/map of grouped vars).
+/// The rule this gate owns: in a mixed expression, every non-aggregation
+/// variable must be a grouping-key variable (a variable the clause's key
+/// expressions mention, or a projected alias — [`GroupingKeys`]), and a `*`
+/// key covers every in-scope variable (ADR-0198 ruling 1). Constants,
+/// parameters and pure-aggregate expressions are never ambiguous.
 ///
-/// Special cases that are always valid:
-/// - Constants/literals mixed with aggregation (e.g., count(*) + 10)
-/// - Parameters mixed with aggregation
-/// - Simple variables that are grouping keys (e.g., n + count(*) when n is grouped)
-/// - Property accesses on grouping key variables (e.g., n.age + count(*) when n.age is grouped)
+/// The gate is deliberately variable-level only: whether the non-aggregation
+/// *shape* around those variables is admissible — `n.x + count(*)` beside a
+/// projected `n.x` is, `n.y + count(n.x)` is not — is decided once, by the
+/// planner's `check_item_grouping` leaf discipline, which sees the clause's
+/// grouping keys and the leaves nested scopes contribute. Live Neo4j
+/// 2026.10.1 accepts the shapes this gate admits and the leaf discipline
+/// clears (`MATCH (n) WITH n.x + 1 AS nx RETURN nx, nx - 1 + count(nx)`;
+/// probed 2026-11-21) and rejects exactly what one of the two refuses.
 ///
 /// The caller constructs the [`GroupingKeys`] model once per clause
 /// (base keys for the projection-item check, alias-extended for the
-/// WITH ORDER BY check) and passes it here. The precondition set is
-/// this predicate's own: the expression must actually mix aggregation
-/// with non-aggregation (a non-aggregating expression is never
-/// ambiguous), and a bare aggregate is never ambiguous either.
-pub(super) fn is_ambiguous_aggregation(expr: &Expr, keys: &GroupingKeys) -> bool {
+/// WITH ORDER BY check) and passes it here.
+/// Whether `expr` mixes an aggregation with a variable no grouping key
+/// covers: `None` when it does not, else where the first uncovered variable
+/// was read (ADR-0867; itself `None` for an unspanned node).
+pub(super) fn ambiguous_aggregation_at(
+    expr: &Expr,
+    keys: &GroupingKeys,
+) -> Option<Option<relate_model::Span>> {
     if !contains_aggregation(expr) {
-        return false;
+        return None;
     }
-
-    // Collect non-aggregation variables from the expression
-    let mut non_agg_vars = IdentHashSet::default();
-    collect_non_agg_variables(expr, &mut non_agg_vars);
-
-    // If no non-agg variables, it's not ambiguous (pure agg + constants)
-    if non_agg_vars.is_empty() {
-        return false;
-    }
-
-    // If any non-agg variable is not covered by the grouping keys, it's ambiguous
-    if non_agg_vars.iter().any(|v| !keys.covers_variable(v)) {
-        return true;
-    }
-
-    // Even if all vars are grouping vars, check if the non-agg sub-expression
-    // is more complex than what the grouping keys provide.
-    // The non-agg parts must structurally match a grouping key expression
-    // or be a simple expression built from grouping key variables.
-    check_non_agg_parts_match_keys(expr, keys)
+    // A pure aggregate over constants/parameters has no variable to cover;
+    // any non-agg variable outside the grouping keys is ambiguous.
+    super::non_agg_variable_refs(expr)
+        .into_iter()
+        .find(|(name, _)| !keys.covers_variable(name))
+        .map(|(_, at)| at)
 }
 
-/// Check if non-aggregation sub-expressions in a mixed aggregation expression
-/// structurally match grouping key expressions.
-/// Returns true if there's a mismatch (ambiguous).
-fn check_non_agg_parts_match_keys(expr: &Expr, keys: &GroupingKeys) -> bool {
-    match expr {
-        Expr::Binary(b) => check_mixed_sides(&b.left, &b.right, keys),
-        Expr::Comparison(c) => check_mixed_sides(&c.left, &c.right, keys),
-        Expr::Paren(inner) => check_non_agg_parts_match_keys(inner, keys),
-        Expr::StringInterp(parts) => {
-            interp_embeds(parts).any(|e| check_non_agg_parts_match_keys(e, keys))
-        }
-        _ => false,
-    }
-}
-
-/// Two-sided dispatch shared by the Binary and Comparison arms. Both arms
-/// state the same policy: the planner's IR lowers comparisons to the same
-/// `Expr::Binary` node and checks them identically, so the front end does
-/// too (stellar F-1-11 — the Comparison arm's missing both-sides recursion
-/// was a copy-paste divergence inherited from the original import, not a
-/// ruling).
-///
-/// - Exactly one side aggregates: the other side must be a valid
-///   non-aggregation part.
-/// - Both sides aggregate: recurse into each; a nested mixed sub-expression
-///   can still hide an invalid non-aggregation part.
-/// - Neither side aggregates: nothing to check here.
-fn check_mixed_sides(left: &Expr, right: &Expr, keys: &GroupingKeys) -> bool {
-    let left_agg = contains_aggregation(left);
-    let right_agg = contains_aggregation(right);
-    if left_agg != right_agg {
-        let non_agg_side = if left_agg { right } else { left };
-        return !is_valid_non_agg_part(non_agg_side, keys);
-    }
-    if left_agg {
-        return check_non_agg_parts_match_keys(left, keys)
-            || check_non_agg_parts_match_keys(right, keys);
-    }
-    false
-}
-
-/// Check if a non-aggregation sub-expression is valid (matches a grouping key
-/// or is a simple/constant expression).
-fn is_valid_non_agg_part(expr: &Expr, keys: &GroupingKeys) -> bool {
-    // Constants and literals are always valid
-    match expr {
-        Expr::Literal(_) => return true,
-        Expr::Parameter(_) => return true,
-        Expr::List(items) => {
-            // List of grouped items is fine
-            return items.iter().all(|i| is_valid_non_agg_part(i, keys));
-        }
-        // Map expressions are always valid (they don't reference ungrouped variables)
-        _ => {}
-    }
-
-    // Simple variables covered by the grouping keys are valid.
-    if let Expr::Variable(v) = expr {
-        return keys.covers_variable(v);
-    }
-
-    // Property access: valid when it exactly matches a grouping key
-    // expression, or when it targets a grouping key variable (`*` coverage
-    // does not extend to property expressions — see `key_variable`).
-    if let Expr::Property(p) = expr {
-        if keys.matches_key(expr) {
-            return true;
-        }
-        // Also allow property access on a grouping key variable
-        if let Expr::Variable(v) = &p.expr {
-            return keys.key_variable(v);
-        }
-        return false;
-    }
-
-    // A non-aggregate part that is *verbatim* a grouping key expression is
-    // that key, however complex: `RETURN me.age + you.age, count(*) AS cnt
-    // ORDER BY me.age + you.age + count(*)` (ReturnOrderBy6 [5]) decomposes
-    // the projected expression. Any other complex shape stays ambiguous.
-    if keys.matches_key(expr) {
-        return true;
-    }
-    false
-}
+#[cfg(test)]
+mod tests;

@@ -1,103 +1,76 @@
-//! `IS TYPED` / property-value type checks against `TypeExpr`.
+//! The `IS ::` type-predicate policy over `TypeExpr` — whether a value
+//! satisfies a written type predicate (`x IS :: INTEGER`). The
+//! deliberately different local-callable parameter rule lives in its
+//! own sibling module ([`super::param_type`], ADR-0917); the container
+//! walks both policies read live in their own ([`super::type_walks`]).
 
-use relate_core::{temporal, Value};
+use super::type_walks::{is_property_value, list_elements_admit, vector_matches};
+use relate_core::temporal::TemporalKind;
+use relate_core::Value;
 use relate_ir::{PredefinedType, TypeExpr};
 
 pub(crate) fn value_matches_type(value: &Value, ty: &TypeExpr) -> bool {
+    // The null rule stated once for every arm: a null value admits exactly
+    // the nullable types, with `NOTHING` alone admitting no value at all.
+    if value.is_null() {
+        return admits_null(ty);
+    }
     match ty {
-        TypeExpr::Predefined { kind, not_null } => {
-            if value.is_null() {
-                return !not_null && *kind != PredefinedType::Nothing;
-            }
-            match kind {
-                PredefinedType::Nothing | PredefinedType::Null => false,
-                PredefinedType::Any => true,
-                PredefinedType::Boolean => matches!(value, Value::Bool(_)),
-                PredefinedType::String => matches!(value, Value::String(_)),
-                PredefinedType::Uuid => matches!(value, Value::Uuid(_)),
-                PredefinedType::Integer => matches!(value, Value::Int(_)),
-                PredefinedType::Float => matches!(value, Value::Float(_)),
-                PredefinedType::Date => matches!(
-                    value,
-                    Value::Temporal(
-                        temporal::Temporal::Date(_) | temporal::Temporal::CivilDate { .. }
-                    )
-                ),
-                PredefinedType::Duration => {
-                    matches!(value, Value::Temporal(temporal::Temporal::Duration { .. }))
-                }
-                PredefinedType::Point => matches!(value, Value::Point(_)),
-                PredefinedType::LocalTime => {
-                    matches!(value, Value::Temporal(temporal::Temporal::LocalTime(_)))
-                }
-                PredefinedType::ZonedTime => {
-                    matches!(value, Value::Temporal(temporal::Temporal::Time { .. }))
-                }
-                PredefinedType::LocalDateTime => matches!(
-                    value,
-                    Value::Temporal(
-                        temporal::Temporal::LocalDateTime(_)
-                            | temporal::Temporal::CivilDateTime { .. }
-                    )
-                ),
-                PredefinedType::ZonedDateTime => {
-                    matches!(value, Value::Temporal(temporal::Temporal::DateTime { .. }))
-                }
-                PredefinedType::Node => matches!(value, Value::Node(_)),
-                PredefinedType::Relationship => matches!(value, Value::Relationship(_)),
-                PredefinedType::Path => matches!(value, Value::Path(_)),
-                PredefinedType::Map => matches!(value, Value::Map(_)),
-            }
-        }
-        TypeExpr::List { element, not_null } => {
-            if value.is_null() {
-                !not_null
-            } else {
-                match value {
-                    Value::List(xs) => xs.iter().all(|x| value_matches_type(x, element)),
-                    // A byte array is a LIST<INTEGER NOT NULL> (ADR-0327).
-                    Value::Bytes(b) => b
-                        .iter()
-                        .all(|&x| value_matches_type(&Value::Int(x.into()), element)),
-                    _ => false,
-                }
-            }
-        }
-        TypeExpr::PropertyValue { not_null } => {
-            if value.is_null() {
-                !not_null
-            } else {
-                is_property_value(value)
-            }
-        }
+        TypeExpr::Predefined { kind, .. } => match kind {
+            PredefinedType::Nothing | PredefinedType::Null => false,
+            PredefinedType::Any => true,
+            PredefinedType::Boolean => matches!(value, Value::Bool(_)),
+            PredefinedType::String => matches!(value, Value::String(_)),
+            PredefinedType::Uuid => matches!(value, Value::Uuid(_)),
+            PredefinedType::Integer => matches!(value, Value::Int(_)),
+            PredefinedType::Float => matches!(value, Value::Float(_)),
+            // Every temporal arm reads core's one kind partition
+            // (`Temporal::kind`) — never a second variant list, so a
+            // representation added to a kind answers here unchanged
+            // (the civil far-year forms included, ADR-0683).
+            PredefinedType::Date => matches_kind(value, TemporalKind::Date),
+            PredefinedType::Duration => matches_kind(value, TemporalKind::Duration),
+            PredefinedType::Point => matches!(value, Value::Point(_)),
+            PredefinedType::LocalTime => matches_kind(value, TemporalKind::LocalTime),
+            PredefinedType::ZonedTime => matches_kind(value, TemporalKind::Time),
+            PredefinedType::LocalDateTime => matches_kind(value, TemporalKind::LocalDateTime),
+            PredefinedType::ZonedDateTime => matches_kind(value, TemporalKind::DateTime),
+            PredefinedType::Node => matches!(value, Value::Node(_)),
+            PredefinedType::Relationship => matches!(value, Value::Relationship(_)),
+            PredefinedType::Path => matches!(value, Value::Path(_)),
+            PredefinedType::Map => matches!(value, Value::Map(_)),
+        },
+        TypeExpr::List { element, .. } => list_elements_admit(value, element, value_matches_type),
+        TypeExpr::PropertyValue { .. } => is_property_value(value),
         TypeExpr::Union(items) => items.iter().any(|t| value_matches_type(value, t)),
         TypeExpr::Vector {
-            coord,
-            dimension,
-            not_null,
-        } => {
-            if value.is_null() {
-                return !not_null;
-            }
-            matches!(
-                value,
-                Value::Vector { coord: actual, values }
-                    if coord.as_ref().is_none_or(|c| c == actual.canonical_name())
-                        && dimension.is_none_or(|d| d as usize == values.len())
-            )
-        }
+            coord, dimension, ..
+        } => vector_matches(value, coord.as_deref(), *dimension),
     }
 }
 
-/// Whether `value` is storable as a property value — the exact predicate
-/// `SET n.p = value` admits, derived from the one property-value walk
-/// ([`crate::props::property_value_invalidity`]) instead of a second
-/// taxonomy: a value is a property value when it is non-null and the walk
-/// finds no invalidity. An empty list is therefore a property value (the
-/// walk has no item to reject), matching `SET n.p = []` and
-/// `[] IS :: ANY PROPERTY VALUE` on the reference engine.
-pub(crate) fn is_property_value(value: &Value) -> bool {
-    !value.is_null() && crate::props::property_value_invalidity(value).is_none()
+/// Whether a null value admits `ty` — the one null-acceptance derivation
+/// every null read of both type policies shares: a nullable type admits
+/// its null, `NOTHING` alone admits no value at all, and a union admits
+/// null when any member does.
+fn admits_null(ty: &TypeExpr) -> bool {
+    match ty {
+        TypeExpr::Predefined {
+            kind: PredefinedType::Nothing,
+            ..
+        } => false,
+        TypeExpr::Predefined { not_null, .. }
+        | TypeExpr::List { not_null, .. }
+        | TypeExpr::PropertyValue { not_null }
+        | TypeExpr::Vector { not_null, .. } => !*not_null,
+        TypeExpr::Union(items) => items.iter().any(admits_null),
+    }
+}
+
+/// Whether `value` is a temporal of `kind` — the one predicate every
+/// temporal `IS ::` arm reads.
+fn matches_kind(value: &Value, kind: TemporalKind) -> bool {
+    value.as_temporal().is_some_and(|t| t.kind() == kind)
 }
 
 #[cfg(test)]
@@ -164,13 +137,14 @@ mod tests {
         ));
     }
 
-    // ADR-0327: a byte array is a sequence value, not a property value --
-    // the UUID addition must not widen the set that far.
+    // ADR-0915: a byte array is a storable property value, so it belongs to
+    // the property value set; a list holding one still does not.
     #[test]
-    fn bytes_stay_out_of_the_property_value_set() {
+    fn bytes_are_in_the_property_value_set() {
         let bytes = Value::Bytes(vec![1u8, 2].into());
-        assert!(!is_property_value(&bytes));
-        assert!(!value_matches_type(
+        assert!(is_property_value(&bytes));
+        assert!(!is_property_value(&Value::List(vec![bytes.clone()].into())));
+        assert!(value_matches_type(
             &bytes,
             &TypeExpr::PropertyValue { not_null: true }
         ));

@@ -40,13 +40,17 @@
   ;; before any test code runs.
   :run {:jvm-opts ["-Djava.awt.headless=true"]
         :main-opts ["-m" "jepsen.relate"]}
-  ;; The checker-contract suite (clojure -M:test): synthetic histories
-  ;; pin the lane checkers' semantics — the relaxed bounds, the
-  ;; negative control's inversion, and v1's full-mode invariants —
-  ;; without a docker roundtrip. No extra deps: clojure.test only.
+  ;; The unit-test gate (clojure -M:test): runs the namespaces listed in
+  ;; test/jepsen/relate/test_runner.clj — synthetic histories and stubbed
+  ;; answers, no docker roundtrip. No extra deps: clojure.test only.
   :test {:extra-paths ["test"]
          :jvm-opts ["-Djava.awt.headless=true"]
-         :main-opts ["-m" "jepsen.relate.checker-test"]}
+         :main-opts ["-m" "jepsen.relate.test-runner"]}
+  ;; The HTTP managed-transaction scenarios (REL8-3451): happy path,
+  ;; rollback, concurrent-lease (404/42000) and idle expiry (42N90)
+  ;; over the tx routes, against a live DB node (run-http-tx.sh).
+  :http-tx {:jvm-opts ["-Djava.awt.headless=true"]
+            :main-opts ["-m" "jepsen.relate.http-tx-scenarios"]}
   ;; The conflict-granularity measurement (LABS-652): two concurrent
   ;; explicit txns SETting different properties of the same node.
   :granularity {:jvm-opts ["-Djava.awt.headless=true"]

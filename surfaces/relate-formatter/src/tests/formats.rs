@@ -109,9 +109,10 @@ fn test_jsonl_format() {
 
 #[test]
 fn test_json_non_finite_floats_render_as_display_strings() {
-    // ADR-0280: NaN/±Inf render as the JSON strings "NaN"/"Inf"/"-Inf" (the
-    // `CypherValue` Display spellings) in both JSON and JSONL modes — never
-    // `null`, which was indistinguishable from a genuine null (LABS-165).
+    // ADR-0858 (updating ADR-0280): NaN/±Infinity render as the JSON strings
+    // "NaN"/"Infinity"/"-Infinity" (the `float_text` / `CypherValue` Display
+    // spellings) across JSON and JSONL modes — never `null`, which was
+    // indistinguishable from a genuine null (LABS-165).
     let cols = vec!["val".to_string()];
     let rows = vec![
         vec![CypherValue::Float(f64::NAN)],
@@ -123,8 +124,8 @@ fn test_json_non_finite_floats_render_as_display_strings() {
     let parsed: serde_json::Value =
         serde_json::from_str(&render(Mode::Json, &cols, &rows)).unwrap();
     assert_eq!(parsed[0]["val"], serde_json::json!("NaN"));
-    assert_eq!(parsed[1]["val"], serde_json::json!("Inf"));
-    assert_eq!(parsed[2]["val"], serde_json::json!("-Inf"));
+    assert_eq!(parsed[1]["val"], serde_json::json!("Infinity"));
+    assert_eq!(parsed[2]["val"], serde_json::json!("-Infinity"));
     // A genuine null stays JSON null — the encodings never collide.
     assert_eq!(parsed[3]["val"], serde_json::Value::Null);
 
@@ -139,8 +140,8 @@ fn test_json_non_finite_floats_render_as_display_strings() {
         vals,
         vec![
             serde_json::json!("NaN"),
-            serde_json::json!("Inf"),
-            serde_json::json!("-Inf"),
+            serde_json::json!("Infinity"),
+            serde_json::json!("-Infinity"),
             serde_json::Value::Null,
         ]
     );
@@ -196,10 +197,10 @@ fn envelope_has_columns_rows_and_truncated_on_one_line() {
     assert_eq!(out.lines().count(), 1, "{out}");
     assert_eq!(
         out,
-        concat!(
-            "{\"columnTypes\":[\"INTEGER\",\"LIST\"],\"columns\":[\"a\",\"l\"],",
-            "\"notifications\":[],\"rows\":[{\"a\":1,\"l\":[1,2]}],\"truncated\":false}\n"
-        )
+        envelope_of_a_read(concat!(
+            "{\"columns\":[\"a\",\"l\"],\"columnTypes\":[\"INTEGER\",\"LIST\"],",
+            "\"rows\":[{\"a\":1,\"l\":[1,2]}],\"truncated\":false,\"notifications\":[]"
+        ))
     );
 }
 
@@ -209,8 +210,10 @@ fn envelope_of_an_empty_result_still_lists_its_columns() {
     let out = render(Mode::Envelope, &cols, &[]);
     assert_eq!(
         out,
-        "{\"columnTypes\":[\"ANY\",\"ANY\"],\"columns\":[\"n\",\"p\"],\"notifications\":[],\
-         \"rows\":[],\"truncated\":false}\n"
+        envelope_of_a_read(
+            "{\"columns\":[\"n\",\"p\"],\"columnTypes\":[\"ANY\",\"ANY\"],\
+         \"rows\":[],\"truncated\":false,\"notifications\":[]"
+        )
     );
 }
 
@@ -219,7 +222,9 @@ fn envelope_of_a_columnless_result_is_empty_arrays() {
     let out = render(Mode::Envelope, &[], &[]);
     assert_eq!(
         out,
-        "{\"columnTypes\":[],\"columns\":[],\"notifications\":[],\"rows\":[],\"truncated\":false}\n"
+        envelope_of_a_read(
+            "{\"columns\":[],\"columnTypes\":[],\"rows\":[],\"truncated\":false,\"notifications\":[]"
+        )
     );
 }
 
@@ -351,6 +356,23 @@ fn table_mode_boxes_each_explain_plan_line() {
 }
 
 #[test]
+fn table_mode_escapes_a_control_character_in_a_details_cell() {
+    // LABS-825: a string seek bound carries the statement's own text into
+    // the `Details` line, raw; the table's one cell-escaping boundary
+    // spells the ESC exactly once and no raw control byte reaches the
+    // terminal.
+    let node = relate::PlanNode::new(
+        "NodeIndexSeek",
+        "RANGE INDEX n:Person(name) WHERE name = 'a\u{1b}[31mb'".to_string(),
+        Vec::new(),
+        Vec::new(),
+    );
+    let s = render_plan(Mode::Table, &[], &[], &PlanFixture::of(&node), &[]);
+    assert!(s.contains("name = 'a\\u{1B}[31mb'"), "{s}");
+    assert!(!s.contains('\u{1b}'), "raw ESC leaked: {s:?}");
+}
+
+#[test]
 fn table_mode_renders_profile_metric_columns() {
     // ADR-0344 phase 2 + metric fields: a PROFILE tree (a node carrying
     // metrics) renders the `Rows | Time (ms) | Db Hits | Memory (Bytes)`
@@ -393,7 +415,7 @@ fn table_mode_renders_profile_metric_columns() {
             "+ ProduceResults",
             "0",
             "1 item(s)",
-            &metrics.rows.to_string(),
+            &metrics.rows.expect("counted rows").to_string(),
             &time_ms,
             &time_ms,
             &metrics.db_hits.to_string(),
@@ -412,14 +434,15 @@ fn table_mode_renders_profile_metric_columns() {
 /// swapped walk would panic on the decorated float estimate.
 #[test]
 fn the_wire_and_tree_roles_are_distinct() {
-    let mut node = relate::PlanNode::new(
+    let node = relate::PlanNode::new(
         "ProduceResults",
         "1 item(s)".to_string(),
         Vec::new(),
         Vec::new(),
     );
-    node.estimated_rows = Some(3);
-    let wire = relate::value_to_cypher(&node.to_neo4j_value("Query: RETURN 1\nPlan:"));
+    let node = node.with_estimate(3, relate_model::wire::EstimateProvenance::Measured);
+    let wire = relate::plan_value_to_cypher(&node.to_neo4j_value("Query: RETURN 1\nPlan:"))
+        .expect("the fixture's plan sits far under the budget");
     let tree = PlanFixture::of(&node);
     let header = vec!["Query: RETURN 1".to_string(), "Plan:".to_string()];
     let cols = vec!["plan".to_string()];
@@ -517,10 +540,49 @@ fn json_mode_emits_the_structured_plan_object() {
     assert_eq!(json["plan"]["operatorType"], "ProduceResults");
     // The text rows are not emitted beside the tree: the plan IS the
     // machine-native output. ADR-0363 decision 9 adds the complete (here
-    // empty) notification list beside it, the plan object's second key.
+    // empty) notification list beside it, and REL8-2806 the plan-derived
+    // query type (ADR-0162/ADR-0332) — the plan object's three keys.
     assert!(json.get("rows").is_none());
     assert_eq!(json["notifications"], serde_json::json!([]));
-    assert_eq!(json.as_object().unwrap().len(), 2);
+    assert_eq!(json["queryType"], "r");
+    assert_eq!(json.as_object().unwrap().len(), 3);
+}
+
+/// REL8-2806: the `queryType` emit reads the bundle's classification, not
+/// a constant — a write-classified fixture renders `w` in the machine
+/// modes (the engine-level classes are the planner's own tests; the CLI's
+/// end-to-end `--classify` pins ride the real engine in e2e_classify).
+#[test]
+fn machine_modes_render_the_bundles_own_query_type() {
+    let header = vec!["Query: CREATE (n)".to_string(), "Plan:".to_string()];
+    let fixture = plan_fixture();
+    let make_kind =
+        || notified_presentation_roles(&fixture.value, &fixture.value, &header, &[], false);
+    let write = || StatementOutcome {
+        query_type: relate::QueryType::Write,
+        ..StatementOutcome::default()
+    };
+    let cols: &[String] = &[];
+    let rows: &[Vec<CypherValue>] = &[];
+    let json = render_with_outcome(
+        Formatter::new(Mode::Json),
+        cols,
+        rows,
+        make_kind(),
+        None,
+        write(),
+    );
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(json["queryType"], "w", "{json}");
+    let toon = render_with_outcome(
+        Formatter::new(Mode::Toon),
+        cols,
+        rows,
+        make_kind(),
+        None,
+        write(),
+    );
+    assert!(toon.contains("queryType:\n  w\n"), "{toon}");
 }
 
 #[test]
@@ -558,7 +620,10 @@ fn toon_mode_renders_the_structured_plan_tree() {
             "  {\"args\":{\"Details\":\"1 item(s)\",\"Id\":0},\"identifiers\":[],\"operatorType\":\"ProduceResults\"}\n",
             // ADR-0363 decision 9: the complete list beside `plan:`.
             "notifications:\n",
-            "  []\n")
+            "  []\n",
+            // REL8-2806: the plan-derived query type as a bare token.
+            "queryType:\n",
+            "  r\n")
     );
 }
 
@@ -601,7 +666,7 @@ fn table_mode_renders_the_warnings_column_and_footer_line() {
 #[test]
 fn table_mode_escapes_the_warnings_footer() {
     // The footer embeds the same warning texts as the `Warnings` cells, and
-    // `AllNodesScan` carries catalog index text — a control sequence in an
+    // `LabelDisjunctionScan` carries catalog index text — a control sequence in an
     // index label must not reach the terminal raw.
     let cols = vec!["plan".to_string()];
     let rows = vec![
@@ -614,8 +679,8 @@ fn table_mode_escapes_the_warnings_footer() {
         Vec::new(),
         vec![
             relate::PlanNode::new("AllNodesScan", "(n)".to_string(), Vec::new(), Vec::new())
-                .with_warnings(vec![relate::PlanWarning::AllNodesScan {
-                    index: ":Person(\u{1b}[31m)".to_string(),
+                .with_warnings(vec![relate::PlanWarning::LabelDisjunctionScan {
+                    indexes: ":Person(\u{1b}[31m)".to_string(),
                 }]),
         ],
     );
@@ -649,7 +714,10 @@ fn row_cap_records_ride_in_band_per_mode() {
     let kept = vec![vec![CypherValue::Int(1)], vec![CypherValue::Int(2)]];
     // The cut's one stored fact is the total; the kept count is the
     // fixture's rows themselves.
-    let cap = RowCap { total: 5 };
+    let cap = RowCap {
+        total: 5,
+        by: RowCapBy::Rows,
+    };
 
     // jsonl: the rows, then the keyed terminal record — the last line of
     // the statement's stream names both counts.
@@ -671,11 +739,11 @@ fn row_cap_records_ride_in_band_per_mode() {
     // key's presence policy (present only when cut).
     assert_eq!(
         render_cap(Mode::Envelope, &cols, &kept, cap),
-        concat!(
-            "{\"columnTypes\":[\"INTEGER\"],\"columns\":[\"i\"],\"notifications\":[],",
-            "\"rowCap\":{\"kept\":2,\"total\":5},\"rows\":[{\"i\":1},{\"i\":2}],",
-            "\"truncated\":true}\n"
-        )
+        envelope_of_a_read(concat!(
+            "{\"columns\":[\"i\"],\"columnTypes\":[\"INTEGER\"],",
+            "\"rows\":[{\"i\":1},{\"i\":2}],\"truncated\":true,",
+            "\"rowCap\":{\"kept\":2,\"total\":5},\"notifications\":[]"
+        ))
     );
 
     // toon: a terminal `rowCap:` entry, the counts as one inline compact
@@ -692,4 +760,18 @@ fn row_cap_records_ride_in_band_per_mode() {
     // csv: the strict format carries no record — the stream stays pure.
     let out = render_cap(Mode::Csv, &cols, &kept, cap);
     assert_eq!(out, "i\n1\n2\n");
+}
+
+/// The borderless text grid measures and pads in display columns, so a
+/// CJK or emoji cell lines up with ASCII rows in both alignments.
+#[test]
+fn text_grid_lines_align_wide_characters() {
+    let rows: Vec<Vec<String>> = [["name", "n"], ["漢字", "10"], ["🎉x", "2"], ["ab", "300"]]
+        .iter()
+        .map(|row| row.iter().map(|c| c.to_string()).collect())
+        .collect();
+    let lines = text_grid_lines(&rows, &[ColumnAlign::Left, ColumnAlign::Right]);
+    assert_eq!(lines, ["name    n", "漢字   10", "🎉x     2", "ab    300"]);
+    let widths: Vec<usize> = lines.iter().map(|l| line_width(l)).collect();
+    assert!(widths.iter().all(|&w| w == widths[0]), "{widths:?}");
 }

@@ -13,7 +13,8 @@ relate push --to CREDS --database PATH \
 - `--to CREDS` — required: the same env file `pull`'s `--from` reads
   (`NEO4J_URI`, `NEO4J_USERNAME`, `NEO4J_PASSWORD`, optional
   `NEO4J_DATABASE`), or a Query API URI (username/password then from the
-  process environment).
+  process environment). The env file may be `/dev/stdin`, `/dev/fd/N` or
+  `<(...)` (Unix only) to avoid a file on disk.
 - `--database PATH` — required source store (not `:memory:`).
 - Scope: `--query Q` (what the statements RETURN — nodes, rels, paths),
   `--labels`, `--types`, or nothing (the whole store). Exactly one.
@@ -34,7 +35,12 @@ node/relationship key constraints (composite keys included), nodes and rels
 are grouped by entity and sent as batched parameterized
 `UNWIND $rows AS row MERGE (n:`Label` {key: row.key}) SET …` statements,
 and every value is a typed parameter, so `DATE`, `POINT`, `UUID` and
-vector properties keep their Cypher type on the remote. A label with no
+vector properties keep their Cypher type on the remote. Each batch is
+sent at the lowest typed-JSON dialect that carries its values (v1.0 for
+base types; a `VECTOR` property needs v1.1, Neo4j 2025.11+; a `UUID`
+needs v1.2, Neo4j 2026.07+) — gotcha: an older server that rejects the
+dialect answers HTTP 415 and the push fails that batch naming the
+dialect and the value type that gated it. A label with no
 merge key is reported and skipped by default — `--merge-key` supplies a
 key, `--unkeyed-labels create` switches to one-shot (non-idempotent)
 `CREATE` rows. Before each write the remote's current keyed rows are

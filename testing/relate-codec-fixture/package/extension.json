@@ -1,0 +1,8 @@
+{
+  "kind": "codec",
+  "name": "lines-codec",
+  "version": "0.1.0",
+  "protocol": "relate-codec/1",
+  "format": "lines",
+  "executable": "lines-codec"
+}

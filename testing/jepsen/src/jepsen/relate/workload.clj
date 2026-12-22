@@ -99,6 +99,16 @@
   [steps]
   (gen/nemesis (gen/once {:type :info :f (last steps)})))
 
+(defn lane-phases
+  "The Elle lanes' generator: the concurrent phase, the recovery step
+  when a fault cycle ran, then any `tail` phases (the bank's final
+  read)."
+  [ops {:keys [fault-cycle] :as opts} & tail]
+  (apply gen/phases
+         (limited ops opts)
+         (when fault-cycle (stop-faults-phase fault-cycle))
+         tail))
+
 (defn final-read-phase
   "One client performs the final read."
   []

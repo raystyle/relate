@@ -10,6 +10,13 @@
 //!   rebinding-name vocabulary of a quantified group, the element-level
 //!   spelling and the whole-group one that adds the group's own subpath
 //!   variable;
+//! - [`node_occurrence_counts`] — the node-variable occurrence counts
+//!   of one path pattern, the repeated-variable fact (REL8-2023 issue
+//!   21) the walk compiler's scan-gate rule and the count-only
+//!   recognizer's shape guard both read;
+//! - [`binds_a_null`] — whether the entering row pre-binds a pattern name
+//!   to null, which makes the pattern match nothing (REL8-2023 issue 34),
+//!   asked once per input row by the per-path engine fork;
 //! - [`gpm_path_mode_allows`] and [`path_mode_requires_unique_rels`] —
 //!   the per-path mode check table and its uniqueness half;
 //! - [`inlined_all_reduces`] and [`InlinedAllReduce`] — the MATCH-WHERE
@@ -39,12 +46,17 @@
 //! terminal `bind_eval_path` among the consumers), so its home is the
 //! crate's lowest shared tier, not this exec-level one.
 
+use crate::exec::order_basis::OrderBasis;
 use crate::UsedSet;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
+use super::expr_safety::is_bare_node_scan_of;
 use relate_core::{NodeId, RelId, Result, Value};
-use relate_ir::{Expr, PathMode, PathPattern, PatternElement, QuantifiedPathPattern};
+use relate_ir::{
+    each_element_binding_name, each_group_binding_name, Expr, PathMode, PathPattern,
+    PatternElement, QuantifiedPathPattern,
+};
 use relate_names::SmallName;
 
 use crate::eval::{candidate_passes, expr_vars};
@@ -55,9 +67,12 @@ use super::aggregate::Aggregation;
 use super::match_cap::MatchCap;
 use super::sink::{finish_match_row, SinkProjection};
 
-/// The names a quantified group's inner elements bind: the variables of
-/// its inner node and rel elements plus the nested groups' subpath
-/// variables — the element-level half of the rebinding-name vocabulary.
+/// The names a quantified group's inner elements bind *as elements*: the
+/// variables of its inner node and rel elements plus the nested groups'
+/// subpath variables — the element-level half of the rebinding-name
+/// vocabulary, whose whole-element form is
+/// [`each_element_binding_name`] (it also walks a nested group's inner
+/// names, which element (`gpm_group_names`) is not the spelling of).
 /// The consumers whose vocabulary ends there read this spelling directly,
 /// each for a stated reason: the allReduce inliner's group lists (the
 /// group's own subpath variable is a constructed path, not an iteration
@@ -91,10 +106,7 @@ pub(crate) fn gpm_group_names(elements: &[PatternElement], out: &mut Vec<String>
 /// this is the one home of that append, so no consumer hand-rolls a
 /// second one beside it.
 pub(crate) fn gpm_group_vocabulary(qpp: &QuantifiedPathPattern, out: &mut Vec<String>) {
-    gpm_group_names(&qpp.elements, out);
-    if let Some(name) = &qpp.subpath_variable {
-        push_new(out, name);
-    }
+    each_group_binding_name(qpp, &mut |name| push_new(out, name));
 }
 
 /// The vocabulary helpers' dedupe policy: a name already accumulated
@@ -104,6 +116,22 @@ fn push_new(out: &mut Vec<String>, name: &SmallName) {
     if !out.iter().any(|n| name == n.as_str()) {
         out.push(name.to_string());
     }
+}
+
+/// Node-variable occurrence counts of one path pattern — the one home
+/// of the repeated-variable fact (REL8-2023 issue 21), which the walk
+/// compiler's scan-gate rule (`predicate_spec::PathVars::of`) and the
+/// count-only recognizer's shape guard (`shortcut_common::node_vars_unique`)
+/// both read: a variable on more than one node entry of the path (a
+/// cycle closing onto it) never takes a scan gate.
+pub(crate) fn node_occurrence_counts(pattern: &PathPattern) -> HashMap<String, usize> {
+    let mut counts = HashMap::new();
+    for np in &pattern.nodes {
+        if let Some(v) = &np.variable {
+            *counts.entry(v.to_string()).or_default() += 1;
+        }
+    }
+    counts
 }
 
 /// The one path-mode → relationship-uniqueness policy: the modes whose
@@ -213,11 +241,11 @@ pub(crate) fn inlined_all_reduces<'c>(
     row: &Row,
     conjuncts: &'c [Expr],
 ) -> Vec<InlinedAllReduce<'c>> {
-    // A path selector chooses among the pattern's full candidate set (a
-    // MATCH-WHERE predicate narrows the already-selected path, CIP-60
-    // scenario 8's semantics), so the mid-path pruning must stand down —
-    // the same selector gate the early conjuncts take (`gpm/early`).
-    if path.selector.is_some() {
+    // A selective path selector chooses among the pattern's full candidate set
+    // (a MATCH-WHERE predicate narrows the already-selected path), so the
+    // mid-path pruning must stand down — the same selector gate the early
+    // conjuncts take (`gpm/early`).
+    if path.has_selective_selector() {
         return Vec::new();
     }
     let quantifieds: Vec<&QuantifiedPathPattern> = path
@@ -373,23 +401,50 @@ fn initial_refs_only_bound_names(
     vars.iter().all(|name| bound.contains(name))
 }
 
-/// The names one pattern element binds: a node or relationship variable,
-/// or a quantified element's subpath variable and group variables — the
-/// per-element spelling [`gpm_group_names`] owns for the plain kinds (a
-/// single-element slice: that helper walks elements, and this element is
-/// one), [`gpm_group_vocabulary`] for a quantified one.
-fn element_binding_names(element: &PatternElement, out: &mut HashSet<String>) {
-    let mut names = Vec::new();
-    match element {
-        PatternElement::Node(_) | PatternElement::Relationship(_) => {
-            gpm_group_names(std::slice::from_ref(element), &mut names);
-        }
-        PatternElement::Quantified(qpp) => gpm_group_vocabulary(qpp, &mut names),
+/// Whether the entering row pre-binds a name this pattern binds to `null`
+/// — such a row matches nothing. A `null` in the row is a *binding* (a
+/// failed `OPTIONAL MATCH`, a `WITH null AS x`, a null list element), and
+/// no node, relationship or trail is null, so no binding the pattern makes
+/// can reconcile with it: the classic walker's `Binding::Mismatch`, and
+/// the Neo4j-verified answer for every spelling (REL8-2023 issue 34, where
+/// the GPM engine rebound the name instead). The engine's own null
+/// placeholders are inserted mid-walk — a later-declared non-local singleton
+/// is pre-bound on the walk's own base row, never the entering one
+/// (ADR-0335, ADR-0674) — so the row rule cannot see one. One clause-level
+/// reader ([`binds_a_null_in_any`]), on a clause-produced row, never in the
+/// per-path fork: an enclosing quantification's predicate hands that fork a
+/// row that already carries its own element names as null placeholders
+/// (ADR-0335 §5), which are not clause bindings — the `EXISTS { }` probe's
+/// own path is that residual.
+pub(crate) fn binds_a_null(row: &Row, path: &PathPattern) -> bool {
+    let mut found = false;
+    for element in &path.elements {
+        each_element_binding_name(element, &mut |name| {
+            found |= matches!(row.get_name(name), Some(Value::Null));
+        });
     }
-    out.extend(names);
+    found
+}
+
+/// [`binds_a_null`] over every pattern of one clause — the clause-level
+/// admission rule both of its readers call: the `MATCH` ladder (which drops
+/// such a row from the clause's input, so every rung answers the same row)
+/// and the walker's per-row entry (which answers it with no match, so an
+/// `OPTIONAL MATCH` pads its null-extended row).
+pub(crate) fn binds_a_null_in_any(patterns: &[PathPattern], row: &Row) -> bool {
+    patterns.iter().any(|pattern| binds_a_null(row, pattern))
+}
+
+/// The names one pattern element binds, as a set — [`each_element_binding_name`]
+/// collected, the spelling the mid-path inliner's binding walk reads.
+fn element_binding_names(element: &PatternElement, out: &mut HashSet<String>) {
+    each_element_binding_name(element, &mut |name| {
+        out.insert(name.to_string());
+    });
 }
 
 /// What a row that passed the reduce's checks becomes.
+#[derive(Clone, Copy)]
 pub(crate) enum ReduceSink<'a> {
     /// The filter-only reduce `match_clause` builds when a cap rides a
     /// `WHERE`-bearing walk without a sink projection (LABS-853): the
@@ -415,17 +470,58 @@ impl<'a> ReduceSink<'a> {
             (None, None) => Self::Filter,
         }
     }
+
+    /// Whether this sink takes rows irrevocably: a fold consumes each raw
+    /// row and returns nothing, so a consumer that could still hand rows
+    /// back — a later run's decline, the walker's re-offer — must park
+    /// them instead of emitting. The one spelling of that classification:
+    /// the variant, never a second `matches!(…, Fold(_))` at a use site.
+    pub(crate) fn irrevocable(&self) -> bool {
+        matches!(self, Self::Fold(_))
+    }
 }
 
 /// What the last pattern of a `MATCH` evaluates before a row is stored
 /// — the plain spec bundle `reduce_row` reads (moved from `expand`, the
 /// home every consumer already reaches).
+#[derive(Clone, Copy)]
 pub(crate) struct MatchReduce<'a> {
     pub sink: ReduceSink<'a>,
     pub patterns: &'a [PathPattern],
     pub where_clause: Option<&'a Expr>,
     pub params: &'a BTreeMap<String, Value>,
-    pub cypher_version: Option<u32>,
+    /// The clause walks exactly one input row, so its one pattern's
+    /// start-node scan is the clause's whole stream — the fact that lets an
+    /// ordered window stop that scan ([`MatchTail::window_basis`]). The
+    /// pattern-shape half of the question is answered there from
+    /// `patterns` and `where_clause`.
+    pub single_input: bool,
+}
+
+impl<'a> MatchReduce<'a> {
+    /// The folding sink attached to this reduce, if any.
+    pub(crate) fn fold(&self) -> Option<&'a dyn RowFold> {
+        match self.sink {
+            ReduceSink::Fold(fold) => Some(fold),
+            ReduceSink::Filter | ReduceSink::Project(_) => None,
+        }
+    }
+
+    /// Split a folding reduce into its [`RowFold`] and a [`ReduceSink::Filter`]
+    /// copy so callers that buffer rows before committing to a fold can still
+    /// run the same inline/`WHERE` filter inside the loop. Returns `None` for
+    /// non-folding sinks (`Filter`, `Project`) so a sink projection is never
+    /// silently dropped.
+    pub(crate) fn defer_fold(&self) -> Option<(&'a dyn RowFold, Self)> {
+        let fold = self.fold()?;
+        Some((
+            fold,
+            Self {
+                sink: ReduceSink::Filter,
+                ..*self
+            },
+        ))
+    }
 }
 
 /// A consumer that takes a `MATCH`'s finished rows one at a time instead of
@@ -433,6 +529,81 @@ pub(crate) struct MatchReduce<'a> {
 /// without naming the aggregation's lifetime.
 pub(crate) trait RowFold {
     fn offer(&self, graph: &ExecGraph<'_>, row: Row) -> Result<()>;
+
+    /// The order this consumer's top-k window is keyed by first, when a
+    /// candidate stream of that order exists — the static half of
+    /// [`Self::order_saturated`]. A clause that is one bare node scan binding
+    /// the basis variable hands such a window to the walker, whose
+    /// start-node loop can stop once the window is full, instead of to a
+    /// rung that builds a row for every candidate first.
+    fn window_basis(&self) -> Option<OrderBasis> {
+        None
+    }
+
+    /// Whether this consumer is a full window, so that no row offered later
+    /// from a stream arriving in [`Self::window_basis`]'s order can enter
+    /// it. The walk's start-node loop reads it to stop scanning
+    /// (`ScanCaps::order_saturated`); the default, a consumer with no
+    /// such window, never stops it.
+    fn order_saturated(&self) -> bool {
+        false
+    }
+
+    /// Remaining rows needed before [`Self::page_full`] can become `true`, or
+    /// `None` when the consumer has no early-stop page bound (an aggregation,
+    /// an ordered top-k window, a count-only sink, or an unbounded collector).
+    /// This is the single page-budget method implementations override;
+    /// [`Self::page_full`] derives from it (`== Some(0)`).
+    fn page_bound(&self) -> Option<usize> {
+        None
+    }
+
+    /// Whether this consumer is a pass-through `Page` or bounded collector
+    /// whose `LIMIT` is spent and needs no more rows from the producer.
+    /// Derived from [`Self::page_bound`].
+    fn page_full(&self) -> bool {
+        self.page_bound() == Some(0)
+    }
+
+    /// Consume up to `available` leading `SKIP` slots in O(1) when an
+    /// unfiltered, guaranteed-dense id-ordered producer jumps ahead of the
+    /// stream. Returns the number of rows jumped (default 0).
+    fn dense_skip_budget(&self) -> usize {
+        0
+    }
+
+    fn claim_dense_skip(&self, _available: usize) -> usize {
+        0
+    }
+
+    /// A finished container a rung built (the batch chain, the contracted
+    /// kernels) offered whole. The default folds it row by row via
+    /// [`fold_rows`], uncharged (an aggregation keeps its historical answer:
+    /// the container is consumed at once); a consumer that buffers the rows
+    /// onward charges the container against the expression cap first, so a
+    /// kernel-built container is refused at the cap exactly as the held path
+    /// refused it. Folding stops early as soon as [`Self::page_full`] holds,
+    /// dropping any unoffered trailing rows in `rows`.
+    fn offer_container(&self, graph: &ExecGraph<'_>, rows: Vec<Row>) -> Result<()> {
+        fold_rows(self, graph, rows)
+    }
+}
+
+/// Offer `rows` into `fold` in order, stopping as soon as `fold.page_full()`
+/// holds. The one canonical batch-to-fold loop shared by stages, rungs, and
+/// deferred frontier replay.
+pub(crate) fn fold_rows<F: RowFold + ?Sized>(
+    fold: &F,
+    graph: &ExecGraph<'_>,
+    rows: Vec<Row>,
+) -> Result<()> {
+    for row in rows {
+        if fold.page_full() {
+            break;
+        }
+        fold.offer(graph, row)?;
+    }
+    Ok(())
 }
 
 /// The `MATCH` output folded into an [`Aggregation`] as it is emitted, with
@@ -500,6 +671,12 @@ pub(crate) enum MatchTail<'a> {
     /// reads the tail — `Carry` is that named fact, the honest spelling
     /// of the probe's tailless ride.
     Carry,
+    /// An intermediate shortest-path pattern's tail: the walk starts from
+    /// an empty used-set and its result rows carry none — the caller
+    /// restores the entering row's set over every returned row, so the
+    /// set is never built per row only to be overwritten. No reduce, like
+    /// [`MatchTail::Carry`].
+    Restore,
     /// The last pattern's tail: the used-set is dropped (finished rows
     /// do not carry it) and the reduce runs when the clause sink
     /// projects here.
@@ -507,14 +684,76 @@ pub(crate) enum MatchTail<'a> {
 }
 
 impl MatchTail<'_> {
+    /// Whether this tail's reduce sink takes rows irrevocably (a streamed
+    /// aggregation fold that consumes each row without materializing it).
+    pub(crate) fn is_irrevocable_fold(&self) -> bool {
+        matches!(self, MatchTail::Finish { reduce: Some(r) } if r.sink.irrevocable())
+    }
+
+    /// The reduce and fold of a clause whose one pattern's start-node scan is
+    /// its whole stream: the part of the early-stop question that is cheap.
+    fn single_input_fold(&self) -> Option<(&MatchReduce<'_>, &dyn RowFold)> {
+        let MatchTail::Finish {
+            reduce: Some(reduce),
+        } = self
+        else {
+            return None;
+        };
+        reduce
+            .single_input
+            .then(|| reduce.fold().map(|fold| (*reduce, fold)))
+            .flatten()
+    }
+
+    pub(crate) fn page_full(&self) -> bool {
+        match self {
+            MatchTail::Finish {
+                reduce: Some(reduce),
+            } => reduce.fold().is_some_and(RowFold::page_full),
+            _ => false,
+        }
+    }
+
+    /// Whether this tail's consumer is satisfied and the walk should halt:
+    /// either the clause's own cap is full or its folding sink's page is full.
+    pub(crate) fn halted(&self, cap: Option<&MatchCap<'_>>) -> bool {
+        cap.is_some_and(MatchCap::full) || self.page_full()
+    }
+
+    /// Single-input, single-pattern folding sink attached to this tail, if any.
+    /// Multi-pattern clauses (`MATCH (c), (a)-[r]->(b)`) fan out across later
+    /// patterns, so a single pattern's candidate loop may not stop on window
+    /// saturation or claim an O(1) dense `SKIP` jump.
+    pub(crate) fn fold(&self) -> Option<&dyn RowFold> {
+        self.single_input_fold()
+            .and_then(|(reduce, fold)| (reduce.patterns.len() == 1).then_some(fold))
+    }
+
+    /// The order of the clause's top-k window, when its start-node scan may
+    /// stop early.
+    pub(crate) fn window_basis(&self) -> Option<OrderBasis> {
+        let (reduce, fold) = self.single_input_fold()?;
+        fold.window_basis().filter(|basis| {
+            if matches!(basis, OrderBasis::Nearest { .. }) && reduce.where_clause.is_some() {
+                return false;
+            }
+            is_bare_node_scan_of(
+                reduce.patterns,
+                reduce.where_clause,
+                basis.var(),
+                reduce.params,
+            )
+        })
+    }
+
     /// One accepted row into a collector's output — the shared back half
     /// of both cap arms (`CollectSink::offer` for the classic walk, the
     /// GPM `Cap` arm) and the one spelling of the carry decision every
     /// consumer routes through (whole row sets too: the materializing sink's
     /// arms): a carry tail keeps the set, built lazily so the drop arm
     /// never pays for it; a finish tail drops it and the closure never
-    /// runs, storing the empty carry (`UsedSet::default()`, LABS-822)
-    /// instead. The halves that differ stay with their arms:
+    /// runs, storing an empty set (`UsedSet::default()`, which allocates
+    /// nothing) instead. The halves that differ stay with their arms:
     /// the classic collector meters workspace bytes around this store,
     /// the GPM arm sets the walk's halt cell after it.
     pub(crate) fn store_row(&self, row: Row, set: impl FnOnce() -> UsedSet, out: &mut Matched) {
@@ -522,7 +761,7 @@ impl MatchTail<'_> {
             row,
             match self {
                 MatchTail::Carry => set(),
-                MatchTail::Finish { .. } => UsedSet::default(),
+                MatchTail::Finish { .. } | MatchTail::Restore => UsedSet::default(),
             },
         ));
     }
@@ -572,7 +811,7 @@ impl MatchTail<'_> {
                 }
                 Ok(Some(stored))
             }
-            MatchTail::Finish { reduce: None } | MatchTail::Carry => {
+            MatchTail::Finish { reduce: None } | MatchTail::Carry | MatchTail::Restore => {
                 count(cap, &row)?;
                 Ok(Some(row))
             }
@@ -610,7 +849,6 @@ pub(crate) fn reduce_row(
         reduce.where_clause,
         &row,
         reduce.params,
-        reduce.cypher_version,
     )? {
         return Ok(None);
     }
@@ -625,7 +863,6 @@ pub(crate) fn reduce_row(
             &row,
             projection,
             reduce.params,
-            reduce.cypher_version,
         )?)),
     }
 }
@@ -645,15 +882,23 @@ mod tests {
     #[test]
     fn store_row_drops_a_finish_tails_set() {
         // LABS-822: a finish tail drops whatever the producer would
-        // carry — the closure never runs and the stored set is the
-        // shared empty carry. (That representation is the
-        // implementation's own cost story, in `UsedSet::default()`.)
+        // carry — the closure never runs and the stored set is empty.
         let mut out: Matched = Vec::new();
         MatchTail::Finish { reduce: None }.store_row(
             Row::new(),
             || UsedSet::from_iter([1, 2]),
             &mut out,
         );
+        assert_eq!(out.len(), 1);
+        assert!(out[0].1.is_empty());
+    }
+
+    #[test]
+    fn store_row_leaves_a_restore_tails_set_to_the_caller() {
+        // The caller restores the entering row's set over every row, so
+        // the producer's closure never runs and the stored set is empty.
+        let mut out: Matched = Vec::new();
+        MatchTail::Restore.store_row(Row::new(), || UsedSet::from_iter([1, 2]), &mut out);
         assert_eq!(out.len(), 1);
         assert!(out[0].1.is_empty());
     }

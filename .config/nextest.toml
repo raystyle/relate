@@ -18,9 +18,29 @@ retries = 1
 # into a red lane.
 slow-timeout = { period = "60s" }
 
+# Per-test and per-binary durations as JUnit XML (the workspace's target/nextest/default/
+# junit.xml): the CI test stage copies it out and prints the slowest binaries
+# and tests (scripts/nextest_timing_report.py).
+[profile.default.junit]
+path = "junit.xml"
+
 # The bolt concurrency suite asserts on real socket concurrency and deadline
 # behavior: a transparent retry could mask a determinism regression as a
 # green run. First failure fails the run there.
 [[profile.default.overrides]]
 filter = "package(relate-bolt)"
 retries = 0
+
+# The weekly unchecked-invariants lane (ADR-0983, docs/testing/invariant-checks.md,
+# scripts/unchecked-invariants-lane.sh). Two retries: wall-clock band tests
+# (relate::nested_body_shapes) fail under the lane's own parallel load, and a
+# by-design failure fails every attempt, so the final failing set stays the
+# exact set; a pass after a retry is listed as flaky in the report, never
+# silent. A test past period x terminate-after is killed and reported as a
+# timeout (a check acting as a loop bound), never waited out.
+[profile.unchecked]
+retries = 2
+slow-timeout = { period = "120s", terminate-after = 5 }
+
+[profile.unchecked.junit]
+path = "junit.xml"

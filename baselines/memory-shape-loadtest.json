@@ -1,8 +1,8 @@
 {
   "schema_version": 2,
   "name": "memory-shape",
-  "started_at": "2026-11-08T23:11:45Z",
-  "finished_at": "2026-11-08T23:16:10Z",
+  "started_at": "2026-12-19T12:29:22Z",
+  "finished_at": "2026-12-19T12:29:38Z",
   "workload": {
     "kind": "memory-shape"
   },
@@ -13,7 +13,7 @@
     "text_indexes": 0,
     "point_indexes": 0,
     "range_indexes": 0,
-    "uri": "/tmp/memory-shape-loadtest-20261108T231144",
+    "uri": "/tmp/memory-shape-loadtest-20261219T122920",
     "container_memory_bytes": 2147483648
   },
   "shapes": [
@@ -22,11 +22,11 @@
       "index": "none",
       "nodes": 0,
       "relationships": 0,
-      "logical_bytes": 258,
-      "disk_bytes": 769,
-      "rss_bytes": 12144640,
-      "peak_rss_bytes": 12197888,
-      "baseline_rss_bytes": 12144640,
+      "logical_bytes": 434,
+      "disk_bytes": 819,
+      "rss_bytes": 15187968,
+      "peak_rss_bytes": 15204352,
+      "baseline_rss_bytes": 15187968,
       "attributed_rss_bytes": 0,
       "ratio": 0.0,
       "scenario": {
@@ -41,18 +41,18 @@
       "index": "none",
       "nodes": 120000,
       "relationships": 0,
-      "logical_bytes": 27286276,
-      "disk_bytes": 2041295,
-      "rss_bytes": 50786304,
-      "peak_rss_bytes": 50835456,
-      "baseline_rss_bytes": 12144640,
-      "attributed_rss_bytes": 38641664,
-      "ratio": 1.4161574851767973,
+      "logical_bytes": 14355628,
+      "disk_bytes": 1329234,
+      "rss_bytes": 37642240,
+      "peak_rss_bytes": 38727680,
+      "baseline_rss_bytes": 15187968,
+      "attributed_rss_bytes": 22454272,
+      "ratio": 1.5641441809442262,
       "scenario": {
         "given": "an empty relate serve, 1 integer properties on every node, text indexes 0, point indexes 0, range indexes 0, and a 32.00 MB logical ceiling.",
         "when": "the flat shape is loaded to 120000 nodes and 0 relationships, then checkpointed. The child RSS is sampled.",
         "then": "the database holds those counts. The load finishes under the ceiling. Logical bytes, disk, attributed RSS, and the ratio stay inside the frozen boundaries.",
-        "outcome": "loaded 120000 nodes and 0 relationships. Logical 26.02 MB, disk 1.95 MB, attributed RSS 36.85 MB, ratio 1.416x."
+        "outcome": "loaded 120000 nodes and 0 relationships. Logical 13.69 MB, disk 1.27 MB, attributed RSS 21.41 MB, ratio 1.564x."
       }
     },
     {
@@ -60,18 +60,18 @@
       "index": "none",
       "nodes": 52016,
       "relationships": 52000,
-      "logical_bytes": 30015298,
-      "disk_bytes": 1837437,
-      "rss_bytes": 50774016,
-      "peak_rss_bytes": 50831360,
-      "baseline_rss_bytes": 12144640,
-      "attributed_rss_bytes": 38629376,
-      "ratio": 1.2869895877762068,
+      "logical_bytes": 20917272,
+      "disk_bytes": 1158106,
+      "rss_bytes": 46821376,
+      "peak_rss_bytes": 48164864,
+      "baseline_rss_bytes": 15200256,
+      "attributed_rss_bytes": 31621120,
+      "ratio": 1.5117229436037356,
       "scenario": {
         "given": "an empty relate serve, 1 integer properties on every node, text indexes 0, point indexes 0, range indexes 0, and a 32.00 MB logical ceiling.",
         "when": "the fanout shape is loaded to 52016 nodes and 52000 relationships, then checkpointed. The child RSS is sampled.",
         "then": "the database holds those counts. The load finishes under the ceiling. Logical bytes, disk, attributed RSS, and the ratio stay inside the frozen boundaries.",
-        "outcome": "loaded 52016 nodes and 52000 relationships. Logical 28.62 MB, disk 1.75 MB, attributed RSS 36.84 MB, ratio 1.287x."
+        "outcome": "loaded 52016 nodes and 52000 relationships. Logical 19.95 MB, disk 1.10 MB, attributed RSS 30.16 MB, ratio 1.512x."
       }
     },
     {
@@ -79,18 +79,18 @@
       "index": "none",
       "nodes": 46000,
       "relationships": 46000,
-      "logical_bytes": 31442900,
-      "disk_bytes": 1850979,
-      "rss_bytes": 49672192,
-      "peak_rss_bytes": 49745920,
-      "baseline_rss_bytes": 12144640,
-      "attributed_rss_bytes": 37527552,
-      "ratio": 1.1935143386901335,
+      "logical_bytes": 23937572,
+      "disk_bytes": 1266757,
+      "rss_bytes": 49942528,
+      "peak_rss_bytes": 51019776,
+      "baseline_rss_bytes": 15331328,
+      "attributed_rss_bytes": 34611200,
+      "ratio": 1.4458943455083917,
       "scenario": {
         "given": "an empty relate serve, 1 integer properties on every node, text indexes 0, point indexes 0, range indexes 0, and a 32.00 MB logical ceiling.",
         "when": "the ring shape is loaded to 46000 nodes and 46000 relationships, then checkpointed. The child RSS is sampled.",
         "then": "the database holds those counts. The load finishes under the ceiling. Logical bytes, disk, attributed RSS, and the ratio stay inside the frozen boundaries.",
-        "outcome": "loaded 46000 nodes and 46000 relationships. Logical 29.99 MB, disk 1.77 MB, attributed RSS 35.79 MB, ratio 1.194x."
+        "outcome": "loaded 46000 nodes and 46000 relationships. Logical 22.83 MB, disk 1.21 MB, attributed RSS 33.01 MB, ratio 1.446x."
       }
     },
     {
@@ -98,18 +98,37 @@
       "index": "none",
       "nodes": 5000,
       "relationships": 100000,
-      "logical_bytes": 32931406,
-      "disk_bytes": 1699957,
-      "rss_bytes": 46108672,
-      "peak_rss_bytes": 46182400,
-      "baseline_rss_bytes": 12369920,
-      "attributed_rss_bytes": 33738752,
-      "ratio": 1.0245159893871523,
+      "logical_bytes": 27288067,
+      "disk_bytes": 778659,
+      "rss_bytes": 48201728,
+      "peak_rss_bytes": 49201152,
+      "baseline_rss_bytes": 15187968,
+      "attributed_rss_bytes": 33013760,
+      "ratio": 1.209824059725447,
       "scenario": {
         "given": "an empty relate serve, 1 integer properties on every node, text indexes 0, point indexes 0, range indexes 0, and a 32.00 MB logical ceiling.",
         "when": "the dense ring shape is loaded to 5000 nodes and 100000 relationships, then checkpointed. The child RSS is sampled.",
         "then": "the database holds those counts. The load finishes under the ceiling. Logical bytes, disk, attributed RSS, and the ratio stay inside the frozen boundaries.",
-        "outcome": "loaded 5000 nodes and 100000 relationships. Logical 31.41 MB, disk 1.62 MB, attributed RSS 32.18 MB, ratio 1.025x."
+        "outcome": "loaded 5000 nodes and 100000 relationships. Logical 26.02 MB, disk 0.74 MB, attributed RSS 31.48 MB, ratio 1.210x."
+      }
+    },
+    {
+      "shape": "mid degree",
+      "index": "none",
+      "nodes": 1312,
+      "relationships": 119392,
+      "logical_bytes": 22856537,
+      "disk_bytes": 1016403,
+      "rss_bytes": 49729536,
+      "peak_rss_bytes": 50274304,
+      "baseline_rss_bytes": 15200256,
+      "attributed_rss_bytes": 34529280,
+      "ratio": 1.5106960428869867,
+      "scenario": {
+        "given": "an empty relate serve, 1 integer properties on every node, text indexes 0, point indexes 0, range indexes 0, and a 32.00 MB logical ceiling.",
+        "when": "the mid degree shape is loaded to 1312 nodes and 119392 relationships, then checkpointed. The child RSS is sampled.",
+        "then": "the database holds those counts. The load finishes under the ceiling. Logical bytes, disk, attributed RSS, and the ratio stay inside the frozen boundaries.",
+        "outcome": "loaded 1312 nodes and 119392 relationships. Logical 21.80 MB, disk 0.97 MB, attributed RSS 32.93 MB, ratio 1.511x."
       }
     }
   ],
@@ -117,8 +136,8 @@
     "class": "relate-loadtest-baseline/v1",
     "arch": "x86_64",
     "os": "linux",
-    "build_image": "rust:1.88-bookworm@sha256:af306cfa71d987911a781c37b59d7d67d934f49684058f96cf72079c3626bfe0",
-    "run_image": "debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc",
+    "build_image": "rust:1.99-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c",
+    "run_image": "debian:bookworm-20261123-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e",
     "cpus": 2,
     "cpu_period_us": 10000,
     "cpu_quota_us": 20000,
@@ -126,7 +145,8 @@
     "ops": null,
     "warmup": null,
     "workers": null,
-    "runner": "github-actions:linux-4-core-x86"
+    "runner": "github-actions:linux-4-core-x86",
+    "cpu_model": "AMD EPYC 9V74 80-Core Processor"
   },
   "baseline_envelope": {
     "policy": "worst-of-n",

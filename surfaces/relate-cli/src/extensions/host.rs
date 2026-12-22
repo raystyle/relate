@@ -31,7 +31,7 @@ mod run;
 
 pub(crate) use help::{action_help, action_usage};
 pub(crate) use parse::{
-    check_manifest, default_envelope, flag_candidates, parse_action_args, ExtensionRun,
+    check_grammar, default_envelope, flag_candidates, parse_action_args, ExtensionRun,
 };
 pub(crate) use run::{run_action, HostError, RunSummary};
 

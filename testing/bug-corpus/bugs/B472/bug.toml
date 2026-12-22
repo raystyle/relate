@@ -1,0 +1,12 @@
+id = "B472"
+prs = [1579]
+fix_sha = "039e3a43b0970622a14c848c322bfa56270cd7ae"
+class = "WRONG-RESULT"
+components = ["relate-front"]
+kind = "switch"
+base_sha = "ddaa520f288d26e4fe572915eb19dcd09c34c678"
+port_tier = 1
+witness = ["relate-front::a_map_comprehension_source_is_the_only_outer_read"]
+fix_tests = ["a_map_comprehension_source_is_the_only_outer_read", "a_map_comprehension_binder_is_not_an_outer_reference_in_a_post_projection_subclause", "a_map_comprehension_outer_reference_is_still_checked_in_a_post_projection_subclause"]
+predicate_kind = "guard"
+status = "verified"

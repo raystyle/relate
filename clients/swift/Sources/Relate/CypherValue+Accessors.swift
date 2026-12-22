@@ -1,5 +1,7 @@
 // MARK: - Accessors
 
+import Foundation
+
 extension CypherValue {
     /// This value's kind, per the ABI's structural discrimination.
     public var kind: CypherValueKind {
@@ -22,6 +24,8 @@ extension CypherValue {
         case .localDateTime: .localDateTime
         case .duration: .duration
         case .vector: .vector
+        case .uuid: .uuid
+        case .bytes: .bytes
         }
     }
 
@@ -54,13 +58,32 @@ extension CypherValue {
     }
     public var durationValue: Duration? { if case .duration(let v) = self { v } else { nil } }
     public var vectorValue: Vector? { if case .vector(let v) = self { v } else { nil } }
+    /// The value as the stdlib `UUID` (Foundation); `nil` for any other value.
+    public var uuidValue: Foundation.UUID? { if case .uuid(let v) = self { v } else { nil } }
+    /// The value as `Data` (a byte array, ADR-0915); `nil` for any other value.
+    public var bytesValue: Data? { if case .bytes(let v) = self { v } else { nil } }
 
     /// Map key or node/relationship property lookup; `nil` for any other value.
-    public subscript(key: String) -> CypherValue? {
+    public subscript(key: String) -> CypherValue? { entries?[key] }
+
+    /// What a keyed read sees: a map's entries, or a node's or
+    /// relationship's properties; `nil` for any other value.
+    var entries: [String: CypherValue]? {
         switch self {
-        case .map(let m): m[key]
-        case .node(let n): n.properties[key]
-        case .relationship(let r): r.properties[key]
+        case .map(let m): m
+        case .node(let n): n.properties
+        case .relationship(let r): r.properties
+        default: nil
+        }
+    }
+
+    /// What a sequence read sees: a list's items, or a vector as the list
+    /// of its coordinates; `nil` for any other value.
+    var sequenceItems: [CypherValue]? {
+        switch self {
+        case .list(let values): values
+        case .vector(.floats(_, let values)): values.map(CypherValue.float)
+        case .vector(.ints(_, let values)): values.map(CypherValue.int)
         default: nil
         }
     }

@@ -38,6 +38,18 @@ result, err = conn.QueryParams("RETURN $n AS n", map[string]any{"n": 1})
 `Query` is `QueryParams` with a nil map; `QueryParams` sends `json_params` to
 `relate_query_params`.
 
+## Bundle bytes (ADR-0835)
+
+```go
+view, err := relate.OpenBytes(bundle)              // a .rl bundle's bytes, read-only, no host file
+err = relate.CloneFromBytes(bundle, "./restored")  // the same bytes into a new writable store
+```
+
+`OpenBytes` holds nothing of the buffer once the open returns; writes and
+checkpoints fail with the engine's read-only refusal (kind
+`WriteOnReadOnlyAccessDatabase`). `CloneFromBytes`'s `dest` follows
+the suffix rule of every store destination and must not already exist.
+
 ## Transactions
 
 `Begin` / `Commit` / `Rollback` are an explicit transaction (ADR-0028). `Close`

@@ -39,9 +39,6 @@ pub(super) fn alloc_pages(b: &mut Bundle, n: u32) -> Result<u32> {
     if n == 0 {
         return Ok(0);
     }
-    // The freelist is already folded: `free_pages` merges an extent that is
-    // reusable immediately, and `persist` folds `retired` once the previous
-    // superblock no longer names those pages.
     if let Some((idx, e)) = b
         .freelist
         .iter()
@@ -61,32 +58,33 @@ pub(super) fn alloc_pages(b: &mut Bundle, n: u32) -> Result<u32> {
                 count: e.count - n,
             };
         }
-        b.extents_dirty = true;
+        b.mark_dirty()?;
         return Ok(page);
     }
     let page = b.next_page;
     let next = page
         .checked_add(n)
         .ok_or_else(|| Error::storage(".rl page allocation overflow"))?;
-    b.file.set_len(PAGE_U64 * u64::from(next))?;
+    b.access
+        .writable_mut()?
+        .0
+        .set_len(PAGE_U64 * u64::from(next))?;
     b.next_page = next;
-    b.extents_dirty = true;
+    b.mark_dirty()?;
     Ok(page)
 }
 
-pub(super) fn free_pages(b: &mut Bundle, page: u32, count: u32) {
+pub(super) fn free_pages(b: &mut Bundle, page: u32, count: u32) -> Result<()> {
     if count == 0 {
-        return;
+        return Ok(());
     }
-    let end = u64::from(page) + u64::from(count);
-    let selected = b.selected.iter().any(|e| {
-        u64::from(page) < u64::from(e.page) + u64::from(e.count) && u64::from(e.page) < end
-    });
+    let selected = b.access.is_selected(page, count);
+    let (_, state) = b.access.writable_mut()?;
     if selected {
-        b.retired.push(Extent { page, count });
+        state.retired.push(Extent { page, count });
     } else {
         b.freelist.push(Extent { page, count });
         merge_adjacent_freelist(&mut b.freelist);
     }
-    b.catalog_dirty = true;
+    b.mark_dirty()
 }

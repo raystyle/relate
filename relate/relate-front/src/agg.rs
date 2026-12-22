@@ -1,57 +1,49 @@
-//! Aggregation name aliases.
+//! Function name aliases and aggregation helpers.
 //!
 //! The canonical aggregate function set (`AGGREGATES`) is owned by
 //! `relate-ir` — the lowest layer that needs aggregation detection —
 //! and re-exported here so every consumer shares one definition. This
-//! module adds the aggregate alias table (`AGGREGATE_ALIASES`) on top.
-//! Consumers: the front validators (`validate`), the lowering rename in
-//! `lower.rs` (which emits the display spelling), the planner, and the
-//! executor's aggregation machinery / `SHOW FUNCTIONS` catalog.
+//! module re-exports the one function-alias table's lookups (`alias`) on
+//! top, and the boundary's authored-spelling collector lives in its own
+//! module (`authored_calls`) beside them. Consumers: the front
+//! validators (`validate`), the lowering rename in `lower.rs` (which
+//! emits the display spelling), the planner, and the executor's
+//! aggregation machinery / `SHOW FUNCTIONS` catalog.
 
-pub use relate_ir::{AGGREGATES, SINGLE_INPUT_AGGREGATES};
+pub use relate_ir::{
+    classify_aggregate, AggregateArity, AggregateKind, AGGREGATES, SINGLE_INPUT_AGGREGATES,
+};
 
-use crate::ast::tree::expr_contains;
-use relate_parser::{Expr, GroupBySpec, ReturnItem};
+use crate::ast::tree::{expr_contains, SubqueryDescent};
+use relate_parser::{Expr, ExprKind, FunctionCallExpr, GroupBySpec, ReturnItem};
 
-/// Aggregate alias table (CIP-128's snake_case GQL/SQL spellings): each
-/// entry maps an accepted alternate lowercase spelling to its canonical
-/// lowercase name and to the canonical *display* spelling the lowering
-/// emits into IR (so an unaliased `RETURN percentile_cont(x)` keeps the
-/// Cypher-canonical column name `percentileCont(x)`).
-pub const AGGREGATE_ALIASES: &[(&str, &str, &str)] = &[
-    ("collect_list", "collect", "collect"),
-    ("stdev_samp", "stdev", "stDev"),
-    ("stddev_samp", "stdev", "stDev"),
-    ("stdev_pop", "stdevp", "stDevP"),
-    ("stddev_pop", "stdevp", "stDevP"),
-    ("percentile_cont", "percentilecont", "percentileCont"),
-    ("percentile_disc", "percentiledisc", "percentileDisc"),
-];
+mod alias;
+mod authored_calls;
 
-/// The canonical lowercase aggregate name for an accepted lowercase
-/// spelling, or the input unchanged when it is not an alias.
-pub fn canonical_agg_name(name: &str) -> &str {
-    for (alias, canonical, _) in AGGREGATE_ALIASES {
-        if *alias == name {
-            return canonical;
-        }
-    }
-    name
-}
-
-/// The display spelling (IR name) for an accepted lowercase aggregate
-/// alias, or `None` when `name` is not an alias.
-pub fn display_agg_alias(name: &str) -> Option<&'static str> {
-    AGGREGATE_ALIASES
-        .iter()
-        .find(|(alias, _, _)| *alias == name)
-        .map(|(_, _, display)| *display)
-}
+pub use alias::{aggregate_aliases, canonical_agg_name, FunctionAlias};
+pub(crate) use alias::{canonical_function_name, lowered_alias_name_of};
+pub(crate) use authored_calls::collect_authored_alias_calls;
 
 /// True when `name` (any casing, any accepted spelling) is an aggregate
 /// function.
 pub fn is_aggregate_name(name: &str) -> bool {
-    AGGREGATES.contains(&canonical_agg_name(&name.to_lowercase()))
+    aggregate_kind(name).is_some()
+}
+
+/// The kind of an aggregate name in any accepted spelling (alias and
+/// case): the one canonicalization every aggregate question starts with
+/// — the table's row match owns the fold — then the IR contracts' typed
+/// classification, so a consumer that needs the aggregate's class, not
+/// just membership, never re-spells the alias table.
+pub fn aggregate_kind(name: &str) -> Option<AggregateKind> {
+    classify_aggregate(canonical_agg_name(name))
+}
+
+/// The canonical collect test, alias-aware (`collect_list` included): one
+/// predicate beside [`is_aggregate_name`] so the spelling never drifts —
+/// the typed classification's Collect member, stated once.
+pub(crate) fn is_collect_aggregate(name: &str) -> bool {
+    aggregate_kind(name) == Some(AggregateKind::Collect)
 }
 
 /// Whether an expression contains an aggregation function call, through the
@@ -76,6 +68,26 @@ pub(crate) fn contains_aggregation_anywhere(expr: &Expr) -> bool {
     contains_where(expr, Reach::Full, is_aggregation_node)
 }
 
+/// Whether an expression contains, anywhere in its own scope (the
+/// [`Reach::Full`] traversal), an aggregating call whose argument count
+/// its kind's arity contract refuses — the call's own arity rejection is
+/// the reference's first answer, ahead of any operand typing around it.
+pub(crate) fn contains_misshapen_aggregate(expr: &Expr) -> bool {
+    contains_where(expr, Reach::Full, |node| match &node.kind {
+        ExprKind::FunctionCall(call) => misshapen_aggregate(call).is_some(),
+        _ => false,
+    })
+}
+
+/// The kind of an aggregating call whose argument count its kind's arity
+/// contract refuses, `None` for a well-formed aggregate or any other
+/// call — the one statement of the arity-refusal predicate.
+pub(crate) fn misshapen_aggregate(call: &FunctionCallExpr) -> Option<AggregateKind> {
+    call.name
+        .with_str(aggregate_kind)
+        .filter(|kind| call.args.len() != kind.arity().required())
+}
+
 /// Whether an expression contains an aggregation function call other than
 /// `collect()`/`collect_list()`, through the same reach as
 /// [`contains_aggregation`].
@@ -88,7 +100,7 @@ pub(crate) fn contains_aggregation_anywhere(expr: &Expr) -> bool {
 pub(crate) fn contains_non_collect_aggregation(expr: &Expr) -> bool {
     contains_where(expr, Reach::Historical, |node| {
         is_aggregation_node(node)
-            && !matches!(node, Expr::FunctionCall(fc) if fc.name.with_str(is_collect_aggregate))
+            && !matches!(&node.kind, ExprKind::FunctionCall(fc) if fc.name.with_str(is_collect_aggregate))
     })
 }
 
@@ -109,7 +121,7 @@ pub(crate) fn contains_non_collect_aggregation(expr: &Expr) -> bool {
 pub(crate) fn contains_unbounded_aggregate(expr: &Expr) -> bool {
     contains_where(expr, Reach::Full, |node| {
         is_aggregation_node(node)
-            && matches!(node, Expr::FunctionCall(fc) if fc.name.with_str(is_collect_aggregate))
+            && matches!(&node.kind, ExprKind::FunctionCall(fc) if fc.name.with_str(is_collect_aggregate))
     })
 }
 
@@ -120,7 +132,7 @@ pub(crate) fn contains_unbounded_aggregate(expr: &Expr) -> bool {
 /// of its own, so it does not count.
 pub(crate) fn contains_pattern_comprehension(expr: &Expr) -> bool {
     contains_where(expr, Reach::Full, |node| {
-        matches!(node, Expr::PatternComprehension(_))
+        matches!(&node.kind, ExprKind::PatternComprehension(_))
     })
 }
 
@@ -131,12 +143,6 @@ pub(crate) fn contains_pattern_comprehension(expr: &Expr) -> bool {
 /// ORDER BY mode first, so this copy never sees it (ADR-0453).
 pub(crate) fn projection_aggregates(items: &[ReturnItem], group_by: Option<&GroupBySpec>) -> bool {
     items.iter().any(|item| contains_aggregation(&item.expr)) || group_by.is_some()
-}
-
-/// The canonical collect test, alias-aware (`collect_list` included): one
-/// predicate beside [`is_aggregate_name`] so the spelling never drifts.
-fn is_collect_aggregate(name: &str) -> bool {
-    canonical_agg_name(&name.to_lowercase()) == "collect"
 }
 
 /// Which child-descent a find-in-expression walk takes.
@@ -156,8 +162,10 @@ enum Reach {
 /// ([`expr_contains`]): the two reaches differ only in their edge filter.
 fn contains_where(expr: &Expr, reach: Reach, admit: impl Fn(&Expr) -> bool) -> bool {
     match reach {
-        Reach::Historical => expr_contains(expr, historical_enter_child, admit),
-        Reach::Full => expr_contains(expr, |_, _| true, admit),
+        Reach::Historical => {
+            expr_contains(expr, historical_enter_child, admit, SubqueryDescent::Opaque)
+        }
+        Reach::Full => expr_contains(expr, |_, _| true, admit, SubqueryDescent::Opaque),
     }
 }
 
@@ -165,29 +173,58 @@ fn contains_where(expr: &Expr, reach: Reach, admit: impl Fn(&Expr) -> bool) -> b
 /// aggregate function call). The aggregation predicates differ only in
 /// reach, never in this node test.
 fn is_aggregation_node(node: &Expr) -> bool {
-    matches!(node, Expr::CountStar)
-        || matches!(node, Expr::FunctionCall(fc) if fc.name.with_str(is_aggregate_name))
+    matches!(&node.kind, ExprKind::CountStar)
+        || matches!(&node.kind, ExprKind::FunctionCall(fc) if fc.name.with_str(is_aggregate_name))
+}
+
+/// The two operand sides of an aggregation-transparent infix expression
+/// (`Binary`, `Comparison`, `ChronologicalCompare`) — the single vocabulary
+/// shared by [`agg_transparent_enter_child`] and ORDER BY mixed-side validation.
+pub(crate) fn infix_sides(expr: &Expr) -> Option<(&Expr, &Expr)> {
+    match &expr.kind {
+        ExprKind::Binary(b) => Some((&b.left, &b.right)),
+        ExprKind::Comparison(c) => Some((&c.left, &c.right)),
+        ExprKind::ChronologicalCompare(c) => Some((&c.left, &c.right)),
+        _ => None,
+    }
+}
+
+/// The shared aggregation-transparent child-descent vocabulary: infix
+/// operands ([`infix_sides`]), Unary/Paren inner expressions, Property
+/// *values* (dynamic property keys excluded via
+/// [`crate::ast::collect::lexical_identity_excluded`]), and StringInterp
+/// embeds. Function-call arguments and subscript indices/bounds are *not*
+/// part of this vocabulary; callers that also descend into calls and
+/// subscript bases use [`historical_enter_child`].
+pub(crate) fn agg_transparent_enter_child(parent: &Expr, child: &Expr) -> bool {
+    if infix_sides(parent).is_some() {
+        return true;
+    }
+    match &parent.kind {
+        ExprKind::Unary(_) | ExprKind::Paren(_) => true,
+        // A dynamic property key (`n[<expr>]`) is excluded by the crate's
+        // canonical lexical-identity predicate; the value side stays visible.
+        ExprKind::Property(_) => !crate::ast::collect::lexical_identity_excluded(parent, child),
+        // String-interpolation embeds are full expressions and must be walked.
+        ExprKind::StringInterp(_) => true,
+        _ => false,
+    }
 }
 
 /// The historical child-descent filter: the reach the aggregation predicates
-/// have always had (see [`Reach::Historical`]).
-fn historical_enter_child(parent: &Expr, child: &Expr) -> bool {
-    match parent {
-        Expr::Property(p) => std::ptr::eq(child, &p.expr),
-        Expr::Subscript(s) => std::ptr::eq(child, &s.expr),
-        Expr::FunctionCall(_)
-        | Expr::Binary(_)
-        | Expr::Unary(_)
-        | Expr::Paren(_)
-        | Expr::Comparison(_) => true,
-        // CIP-261: embeds are full expressions and must be walked.
-        Expr::StringInterp(_) => true,
-        _ => false,
+/// have always had (see [`Reach::Historical`]), extending
+/// [`agg_transparent_enter_child`] with function calls and subscript bases.
+pub(crate) fn historical_enter_child(parent: &Expr, child: &Expr) -> bool {
+    match &parent.kind {
+        ExprKind::FunctionCall(_) => true,
+        ExprKind::Subscript(s) => std::ptr::eq(child, &s.expr),
+        _ => agg_transparent_enter_child(parent, child),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::alias::{lowered_alias_name, FUNCTION_ALIASES};
     use super::*;
 
     #[test]
@@ -197,13 +234,41 @@ mod tests {
         assert_eq!(canonical_agg_name("collect_list"), "collect");
         assert_eq!(canonical_agg_name("count"), "count");
         assert_eq!(canonical_agg_name("abs"), "abs");
+        assert_eq!(canonical_function_name("stddev_samp"), "stdev");
+        assert_eq!(canonical_function_name("STDDEV_POP"), "stdevp");
+        assert_eq!(canonical_function_name("path_length"), "length");
+        assert_eq!(canonical_function_name("abs"), "abs");
+    }
+
+    /// `relate-core`'s static input table holds canonical names only: every
+    /// `FUNCTION_ALIASES` spelling resolves through [`canonical_function_name`]
+    /// in the front end (and lowers to its canonical display name before
+    /// reaching the planner), so no alias row may be duplicated in the core
+    /// table or drift out of sync with it.
+    #[test]
+    fn static_input_table_carries_no_alias_duplicates() {
+        for a in FUNCTION_ALIASES {
+            assert_eq!(canonical_function_name(a.spelling), a.canonical);
+            assert_eq!(
+                canonical_function_name(&a.spelling.to_ascii_uppercase()),
+                a.canonical
+            );
+            assert!(
+                relate_core::static_input_signature(a.spelling).is_none(),
+                "alias {} must resolve through FUNCTION_ALIASES, not duplicate a row in relate-core::static_input_table",
+                a.spelling
+            );
+        }
     }
 
     #[test]
     fn display_spellings_keep_cypher_casing() {
-        assert_eq!(display_agg_alias("percentile_cont"), Some("percentileCont"));
-        assert_eq!(display_agg_alias("stddev_pop"), Some("stDevP"));
-        assert_eq!(display_agg_alias("count"), None);
+        assert_eq!(
+            lowered_alias_name("percentile_cont"),
+            Some("percentileCont")
+        );
+        assert_eq!(lowered_alias_name("stddev_pop"), Some("stDevP"));
+        assert_eq!(lowered_alias_name("count"), None);
     }
 
     #[test]
@@ -226,26 +291,121 @@ mod tests {
     }
 
     #[test]
-    fn alias_targets_are_members_of_the_canonical_set() {
+    fn aggregate_alias_targets_are_members_of_the_canonical_set() {
         // The alias table may only point at members of the canonical set
         // (re-exported from `relate-ir`), and each display spelling must
         // be exactly its canonical target re-cased.
-        for (alias, canonical, display) in AGGREGATE_ALIASES {
+        for a in aggregate_aliases() {
+            let (alias, canonical, display) = (a.spelling, a.canonical, a.display);
             assert!(
-                AGGREGATES.contains(canonical),
+                AGGREGATES.contains(&canonical),
                 "alias {alias} targets {canonical}, which is not in the canonical set"
             );
             assert_eq!(
                 display.to_lowercase(),
-                *canonical,
+                canonical,
                 "alias {alias} display spelling {display} drifted from {canonical}"
             );
             assert!(
-                !AGGREGATES.contains(alias),
+                !AGGREGATES.contains(&alias),
                 "alias {alias} collides with a canonical name"
             );
             assert!(is_aggregate_name(alias), "alias {alias} must match");
         }
+    }
+
+    #[test]
+    fn the_aggregate_alias_rows_are_pinned() {
+        // A mistyped canonical would silently reclassify a row as scalar
+        // (the class is derived from `AGGREGATES` membership), so the
+        // expected aggregate spellings are pinned here.
+        let mut got: Vec<&str> = aggregate_aliases().map(|a| a.spelling).collect();
+        got.sort_unstable();
+        assert_eq!(
+            got,
+            [
+                "collect_list",
+                "percentile_cont",
+                "percentile_disc",
+                "stddev_pop",
+                "stddev_samp",
+                "stdev_pop",
+                "stdev_samp",
+            ]
+        );
+    }
+
+    #[test]
+    fn alias_spellings_are_unique() {
+        for a in FUNCTION_ALIASES {
+            assert_eq!(
+                FUNCTION_ALIASES
+                    .iter()
+                    .filter(|b| b.spelling == a.spelling)
+                    .count(),
+                1,
+                "duplicate alias spelling {}",
+                a.spelling
+            );
+        }
+    }
+
+    #[test]
+    fn scalar_aliases_lower_to_their_canonical_name() {
+        let mut scalars = 0;
+        for a in FUNCTION_ALIASES
+            .iter()
+            .filter(|a| !AGGREGATES.contains(&a.canonical))
+        {
+            scalars += 1;
+            assert_eq!(a.display, a.canonical, "scalar alias {}", a.spelling);
+            assert_eq!(lowered_alias_name(a.spelling), Some(a.canonical));
+            assert!(!is_aggregate_name(a.spelling));
+        }
+        assert!(scalars > 0);
+    }
+
+    /// The lowering boundary records every alias-resolved call's authored
+    /// spelling on the statement's `Query` — one entry per call site, in
+    /// statement order, authored casing preserved, nested bodies included
+    /// — and nothing for a statement without an alias call, whatever
+    /// non-alias spellings it names. The record is pure syntax (a scalar
+    /// alias is recorded exactly like an aggregate one); which spelling is
+    /// deprecated stays the executor registry's fact.
+    #[test]
+    fn the_boundary_records_authored_alias_call_spellings() {
+        let record = |cypher: &str| -> Vec<String> {
+            crate::parse_and_lower(cypher)
+                .unwrap()
+                .authored_alias_calls
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        assert_eq!(
+            record("UNWIND [1.0] AS x RETURN stdev_pop(x)"),
+            ["stdev_pop"]
+        );
+        assert_eq!(
+            record("UNWIND [1.0] AS x RETURN STDEV_SAMP(x), stdev_pop(x) + 1"),
+            ["STDEV_SAMP", "stdev_pop"]
+        );
+        // A nested body's occurrences ride the statement's own record.
+        assert_eq!(
+            record("UNWIND [1.0] AS x CALL () { RETURN stdev_pop(1) AS i } RETURN i"),
+            ["stdev_pop"]
+        );
+        // Scalar aliases are recorded like aggregate ones: the record
+        // never decides by category.
+        assert_eq!(record("RETURN local_time('12:00:00') AS t"), ["local_time"]);
+        // Canonical and display spellings are not alias rewrites; the
+        // graduated GQL pair is — it is recorded like every other alias,
+        // because the deprecation filter is the registry's, never the
+        // collector's.
+        assert_eq!(
+            record("UNWIND [1.0] AS x RETURN stDevP(x), stDev(x), stddev_pop(x), stddev_samp(x)"),
+            ["stddev_pop", "stddev_samp"]
+        );
     }
 
     #[test]

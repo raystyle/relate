@@ -3,27 +3,46 @@
 use std::collections::BTreeMap;
 
 use relate_core::{Error, Result, Value};
-use relate_ir::{Expr, QuantifierKind};
+use relate_ir::{BinaryOp, Expr, QuantifierKind};
 use relate_names::SmallName;
 
 use crate::ctx::EvalCtx;
 use crate::overlay::ExecGraph;
 use crate::row::Row;
 
+use super::items::{bind_element, list_argument};
 use super::{bool_or_null, eval, fold_quantifier, into_items};
 
-/// Whether `expression` is exactly `[<accumulator>]` — the canonical wrap
-/// whose container depth grows by exactly one per iteration. The reduce
-/// loops track that depth incrementally and build the list through
-/// [`Value::checked_list_with_depth`], so they never re-walk the
-/// accumulator (ADR-0462). Any other shape uses the general evaluator,
-/// whose checked constructors enforce the cap.
-fn wraps_accumulator(expression: &Expr, accumulator: &SmallName) -> bool {
-    matches!(
-        expression,
-        Expr::List(elems)
-            if matches!(elems.as_slice(), [Expr::Variable(name)] if name == accumulator)
-    )
+#[derive(Clone, Copy)]
+enum AccUpdate<'e> {
+    Wrap { acc_depth: u32 },
+    Append { rhs: &'e Expr, acc_depth: u32 },
+    General,
+}
+
+impl<'e> AccUpdate<'e> {
+    fn classify(expression: &'e Expr, accumulator: &SmallName, initial: &Value) -> Self {
+        match expression {
+            Expr::List(elems) if matches!(elems.as_slice(), [Expr::Variable(name)] if name == accumulator) => {
+                Self::Wrap {
+                    acc_depth: initial.depth(),
+                }
+            }
+            Expr::Binary {
+                op: BinaryOp::Add,
+                left,
+                right,
+            } if matches!(initial, Value::List(_))
+                && matches!(&**left, Expr::Variable(name) if name == accumulator) =>
+            {
+                Self::Append {
+                    rhs: right,
+                    acc_depth: initial.depth(),
+                }
+            }
+            _ => Self::General,
+        }
+    }
 }
 
 /// One iteration of the canonical wrap (ADR-0462): build `[acc]` through the
@@ -33,6 +52,29 @@ fn wrap_acc_once(acc: Value, acc_depth: &mut u32) -> Result<Value> {
     let child_depth = *acc_depth;
     *acc_depth = child_depth.saturating_add(1);
     Value::checked_list_with_depth(vec![acc], child_depth)
+}
+
+/// One iteration of the canonical append (REL8-2699): grow a list
+/// accumulator by `r` in place, deriving the new container level from the
+/// tracked level and the operand's own instead of re-walking the list. Any
+/// other pair is plain `+`.
+fn append_acc_once(
+    graph: &ExecGraph<'_>,
+    acc: Value,
+    r: Value,
+    acc_depth: &mut u32,
+) -> Result<Value> {
+    match (acc, r) {
+        (Value::List(a), r) if !r.is_null() => {
+            let operand_level = match &r {
+                Value::List(_) => r.depth(),
+                _ => r.depth().saturating_add(1),
+            };
+            *acc_depth = (*acc_depth).max(operand_level);
+            Value::checked_list_at_level(super::arithmetic::extend_list(graph, a, r)?, *acc_depth)
+        }
+        (acc, r) => super::arithmetic::add(graph, acc, r),
+    }
 }
 
 /// The accumulator's top-level allocation: the container the reduce loop just
@@ -45,9 +87,10 @@ fn wrap_acc_once(acc: Value, acc_depth: &mut u32) -> Result<Value> {
 fn accumulator_allocation_bytes(value: &Value) -> u64 {
     use crate::workspace::buffer_bytes;
     match value {
-        Value::List(xs) | Value::Vector { values: xs, .. } => {
-            buffer_bytes(xs.len(), std::mem::size_of::<Value>() as u64)
-        }
+        Value::List(xs) => buffer_bytes(xs.len(), std::mem::size_of::<Value>() as u64),
+        // The packed coordinates charge at the family's element width
+        // (ADR-0706) — the one width table, no per-family arms.
+        Value::Vector { coords, .. } => buffer_bytes(coords.len(), coords.element_bytes()),
         Value::Map(entries) => crate::workspace::map_entries_bytes(entries.len()),
         Value::String(text) => relate_core::str_logical_bytes(text),
         Value::Bytes(bytes) => relate_core::bytes_logical_bytes(bytes),
@@ -76,22 +119,14 @@ pub(crate) fn eval_quantifier(
     list: &Expr,
     predicate: &Expr,
 ) -> Result<Value> {
-    let EvalCtx {
-        graph,
-        row,
-        params,
-        cypher_version,
-    } = ctx;
-    let list_v = eval(graph, row, list, params, cypher_version)?;
-    let items = match list_v {
-        Value::List(xs) => xs,
-        Value::Null => return Ok(Value::Null),
-        _ => return Err(Error::ty("quantifier needs a list")),
+    let EvalCtx { graph, row, params } = ctx;
+    let Some(items) = list_argument(eval(graph, row, list, params)?, "quantifier needs a list")?
+    else {
+        return Ok(Value::Null);
     };
+    let _guard = graph.push_shadowed_value_names(&[ident]);
     fold_quantifier(kind, into_items(items), |item| {
-        let mut r = row.clone();
-        r.insert(ident.to_string(), item);
-        let p = eval(graph, &r, predicate, params, cypher_version)?;
+        let p = eval(graph, &bind_element(row, ident, item), predicate, params)?;
         bool_or_null(&p, "quantifier WHERE")
     })
 }
@@ -104,45 +139,22 @@ pub(crate) fn eval_reduce(
     list: &Expr,
     expression: &Expr,
 ) -> Result<Value> {
-    let EvalCtx {
-        graph,
-        row,
-        params,
-        cypher_version,
-    } = ctx;
-    let mut acc = eval(graph, row, initial, params, cypher_version)?;
-    let items = match eval(graph, row, list, params, cypher_version)? {
-        Value::List(items) => items,
-        Value::Null => return Ok(Value::Null),
-        _ => return Err(Error::ty("reduce() requires a list")),
+    let EvalCtx { graph, row, params } = ctx;
+    let acc = eval(graph, row, initial, params)?;
+    let Some(items) = list_argument(eval(graph, row, list, params)?, "reduce() requires a list")?
+    else {
+        return Ok(Value::Null);
     };
-    let wrap_acc = wraps_accumulator(expression, accumulator);
-    // ADR-0462: in the canonical wrap the accumulator grows one container
-    // level per iteration, so its depth is tracked incrementally and the
-    // list is built with the known-child-depth constructor — O(1) per
-    // iteration, no re-walk of the accumulated value.
-    let mut acc_depth = acc.depth();
+    let _guard = graph.push_shadowed_value_names(&[accumulator, ident]);
+    // The reduce loop drives the same fold the allReduce step does: the
+    // accumulator advance — bindings, update, growth charge — is one
+    // implementation ([`AllReduceFold::advance`]).
+    let mut fold = AllReduceFold::start(acc, accumulator, ident, expression);
     let mut inner = row.clone();
     for item in into_items(items) {
-        // The loop's row bindings are maintained for both arms: the wrap fast
-        // path skips only the expression evaluation, never the bindings
-        // (ADR-0462). Sample cancellation and charge the accumulator's
-        // growth (ADR-0463): the accumulator is the one value that can
-        // compound across the loop, so a quadratic-growth reduction (string
-        // or list doubling) is refused once its retained payload crosses the
-        // statement budget.
-        graph.cancel_tick()?;
-        let before = accumulator_allocation_bytes(&acc);
-        inner.insert(accumulator.to_string(), acc.clone());
-        inner.insert(ident.to_string(), item);
-        acc = if wrap_acc {
-            wrap_acc_once(acc, &mut acc_depth)?
-        } else {
-            eval(graph, &inner, expression, params, cypher_version)?
-        };
-        charge_growth(graph, before, &acc)?;
+        fold.advance(graph, &mut inner, &item, params)?;
     }
-    Ok(acc)
+    Ok(fold.acc)
 }
 
 pub(crate) fn eval_all_reduce(
@@ -154,38 +166,21 @@ pub(crate) fn eval_all_reduce(
     expression: &Expr,
     predicate: &Expr,
 ) -> Result<Value> {
-    let EvalCtx {
-        graph,
-        row,
-        params,
-        cypher_version,
-    } = ctx;
-    let acc = eval(graph, row, initial, params, cypher_version)?;
-    let items = match eval(graph, row, list, params, cypher_version)? {
-        Value::List(items) => items,
-        Value::Null => return Ok(Value::Null),
-        _ => return Err(Error::ty("allReduce() requires a list")),
+    let EvalCtx { graph, row, params } = ctx;
+    let acc = eval(graph, row, initial, params)?;
+    let Some(items) = list_argument(
+        eval(graph, row, list, params)?,
+        "allReduce() requires a list",
+    )?
+    else {
+        return Ok(Value::Null);
     };
-    // The fold's accumulator parameter is a name; the per-element row
-    // inserts inside the fold are text-keyed (the row schema's names are
-    // String), so those two IR names render once, here per call.
-    let acc_name = accumulator.to_string();
-    let ident_name = ident.to_string();
-    let mut fold = AllReduceFold::start(acc, expression, accumulator);
+    let _guard = graph.push_shadowed_value_names(&[accumulator, ident]);
+    let mut fold = AllReduceFold::start(acc, accumulator, ident, expression);
     let mut saw_null = false;
     let mut inner = row.clone();
     for item in into_items(items) {
-        match fold.step(
-            graph,
-            &mut inner,
-            &acc_name,
-            &ident_name,
-            &item,
-            expression,
-            predicate,
-            params,
-            cypher_version,
-        )? {
+        match fold.step(graph, &mut inner, &item, predicate, params)? {
             // The deciding element ends the scan: the `1 / 0` element after
             // it is never evaluated (pinned by the quantifier tests below).
             AllReduceStep::Failed => return Ok(Value::Bool(false)),
@@ -200,17 +195,27 @@ pub(crate) fn eval_all_reduce(
     })
 }
 
-/// The running state of one `allReduce` fold: the accumulator value, the
-/// integer-start invariant, and ADR-0462's incremental depth tracking.
-/// Carried by both drivers of the per-element policy — the list evaluator
-/// above and the QPP expansion's mid-path inliner (`exec/gpm/qpp.rs`) —
-/// so the update-then-predicate step exists exactly once.
+/// The running state of one accumulator fold: the accumulator value, the
+/// integer-start invariant, ADR-0462's incremental depth tracking, and the
+/// per-call invariants every advance re-reads — the update expression and
+/// both rendered names (the row schema's names are String, so the two IR
+/// names render once, at start) — carried by every driver of the
+/// accumulator advance: the reduce loop ([`eval_reduce`]), the list
+/// evaluator above ([`eval_all_reduce`]), and the QPP expansion's
+/// mid-path inliner (`exec/gpm/qpp.rs`) — so the advance itself exists
+/// exactly once and takes only per-element facts.
 #[derive(Clone)]
-pub(crate) struct AllReduceFold {
+pub(crate) struct AllReduceFold<'e> {
     acc: Value,
     started_as_integer: bool,
-    acc_depth: u32,
-    wrap_acc: bool,
+    update: AccUpdate<'e>,
+    acc_name: String,
+    ident_name: String,
+    expression: &'e Expr,
+    /// REL8-2745: a large list carried through the state is depth-measured
+    /// once. Owned by the fold so every driver (reduce, allReduce, the QPP
+    /// inliner) gets it, and cloned with it.
+    _depths: relate_core::SharedDepthScope,
 }
 
 /// One element's verdict, as the fold's driver consumes it.
@@ -226,38 +231,45 @@ pub(crate) enum AllReduceStep {
     Null,
 }
 
-impl AllReduceFold {
-    /// Start from the evaluated `initial`. The wrap detection runs once
-    /// here, not per element.
-    pub(crate) fn start(acc: Value, expression: &Expr, accumulator: &SmallName) -> Self {
+impl<'e> AllReduceFold<'e> {
+    /// Start from the evaluated `initial`, owning the fold's per-call
+    /// invariants: the wrap detection runs once here, not per element,
+    /// and the accumulator and loop-variable names render once here —
+    /// the per-element row inserts inside the advance are text-keyed (the
+    /// row schema's names are String).
+    pub(crate) fn start(
+        acc: Value,
+        accumulator: &SmallName,
+        ident: &SmallName,
+        expression: &'e Expr,
+    ) -> Self {
         Self {
             started_as_integer: matches!(acc, Value::Int(_)),
-            acc_depth: acc.depth(),
-            wrap_acc: wraps_accumulator(expression, accumulator),
+            update: AccUpdate::classify(expression, accumulator, &acc),
+            acc_name: accumulator.to_string(),
+            ident_name: ident.to_string(),
             acc,
+            expression,
+            _depths: relate_core::SharedDepthScope::enter(),
         }
     }
 
-    /// Advance one element: bind the pre-update accumulator and the loop
-    /// variable over `inner` (the caller's reusable clone of its base row),
-    /// evaluate the update, enforce the int→float and finiteness
-    /// invariants, then bind the updated accumulator and evaluate the
-    /// predicate. Errors (a raising update or predicate) propagate to the
-    /// driver, which decides how a partial scan's error is surfaced.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn step(
+    /// Advance the accumulator one element: bind the pre-update accumulator
+    /// and the loop variable over `inner` (the caller's reusable clone of
+    /// its base row), evaluate the update, charge the growth, and bind the
+    /// updated accumulator — the binding the allReduce predicate reads, and
+    /// the same value the reduce loop's next iteration re-binds. The one
+    /// implementation of the advance, driven by both [`eval_reduce`] and
+    /// [`Self::step`]. Errors (a raising update) propagate to the driver,
+    /// which decides how a partial scan's error is surfaced.
+    fn advance(
         &mut self,
         graph: &ExecGraph<'_>,
         inner: &mut Row,
-        accumulator: &str,
-        ident: &str,
         element: &Value,
-        expression: &Expr,
-        predicate: &Expr,
         params: &BTreeMap<String, Value>,
-        cypher_version: Option<u32>,
-    ) -> Result<AllReduceStep> {
-        // Bind before the expression (the predicate below reads these
+    ) -> Result<()> {
+        // Bind before the expression (the step's predicate reads these
         // bindings): the wrap fast path skips only the expression
         // evaluation. Pre-update accumulator + loop variable are visible
         // to the expression; the updated accumulator is bound before the
@@ -266,19 +278,46 @@ impl AllReduceFold {
         // the fold owns the accumulator, so the delta is measured here.
         graph.cancel_tick()?;
         let before = accumulator_allocation_bytes(&self.acc);
-        inner.insert(accumulator.to_string(), self.acc.clone());
-        inner.insert(ident.to_string(), element.clone());
-        let next = if self.wrap_acc {
-            // ADR-0462: the canonical wrap grows one container level per
-            // element; the depth is tracked incrementally and the list is
-            // built with the known-child-depth constructor.
-            let acc = std::mem::replace(&mut self.acc, Value::Null);
-            wrap_acc_once(acc, &mut self.acc_depth)?
-        } else {
-            eval(graph, inner, expression, params, cypher_version)?
+        inner.insert(self.acc_name.clone(), self.acc.clone());
+        inner.insert(self.ident_name.clone(), element.clone());
+        let next = match &mut self.update {
+            AccUpdate::Wrap { acc_depth } => {
+                let acc = std::mem::replace(&mut self.acc, Value::Null);
+                wrap_acc_once(acc, acc_depth)?
+            }
+            AccUpdate::Append { rhs, acc_depth } => {
+                let r = eval(graph, inner, rhs, params)?;
+                inner.insert(self.acc_name.clone(), Value::Null);
+                let acc = std::mem::replace(&mut self.acc, Value::Null);
+                let next = append_acc_once(graph, acc, r, acc_depth)?;
+                if !matches!(next, Value::List(_)) {
+                    self.update = AccUpdate::General;
+                }
+                next
+            }
+            AccUpdate::General => eval(graph, inner, self.expression, params)?,
         };
         charge_growth(graph, before, &next)?;
-        if self.started_as_integer && matches!(next, Value::Float(_)) {
+        self.acc = next;
+        inner.insert(self.acc_name.clone(), self.acc.clone());
+        Ok(())
+    }
+
+    /// Advance one element ([`Self::advance`]), then evaluate the predicate
+    /// on the updated prefix. The integer-start invariant is the allReduce
+    /// scan's own — the reduce loop widens freely. Errors (a raising update
+    /// or predicate) propagate to the driver, which decides how a partial
+    /// scan's error is surfaced.
+    pub(crate) fn step(
+        &mut self,
+        graph: &ExecGraph<'_>,
+        inner: &mut Row,
+        element: &Value,
+        predicate: &Expr,
+        params: &BTreeMap<String, Value>,
+    ) -> Result<AllReduceStep> {
+        self.advance(graph, inner, element, params)?;
+        if self.started_as_integer && matches!(self.acc, Value::Float(_)) {
             return Err(Error::ty(
                 "Invalid input 'FLOAT' for accumulator. Expected to be INTEGER.",
             ));
@@ -286,9 +325,7 @@ impl AllReduceFold {
         // A non-finite accumulator is a legitimate value: float division by
         // zero yields ±Infinity / NaN in Neo4j (`1.0 / 0` never raises; only
         // the all-integer `/` raises DivisionByZero, inside `div` itself).
-        self.acc = next;
-        inner.insert(accumulator.to_string(), self.acc.clone());
-        match eval(graph, inner, predicate, params, cypher_version)? {
+        match eval(graph, inner, predicate, params)? {
             Value::Bool(false) => Ok(AllReduceStep::Failed),
             Value::Bool(true) => Ok(AllReduceStep::Holds),
             Value::Null => Ok(AllReduceStep::Null),
@@ -395,6 +432,26 @@ mod tests {
         assert_eq!(wrapped.depth(), 4);
     }
 
+    /// REL8-2745: a large list carried unchanged in the reduce state is
+    /// shared and depth-measured once, not re-walked each step (100k elements
+    /// x 10k steps took 3.3 s), and the answer is unchanged.
+    #[test]
+    fn a_large_list_carried_in_a_reduce_state_is_not_rewalked_per_step() {
+        let started = std::time::Instant::now();
+        assert_eq!(
+            single_value(
+                "WITH [i IN range(1, 100000) | i % 10] AS big \
+                 RETURN reduce(st = [big, 0], i IN range(1, 10000) | [st[0], st[1] + 1])[1]"
+            ),
+            Value::Int(10000)
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "per-step full walk is back: {:?}",
+            started.elapsed()
+        );
+    }
+
     /// Regression (PR #547 round-4, F-4-1/F-4-3): the wrap fast path may skip
     /// only the expression evaluation — `allReduce`'s predicate must still see
     /// the loop variable and the updated accumulator. `[acc]` takes the fast
@@ -441,9 +498,15 @@ mod tests {
     /// distinct payloads; the query returns promptly with the exact depth.
     #[test]
     fn shared_fan_out_reduce_does_not_expand_exponentially() {
-        let value = single_value(
+        // The value is deliberately over the ADR-0691 result cap (this test
+        // measures the depth walk, not the boundary), so the cap is opted out.
+        let mut g = Graph::default();
+        g.configure_expression_memory_limit(None);
+        let rows = exec_cypher(
+            &g,
             "RETURN reduce(acc = range(1, 10000), x IN range(1, 40) | [acc, acc]) AS v",
-        );
-        assert_eq!(value.depth(), 41);
+        )
+        .rows;
+        assert_eq!(rows[0][0].depth(), 41);
     }
 }

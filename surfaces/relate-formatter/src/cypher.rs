@@ -5,10 +5,12 @@
 use std::io::Write;
 
 use indexmap::IndexMap;
+use relate_core::is_unsafe_output_char;
+use relate_model::value::float_text;
 use relate_model::CypherValue;
 use relate_parser::token::{identifier_needs_quotes, quote_identifier};
 
-use crate::escape::{control_escape, is_unsafe_output_char, ControlEscape};
+use crate::escape::{control_escape, ControlEscape};
 use crate::{cell, Formatter};
 
 impl Formatter {
@@ -17,12 +19,19 @@ impl Formatter {
     /// This is a **scalar-only** form. A column whose value has no Cypher
     /// literal representation (NODE / RELATIONSHIP / PATH / GEOMETRY / VECTOR,
     /// or a list/map containing one) cannot appear as a node property, so it is
-    /// omitted and a `//` comment naming the column and its type is written
+    /// skipped and a `//` comment naming the column and its type is written
     /// instead of silently corrupting the output with an unparseable
     /// `{col: (0:Person{...})}`. All scalar columns (including temporals and
     /// points, which round-trip through `date(...)`/`point(...)` constructors)
     /// are emitted through the shared [`cypher_literal`]. Property keys are
-    /// escaped with [`cypher_output_identifier`].
+    /// quoted with [`cypher_identifier`].
+    ///
+    /// A key the lexer cannot read back is skipped the same way. A backticked
+    /// identifier is read byte for byte and decodes no escape but a doubled
+    /// backtick, so a name holding a control character has no faithful
+    /// spelling on one line: writing its escaped text would replay as a
+    /// different key. The column, or the map nested in it, is left out and
+    /// the `//` comment says it was NOT WRITTEN.
     pub(crate) fn format_cypher(
         &self,
         w: &mut dyn Write,
@@ -33,19 +42,21 @@ impl Formatter {
             let mut props: Vec<String> = Vec::new();
             for col in columns {
                 let val = cell(row, col);
-                if is_cypher_scalar(val) {
-                    props.push(format!(
+                match unwritable_reason(col, val) {
+                    // `unwritable_reason` has refused every name `sanitize_identifier`
+                    // would rewrite, so the plain quoting is the exact spelling.
+                    None => props.push(format!(
                         "{}: {}",
-                        cypher_output_identifier(col),
+                        cypher_identifier(col),
                         cypher_literal(val)
-                    ));
-                } else {
-                    writeln!(
+                    )),
+                    Some(problem) => writeln!(
                         w,
-                        "// column {} ({}) omitted: no Cypher literal form",
+                        "// column {} ({}) NOT WRITTEN, skipped: {}",
                         cypher_output_identifier(col),
-                        val.type_name()
-                    )?;
+                        val.type_name(),
+                        problem.reason()
+                    )?,
                 }
             }
             if props.is_empty() {
@@ -77,9 +88,9 @@ impl Formatter {
 ///   re-parseable.
 /// * **Map keys / identifiers are backticked when needed** via
 ///   [`cypher_output_identifier`], which also neutralizes control characters.
-/// * **Temporals and points round-trip** through their constructor calls
-///   (`date(...)`, `time(...)`, `datetime(...)`, `localdatetime(...)`,
-///   `duration(...)`, `point({...})`).
+/// * **Temporals, points and UUIDs round-trip** through their constructor
+///   calls (`date(...)`, `time(...)`, `datetime(...)`, `localdatetime(...)`,
+///   `duration(...)`, `point({...})`, `uuid('...')`).
 ///
 /// Values with no Cypher literal form (NODE / RELATIONSHIP / PATH / GEOMETRY /
 /// VECTOR) have no scalar spelling; as a documented, lossy last resort they are
@@ -91,7 +102,7 @@ pub fn cypher_literal(val: &CypherValue) -> String {
         CypherValue::Null => "null".to_string(),
         CypherValue::Bool(b) => if *b { "true" } else { "false" }.to_string(),
         CypherValue::Int(i) => i.to_string(),
-        CypherValue::Float(f) => cypher_float_literal(*f),
+        CypherValue::Float(f) => float_text(*f),
         CypherValue::Str(s) => cypher_string_literal(s),
         CypherValue::List(items) => {
             let parts: Vec<String> = items.iter().map(cypher_literal).collect();
@@ -104,20 +115,28 @@ pub fn cypher_literal(val: &CypherValue) -> String {
                 .collect();
             format!("{{{}}}", parts.join(", "))
         }
-        CypherValue::Date(d) => format!("date('{d}')"),
-        CypherValue::Time(..) => format!("time('{val}')"),
-        CypherValue::DateTime(..) => format!("datetime('{val}')"),
-        CypherValue::LocalDateTime(_) => format!("localdatetime('{val}')"),
-        CypherValue::Duration(_) => format!("duration('{val}')"),
+        // The bare-Display scalars — the temporals and a UUID
+        // (ADR-0747) — share one rule: the constructor call round-trips
+        // through the Display, which each kind's own form fixes; the
+        // constructor word is the model's one table and the body rides
+        // the one string escaper like every other literal body (no
+        // current member needs an escape — the escaper owns that fact
+        // now, not this arm).
+        scalar if let Some(constructor) = scalar.wire_constructor() => {
+            format!(
+                "{constructor}({})",
+                cypher_string_literal(&scalar.to_string())
+            )
+        }
         CypherValue::Point(p) => {
             let mut fields = format!(
                 "srid: {}, x: {}, y: {}",
                 p.srid,
-                cypher_float_literal(p.x),
-                cypher_float_literal(p.y)
+                float_text(p.x),
+                float_text(p.y)
             );
             if let Some(z) = p.z {
-                fields.push_str(&format!(", z: {}", cypher_float_literal(z)));
+                fields.push_str(&format!(", z: {}", float_text(z)));
             }
             format!("point({{{fields}}})")
         }
@@ -127,14 +146,75 @@ pub fn cypher_literal(val: &CypherValue) -> String {
     }
 }
 
+/// Why `.mode cypher` cannot write a value: the one typed verdict
+/// [`first_problem`] returns.
+#[derive(Clone, Copy)]
+enum Unwritable {
+    /// A value [`crate::is_graph_value`] refuses: no Cypher literal form.
+    NoLiteral,
+    /// A name a backticked identifier cannot carry ([`is_replayable_name`]).
+    Name,
+}
+
+impl Unwritable {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::NoLiteral => "no Cypher literal form",
+            Self::Name => {
+                "a name holds a control or format character, which a backticked identifier cannot carry"
+            }
+        }
+    }
+}
+
+/// The one walk over a value tree: the first thing in it that has no
+/// replayable Cypher spelling, or `None`. A graph value has no literal form;
+/// with `names`, a map key that is not a [`is_replayable_name`] is refused
+/// too. [`is_cypher_scalar`] is this walk without the name check, so the two
+/// can never disagree about the shape of a value.
+fn first_problem(val: &CypherValue, names: bool) -> Option<Unwritable> {
+    match val {
+        _ if crate::is_graph_value(val) => Some(Unwritable::NoLiteral),
+        CypherValue::List(items) => items.iter().find_map(|v| first_problem(v, names)),
+        CypherValue::Map(map) => map.iter().find_map(|(k, v)| {
+            if names && !is_replayable_name(k) {
+                Some(Unwritable::Name)
+            } else {
+                first_problem(v, names)
+            }
+        }),
+        _ => None,
+    }
+}
+
+/// Why `.mode cypher` cannot write `val` under the column `col`, or `None`
+/// when it replays to exactly this column and value.
+fn unwritable_reason(col: &str, val: &CypherValue) -> Option<Unwritable> {
+    if is_replayable_name(col) {
+        first_problem(val, true)
+    } else {
+        Some(Unwritable::Name)
+    }
+}
+
+/// True when `name` reads back from a backticked identifier unchanged: the
+/// lexer decodes only a doubled backtick, so a name with a control character
+/// (the characters [`sanitize_identifier`] escapes) has no faithful spelling.
+fn is_replayable_name(name: &str) -> bool {
+    !name.chars().any(is_unsafe_output_char)
+}
+
 /// Escape control characters in an identifier bound for `.mode cypher` output.
+/// This is a display spelling: the skip comment and the literal callers that
+/// render for reading, such as the `.param` listing, use it. `.mode cypher`
+/// writes a name only after [`is_replayable_name`] accepted it.
 ///
 /// Unlike [`escape_control`] this leaves backslashes untouched: a backticked
 /// identifier is read byte-for-byte by the lexer (it decodes no escapes), so
 /// escaping a backslash would corrupt the name. Ordinary, control-free names
 /// pass through unchanged, preserving the normal backtick behavior.
 fn sanitize_identifier(name: &str) -> String {
-    if !name.chars().any(is_unsafe_output_char) {
+    if is_replayable_name(name) {
         return name.to_string();
     }
     let mut out = String::with_capacity(name.len());
@@ -174,24 +254,6 @@ pub fn cypher_identifier(name: &str) -> String {
 /// predate Unicode identifiers.
 pub(crate) fn is_bare_identifier(name: &str) -> bool {
     !identifier_needs_quotes(name)
-}
-
-/// Render an `f64` as a Cypher float literal, keeping the decimal point on
-/// whole-valued floats so a round-trip re-parses as FLOAT, and spelling the
-/// three non-finite values as their parseable keyword literals.
-fn cypher_float_literal(f: f64) -> String {
-    if f.is_nan() {
-        "NaN".to_string()
-    } else if f.is_infinite() {
-        if f < 0.0 { "-Infinity" } else { "Infinity" }.to_string()
-    } else if f == f.trunc() {
-        // Whole-valued finite float — force a fractional part so it is not read
-        // back as an integer. Rust's f64 Display never uses exponent form, so
-        // there is no `1e300.0` ambiguity to worry about.
-        format!("{f}.0")
-    } else {
-        format!("{f}")
-    }
 }
 
 /// Render a string as a single-quoted Cypher string literal ([`quoted_literal`]).
@@ -240,13 +302,5 @@ pub(crate) fn quoted_literal(s: &str, quote: char) -> String {
 /// property (scalars, temporals, points, and lists/maps recursively made of
 /// those). NODE / RELATIONSHIP / PATH / GEOMETRY / VECTOR are not scalars.
 pub fn is_cypher_scalar(val: &CypherValue) -> bool {
-    match val {
-        // The one non-scalar variant set lives in [`crate::is_graph_value`];
-        // `json`'s display-string fallback reads the same set (plus its
-        // deliberate local Point exception).
-        _ if crate::is_graph_value(val) => false,
-        CypherValue::List(items) => items.iter().all(is_cypher_scalar),
-        CypherValue::Map(map) => map.values().all(is_cypher_scalar),
-        _ => true,
-    }
+    first_problem(val, false).is_none()
 }

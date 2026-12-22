@@ -1,7 +1,20 @@
-# ADR-0566: Compile-time static rejections carry the SyntaxError class
+---
+type: adr
+area: cypher
+claim: f072c3d86b9e55f8e11919c17a946e945675b159
+name: 0566-compile-time-static-rejections-are-syntax-errors
+status: accepted
+tags:
+  - conformance
+  - errors
+title: Compile-time static rejections carry the SyntaxError class
+REFERENCES:
+  - "[[adr/0511-boolean-sites-typed-invalid-argument-type]]"
+SUPERSEDES:
+  - "[[adr/0511-boolean-sites-typed-invalid-argument-type]]"
+---
 
-Status: Proposed
-Claim: f072c3d86b9e55f8e11919c17a946e945675b159
+# ADR-0566: Compile-time static rejections carry the SyntaxError class
 
 ## Context
 
@@ -26,10 +39,10 @@ SemanticError instead. The protocol-visible class is what drivers and the
 compatibility harness read, so the split is recorded here rather than
 left to each construction site.
 
-ADR-0511 read the static half's class from the GQLSTATUS *cause* code
+[ADR-0511](./0511-boolean-sites-typed-invalid-argument-type.md) read the static half's class from the GQLSTATUS *cause* code
 (e.g. 22NB1) instead of the driver's exception class, and concluded
 TypeError. The class comparison the harness enforces is the driver class;
-this ADR supersedes ADR-0511's static-site conclusion and leaves its
+this ADR supersedes [ADR-0511](./0511-boolean-sites-typed-invalid-argument-type.md)'s static-site conclusion and leaves its
 runtime half intact.
 
 ## Decision
@@ -50,6 +63,17 @@ runtime half intact.
    the front end rejects.
 4. A feature gate's own rejection (preview not enabled) keeps its
    authored class; this ADR says nothing about gated constructs.
+5. **A temporal literal that cannot construct is rejected at plan time,
+   `EXPLAIN` included.** `RETURN date('2022-1')`, `EXPLAIN RETURN
+   date('not a date')` and the other temporal constructors over one
+   literal string fail as the SyntaxError class during semantic analysis,
+   not at execution start. This is deliberate: one statement-text rule
+   answers the same on every route, and a statement that would fail on
+   its only possible input fails before it runs. A reference-engine probe
+   on 2026.09 differs (it accepts these under `EXPLAIN` and raises a
+   22N35/22N36 data exception only when the statement executes); the
+   divergence is accepted and recorded here rather than followed, and a
+   later change to the reference does not by itself reopen it.
 
 ## Alternatives considered
 
@@ -59,8 +83,8 @@ runtime half intact.
 - **Reclassify the executor's rejections only.** Rejected: the executor
   cannot see a literal's type through the plan-cache placeholder, and a
   runtime-decided value and a literal reach the same site.
-- **Keep ADR-0511 and leave the corpus mismatch.** Rejected: the class is
-  part of the Bolt/HTTP/DB-API surface; the ADR-0511 probe read cause
+- **Keep [ADR-0511](./0511-boolean-sites-typed-invalid-argument-type.md) and leave the corpus mismatch.** Rejected: the class is
+ part of the Bolt/HTTP/DB-API surface; the [ADR-0511](./0511-boolean-sites-typed-invalid-argument-type.md) probe read cause
   codes, not the exception class.
 
 ## Consequences

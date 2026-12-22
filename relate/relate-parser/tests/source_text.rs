@@ -2,6 +2,8 @@
 //! byte/char column mismatch after non-ASCII input (LABS-81). Public
 //! parser API only.
 
+#![forbid(unsafe_code)]
+
 use relate_parser::{parse, Clause};
 
 #[test]

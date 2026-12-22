@@ -1,12 +1,18 @@
 //! The planner's test modules (split out of `lib.rs`, LABS-311 size gate).
 //! The helpers they share (`plan_of`, `rejection`) live in the crate root.
 
+mod fsm_model_tests;
 mod function_args;
+mod gql_value;
+mod hit_veto_fold;
+mod next_stage_aggregation;
 mod semantic_error_corpus;
+mod set_label_target;
+mod unwind_element_typing;
 
 use relate_front::parse_and_lower;
-use relate_ir::{Clause, Expr};
-use relate_names::SmallName;
+use relate_ir::{Clause, Expr, OrderItem};
+use relate_names::{SmallName, Token};
 
 use super::*;
 
@@ -117,17 +123,6 @@ fn walk_query_parts_visits_top_level_clauses_per_part_and_next_stage() {
         clause_kinds,
         vec!["Match", "Return", "CallSubquery", "Return", "Return"]
     );
-}
-
-#[test]
-fn plan_carries_typed_cypher_version() {
-    let mut q = parse_and_lower("RETURN 1").unwrap();
-    assert_eq!(
-        plan(q.clone(), &mut |_| false).unwrap().cypher_version,
-        None
-    );
-    q.cypher_version = Some(5);
-    assert_eq!(plan(q, &mut |_| false).unwrap().cypher_version, Some(5));
 }
 
 #[test]
@@ -300,7 +295,9 @@ fn group_by_key_in_aggregate_expr_is_valid() {
     // with an optional explicit grouping-key set.
     fn query(group_by: Option<Vec<Expr>>) -> relate_ir::Query {
         relate_ir::Query {
+            value_defs: vec![],
             parts: vec![relate_ir::SingleQuery {
+                value_defs: vec![],
                 clauses: vec![
                     Clause::Unwind {
                         expression: Expr::List(vec![Expr::Int(1), Expr::Int(1), Expr::Int(2)]),
@@ -326,7 +323,7 @@ fn group_by_key_in_aggregate_expr_is_valid() {
             }],
             union_all: vec![],
             next: None,
-            cypher_version: None,
+            authored_alias_calls: Vec::new(),
         }
     }
 
@@ -408,6 +405,105 @@ fn distinct_order_by_unprojected_is_undefined() {
     );
 }
 
+/// REL8-1868: under DISTINCT, an ORDER BY key resolves the base variable
+/// of a bare-variable item (`RETURN DISTINCT m AS node ORDER BY m.p1`) —
+/// the value every row of a distinct group shares, so the read is
+/// well-defined. The access is wholesale (a property the store never
+/// interned included), and the output-name and restated-item paths plan
+/// beside it.
+#[test]
+fn distinct_order_by_resolves_a_bare_variable_item_base() {
+    plan_of("MATCH (b:L1)-[:R]->(m:L2) RETURN DISTINCT m AS node ORDER BY m.p1 DESC LIMIT 10");
+    plan_of("MATCH (b:L1)-[:R]->(m:L2) RETURN DISTINCT m AS node ORDER BY m.p2 DESC");
+    plan_of("MATCH (b:L1)-[:R]->(m:L2) RETURN DISTINCT m ORDER BY m.p1 DESC");
+    plan_of("MATCH (b:L1)-[:R]->(m:L2) RETURN DISTINCT m AS node ORDER BY node.p1 DESC");
+    plan_of("MATCH (b:L1)-[:R]->(m:L2) RETURN DISTINCT m.p1 AS p ORDER BY m.p1 DESC");
+    plan_of("MATCH (b:L1)-[:R]->(m:L2) WITH DISTINCT m AS node ORDER BY m.p1 DESC RETURN node");
+}
+
+/// The carried binding is the variable's real kind, and the kind — not
+/// the environment's insert order — decides the verdict: a path-valued
+/// base variable rejects a property-access key identically through the
+/// base, through the alias, and through the unaliased item's own name
+/// (the front end admits all three, so these reach the planner's own
+/// check).
+#[test]
+fn distinct_order_by_path_base_rejects_property_access_in_every_spelling() {
+    for src in [
+        "MATCH p = (a)-[:R]->(b) RETURN DISTINCT p ORDER BY p.x",
+        "MATCH p = (a)-[:R]->(b) RETURN DISTINCT p AS node ORDER BY p.x",
+        "MATCH p = (a)-[:R]->(b) RETURN DISTINCT p AS node ORDER BY node.x",
+    ] {
+        let err = rejection(src);
+        assert!(
+            err.contains("property access on a non-map value"),
+            "{src}: {err}"
+        );
+    }
+}
+
+/// The narrowed DISTINCT order-key environment is the planner's own
+/// backstop, not a duplicate of the front end's rule: the front refuses
+/// a key over a variable the projection never names during lowering, so
+/// this arm is pinned by hand — a lowered statement the front admitted,
+/// with such a key pushed into its ORDER BY list, must fail the
+/// planner's own check (the end-to-end refusals are pinned in
+/// `relate/tests/distinct_order_by_base_variable.rs`).
+#[test]
+fn distinct_order_by_key_outside_the_projection_is_the_planners_rejection() {
+    let mut query =
+        parse_and_lower("MATCH (b:L1)-[:R]->(m:L2) RETURN DISTINCT m AS node ORDER BY m.p1 DESC")
+            .expect("the front admits the base-variable key");
+    let [part] = query.parts.as_mut_slice() else {
+        panic!("expected one part");
+    };
+    let Some(Clause::Return { order, .. }) = part.clauses.last_mut() else {
+        panic!("expected a terminal RETURN");
+    };
+    order.push(OrderItem {
+        expr: Expr::Property {
+            expr: Box::new(Expr::Variable(SmallName::from_name("b"))),
+            key: SmallName::from_name("p1"),
+            key_id: Token::Unresolved,
+        },
+        ascending: false,
+    });
+    let error = crate::part_error(&query);
+    assert!(
+        error.contains("UndefinedVariable"),
+        "unexpected error: {error}"
+    );
+}
+
+/// REL8-3145: an ORDER BY key restating a projection item is that column,
+/// checked over the incoming scope — a scalar alias shadowing its
+/// variable (`1 AS c1`) does not re-type it. Any other key, and every key
+/// under an explicit `GROUP BY`, still reads the projected scalar.
+#[test]
+fn order_by_restated_item_ignores_a_shadowing_scalar_alias() {
+    for src in [
+        "MATCH (c1) RETURN c1.title AS t, 1 AS c1 ORDER BY c1.title",
+        "MATCH (c1) RETURN c1.title AS t, 1 AS c1 ORDER BY (c1.title)",
+        "MATCH (c1) RETURN DISTINCT c1.title AS t, 1 AS c1 ORDER BY c1.title",
+        "MATCH (c1) WITH c1.title AS t, 1 AS c1 ORDER BY c1.title RETURN t",
+        "MATCH (c1) RETURN count(c1.title) AS n, 1 AS c1 ORDER BY count(c1.title)",
+        "MATCH (c1) RETURN c1.title AS t, 1 AS c1 ORDER BY c1",
+    ] {
+        plan_of(src);
+    }
+    for src in [
+        "MATCH (c1) RETURN c1.title AS t, 1 AS c1 ORDER BY c1.title + 'x'",
+        "MATCH (c1) RETURN 1 AS c1 ORDER BY c1.title",
+        "MATCH (c1) RETURN c1.title AS t, 1 AS c1 GROUP BY ALL ORDER BY c1.title",
+    ] {
+        let err = rejection(src);
+        assert!(
+            err.contains("property access on a non-map value"),
+            "{src}: {err}"
+        );
+    }
+}
+
 #[test]
 fn merge_already_bound_node_is_error() {
     let err = rejection("MATCH (a) MERGE (a)");
@@ -443,6 +539,7 @@ fn with_star_keeps_create_variables() {
 
 fn first_match(p: &LogicalPlan) -> &relate_ir::Clause {
     p.parts[0]
+        .clauses
         .iter()
         .find(|c| matches!(c, Clause::Match { .. }))
         .expect("MATCH")
@@ -640,4 +737,13 @@ fn does_not_fold_rel_inequality() {
         }
         _ => unreachable!(),
     }
+}
+
+#[test]
+fn delete_negated_label_expression_is_invalid() {
+    let err = rejection("MATCH (n) DELETE n IS NOT LABELED Person");
+    assert!(
+        err.contains("InvalidDelete"),
+        "expected InvalidDelete, got {err}"
+    );
 }

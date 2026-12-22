@@ -23,8 +23,10 @@
 //! Table: `| col |` header, a dashed rule, one line per row (every row, no
 //! clipping), then `N rows` plus the counters. Values are Cypher literals:
 //! strings double-quoted and escaped, numbers exactly as the wire spells them
-//! (`1.0` stays `1.0`), lists `[a, b]`, maps `{k: v}` with keys in wire
-//! order, points `point({…})`, vectors `vector([…], dim, TYPE)`.
+//! (`1.0` stays `1.0`), lists `[a, b]`, maps `{k: v}` with keys in code
+//! point order (the recording's canonical form, sorted at the decode
+//! boundary whatever the wire's construction order — ADR-0634), points
+//! `point({…})`, vectors `vector([…], dim, TYPE)`.
 //!
 //! Gram: a `// N rows` comment (plus counters), then one line per row. A row
 //! that is a single graph value is that pattern; any other row is
@@ -167,17 +169,6 @@ pub fn render(envelopes: &[Value]) -> Result<Recording, String> {
         .map(|(i, e)| Envelope::decode(e).map_err(|why| format!("envelope {i}: {why}")))
         .collect::<Result<Vec<_>, _>>()?;
     let stats = summed_stats(&envelopes);
-    let text_only = |text: String| Recording {
-        text,
-        view: View::Table(None),
-        stats: stats.clone(),
-    };
-    let Some(last) = envelopes.last() else {
-        return Ok(text_only("(no rows)".into()));
-    };
-    if let Some(err) = last.error {
-        return Ok(text_only(format!("error: {err}")));
-    }
     let counters = stats_text(&stats);
     let with_stats = |head: String| {
         if counters.is_empty() {
@@ -186,39 +177,66 @@ pub fn render(envelopes: &[Value]) -> Result<Recording, String> {
             format!("{head} · {counters}")
         }
     };
-    if last.columns.is_empty() {
+    let text_only = |text: String| Recording {
+        text,
+        view: View::Table(None),
+        stats: stats.clone(),
+    };
+    let result = match envelopes.last() {
+        None => return Ok(text_only(with_stats("(no rows)".into()))),
+        Some(Envelope::Error(err)) => return Ok(text_only(format!("error: {err}"))),
+        Some(Envelope::Result(result)) => result,
+    };
+    if result.columns.is_empty() {
         return Ok(text_only(with_stats("(no rows)".into())));
     }
-    let rows = last
+    let rows = result
         .rows
         .iter()
         .enumerate()
-        .map(|(i, row)| last.cells(row).map_err(|why| format!("row {i}: {why}")))
+        .map(|(i, row)| result.cells(row).map_err(|why| format!("row {i}: {why}")))
         .collect::<Result<Vec<Vec<Wire>>, _>>()?;
     let n = rows.len();
-    let count = with_stats(format!("{n} row{}", if n == 1 { "" } else { "s" }));
+    let summary = with_stats(format!("{n} row{}", if n == 1 { "" } else { "s" }));
 
     if rows.iter().flatten().any(Wire::contains_graph) {
-        let mut g = Gram::default();
-        let mut out = vec![format!("// {count}")];
-        out.extend(rows.iter().map(|row| g.row(&last.columns, row)));
-        return Ok(Recording {
-            text: out.join("\n"),
-            view: View::Gram(graph_of(rows.iter().flatten())),
-            stats,
-        });
+        return Ok(gram_recording(&result.columns, &rows, &summary, stats));
     }
+    Ok(table_recording(&result.columns, &rows, summary, stats))
+}
 
+fn gram_recording(
+    columns: &[&str],
+    rows: &[Vec<Wire<'_>>],
+    summary: &str,
+    stats: Vec<(&'static str, u64)>,
+) -> Recording {
+    let mut g = Gram::default();
+    let mut out = vec![format!("// {summary}")];
+    out.extend(rows.iter().map(|row| g.row(columns, row)));
+    Recording {
+        text: out.join("\n"),
+        view: View::Gram(graph_of(rows.iter().flatten())),
+        stats,
+    }
+}
+
+fn table_recording(
+    columns: &[&str],
+    rows: &[Vec<Wire<'_>>],
+    summary: String,
+    stats: Vec<(&'static str, u64)>,
+) -> Recording {
     let cells: Vec<Vec<String>> = rows
         .iter()
         .map(|row| row.iter().map(Wire::cypher).collect())
         .collect();
-    let widths: Vec<usize> = (0..last.columns.len())
+    let widths: Vec<usize> = (0..columns.len())
         .map(|i| {
             cells
                 .iter()
                 .map(|r| r[i].chars().count())
-                .chain([last.columns[i].chars().count()])
+                .chain([columns[i].chars().count()])
                 .max()
                 .unwrap_or(0)
         })
@@ -231,7 +249,7 @@ pub fn render(envelopes: &[Value]) -> Result<Recording, String> {
             .collect();
         format!("| {} |", padded.join(" | "))
     };
-    let mut out = vec![line(&last.columns)];
+    let mut out = vec![line(columns)];
     out.push(format!(
         "|{}|",
         widths
@@ -245,23 +263,23 @@ pub fn render(envelopes: &[Value]) -> Result<Recording, String> {
             .iter()
             .map(|r| line(&r.iter().map(String::as_str).collect::<Vec<_>>())),
     );
-    out.push(count.clone());
-    let table = (n > 0).then(|| Table {
-        columns: last.columns.iter().map(|c| c.to_string()).collect(),
-        numeric: (0..last.columns.len())
+    out.push(summary.clone());
+    let table = (!rows.is_empty()).then(|| Table {
+        columns: columns.iter().map(|c| c.to_string()).collect(),
+        numeric: (0..columns.len())
             .map(|i| {
                 rows.iter()
                     .all(|r| matches!(r[i], Wire::Null | Wire::Number(_)))
             })
             .collect(),
         rows: cells,
-        summary: count,
+        summary,
     });
-    Ok(Recording {
+    Recording {
         text: out.join("\n"),
         view: View::Table(table),
         stats,
-    })
+    }
 }
 
 /// Every counter, summed over `envelopes`, in canonical order.
@@ -270,13 +288,16 @@ pub fn render(envelopes: &[Value]) -> Result<Recording, String> {
 /// object into the typed snapshot — a result envelope carries every
 /// canonical counter, an error envelope carries none — so this only sums
 /// the snapshots. An error envelope contributes nothing.
-fn summed_stats(envelopes: &[Envelope]) -> Vec<(&'static str, u64)> {
+fn summed_stats(envelopes: &[Envelope<'_>]) -> Vec<(&'static str, u64)> {
     STAT_COUNTERS
         .iter()
         .map(|counter| {
             let total = envelopes
                 .iter()
-                .filter_map(|envelope| envelope.stats.as_ref())
+                .filter_map(|envelope| match envelope {
+                    Envelope::Result(result) => Some(&result.stats),
+                    Envelope::Error(_) => None,
+                })
                 .map(|stats| (counter.count)(stats))
                 .sum();
             (counter.key, total)

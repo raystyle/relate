@@ -1,12 +1,15 @@
-//! The ADR-0463 per-allocation expression cap's own tests: the exact
-//! single-allocation refusal, the cumulative construction-work telemetry
-//! (never enforcement), the configured limit and its explicit opt-out, and
-//! the plain-language refusal message.
+//! The per-statement budget mechanisms' own tests: the ADR-0463
+//! per-allocation expression cap (the exact single-allocation refusal,
+//! the cumulative construction-work telemetry — never enforcement — the
+//! configured limit and its explicit opt-out, and the plain-language
+//! refusal message) and the ADR-0670 nested-evaluation budget's
+//! published-magnitude refusal text.
 
 use super::*;
 
 use crate::memory::EXPRESSION_BUDGET_BYTES;
 use relate_core::{CapacityKind, Error};
+use relate_planner::LogicalPlan;
 
 #[test]
 fn per_allocation_refusal_is_exact_and_stateless() {
@@ -31,7 +34,30 @@ fn per_allocation_refusal_is_exact_and_stateless() {
     // refuses a second under-cap allocation (no cumulative enforcement).
     view.charge_expression(EXPRESSION_BUDGET_BYTES).unwrap();
     assert_eq!(view.expression_built_bytes(), 2 * EXPRESSION_BUDGET_BYTES);
-    view.begin_statement();
+}
+
+/// The empty plan [`ExecGraph::begin_statement`] seeds from: no clauses,
+/// so nothing is declared — the reset is the only effect.
+fn empty_plan() -> LogicalPlan {
+    LogicalPlan {
+        value_defs: Vec::new(),
+        parts: Vec::new(),
+        union_all: Vec::new(),
+        next: None,
+        authored_alias_calls: Vec::new(),
+        use_target: None,
+    }
+}
+
+/// The statement entry resets the expression-build meter, its own policy
+/// and its own test — never a rider on the per-allocation refusal.
+#[test]
+fn statement_entry_resets_the_expression_budget() {
+    let g = Graph::default();
+    let view = ExecGraph::read(&g);
+    view.charge_expression(EXPRESSION_BUDGET_BYTES).unwrap();
+    assert_eq!(view.expression_built_bytes(), EXPRESSION_BUDGET_BYTES);
+    view.begin_statement(&empty_plan());
     assert_eq!(view.expression_built_bytes(), 0);
 }
 
@@ -110,5 +136,24 @@ fn retained_total_owns_the_running_container_check() {
             }
         ),
         "{error}"
+    );
+}
+
+/// The published budget's own refusal text (ADR-0670's 1 000 000, the
+/// number the specs' error contracts show): a default counter — the
+/// store's default configuration, no test seam — refuses its next pass
+/// with the message naming [`NESTED_EVAL_BUDGET`]. The bombs assert
+/// against their lowered budgets; this pins the published magnitude's
+/// formatting, cheaply (a tight tick loop, no engine work per pass).
+#[test]
+fn the_published_budgets_refusal_names_its_magnitude() {
+    let counter = NestedEvalCounter::default();
+    for _ in 0..NESTED_EVAL_BUDGET {
+        counter.tick().unwrap();
+    }
+    let message = counter.tick().unwrap_err().to_string();
+    assert!(
+        message.contains(&format!("exceeds {NESTED_EVAL_BUDGET} passes")),
+        "the published budget names its own magnitude: {message}"
     );
 }

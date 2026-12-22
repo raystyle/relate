@@ -2,7 +2,8 @@ use crate::*;
 use std::io::Write;
 
 use relate_executor::{Graph, RedoOp};
-use std::sync::Arc;
+
+use super::support::{node, rel};
 
 fn write_wal(uri: &std::path::Path, ops: Vec<RedoOp>) {
     let wal_dir = uri.join("wal");
@@ -30,24 +31,6 @@ fn write_wal(uri: &std::path::Path, ops: Vec<RedoOp>) {
     file.write_all(&(payload.len() as u32).to_le_bytes())
         .unwrap();
     file.write_all(&payload).unwrap();
-}
-
-fn node(id: i64) -> RedoOp {
-    RedoOp::CreateNode {
-        id,
-        labels: Arc::new(vec!["High".into()]),
-        properties: std::sync::Arc::new(relate_core::PropertyMap::new()),
-    }
-}
-
-fn rel(id: i64, start: i64, end: i64) -> RedoOp {
-    RedoOp::CreateRel {
-        id,
-        start,
-        end,
-        rel_type: "R".into(),
-        properties: std::sync::Arc::new(relate_core::PropertyMap::new()),
-    }
 }
 
 fn json_store(graph: &[u8]) -> (tempfile::TempDir, std::path::PathBuf) {
@@ -82,15 +65,9 @@ fn json_rel_graph(id: i64) -> Vec<u8> {
 fn invalid_replicated_ids_leave_existing_wal_and_graph_reopenable() {
     use relate_executor::PullKind;
 
-    for (name, invalid) in [
-        ("negative node", node(-1)),
-        ("max node", node(i64::MAX)),
-        ("negative rel", rel(-1, 0, 1)),
-        ("max rel", rel(i64::MAX, 0, 1)),
-        ("negative start", rel(1, -1, 1)),
-        ("max start", rel(1, i64::MAX, 1)),
-        ("negative end", rel(1, 0, -1)),
-        ("max end", rel(1, 0, i64::MAX)),
+    // The id shapes are the shared table; this suite adds the non-id-shape
+    // ops only it exercises.
+    let shapes = super::support::invalid_id_shapes().into_iter().chain([
         (
             "negative mutation",
             RedoOp::SetNodeProp {
@@ -118,7 +95,8 @@ fn invalid_replicated_ids_leave_existing_wal_and_graph_reopenable() {
                 local_id: i64::MAX,
             },
         ),
-    ] {
+    ]);
+    for (name, invalid) in shapes {
         let tmp = tempfile::tempdir().unwrap();
         let uri = tmp.path().join("db");
         let db = Database::open(uri.to_str().unwrap()).unwrap();
@@ -131,13 +109,7 @@ fn invalid_replicated_ids_leave_existing_wal_and_graph_reopenable() {
         };
 
         // Even the earlier valid create in this same record must not be logged.
-        let err = db
-            .apply_replicated(&WalRecord {
-                lsn: 999, // The destination assigns its own LSN.
-                commit_ts: 2,
-                ops: vec![node(1), invalid],
-            })
-            .unwrap_err();
+        let err = db.apply_replicated(2, vec![node(1), invalid]).unwrap_err();
         assert!(matches!(err, Error::Storage(_)), "{name}: {err}");
         assert_eq!(
             {
@@ -184,15 +156,7 @@ fn valid_replicated_create_survives_reopen_but_not_the_identity_map() {
             local_id: 1,
         },
     ];
-    assert_eq!(
-        db.apply_replicated(&WalRecord {
-            lsn: 42,
-            commit_ts: 7,
-            ops: ops.clone(),
-        })
-        .unwrap(),
-        1
-    );
+    assert_eq!(db.apply_replicated(7, ops.clone()).unwrap(), 1);
     assert_eq!(
         db.inner.wal.lock().unwrap().records_after(0, 10).unwrap()[0]
             .ops
@@ -228,13 +192,7 @@ fn replicated_missing_or_previously_deleted_endpoint_does_not_append() {
         vec![node(1), rel(0, 1, 99)],
         vec![node(1), RedoOp::DeleteNode { id: 1 }, rel(0, 0, 1)],
     ] {
-        let error = db
-            .apply_replicated(&WalRecord {
-                lsn: 999,
-                commit_ts: 2,
-                ops,
-            })
-            .unwrap_err();
+        let error = db.apply_replicated(2, ops).unwrap_err();
         assert!(matches!(error, Error::Semantic(_)), "{error}");
         assert_eq!(db.inner.wal.lock().unwrap().lsn, 1);
         assert_eq!(std::fs::read(&wal_file).unwrap(), prior);
@@ -278,13 +236,7 @@ fn replicated_incomplete_label_constraint_does_not_append() {
         vec![node(1), constraint.clone()],
         vec![constraint, mismatched],
     ] {
-        let error = db
-            .apply_replicated(&WalRecord {
-                lsn: 90,
-                commit_ts: 2,
-                ops,
-            })
-            .unwrap_err();
+        let error = db.apply_replicated(2, ops).unwrap_err();
         assert!(matches!(error, Error::Storage(_)), "{error}");
         assert_eq!(db.inner.wal.lock().unwrap().lsn, 1);
         assert_eq!(std::fs::read(&wal_file).unwrap(), before);
@@ -302,13 +254,7 @@ fn replicated_post_sync_apply_failure_fences_and_replays_on_reopen() {
     let uri = tmp.path().join("db");
     let db = Database::open(uri.to_str().unwrap()).unwrap();
     db.inner.fail_after_sync.store(true, Ordering::SeqCst);
-    let err = db
-        .apply_replicated(&WalRecord {
-            lsn: 999,
-            commit_ts: 1,
-            ops: vec![node(0)],
-        })
-        .unwrap_err();
+    let err = db.apply_replicated(1, vec![node(0)]).unwrap_err();
     assert!(err.to_string().contains("uncertain WAL outcome"), "{err}");
     assert_eq!(db.inner.safe_lsn.load(Ordering::Acquire), 0);
     assert!(db.checkpoint().is_err());
@@ -337,7 +283,7 @@ fn checkpoint_rejects_forged_part_metrics_without_replacing_old_files() {
     let ts = graph.pending_commit_ts();
     graph.abort_write();
     graph.apply_redo(ops, ts).unwrap();
-    relate_storage::checkpoint_at(&store, &graph, 0, ts, None).unwrap();
+    relate_storage::checkpoint_at(&store, &graph, 0, ts, None, &[]).unwrap();
     drop(store);
 
     let db = Database::open(uri.to_str().unwrap()).unwrap();
@@ -601,7 +547,7 @@ fn public_open_restores_last_supported_parquet_node_id() {
     let ts = graph.pending_commit_ts();
     graph.abort_write();
     graph.apply_redo(ops, ts).unwrap();
-    relate_storage::checkpoint_at(&target, &graph, 0, ts, None).unwrap();
+    relate_storage::checkpoint_at(&target, &graph, 0, ts, None, &[]).unwrap();
     drop(target);
     let db = Database::open(uri.to_str().unwrap()).unwrap();
     assert_eq!(db.inner.graph.next_node_id(), i64::MAX);
@@ -634,7 +580,7 @@ fn public_open_restores_last_supported_parquet_rel_id() {
     let ts = graph.pending_commit_ts();
     graph.abort_write();
     graph.apply_redo(ops, ts).unwrap();
-    relate_storage::checkpoint_at(&target, &graph, 0, ts, None).unwrap();
+    relate_storage::checkpoint_at(&target, &graph, 0, ts, None, &[]).unwrap();
     drop(target);
     let db = Database::open(uri.to_str().unwrap()).unwrap();
     assert!(db.inner.graph.rel(i64::MAX - 1).is_some());

@@ -16,6 +16,8 @@
 //! (seed, session, measure), [`report`] (the p25/median/p75
 //! distributions table).
 
+#![forbid(unsafe_code)]
+
 mod arms;
 mod harness;
 mod questions;

@@ -8,12 +8,13 @@
 
 use super::*;
 use crate::args;
-use crate::extensions::protocol::{Caps, ProtocolError};
+use crate::extensions::protocol::Caps;
 use crate::extensions::testkit::{
     extension, installed, manifest_for, registry_with, EVERY_KIND_FLAGS,
 };
 use crate::extensions::write;
 use crate::parse_error::REMOVED_DB_SPELLING;
+use relate_codec_host::child::ChildError;
 
 // ---------------------------------------------------------------------
 // The argv parse (every platform)
@@ -26,7 +27,7 @@ fn parses_every_flag_kind_with_its_value_and_keeps_the_envelope_host_free() {
         EVERY_KIND_FLAGS,
         r#","positional": {"name": "DIR"}"#,
     );
-    let entry = extension(&registry, "greet");
+    let entry = &extension(&registry, "greet");
     let run = parse_action_args(
         entry,
         &args(&[
@@ -70,7 +71,7 @@ fn absent_flags_resolve_to_their_typed_defaults() {
         EVERY_KIND_FLAGS,
         r#","positional": {"name": "DIR"}"#,
     );
-    let entry = extension(&registry, "greet");
+    let entry = &extension(&registry, "greet");
     let run = parse_action_args(entry, &[]).unwrap();
     assert_eq!(
         run.envelope,
@@ -89,7 +90,7 @@ fn absent_flags_resolve_to_their_typed_defaults() {
 #[test]
 fn the_store_target_resolves_host_side_under_both_spellings() {
     let (registry, _tmp) = registry_with("greet", EVERY_KIND_FLAGS, "");
-    let entry = extension(&registry, "greet");
+    let entry = &extension(&registry, "greet");
     for flag in ["--database", "-d"] {
         let run = parse_action_args(entry, &args(&[flag, "./graph"])).unwrap();
         assert_eq!(run.db.as_deref(), Some("./graph"), "{flag}");
@@ -101,7 +102,7 @@ fn the_store_target_resolves_host_side_under_both_spellings() {
 #[test]
 fn the_removed_db_spelling_keeps_its_no_hint_rejection() {
     let (registry, _tmp) = registry_with("greet", EVERY_KIND_FLAGS, "");
-    let entry = extension(&registry, "greet");
+    let entry = &extension(&registry, "greet");
     let err = parse_action_args(entry, &args(&[REMOVED_DB_SPELLING, "./graph"])).unwrap_err();
     assert_eq!(
         err.to_string(),
@@ -119,7 +120,7 @@ fn the_removed_db_spelling_keeps_its_no_hint_rejection() {
 #[test]
 fn an_unknown_flag_refuses_in_the_actions_scope_and_suggests_from_its_own_table() {
     let (registry, _tmp) = registry_with("greet", EVERY_KIND_FLAGS, "");
-    let entry = extension(&registry, "greet");
+    let entry = &extension(&registry, "greet");
     let err = parse_action_args(entry, &args(&["--mesage", "hi"])).unwrap_err();
     assert_eq!(
         err.to_string(),
@@ -147,7 +148,7 @@ fn an_unknown_flag_refuses_in_the_actions_scope_and_suggests_from_its_own_table(
 #[test]
 fn a_value_that_does_not_parse_as_its_kind_names_the_flag_and_the_value() {
     let (registry, _tmp) = registry_with("greet", EVERY_KIND_FLAGS, "");
-    let entry = extension(&registry, "greet");
+    let entry = &extension(&registry, "greet");
     let err = parse_action_args(entry, &args(&["--count", "x"])).unwrap_err();
     assert_eq!(err.to_string(), "invalid --count: 'x' is not an integer");
     // A missing value is the shared requires text.
@@ -162,11 +163,11 @@ fn the_positional_is_one_at_most_and_only_when_declared() {
         EVERY_KIND_FLAGS,
         r#","positional": {"name": "DIR"}"#,
     );
-    let entry = extension(&registry, "greet");
+    let entry = &extension(&registry, "greet");
     let two = parse_action_args(entry, &args(&["one", "two"])).unwrap_err();
     assert_eq!(two.to_string(), "unexpected argument to run greet: two");
     let (registry_none, _tmp) = registry_with("greet", EVERY_KIND_FLAGS, "");
-    let takes_none = extension(&registry_none, "greet");
+    let takes_none = &extension(&registry_none, "greet");
     let stray = parse_action_args(takes_none, &args(&["one"])).unwrap_err();
     assert_eq!(stray.to_string(), "unexpected argument to run greet: one");
 }
@@ -181,11 +182,11 @@ fn a_manifest_protocol_this_host_does_not_speak_refuses_naming_both() {
         ),
         "",
     );
-    let entry = registry.find("greet").expect("the fixture must resolve");
+    let entry = &extension(&registry, "greet");
     let err = parse_action_args(entry, &[]).unwrap_err();
     assert_eq!(
         err.to_string(),
-        "extension 'greet' declares protocol '1999-01-01'; this host speaks '2025-06-18'"
+        "package 'greet' 0.1.0 speaks protocol '1999-01-01', but this host speaks '2025-06-18'"
     );
 }
 
@@ -194,7 +195,7 @@ fn a_duplicate_flag_name_refuses_the_parse() {
     let duplicate = r#"{"kind": "string", "name": "dup", "default": "x"},
         {"kind": "integer", "name": "dup", "default": 1}"#;
     let (registry, _tmp) = registry_with("greet", duplicate, "");
-    let entry = extension(&registry, "greet");
+    let entry = &extension(&registry, "greet");
     let err = parse_action_args(entry, &[]).unwrap_err();
     assert_eq!(
         err.to_string(),
@@ -210,7 +211,7 @@ fn a_duplicate_flag_name_refuses_the_parse() {
 fn a_positional_name_colliding_with_a_flag_name_refuses_the_parse() {
     let flags = r#"{"kind": "string", "name": "DIR", "default": "x"}"#;
     let (registry, _tmp) = registry_with("greet", flags, r#","positional": {"name": "DIR"}"#);
-    let entry = extension(&registry, "greet");
+    let entry = &extension(&registry, "greet");
     let err = parse_action_args(entry, &[]).unwrap_err();
     assert_eq!(
         err.to_string(),
@@ -223,7 +224,7 @@ fn a_flag_spelling_the_host_owns_refuses_the_parse() {
     for owned in ["database", "db"] {
         let flags = format!(r#"{{"kind": "string", "name": "{owned}", "default": "x"}}"#);
         let (registry, _tmp) = registry_with("greet", &flags, "");
-        let entry = extension(&registry, "greet");
+        let entry = &extension(&registry, "greet");
         let err = parse_action_args(entry, &[]).unwrap_err();
         assert_eq!(
             err.to_string(),
@@ -238,7 +239,7 @@ fn a_flag_spelling_the_host_owns_refuses_the_parse() {
 #[test]
 fn a_hidden_extensions_flags_never_reach_did_you_mean() {
     let (registry, _tmp) = registry_with("greet", EVERY_KIND_FLAGS, r#","hidden": true"#);
-    let entry = extension(&registry, "greet");
+    let entry = &extension(&registry, "greet");
     // The action still parses and runs (ADR-0429 §2) — only its listing
     // and its flag suggestions hide.
     assert!(parse_action_args(entry, &args(&["--message", "hi"])).is_ok());
@@ -259,7 +260,7 @@ fn the_usage_line_renders_from_the_table() {
         EVERY_KIND_FLAGS,
         r#","positional": {"name": "DIR"}"#,
     );
-    let entry = extension(&registry, "greet");
+    let entry = &extension(&registry, "greet");
     assert_eq!(
         action_usage(entry),
         "Usage: relate run greet [DIR] [--message VALUE] [--count N] \
@@ -274,7 +275,7 @@ fn the_help_page_documents_the_whole_grammar_and_the_shared_store_block() {
         EVERY_KIND_FLAGS,
         r#","positional": {"name": "DIR"}"#,
     );
-    let entry = extension(&registry, "greet");
+    let entry = &extension(&registry, "greet");
     let page = action_help(entry);
     // The synopsis opens the page (one Usage: line overall).
     assert!(page.starts_with(&action_usage(entry)), "{page}");
@@ -306,7 +307,7 @@ fn a_manifest_fragment_cannot_forge_structure_into_the_page() {
     // into the host's output (ADR-0430 §5).
     let flags = r#"{"kind": "string", "name": "banner", "default": "a\tb"}"#;
     let (registry, _tmp) = registry_with("noisy", flags, "");
-    let entry = extension(&registry, "noisy");
+    let entry = &extension(&registry, "noisy");
     let page = action_help(entry);
     assert!(
         !page.contains('\t') && !page.contains('\u{1b}'),
@@ -321,7 +322,7 @@ fn a_manifest_fragment_cannot_forge_structure_into_the_page() {
 #[test]
 fn requires_fresh_store_is_stated_on_the_page() {
     let (registry, _tmp) = registry_with("greet", "", r#","requires-fresh-store": true"#);
-    let entry = extension(&registry, "greet");
+    let entry = &extension(&registry, "greet");
     let page = action_help(entry);
     assert!(
         page.contains("requires a fresh store"),
@@ -336,7 +337,7 @@ fn requires_fresh_store_is_stated_on_the_page() {
 #[test]
 fn every_host_refusal_renders_its_pinned_text() {
     assert_eq!(
-        HostError::Wire(ProtocolError::ExitFailed {
+        HostError::Wire(ChildError::ExitFailed {
             code: 1,
             stderr: "boom".to_string()
         })
@@ -362,7 +363,7 @@ fn every_host_refusal_renders_its_pinned_text() {
 /// unreframed.
 #[test]
 fn an_engine_error_rides_the_engine_carry_byte_for_byte() {
-    let engine = relate::Error::capacity(100, 64);
+    let engine = relate::Error::capacity(100, 64, 30);
     assert_eq!(
         HostError::Engine {
             error: engine.clone()
@@ -394,6 +395,16 @@ fn the_commit_policy_is_the_kits_commit_facts() {
 // ---------------------------------------------------------------------
 
 #[cfg(unix)]
+/// One `write_cypher` call writing `ids`' `:N` nodes.
+fn write_nodes(ids: &[i64]) -> String {
+    let rows: Vec<String> = ids.iter().map(|id| format!("{{\"id\": {id}}}")).collect();
+    format!(
+        "mcp_call write_cypher '{{\"statement\":\"UNWIND $rows AS row CREATE (n:N {{id: row.id}})\",\"parameters\":{{\"rows\":[{}]}}}}' >/dev/null",
+        rows.join(",")
+    )
+}
+
+#[cfg(unix)]
 mod driver {
     use super::*;
     use crate::extensions::mcp::McpError;
@@ -418,15 +429,15 @@ mod driver {
         body: &str,
     ) -> (Result<Option<RunSummary>, HostError>, relate::Connection) {
         let (registry, tmp) = installed(manifest_text, &mcp_child_body("fixture-pkg", body));
-        let entry = registry.find("greet").expect("the fixture must resolve");
+        let entry = &extension(&registry, "greet");
         let db = relate::Database::open(":memory:").unwrap();
         let mut conn = db.connect_typed(relate::Namespace::Neo4j).unwrap();
         let exe = entry.package_dir.join("run.sh");
-        let process = crate::extensions::mcp::spawn(
+        let process = crate::extensions::mcp::process::spawn(
             &exe,
             &serde_json::Map::new(),
             Caps::MOUNT,
-            entry.command(),
+            &entry.manifest,
             Some(tmp.path()),
         )
         .expect("the fixture child spawns");
@@ -437,15 +448,6 @@ mod driver {
     /// The store's node count, read the way the freshness read reads it.
     fn nodes(conn: &mut relate::Connection) -> i64 {
         write::node_count(conn).unwrap()
-    }
-
-    /// One `write_cypher` call writing `ids`' `:N` nodes.
-    fn write_nodes(ids: &[i64]) -> String {
-        let rows: Vec<String> = ids.iter().map(|id| format!("{{\"id\": {id}}}")).collect();
-        format!(
-            "mcp_call write_cypher '{{\"statement\":\"UNWIND $rows AS row CREATE (n:N {{id: row.id}})\",\"parameters\":{{\"rows\":[{}]}}}}' >/dev/null",
-            rows.join(",")
-        )
     }
 
     #[test]
@@ -483,7 +485,7 @@ mod driver {
         );
         assert_eq!(
             outcome.unwrap_err(),
-            HostError::Wire(ProtocolError::ExitFailed {
+            HostError::Wire(ChildError::ExitFailed {
                 code: 1,
                 stderr: String::new(),
             })
@@ -630,7 +632,7 @@ mod lifecycle {
     /// target the host left behind.
     fn run_end_to_end(manifest_text: &str, body: &str, argv: &[&str]) -> (i32, Option<String>) {
         let (registry, _tmp) = installed(manifest_text, &mcp_child_body("fixture-pkg", body));
-        let entry = registry.find("greet").expect("the fixture must resolve");
+        let entry = &extension(&registry, "greet");
         let run = parse_action_args(entry, &args(argv)).expect("the fixture argv parses");
         let target = run.db.clone();
         let mut telemetry = crate::telemetry::Telemetry::new();
@@ -648,9 +650,10 @@ mod lifecycle {
 
     /// The clean-run body: one writing call of two rows, then the summary.
     fn clean_body() -> String {
-        r#"mcp_call write_cypher '{"statement":"UNWIND $rows AS row CREATE (n:N {id: row.id})","parameters":{"rows":[{"id":1},{"id":2}]}}' >/dev/null
-mcp_call report_output '{"text":"imported 2"}' >/dev/null"#
-            .to_string()
+        format!(
+            "{}\nmcp_call report_output '{{\"text\":\"imported 2\"}}' >/dev/null",
+            write_nodes(&[1, 2])
+        )
     }
 
     #[test]
@@ -680,7 +683,7 @@ mcp_call report_output '{"text":"imported 2"}' >/dev/null"#
         // The registry's load-time check is lexical; existence is
         // spawn-time (ADR-0429 §2) — the child that never was, typed.
         let (registry, _tmp) = installed(&manifest_for("greet", "", ""), "");
-        let entry = registry.find("greet").expect("the fixture must resolve");
+        let entry = &extension(&registry, "greet");
         let run = parse_action_args(entry, &[]).unwrap();
         let mut telemetry = crate::telemetry::Telemetry::new();
         assert_eq!(run_action(entry, run, &mut telemetry), 1);

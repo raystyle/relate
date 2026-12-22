@@ -5,7 +5,11 @@ edition = "2021"
 publish = false
 license.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
+relate-core = { workspace = true }
 relate-model = { workspace = true }
 # ADR-0359: the plan presentation composes the engine's Neo4j-facing value
 # with the boundary-rendered text, so the formatter reads `PlanNode`.
@@ -19,10 +23,10 @@ unicode-width = "0.2"
 
 [dev-dependencies]
 # The plan fixtures are built through the canonical producer
-# (PlanNode::to_value + value_to_cypher), never hand-copies of the wire
-# form, so producer-to-consumer vocabulary drift fails a test.
+# (PlanNode::to_value + plan_value_to_cypher), never hand-copies of the
+# wire form, so producer-to-consumer vocabulary drift fails a test.
 relate = { workspace = true }
 # The shared traversal-rung fixture (LABS-1117): the same corridor and
 # statement the engine and surface tests pin, never a local copy.
-relate-test-support = { workspace = true }
+relate-test-support = { workspace = true, features = ["store_names"] }
 chrono = { workspace = true }

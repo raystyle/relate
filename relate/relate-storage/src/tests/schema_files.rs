@@ -1,4 +1,4 @@
-//! The `.cypherlite/schema/` text mirror (ADR-0481): every checkpoint of
+//! The `.relate/schema/` text mirror (ADR-0481): every checkpoint of
 //! the native (Parquet) and JSON codecs writes the three-file contract —
 //! the canonical graph type body, the verbatim ontology document, and
 //! the SHOW-rendered catalog DDL — and clears the stale spellings a
@@ -9,6 +9,7 @@
 //! pre-ADR store that opens unchanged.
 
 use super::*;
+use crate::schema_files::MirrorFile;
 use relate_executor::{Graph, IndexDetailSpec, IndexKindSpec, RedoOp};
 
 /// The store's committed schema state one checkpoint persists: a graph
@@ -83,15 +84,15 @@ use crate::schema_files::{
     GRAPH_TYPE_FILE, ONTOLOGY_JSON_FILE, ONTOLOGY_YAML_FILE, SCHEMA_DDL_FILE, SCHEMA_DIR,
 };
 
-/// The mirror spells its directory under the `.cypherlite` engine
-/// directory name the markdown codec's sidecar family owns — one fact,
+/// The mirror spells its directory under the `.relate` engine
+/// directory name the folder store's sidecar owns — one fact,
 /// two constants, pinned together so they cannot drift — and every
 /// contract file sits inside that directory.
 #[test]
 fn schema_dir_sits_under_the_engine_dir() {
     assert_eq!(
         crate::schema_files::SCHEMA_DIR.strip_suffix("/schema"),
-        Some(crate::codec::markdown::ENGINE_DIR)
+        Some(crate::codec::sidecar::ENGINE_DIR)
     );
     for file in [
         GRAPH_TYPE_FILE,
@@ -186,7 +187,7 @@ fn json_checkpoint_writes_the_same_schema_text_mirror() {
 }
 
 /// ADR-0481 acceptance 5, markdown leg: the vault's checkpoint writes the
-/// same three-file mirror beside its `.cypherlite/manifest.json` sidecar
+/// same three-file mirror beside its `.relate/manifest.json` sidecar
 /// — `graph-type.cypher` byte-equal to the flattened `CatalogWire` text
 /// the sidecar carries, `ontology.json` byte-verbatim when the sidecar
 /// records an ontology document, `schema.cypher` always present — and a
@@ -203,7 +204,7 @@ fn markdown_checkpoint_writes_the_schema_text_mirror_beside_the_sidecar() {
     // inline, so the mirror is compared against exactly what the sidecar
     // carries — never a second rendering of the graph.
     let sidecar: serde_json::Value = serde_json::from_slice(
-        &snapshot::get_object(&store, crate::codec::markdown::MANIFEST).unwrap(),
+        &snapshot::get_object(&store, crate::codec::sidecar::MANIFEST).unwrap(),
     )
     .unwrap();
 
@@ -250,7 +251,7 @@ fn markdown_checkpoint_writes_the_schema_text_mirror_beside_the_sidecar() {
     assert!(!snapshot::object_exists(&store, ONTOLOGY_JSON_FILE).unwrap());
     assert!(!snapshot::object_exists(&store, ONTOLOGY_YAML_FILE).unwrap());
     let sidecar: serde_json::Value = serde_json::from_slice(
-        &snapshot::get_object(&store, crate::codec::markdown::MANIFEST).unwrap(),
+        &snapshot::get_object(&store, crate::codec::sidecar::MANIFEST).unwrap(),
     )
     .unwrap();
     assert!(sidecar.get("ontology").is_none());
@@ -356,7 +357,7 @@ fn refuses_open_naming(store: &StoreTarget, file: &str) {
     };
     let text = error.to_string();
     assert!(text.contains(file), "expected {file} in: {text}");
-    assert!(text.contains(".cypherlite/schema"), "repair in: {text}");
+    assert!(text.contains(SCHEMA_DIR), "repair in: {text}");
 }
 
 /// The store targets every cross-codec open test runs: the JSON-codec
@@ -400,7 +401,7 @@ fn untouched_checkpointed_store_opens_clean() {
 }
 
 /// ADR-0481 §4 acceptance 1: a hand-edited
-/// `.cypherlite/schema/graph-type.cypher` fails the open closed with
+/// `.relate/schema/graph-type.cypher` fails the open closed with
 /// the authored error naming that file — the writable and the read-only
 /// open alike — and the documented repair (delete the folder, reopen,
 /// let the next checkpoint regenerate the mirror) restores the store.
@@ -438,7 +439,7 @@ fn hand_edited_graph_type_mirror_refuses_the_open() {
 
 /// ADR-0481 §4, the markdown-vault leg: the guard the classic codecs'
 /// tests exercise holds over a real vault directory too — a hand-edited
-/// `graph-type.cypher` or `schema.cypher` under `.cypherlite/schema/`
+/// `graph-type.cypher` or `schema.cypher` under `.relate/schema/`
 /// refuses the open (writable and read-only alike) naming that file, and
 /// the documented repair — deleting the folder, the pre-ADR-0481 shape —
 /// restores the open, the next checkpoint regenerating the mirror beside
@@ -496,7 +497,7 @@ fn markdown_vault_guard_refuses_a_hand_edited_mirror_and_repairs_by_deletion() {
     open_store::<relate_executor::Graph>(&store).unwrap();
 }
 
-/// ADR-0481 §4 acceptance 2: a store whose whole `.cypherlite/schema/`
+/// ADR-0481 §4 acceptance 2: a store whose whole `.relate/schema/`
 /// folder is gone — the pre-ADR-0481 shape, or the documented repair —
 /// opens with no refusal and no regeneration until the next checkpoint.
 #[test]
@@ -567,7 +568,7 @@ fn drifted_mirror_files_refuse_the_open_naming_the_file() {
 }
 
 /// The guard's mirror reads are bounded like every other untrusted-VFS
-/// read in the crate: a planted `.cypherlite/schema/graph-type.cypher`
+/// read in the crate: a planted `.relate/schema/graph-type.cypher`
 /// past the family's 16 MiB class — written straight through the VFS,
 /// past the checkpoint object path's own bound check — refuses the open
 /// with the bounded-read class's limit error naming the file, in the
@@ -617,16 +618,35 @@ fn control_character_mirror_entry_name_is_escaped_in_the_drift_error() {
     assert_planted_entry_name_escaped(&text);
 }
 
+/// An invisible bidi-override format character (`Cf`, not `Cc`) in a
+/// mirror entry name is escaped too — the shared output-safety policy,
+/// not `char::is_control` alone, decides what reaches the error text.
+#[test]
+fn bidi_override_in_mirror_entry_name_is_escaped_in_the_drift_error() {
+    let store = memory_store_with_codec(SnapshotCodecKind::Json).unwrap();
+    checkpointed_store(&store);
+    let planted = format!("{SCHEMA_DIR}/gnp\u{202e}txt.exe");
+    snapshot::put_object(&store, &planted, b"stray").unwrap();
+
+    let Err(error) = open_store::<relate_executor::Graph>(&store) else {
+        panic!("a bidi-override mirror entry opened the store")
+    };
+    assert_entry_name_escaped(&error.to_string(), '\u{202e}', r"gnp\u{202e}txt.exe");
+}
+
 /// The escape contract's one verdict over a drift error that names the
 /// planted `esc\u{1b}[31mfake\nerror.txt` entry: no raw control
 /// character survives, and the name reads in its escaped spelling.
 fn assert_planted_entry_name_escaped(text: &str) {
-    assert!(!text.contains('\u{1b}'), "raw ESC reached: {text:?}");
     assert!(!text.contains('\n'), "raw newline reached: {text:?}");
-    assert!(
-        text.contains(r"esc\u{1b}[31mfake\nerror.txt"),
-        "escaped name in: {text}"
-    );
+    assert_entry_name_escaped(text, '\u{1b}', r"esc\u{1b}[31mfake\nerror.txt");
+}
+
+/// The shared half of that verdict: `raw` never reaches the error text,
+/// and the entry name reads in its `escaped` spelling.
+fn assert_entry_name_escaped(text: &str, raw: char, escaped: &str) {
+    assert!(!text.contains(raw), "raw {raw:?} reached: {text:?}");
+    assert!(text.contains(escaped), "escaped name in: {text}");
 }
 
 /// The real-filesystem leg of the escape contract: a control-character
@@ -687,4 +707,179 @@ fn wal_pending_schema_changes_are_not_mirror_drift() {
     let (reopened, wal) = open_store::<relate_executor::Graph>(&store).unwrap();
     assert_eq!(reopened.named_constraints().len(), 2);
     drop((reopened, wal));
+}
+
+/// The stores the temporary-leftover tests run on: the cross-codec pair
+/// plus a single-file `.rl` bundle, whose mirror lives inside the file.
+fn stores_with_bundle(dir: &std::path::Path) -> Vec<StoreTarget> {
+    #[cfg_attr(not(parquet_codec), allow(unused_mut))]
+    let mut stores = stores_under_test(dir);
+    #[cfg(parquet_codec)]
+    stores.push(parse_uri(dir.join("one.rl").to_str().unwrap()).unwrap());
+    stores
+}
+
+/// A process killed between the atomic write's temporary and its rename
+/// leaves `<contract file>.tmp-<32 hex>` behind (ADR-0933).
+fn own_temp_of(file: &str) -> String {
+    crate::vfs::temp_path(file).unwrap()
+}
+
+/// ADR-0933: the store's own crash-window temporary is not drift. A
+/// read-only open admits it and writes nothing; a writable open admits
+/// it and removes it; the committed state is intact either way — on the
+/// JSON memory store, the native directory store and the `.rl` bundle.
+#[test]
+fn a_leftover_atomic_write_temporary_does_not_refuse_the_open() {
+    let dir = tempfile::tempdir().unwrap();
+    for store in stores_with_bundle(dir.path()) {
+        let graph = checkpointed_store(&store);
+        let present_before: Vec<bool> = MirrorFile::ALL
+            .iter()
+            .map(|file| snapshot::object_exists(&store, file.path()).unwrap())
+            .collect();
+        // A leftover beside every contract file the store holds, plus one
+        // whose destination the store does not hold (never written here).
+        let leftovers: Vec<String> = MirrorFile::ALL
+            .iter()
+            .zip(&present_before)
+            .filter(|(_, present)| **present)
+            .map(|(file, _)| own_temp_of(file.path()))
+            .collect();
+        let inert = own_temp_of(ONTOLOGY_YAML_FILE);
+        for leftover in leftovers.iter().chain([&inert]) {
+            snapshot::put_object(&store, leftover, b"half-written").unwrap();
+        }
+
+        let (readonly, wal) = open_store_readonly::<relate_executor::Graph>(&store).unwrap();
+        assert_eq!(readonly.named_constraints().len(), 1);
+        drop((readonly, wal));
+        for leftover in leftovers.iter().chain([&inert]) {
+            assert!(
+                snapshot::object_exists(&store, leftover).unwrap(),
+                "a read-only open wrote: {leftover} is gone"
+            );
+        }
+
+        let (opened, wal) = open_store::<relate_executor::Graph>(&store).unwrap();
+        assert_eq!(
+            opened.graph_type_spec().unwrap(),
+            graph.graph_type_spec().unwrap()
+        );
+        assert_eq!(opened.named_indexes().len(), 2);
+        drop((opened, wal));
+        for leftover in &leftovers {
+            assert!(
+                !snapshot::object_exists(&store, leftover).unwrap(),
+                "a writable open left {leftover}"
+            );
+        }
+        // A temporary whose destination is absent stays, inert, until that
+        // destination is written.
+        assert!(snapshot::object_exists(&store, &inert).unwrap());
+        // The contract files themselves are untouched.
+        for (file, before) in MirrorFile::ALL.iter().zip(present_before) {
+            let present = snapshot::object_exists(&store, file.path()).unwrap();
+            assert_eq!(present, before, "{}", file.path());
+        }
+    }
+}
+
+/// ADR-0933: only the exact own-temporary shape is exempt. A look-alike —
+/// short or uppercase hex, another base name, a prefix before the contract
+/// path, a bare `.tmp-` mark — stays drift and refuses the open, and a
+/// writable open never removes it.
+#[test]
+fn look_alike_temporaries_stay_drift() {
+    let dir = tempfile::tempdir().unwrap();
+    for store in stores_with_bundle(dir.path()) {
+        checkpointed_store(&store);
+        // Every look-alike corrupts the writer's own temporary name.
+        let own = own_temp_of(SCHEMA_DDL_FILE);
+        let look_alikes = [
+            own[..own.len() - 1].to_string(),
+            format!("{}{}", &own[..SCHEMA_DDL_FILE.len() + 5], "G".repeat(32)),
+            own.replacen("schema.cypher", "notes.txt", 1),
+            own.replacen("/schema.cypher", "/x.schema.cypher", 1),
+            own[..SCHEMA_DDL_FILE.len() + 5].to_string(),
+            format!("{own}.bak"),
+        ];
+        for entry in &look_alikes {
+            snapshot::put_object(&store, entry, b"x").unwrap();
+            refuses_open_naming(&store, entry);
+            assert!(
+                snapshot::object_exists(&store, entry).unwrap(),
+                "{entry} was removed"
+            );
+            store.vfs.remove_file(entry).unwrap();
+        }
+        let (opened, wal) = open_store::<relate_executor::Graph>(&store).unwrap();
+        drop((opened, wal));
+    }
+}
+
+/// ADR-0933: only a regular file is provably the store's own leftover. A
+/// directory carrying a temporary's name stays drift and is never removed.
+#[cfg(parquet_codec)]
+#[test]
+fn a_directory_named_like_a_temporary_stays_drift() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = parse_uri(dir.path().join("db").to_str().unwrap()).unwrap();
+    checkpointed_store(&store);
+    let entry = own_temp_of(SCHEMA_DDL_FILE);
+    let on_disk = dir.path().join("db").join(&entry);
+    std::fs::create_dir(&on_disk).unwrap();
+    refuses_open_naming(&store, &entry);
+    assert!(on_disk.is_dir(), "the directory was removed");
+}
+
+/// ADR-0933: a store killed during the first write of a contract file has
+/// `<file>.tmp-<hex>` but no `<file>` yet. The guard admits the missing file
+/// because its own temporary is in flight and the open succeeds on the last
+/// committed state — every time, read-only and writable alike: a writable
+/// open keeps that temporary while its destination is missing, and removes
+/// it once a checkpoint has regenerated the destination.
+#[test]
+fn a_leftover_temporary_whose_destination_was_never_written_still_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    for store in stores_with_bundle(dir.path()) {
+        checkpointed_store(&store);
+        let ddl = snapshot::get_object(&store, SCHEMA_DDL_FILE).unwrap();
+        store.vfs.remove_file(SCHEMA_DDL_FILE).unwrap();
+        let leftover = own_temp_of(SCHEMA_DDL_FILE);
+        snapshot::put_object(&store, &leftover, b"half-written").unwrap();
+
+        let (readonly, wal) = open_store_readonly::<relate_executor::Graph>(&store).unwrap();
+        assert_eq!(readonly.named_constraints().len(), 1);
+        drop((readonly, wal));
+        assert!(snapshot::object_exists(&store, &leftover).unwrap());
+
+        // The writable open must not delete the temporary that is the only
+        // reason the missing file was admitted: the next open still opens.
+        let (opened, wal) = open_store::<relate_executor::Graph>(&store).unwrap();
+        drop((opened, wal));
+        let (opened, wal) = open_store::<relate_executor::Graph>(&store).unwrap();
+        drop((opened, wal));
+        let (readonly, wal) = open_store_readonly::<relate_executor::Graph>(&store).unwrap();
+        drop((readonly, wal));
+        assert!(snapshot::object_exists(&store, &leftover).unwrap());
+
+        // The next checkpoint regenerates the file; the following writable
+        // open then removes the now-stale temporary.
+        snapshot::put_object(&store, SCHEMA_DDL_FILE, &ddl).unwrap();
+        let (opened, wal) = open_store::<relate_executor::Graph>(&store).unwrap();
+        drop((opened, wal));
+        assert!(!snapshot::object_exists(&store, &leftover).unwrap());
+    }
+}
+
+/// Without that temporary the same missing file is still drift.
+#[test]
+fn a_missing_contract_file_without_a_temporary_stays_drift() {
+    let dir = tempfile::tempdir().unwrap();
+    for store in stores_with_bundle(dir.path()) {
+        checkpointed_store(&store);
+        store.vfs.remove_file(SCHEMA_DDL_FILE).unwrap();
+        refuses_open_naming(&store, SCHEMA_DDL_FILE);
+    }
 }

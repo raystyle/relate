@@ -192,6 +192,32 @@ envelope the child reads first: `--tag` names the Stack Overflow tag,
 `--pages` how many API pages (100 questions each) to walk, and `--body` the
 API markdown body onto the nodes.
 
+## Install from a URL
+
+`--from` also takes an https URL, so a package published as loose files
+installs without a checkout. The URL names the manifest (a last path
+segment ending in `.json`) or a folder (`extension.json` is appended); the
+executable is fetched from the manifest's own folder. A pasted
+`github.com` `blob` or `tree` URL is rewritten to its raw-content form, so
+the page you browsed installs as-is. The name must still match the
+manifest's `name`:
+
+```bash
+relate extension install so-to-graph    --from https://github.com/relatedb/relate/blob/main/docs/api/extensions/examples/extension.bash.json
+relate extension install so-to-graph-py --from https://github.com/relatedb/relate/blob/main/docs/api/extensions/examples/extension.python.json
+```
+
+```text
+installed third-party extension so-to-graph 0.1.0 from https://github.com/relatedb/relate/blob/main/docs/api/extensions/examples/extension.bash.json
+```
+
+This is the unsigned tier: whoever serves the URL owns what runs, and the
+install line says `third-party` where a directory install says `local`. An
+extension already installed from a directory is refused until you `relate
+extension remove` it first. Packages that need files beside the executable
+(the TypeScript example's `package.json`) do not fit the two-file install;
+place those by hand as below.
+
 ## The Python example
 
 Same flow, one runtime to install first:

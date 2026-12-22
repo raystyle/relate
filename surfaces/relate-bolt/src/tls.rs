@@ -102,27 +102,18 @@ pub(crate) fn bind_is_loopback(bind: &str) -> std::io::Result<bool> {
     Ok(!addrs.is_empty() && addrs.iter().all(|addr| addr.ip().is_loopback()))
 }
 
-/// Startup behavior for one `--bind` (ADR-0109).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StartupAction {
-    /// Serve without any startup noise (loopback, or TLS configured without
-    /// the plaintext opt-in — plaintext is then refused per connection).
-    Serve,
-    /// Serve, but print the plaintext warning at startup.
-    WarnAndServe,
-    /// Refuse to start.
+/// The single source of the plaintext matrix (ADR-0109): startup action and
+/// per-connection plaintext allowance encoded together as one enum so
+/// contradictory combinations are unrepresentable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum PlaintextPolicy {
+    /// Serve without startup noise; `plaintext_allowed` governs per-connection
+    /// plaintext admission (true on loopback, false on non-loopback TLS).
+    Serve { plaintext_allowed: bool },
+    /// Serve with plaintext allowed and emit the non-loopback plaintext warning.
+    WarnAndServePlaintext,
+    /// Refuse to start (non-loopback without TLS and without `--allow-plaintext`).
     Refuse,
-}
-
-/// The single source of the plaintext matrix (ADR-0109): the startup action
-/// and whether plaintext Bolt is allowed per connection, derived together so
-/// the two can never drift.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PlaintextPolicy {
-    /// What `serve()` does at startup.
-    pub(crate) action: StartupAction,
-    /// Whether `serve_conn` serves a plaintext Bolt connection.
-    pub(crate) plaintext_allowed: bool,
 }
 
 /// Decide plaintext handling (ADR-0109). Pure so the full matrix is
@@ -134,19 +125,15 @@ pub(crate) fn startup_plaintext_policy(
     tls_configured: bool,
     allow_plaintext: bool,
 ) -> PlaintextPolicy {
-    let plaintext_allowed = bind_loopback || allow_plaintext;
-    let action = if bind_loopback {
-        StartupAction::Serve
-    } else if allow_plaintext {
-        StartupAction::WarnAndServe
-    } else if !tls_configured {
-        StartupAction::Refuse
-    } else {
-        StartupAction::Serve
-    };
-    PlaintextPolicy {
-        action,
-        plaintext_allowed,
+    match (bind_loopback, tls_configured, allow_plaintext) {
+        (true, _, _) => PlaintextPolicy::Serve {
+            plaintext_allowed: true,
+        },
+        (false, _, true) => PlaintextPolicy::WarnAndServePlaintext,
+        (false, true, false) => PlaintextPolicy::Serve {
+            plaintext_allowed: false,
+        },
+        (false, false, false) => PlaintextPolicy::Refuse,
     }
 }
 

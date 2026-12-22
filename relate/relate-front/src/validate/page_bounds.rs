@@ -11,23 +11,26 @@
 //!   for a non-integer or non-constant bound, so it deliberately skips the
 //!   other two checks.
 
-use relate_core::Value;
 use relate_error::{EngineError, ErrorKind};
-use relate_parser::{Clause, Expr, PageStage};
+use relate_model::Spanned;
+use relate_parser::{Clause, Expr, ExprKind, PageStage, ReturnClause, WithClause};
 
 use crate::ast::collect::expr_child_reaches_scope;
 use crate::ast::tree::try_expr_contains;
 
-use super::static_types::{require_integer_argument, static_value};
+use super::static_literal::{at_node, require_integer_argument, static_int_value, INTEGER_OR_NULL};
 
 /// Whether an expression references any variable (a parameter is not a
 /// reference). Rides the shared scope-reach walk, so a variable inside a
 /// `CASE`, `IN`, `IS NULL`, `HAS LABEL`, or map literal counts exactly as it
 /// does for every other scope-reach check.
 fn expr_references_variables(expr: &Expr) -> Result<bool, EngineError> {
-    try_expr_contains(expr, expr_child_reaches_scope, |candidate| {
-        matches!(candidate, Expr::Variable(_))
-    })
+    try_expr_contains(
+        expr,
+        expr_child_reaches_scope,
+        |candidate| matches!(&candidate.kind, ExprKind::Variable(_)),
+        crate::ast::tree::SubqueryDescent::Opaque,
+    )
 }
 
 /// Whether an expression contains a graph pattern (a pattern comprehension,
@@ -39,10 +42,13 @@ fn expr_contains_graph_pattern(expr: &Expr) -> Result<bool, EngineError> {
         |_, _| true,
         |candidate| {
             matches!(
-                candidate,
-                Expr::PatternComprehension(_) | Expr::PatternPredicate(_) | Expr::ShortestPath(_)
+                &candidate.kind,
+                ExprKind::PatternComprehension(_)
+                    | ExprKind::PatternPredicate(_)
+                    | ExprKind::ShortestPath(_)
             )
         },
+        crate::ast::tree::SubqueryDescent::Opaque,
     )
 }
 
@@ -52,13 +58,16 @@ fn expr_contains_graph_pattern(expr: &Expr) -> Result<bool, EngineError> {
 pub fn validate_limit_skip(clauses: &[Clause]) -> Result<(), EngineError> {
     for clause in clauses {
         match clause {
-            Clause::Return(rc) => {
-                check_page_expr_opt(rc.skip.as_ref(), "SKIP")?;
-                check_page_expr_opt(rc.limit.as_ref(), "LIMIT")?;
-            }
-            Clause::With(wc) => {
-                check_page_expr_opt(wc.skip.as_ref(), "SKIP")?;
-                check_page_expr_opt(wc.limit.as_ref(), "LIMIT")?;
+            Clause::Return(Spanned {
+                node: ReturnClause { skip, limit, .. },
+                ..
+            })
+            | Clause::With(Spanned {
+                node: WithClause { skip, limit, .. },
+                ..
+            }) => {
+                check_page_expr_opt(skip.as_ref(), "SKIP")?;
+                check_page_expr_opt(limit.as_ref(), "LIMIT")?;
             }
             // CIP-168: the standalone page statement carries SKIP/OFFSET and
             // LIMIT in their written order (e.g. `MATCH … LIMIT -1 RETURN …`,
@@ -68,7 +77,9 @@ pub fn validate_limit_skip(clauses: &[Clause]) -> Result<(), EngineError> {
             Clause::StandaloneOrderBy(sob) => {
                 for stage in &sob.stages {
                     match stage {
-                        PageStage::Skip(e) | PageStage::Limit(e) => check_page_negative(e)?,
+                        PageStage::Skip(e) | PageStage::Limit(e) => {
+                            at_node(e, check_page_negative(e))?
+                        }
                         PageStage::OrderBy(_) => {}
                     }
                 }
@@ -92,8 +103,8 @@ fn check_page_expr_opt(expr: Option<&Expr>, what: &str) -> Result<(), EngineErro
 /// value-domain tier. The standalone page statement applies neither in full
 /// (see the module doc).
 fn check_page_expr(expr: &Expr, what: &str) -> Result<(), EngineError> {
-    check_page_constant(expr, what)?;
-    check_page_value_domain(expr, what)
+    at_node(expr, check_page_constant(expr, what))?;
+    at_node(expr, check_page_value_domain(expr, what))
 }
 
 /// The constant-ness tier: a bound that references a variable or contains a
@@ -120,15 +131,15 @@ fn check_page_constant(expr: &Expr, what: &str) -> Result<(), EngineError> {
 /// [`check_page_negative`], the negative half.
 fn check_page_value_domain(expr: &Expr, what: &str) -> Result<(), EngineError> {
     check_page_negative(expr)?;
-    require_integer_argument(expr, what, true)
+    require_integer_argument(expr, what, INTEGER_OR_NULL)
 }
 
 /// The negative-bound rejection alone (a direct sign or a plan-cache
 /// placeholder for one) — the standalone page statement's compile-time rule,
 /// and half of the `RETURN`/`WITH` value-domain tier. The wording is
 /// `relate-core`'s one detail; this layer decides only the class.
-fn check_page_negative(expr: &Expr) -> Result<(), EngineError> {
-    if matches!(static_value(expr), Some(Value::Int(value)) if value < 0) {
+pub(super) fn check_page_negative(expr: &Expr) -> Result<(), EngineError> {
+    if static_int_value(expr).is_some_and(|value| value < 0) {
         return Err(EngineError::semantic(
             ErrorKind::NegativeIntegerArgument,
             relate_core::NEGATIVE_PAGE_BOUND_DETAIL,

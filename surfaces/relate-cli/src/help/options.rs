@@ -4,7 +4,8 @@
 
 use std::sync::OnceLock;
 
-use crate::flags::codec_names;
+use crate::flags::namespace_names;
+use crate::snapshot_codecs::codec_names;
 
 /// One entry of the query-run options block: the headline line and its
 /// continuation lines, kept together so a mid-block insertion cannot
@@ -31,6 +32,18 @@ const DATABASE_TARGET_LINES: &[&str] = &[
     "                       The store to open — never a URL: a remote store is a --load",
     "                       source",
 ];
+
+/// The `--snapshot-format` entry's continuation lines: an installed codec
+/// extension's format exactly when the build carries the extension system
+/// (ADR-0834).
+#[cfg(feature = "extensions")]
+const SNAPSHOT_FORMAT_LINES: &[&str] = &[
+    "                       F may also be an installed codec extension's format: the",
+    "                       folder's files open as a live store; a folder store",
+    "                       reopens with its recorded codec without F",
+];
+#[cfg(not(feature = "extensions"))]
+const SNAPSHOT_FORMAT_LINES: &[&str] = &[];
 
 /// The `--load` entry's continuation lines (LABS-903, ADR-0500): the
 /// two-axis grammar's dispositions, plus the remote fetch story exactly
@@ -73,7 +86,7 @@ pub(crate) const OPTION_ENTRIES: &[OptionEntry] = &[
     OptionEntry {
         headline: "  -h, --help    Show this help and exit",
         continuation: &[],
-        flags: &["--help"],
+        flags: &["-h", "--help"],
     },
     OptionEntry {
         headline: "  --version     Show version and license and exit (with --json: one JSON object)",
@@ -84,7 +97,7 @@ pub(crate) const OPTION_ENTRIES: &[OptionEntry] = &[
         headline:
             "  -d, --database PATH  Database directory, .rl bundle, or :memory: (default :memory:)",
         continuation: DATABASE_TARGET_LINES,
-        flags: &["--database"],
+        flags: &["-d", "--database"],
     },
     OptionEntry {
         headline: "  --json        Output as JSON (indented on a terminal, compact when piped)",
@@ -135,7 +148,12 @@ pub(crate) const OPTION_ENTRIES: &[OptionEntry] = &[
         flags: &["--pretty"],
     },
     OptionEntry {
-        headline: "  --param N=V   Bind a Cypher parameter (repeatable; V parsed as JSON scalar, bare words are strings)",
+        headline: "  --timings     Append the per-statement timing line to --jsonl output (default off)",
+        continuation: &[],
+        flags: &["--timings"],
+    },
+    OptionEntry {
+        headline: "  --param N=V   Bind a Cypher parameter (repeatable; V parsed as JSON (scalar, array, or map), bare words are strings)",
         continuation: &[],
         flags: &["--param"],
     },
@@ -146,8 +164,8 @@ pub(crate) const OPTION_ENTRIES: &[OptionEntry] = &[
         flags: &["--fetch-params"],
     },
     OptionEntry {
-        headline: "  --snapshot-format F  Snapshot codec ({formats}); empty directory only",
-        continuation: &[],
+        headline: "  --snapshot-format F  Snapshot codec ({formats}); empty dir or unbootstrapped vault",
+        continuation: SNAPSHOT_FORMAT_LINES,
         flags: &["--snapshot-format"],
     },
     OptionEntry {
@@ -157,6 +175,14 @@ pub(crate) const OPTION_ENTRIES: &[OptionEntry] = &[
             "                       ## sections; default: body)",
         ],
         flags: &["--markdown-body-properties"],
+    },
+    OptionEntry {
+        headline: "  --preview NAME[,NAME]  Preview feature opt-in (same grammar as",
+        continuation: &[
+            "                       RELATE_PREVIEW; additive with it and the store's",
+            "                       relate.yaml preview list; see SHOW SETTINGS)",
+        ],
+        flags: &["--preview"],
     },
     OptionEntry {
         headline: "  --wal-dir DIR        WAL directory (default <DATABASE>/wal)",
@@ -178,7 +204,10 @@ pub(crate) const OPTION_ENTRIES: &[OptionEntry] = &[
     },
     OptionEntry {
         headline: "  --logical-graph-size-limit SIZE  Live graph + index cap (bytes or mb/mib/gb/gib)",
-        continuation: &[],
+        continuation: &[
+            "                       Refuses growing writes only; reads and --read-only",
+            "                       opens are not refused",
+        ],
         flags: &["--logical-graph-size-limit"],
     },
     OptionEntry {
@@ -200,12 +229,13 @@ pub(crate) const OPTION_ENTRIES: &[OptionEntry] = &[
         flags: &["--concurrent-logical-workspace-limit"],
     },
     OptionEntry {
-        headline: "  --max-traversal-depth N  Largest explicit traversal hop bound (1-2000; default 500)",
+        headline: "  --max-traversal-depth N  Largest explicit traversal hop bound (1-10000; default 500)",
         continuation: &[
-            "                       A query whose explicit hop bound exceeds this fails at",
-            "                       admission with TraversalDepthExceeded. This is a safety",
-            "                       limit, not a database limit: raising it risks a stack",
-            "                       overflow on small-stack platforms.",
+            "                       A general enumeration query whose explicit hop bound",
+            "                       exceeds this fails at admission with",
+            "                       TraversalDepthExceeded (trail-mode shortest-path",
+            "                       queries are exempt). This is a safety limit against",
+            "                       excessive traversal work, not a database limit.",
             "                       RELATE_MAX_TRAVERSAL_DEPTH sets the default",
         ],
         flags: &["--max-traversal-depth"],
@@ -220,6 +250,19 @@ pub(crate) const OPTION_ENTRIES: &[OptionEntry] = &[
             "                       unless asked.",
         ],
         flags: &["--safe", "--no-safe"],
+    },
+    #[cfg(feature = "vortex-store")]
+    OptionEntry {
+        headline: "  --vortex-store      Attach the experimental Vortex columnar property store",
+        continuation: &[
+            "                       at open: point reads and the equality and",
+            "                       aggregate lookups route to it, writes publish through",
+            "                       its delta overlay; answers and the Cypher dialect are",
+            "                       unchanged. Needs the vortex-store build feature; the",
+            "                       same opt-in is RELATE_PREVIEW=vortex-store (then on for",
+            "                       every open in the process).",
+        ],
+        flags: &["--vortex-store"],
     },
     OptionEntry {
         headline: "  --agent-mode         Force agent ergonomics on (the row cap's default and the",
@@ -238,6 +281,7 @@ pub(crate) const OPTION_ENTRIES: &[OptionEntry] = &[
         continuation: &[
             "                       Default: 100 under a detected agent harness with stdout",
             "                       not a terminal, unlimited otherwise (RELATE_MAX_ROWS)",
+            "                       Agent runs also stop at 64 KiB (RELATE_MAX_OUTPUT_BYTES)",
         ],
         flags: &["--max-rows"],
     },
@@ -266,8 +310,8 @@ pub(crate) const OPTION_ENTRIES: &[OptionEntry] = &[
         continuation: &[
             "                       FRESH is snapshot (default: a frozen snapshot at open) or",
             "                       live (tail the WAL and follow the writer's commits;",
-            "                       refused for .rl and :memory:). Attach the value",
-            "                       (--read-only=live); once per run.",
+            "                       refused for .rl, :memory:, and unbootstrapped vaults).",
+            "                       Attach the value (--read-only=live); once per run.",
             "                       A native directory can be open beside a writer. A .rl file",
             "                       opens only while no writer holds it. :memory: rejects writes",
             "                       and creates nothing",
@@ -280,15 +324,42 @@ pub(crate) const OPTION_ENTRIES: &[OptionEntry] = &[
         flags: &["--load-csv-dir"],
     },
     OptionEntry {
-        headline: "  --namespace NAME     Session namespace (neo4j|system|system_ontologies; default neo4j)",
+        headline: "  --load-csv-max-bytes SIZE  Per-file LOAD CSV byte cap, 1 to 64 MiB (bytes, mb/mib/gb/gib; default 8 MiB; overrides RELATE_LOAD_CSV_MAX_BYTES)",
+        continuation: &[],
+        flags: &["--load-csv-max-bytes"],
+    },
+    #[cfg(feature = "load-csv-remote")]
+    OptionEntry {
+        headline: "  --load-csv-remote    Allow LOAD CSV to fetch http(s) URLs (default denied; redirects followed, an https URL never downgrades; read under the per-file cap, --load-csv-max-bytes, default 8 MiB)",
+        continuation: &[],
+        flags: &["--load-csv-remote"],
+    },
+    OptionEntry {
+        headline: "  --history VALUE      Interactive shell history: a file path, in-memory or disable",
+        continuation: &[
+            "                       (default: .relate/history in a project with a .relate folder,",
+            "                       else ~/.relate/history; RELATE_HISTORY)",
+        ],
+        flags: &["--history"],
+    },
+    OptionEntry {
+        headline: "  --namespace NAME     Session namespace ({namespaces}; default neo4j)",
         continuation: &[],
         flags: &["--namespace"],
     },
     OptionEntry {
         headline: "  -c, --command Q      One-shot statement or `;`-separated list (same as positional {slot})",
         continuation: &[],
-        flags: &["--command"],
+        flags: &["-c", "--command"],
     },
+];
+
+/// The options block's non-flag tail (ADR-0200): the `--` separator row
+/// and the REPL prose note, split from [`OPTION_ENTRIES`] so
+/// [`session_options_text`] has an explicit boundary to render verb-scoped
+/// entries at — ahead of this tail, inside the flag run, exactly once
+/// (never re-tested per row: two rows here carry no flags).
+pub(crate) const OPTION_TAIL: &[OptionEntry] = &[
     OptionEntry {
         headline: "  --            Treat all following arguments as positional",
         continuation: &[],
@@ -302,19 +373,86 @@ pub(crate) const OPTION_ENTRIES: &[OptionEntry] = &[
     },
 ];
 
+/// The `query` verb's scoped entries (ADR-0773): flags the bare path-first
+/// form rejects, so they cannot live in [`OPTION_ENTRIES`] (the top-level
+/// page's and its parser's table). Same entry contract — rendered through
+/// [`entry_text`] on the query page, feeding [`query_flags`] — so a new
+/// verb-scoped flag is one row here, never a hand-spelled block beside the
+/// table.
+pub(crate) const QUERY_OPTION_ENTRIES: &[OptionEntry] = &[OptionEntry {
+    headline: "  --classify     Classify each statement without executing it: the plan-derived",
+    continuation: &[
+        "                 query type (r/w/rw/s), the plan tree and the plan-time",
+        "                 notifications, rendered like an EXPLAIN run's result — the",
+        "                 machine modes carry it as the queryType key beside the plan.",
+        "                 A statement that cannot be planned fails with the same error",
+        "                 a plain run reports",
+    ],
+    flags: &["--classify"],
+}];
+
+/// The one derivation behind both vocabularies: every flag the given
+/// entries document, in table order.
+fn collect_flags<'a>(entries: impl Iterator<Item = &'a OptionEntry>) -> Vec<&'static str> {
+    entries.flat_map(|entry| entry.flags).copied().collect()
+}
+
+/// The verb-scoped flags' effects, one variant per flag — the table row
+/// carries its spelling AND its action, so a new row can never be
+/// silently admitted onto the wrong field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QueryScoped {
+    /// `--classify` (ADR-0773): the plan-only classification run.
+    Classify,
+}
+
+/// Whether the flag is verb-scoped to `query` (ADR-0773): membership reads
+/// [`QUERY_OPTION_ENTRIES`] (the scope's one home), the action maps the
+/// flag's identity — a new scoped flag adds its row AND its variant arm
+/// here, so it can never be silently admitted onto the wrong field.
+pub(crate) fn query_scoped(flag: &str) -> Option<QueryScoped> {
+    let member = QUERY_OPTION_ENTRIES
+        .iter()
+        .any(|entry| entry.flags.contains(&flag));
+    if !member {
+        return None;
+    }
+    match flag {
+        "--classify" => Some(QueryScoped::Classify),
+        _ => None,
+    }
+}
+
+/// The long-only projection (`--` spellings) — the suggestion lists' one
+/// filter: a suggestion names the documented long form; the short forms
+/// stay the parser's aliases.
+pub(crate) fn long_only(flags: &[&'static str]) -> Vec<&'static str> {
+    flags
+        .iter()
+        .copied()
+        .filter(|f| f.starts_with("--"))
+        .collect()
+}
+
 /// Every long flag the query session documents, for "did you mean"
 /// suggestions on an unknown flag — derived from [`OPTION_ENTRIES`], the one
-/// table the help page renders from. A test pins it against the help page and
+/// table the help page renders from, [`long_only`]. A
+/// test pins it against the help page and
 /// `tests/e2e_help.rs` feeds each entry to the real parser.
 pub(crate) fn session_flags() -> &'static [&'static str] {
     static FLAGS: OnceLock<Vec<&'static str>> = OnceLock::new();
-    FLAGS.get_or_init(|| {
-        OPTION_ENTRIES
-            .iter()
-            .flat_map(|entry| entry.flags)
-            .copied()
-            .collect()
-    })
+    FLAGS.get_or_init(|| long_only(&collect_flags(OPTION_ENTRIES.iter())))
+}
+
+/// The `query` verb's own flag vocabulary (its `CommandSpec::flags` row,
+/// rendered as the command's `Flags:` block by `agent-context`): every
+/// spelling the parser accepts, short forms included — derived from the
+/// same two tables ([`OPTION_ENTRIES`] ∪
+/// [`QUERY_OPTION_ENTRIES`]) through the one derivation, never a hand-typed
+/// literal, so the help page and the command's flag table cannot drift.
+pub(crate) fn query_flags() -> &'static [&'static str] {
+    static FLAGS: OnceLock<Vec<&'static str>> = OnceLock::new();
+    FLAGS.get_or_init(|| collect_flags(OPTION_ENTRIES.iter().chain(QUERY_OPTION_ENTRIES.iter())))
 }
 
 /// A placeholder's replacement-text provider, called with the command slot
@@ -332,6 +470,8 @@ pub(crate) const PLACEHOLDERS: &[(&str, PlaceholderProvider)] = &[
     // The flag's values — the codec names, from the one vocabulary list
     // (flags::snapshot_format).
     ("{formats}", |_| codec_names("|")),
+    // The listed namespaces (ADR-0830: a hidden one is never named).
+    ("{namespaces}", |_| namespace_names("|")),
 ];
 
 /// Fill an entry line's build- and caller-dependent placeholders from
@@ -364,12 +504,24 @@ pub(crate) fn entry_text(entry: &OptionEntry, command_slot: &str) -> String {
     s
 }
 
+/// The one ordered traversal of the options table: flag entries, then the
+/// caller's verb-scoped extras, then the non-flag tail — the section order
+/// lives here, so every consumer (the renderer, the guard tests) walks the
+/// same chain instead of chaining its own subset.
+pub(crate) fn entries(extra: &[OptionEntry]) -> impl Iterator<Item = &OptionEntry> {
+    OPTION_ENTRIES.iter().chain(extra).chain(OPTION_TAIL)
+}
+
 /// Shared query-run options block for top-level `--help` and `query --help`
 /// (ADR-0200), rendered from [`OPTION_ENTRIES`]. `command_slot` names the
-/// statement slot in the `-c` line.
-pub(crate) fn session_options_text(command_slot: &str) -> String {
+/// statement slot in the `-c` line. `extra` carries verb-scoped entries
+/// (the query page's [`QUERY_OPTION_ENTRIES`], empty at the top level):
+/// they render ahead of the `--` separator row — the first entry
+/// documenting no flag — so a verb-scoped flag sits with the flag run,
+/// never detached below the trailing prose.
+pub(crate) fn session_options_text(command_slot: &str, extra: &[OptionEntry]) -> String {
     let mut s = String::from("Options:\n");
-    for entry in OPTION_ENTRIES {
+    for entry in entries(extra) {
         s.push_str(&entry_text(entry, command_slot));
     }
     s

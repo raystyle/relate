@@ -5,23 +5,40 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
-use relate_core::{ce_messages, Namespace};
-use relate_executor::ExecGraph;
+use relate_core::{ce_messages, ListedNamespace, Namespace};
 
 use crate::query_worker::Heartbeat;
 use crate::{CancelToken, PullKind, QueryResult, Result, Shared, Value};
 
 mod admission;
+mod attempt;
 mod cache;
+mod cancel_handle;
+mod columns;
+mod outcome;
+mod plan;
+#[cfg(test)]
+mod plan_tests;
 mod render;
+mod reservation;
+#[cfg(not(target_arch = "wasm32"))]
+mod stack;
 mod staged;
+mod stats_pump;
+mod stream;
+#[cfg(test)]
+mod test_seams;
 mod txn;
 mod worker;
 
-use cache::CacheUse;
-pub use dispatch::{Executed, ExecutionFailure};
-use txn::OpenTxn;
+pub use cancel_handle::CancelHandle;
+pub use outcome::{Executed, ExecutionFailure};
+pub use stream::StreamEvent;
+pub(crate) use txn::TxnSlot;
+#[cfg(test)]
+pub(crate) use txn::{BatchCommitAction, Terminates, TxnHealth, TxnKind, TxnMode};
 
 /// Test hook for the processing-memory load test (ADR-0333). Unset in
 /// production, so admission does not sleep. A positive value holds the
@@ -46,6 +63,26 @@ fn log_logical_bytes(shared: &Shared) {
     eprintln!("logical-bytes {}", shared.total_used_bytes());
 }
 
+/// A connection's access mode (ADR-0742): what the plan gate refuses.
+/// `Read` refuses a write, read-write or schema statement — before any
+/// work is done — with `Neo.ClientError.Statement.AccessMode`;
+/// `Write` (the default) refuses nothing. A surface resolves the
+/// effective mode per request, the way a statement budget is resolved
+/// (ADR-0692), and hands it to [`Connection::set_access_mode`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AccessMode {
+    /// The plan gate refuses every statement that would change the graph
+    /// or the catalog — a data-write or schema clause anywhere in the
+    /// plan (a writing `CALL { … }` body included), or a call to a
+    /// writes-flagged built-in — before any work is done (ADR-0742).
+    /// Reads run unchanged, including a read-only `CALL { … }` (whatever
+    /// its metadata `type` says) and a store-registered procedure call.
+    Read,
+    /// No statement is refused by the access mode (the default).
+    #[default]
+    Write,
+}
+
 /// A connection sharing the database graph.
 ///
 /// Reads pin `commit_ts` and capture schema under a short publication guard (ADR-0094). Writes execute on a
@@ -57,13 +94,18 @@ fn log_logical_bytes(shared: &Shared) {
 /// statements run in when they carry no `USE` clause (ADR-0116 §3).
 pub struct Connection {
     pub(crate) inner: Arc<Shared>,
-    pub(crate) txn: Option<OpenTxn>,
+    /// The connection's exclusive transaction / pipelined write-batch slot
+    /// (ADR-0028, ADR-0642): idle, explicit transaction, armed batch, open
+    /// batch, or unreported batch commit failure.
+    pub(crate) txn: TxnSlot,
     /// ADR-0273: the authenticated principal a surface verified for this
     /// connection (the Bolt server sets it after a validated HELLO).
     /// Display-only: read by `dbms.showCurrentUser`; it confers no
     /// authorization. `None` on every surface with no notion of identity.
     pub(crate) principal: Option<String>,
-    pub(crate) namespace: Namespace,
+    /// The session namespace — listed by type (ADR-0830), so a hidden one
+    /// can never be the session's.
+    pub(crate) namespace: ListedNamespace,
     /// ADR-0259: one 64 MiB worker for every query on this connection.
     /// `None` until the first query. Dropped (and joined) with the connection.
     #[cfg(not(target_arch = "wasm32"))]
@@ -78,38 +120,90 @@ pub struct Connection {
     /// the assertion method records nothing.
     #[cfg(not(target_arch = "wasm32"))]
     caller_stack_asserted: bool,
+    /// The wall-clock budget of each statement on this connection
+    /// (ADR-0692); `None` (the default) is no bound. The surfaces set it
+    /// per statement from their policy and the request.
+    statement_timeout: Option<relate_core::deadline::Limit>,
+    /// The slot the running statement's token sits in, shared with every
+    /// [`CancelHandle`] this connection handed out (ADR-0906). Created lazily
+    /// when [`Self::cancel_handle`] is called.
+    cancel_slot: std::sync::OnceLock<cancel_handle::CancelSlot>,
+    /// Connection-owned cancel token reused when neither a cancel handle nor
+    /// a timeout is active, avoiding per-statement `CancelToken` allocations.
+    idle_cancel_token: CancelToken,
+    /// The host's cancel flag, handed to every statement's token
+    /// (ADR-0870). wasm32 only: a native caller holds the statement's
+    /// `CancelToken` itself.
+    #[cfg(target_arch = "wasm32")]
+    cancel_signal: Option<relate_core::CancelSignal>,
+    /// The connection's access mode (ADR-0742): while it is `Read`, the
+    /// plan gate refuses every statement that would change the graph or
+    /// the catalog — the write-attempt key, stated once in
+    /// `gate::access_mode_gate_error`. A surface resolves the effective
+    /// mode per request, like the statement budget; the default `Write`
+    /// refuses nothing, so a surface that never sets it is unaffected.
+    pub(crate) access_mode: AccessMode,
     /// How many times this connection has spawned its worker. One across
     /// every later statement, including after a caught worker panic.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     worker_spawns: u32,
+    /// How many statements the cache-hit inline route (ADR-0663) served
+    /// on the calling thread — the route's own observable, so tests pin
+    /// which statements it takes and which it leaves the worker.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    hit_inline_statements: u32,
 }
 
 mod dispatch;
 
-use dispatch::QueryOutcome;
+use outcome::QueryOutcome;
 
 /// A connection with no open transaction and no query worker yet.
-pub(crate) fn fresh(inner: Arc<Shared>, namespace: Namespace) -> Connection {
+pub(crate) fn fresh(inner: Arc<Shared>, namespace: ListedNamespace) -> Connection {
     Connection {
         inner,
-        txn: None,
+        txn: TxnSlot::Idle,
         principal: None,
         namespace,
         #[cfg(not(target_arch = "wasm32"))]
         query_worker: None,
         #[cfg(not(target_arch = "wasm32"))]
         caller_stack_asserted: false,
+        statement_timeout: None,
+        cancel_slot: std::sync::OnceLock::new(),
+        idle_cancel_token: CancelToken::new(),
+        #[cfg(target_arch = "wasm32")]
+        cancel_signal: None,
+        access_mode: AccessMode::Write,
         #[cfg(all(test, not(target_arch = "wasm32")))]
         worker_spawns: 0,
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        hit_inline_statements: 0,
     }
 }
 
 /// Parse a session namespace name (ADR-0117 §2). Names match
-/// case-insensitively; an unknown name fails with `DatabaseNotFound` and
-/// CE's live text `Graph not found: <name>` (ADR-0146) — the one path both
-/// `Database::connect_namespace` and `Connection::set_namespace` use.
-pub(crate) fn parse_session_namespace(name: &str) -> Result<Namespace> {
-    Namespace::parse(name).ok_or_else(|| ce_messages::database_does_not_exist(name))
+/// case-insensitively; an unknown or hidden (ADR-0830) name fails with
+/// `DatabaseNotFound` and CE's live text `Graph not found: <name>`
+/// (ADR-0146) — the one path both `Database::connect_namespace` and
+/// `Connection::set_namespace` use.
+pub(crate) fn parse_session_namespace(name: &str) -> Result<ListedNamespace> {
+    Namespace::resolve(name).ok_or_else(|| ce_messages::database_does_not_exist(name))
+}
+
+/// Whether `error` is a retryable resource refusal (ADR-0333): the work
+/// never ran or only read, so an explicit transaction that met it stays
+/// open and the statement or commit may be retried. The one home of the
+/// classification — the statement epilogue and the commit's re-check both
+/// decode it here.
+pub(super) fn is_retryable_refusal(error: &crate::Error) -> bool {
+    matches!(
+        error,
+        crate::Error::ResourceLimit {
+            retryable: true,
+            ..
+        }
+    )
 }
 
 impl Connection {
@@ -221,6 +315,224 @@ impl Connection {
         // runs on the caller's thread, so nothing is recorded.
     }
 
+    /// Bound each following statement on this connection to `limit`
+    /// (ADR-0692): past it the statement is cancelled and fails with
+    /// [`crate::Error::TimedOut`]. `None` (the default) is no bound.
+    /// The caller chose the value, so a timeout reports the
+    /// client-configuration code; a server policy's resolved answer goes
+    /// through [`Self::set_statement_limit`].
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// let db = relate::Database::open(":memory:").unwrap();
+    /// let mut conn = db.connect().unwrap();
+    /// conn.set_statement_timeout(Some(Duration::from_secs(5)));
+    /// assert!(conn.query("RETURN 1 AS n").is_ok());
+    /// ```
+    pub fn set_statement_timeout(&mut self, limit: Option<Duration>) {
+        self.statement_timeout =
+            limit
+                .filter(|budget| !budget.is_zero())
+                .map(|budget| relate_core::deadline::Limit {
+                    budget,
+                    requested: true,
+                });
+    }
+
+    /// Register (or, with `None`, clear) the host's cancel flag for every
+    /// following statement on this connection (ADR-0870): a non-zero value
+    /// in the shared flag ends the running statement with the ordinary
+    /// cancellation error at its next poll. wasm32 only.
+    #[cfg(target_arch = "wasm32")]
+    pub fn set_cancel_signal(&mut self, signal: Option<relate_core::CancelSignal>) {
+        self.cancel_signal = signal;
+    }
+
+    /// Snapshot of every cancellation source active on this connection — the
+    /// one enumeration shared by [`Self::arm_polled_sources`] and
+    /// [`Self::query_with_params`]'s idle-token reuse, so a new source lands
+    /// in one place.
+    fn polled_sources(&self) -> cancel_handle::PolledSourceSpec<'_> {
+        cancel_handle::PolledSourceSpec {
+            timeout: self.statement_timeout.map(|l| l.budget),
+            cancel_slot: self.cancel_slot.get(),
+            #[cfg(target_arch = "wasm32")]
+            cancel_signal: self.cancel_signal.as_ref(),
+        }
+    }
+
+    /// Arm everything that can end a statement from outside its poll: the
+    /// host's cancel flag (ADR-0870), the statement deadline (ADR-0692) and the
+    /// cancel handle's slot (ADR-0906).
+    /// The one spelling every statement path calls — a query and a
+    /// commit's deferred re-check alike — so a new source lands in one place.
+    /// Hold the guard for the statement.
+    pub(super) fn arm_polled_sources(&self, token: &CancelToken) -> cancel_handle::PolledSources {
+        self.polled_sources().arm(token)
+    }
+
+    /// A handle that ends the statement running on this connection from
+    /// any thread (ADR-0906). It shares a slot with the connection, so
+    /// cancelling never takes the connection; clone it freely. See
+    /// [`CancelHandle::cancel`] for what a cancel does and when it does
+    /// nothing.
+    pub fn cancel_handle(&self) -> CancelHandle {
+        CancelHandle::new(
+            self.cancel_slot
+                .get_or_init(cancel_handle::CancelSlot::default)
+                .clone(),
+        )
+    }
+
+    /// The flag set by [`Self::set_cancel_signal`].
+    #[cfg(target_arch = "wasm32")]
+    pub fn cancel_signal(&self) -> Option<&relate_core::CancelSignal> {
+        self.cancel_signal.as_ref()
+    }
+
+    /// The statement-timeout error when `token`'s cancellation came from
+    /// the connection's statement deadline (ADR-0692), `None` for a plain
+    /// cancellation or no deadline: the one place a cancelled statement
+    /// or commit becomes [`crate::Error::TimedOut`].
+    pub(super) fn deadline_cause(&self, token: &CancelToken) -> Option<crate::Error> {
+        match (token.timed_out(), self.statement_timeout) {
+            (true, Some(limit)) => Some(crate::Error::timed_out(limit.budget, limit.requested)),
+            _ => None,
+        }
+    }
+
+    /// Rewrite `error`, when it is a cancellation the statement deadline
+    /// caused, as the statement's own timeout ([`Self::deadline_cause`]).
+    fn rewrite_deadline(&self, token: &CancelToken, error: &mut crate::Error) {
+        if matches!(error, crate::Error::Cancelled) {
+            if let Some(cause) = self.deadline_cause(token) {
+                *error = cause;
+            }
+        }
+    }
+
+    /// Run `f` — a commit's own step, the statement deadline armed on
+    /// `token` by the caller — with its cancellation rewritten as the
+    /// statement's timeout, exactly as a query's is.
+    pub(super) fn rewriting_deadline<T>(
+        &self,
+        token: &CancelToken,
+        f: impl FnOnce() -> crate::Result<T>,
+    ) -> crate::Result<T> {
+        f().map_err(|mut error| {
+            self.rewrite_deadline(token, &mut error);
+            error
+        })
+    }
+
+    /// [`Self::set_statement_timeout`] from a resolved
+    /// [`relate_core::deadline::Limit`] (a surface's `TimeoutPolicy::resolve`
+    /// answer): the one place the budget/requested split is owned.
+    pub fn set_statement_limit(&mut self, limit: Option<relate_core::deadline::Limit>) {
+        self.statement_timeout = limit.filter(|limit| !limit.budget.is_zero());
+    }
+
+    /// Refuse writes on this connection (ADR-0742): under
+    /// [`AccessMode::Read`] the plan gate refuses a statement that would
+    /// change the graph or the catalog — a data-write or schema clause
+    /// anywhere in the plan (a writing `CALL { … }` body included,
+    /// `EXPLAIN`/`PROFILE`-wrapped included) or a call to a
+    /// writes-flagged built-in — before any work is done, with
+    /// `Neo.ClientError.Statement.AccessMode`. A read-only subquery and a
+    /// store-registered procedure call run: the gate keys on the mutation
+    /// fact, never the result metadata's `type`.
+    /// [`AccessMode::Write`] (the default) refuses nothing.
+    ///
+    /// A surface resolves the effective mode per request — the mode a
+    /// transaction's `BEGIN` carried while the transaction is open, the
+    /// request's own otherwise — and hands the answer here, the same
+    /// per-request resolution as the statement budget (ADR-0692). A
+    /// caller that never sets it keeps the default.
+    ///
+    /// ```
+    /// # use relate::{AccessMode, Database};
+    /// let db = Database::open(":memory:").unwrap();
+    /// let mut conn = db.connect().unwrap();
+    /// conn.set_access_mode(AccessMode::Read);
+    /// let refused = conn.query("CREATE (:N)").unwrap_err();
+    /// assert!(refused.to_string().contains("read access mode"));
+    /// assert_eq!(conn.query("RETURN 1 AS n").unwrap().rows.len(), 1);
+    /// ```
+    pub fn set_access_mode(&mut self, mode: AccessMode) {
+        self.access_mode = mode;
+    }
+
+    /// The connection's access mode (ADR-0742) as armed by
+    /// [`Self::set_access_mode`] or a scoped arm — not including a
+    /// read-only transaction's narrowing ([`Self::begin_read_only`]).
+    pub fn access_mode(&self) -> AccessMode {
+        self.access_mode
+    }
+
+    /// Run `f` with this connection armed [`AccessMode::Read`] for the scope
+    /// alone (ADR-0887): every statement `f` runs is refused at admission,
+    /// before any work, with the AccessMode error if it would change the
+    /// graph or the catalog. The previous mode is put back on every exit,
+    /// an unwind included. It narrows and never widens — a connection already
+    /// armed read stays read inside and after the scope.
+    ///
+    /// ```
+    /// # use relate::{AccessMode, Database};
+    /// let db = Database::open(":memory:").unwrap();
+    /// let mut conn = db.connect().unwrap();
+    /// let refused = conn.with_read_only(|c| c.query("CREATE (:N)").unwrap_err());
+    /// assert!(refused.to_string().contains("read access mode"));
+    /// assert_eq!(conn.access_mode(), AccessMode::Write);
+    /// conn.query("CREATE (:N)").unwrap();
+    /// ```
+    pub fn with_read_only<T>(&mut self, f: impl FnOnce(&mut Connection) -> T) -> T {
+        self.with_access_mode(Some(AccessMode::Read), f)
+    }
+
+    /// The mode a statement's admission gate reads: the connection's own,
+    /// narrowed to read while a read-only transaction is open (ADR-0887).
+    pub(crate) fn effective_access_mode(&self) -> AccessMode {
+        if self.txn_is_read_only() {
+            AccessMode::Read
+        } else {
+            self.access_mode
+        }
+    }
+
+    /// Run `f` with `mode` armed (`None` arms nothing), then put the previous mode back whatever
+    /// `f` returned — the one home of the per-call arm-and-restore (the
+    /// state it overrides lives here), so no caller restores by hand.
+    pub(crate) fn with_access_mode<T>(
+        &mut self,
+        mode: Option<AccessMode>,
+        f: impl FnOnce(&mut Connection) -> T,
+    ) -> T {
+        let Some(mode) = mode else {
+            return f(self);
+        };
+        /// Puts the previous mode back on every exit, an unwind included.
+        struct Restore<'a> {
+            conn: &'a mut Connection,
+            previous: AccessMode,
+        }
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.conn.access_mode = self.previous;
+            }
+        }
+        let previous = std::mem::replace(&mut self.access_mode, mode);
+        let guard = Restore {
+            conn: self,
+            previous,
+        };
+        f(&mut *guard.conn)
+    }
+
+    /// The statement budget set by [`Self::set_statement_timeout`].
+    pub fn statement_timeout(&self) -> Option<Duration> {
+        self.statement_timeout.map(|l| l.budget)
+    }
+
     pub fn query(&mut self, cypher: &str) -> Result<QueryResult> {
         self.query_with_params(cypher, BTreeMap::new())
     }
@@ -231,15 +543,16 @@ impl Connection {
 
     /// The session namespace this connection's statements run in when they
     /// carry no `USE` clause (ADR-0117 §2), typed (ADR-0147):
-    /// `Namespace::Neo4j`, `Namespace::System` or
-    /// `Namespace::SystemOntologies`.
+    /// `Namespace::Neo4j` or `Namespace::System` — never a hidden
+    /// namespace (ADR-0830).
     pub fn namespace(&self) -> Namespace {
-        self.namespace
+        self.namespace.namespace()
     }
 
     /// Change the session namespace (ADR-0117 §2). Names match
     /// case-insensitively; an unknown name fails with `DatabaseNotFound`
-    /// (`Graph not found: <name>`, ADR-0146). A session
+    /// (`Graph not found: <name>`, ADR-0146), and a hidden namespace
+    /// (ADR-0830: `system_ontologies`) fails the same way. A session
     /// namespace changes only between transactions (ADR-0116 §5): while an
     /// explicit transaction is open this fails with `Cannot change the
     /// namespace while a transaction is open.`
@@ -257,10 +570,12 @@ impl Connection {
     /// conn.set_namespace("neo4j").unwrap();
     /// ```
     pub fn set_namespace(&mut self, name: &str) -> Result<()> {
-        if self.txn.is_some() {
+        if self.in_transaction() {
             return Err(ce_messages::namespace_change_in_transaction());
         }
-        self.namespace = parse_session_namespace(name)?;
+        let namespace = parse_session_namespace(name)?;
+        self.inner.check_healthy()?;
+        self.namespace = namespace;
         Ok(())
     }
 
@@ -281,17 +596,17 @@ impl Connection {
         Ok(self.pull_local_alive(kind, local).then_some(local))
     }
 
+    pub(super) fn overlay_scratch(
+        &self,
+    ) -> Option<&std::cell::RefCell<relate_executor::WriteScratch>> {
+        self.txn.open().map(|txn| &txn.scratch)
+    }
+
     fn pull_local_alive(&self, kind: PullKind, id: i64) -> bool {
-        if let Some(txn) = &self.txn {
-            let view = ExecGraph::write(&self.inner.graph, &txn.scratch);
-            return match kind {
-                PullKind::Node => view.node_exists(id),
-                PullKind::Rel => view.rel_exists(id),
-            };
-        }
+        let view = self.statement_view(&self.inner.graph, self.overlay_scratch());
         match kind {
-            PullKind::Node => self.inner.graph.node_exists(id),
-            PullKind::Rel => self.inner.graph.rel_exists(id),
+            PullKind::Node => view.node_exists(id),
+            PullKind::Rel => view.rel_exists(id),
         }
     }
 
@@ -319,51 +634,11 @@ impl Connection {
         Ok(())
     }
 
-    /// Plan a statement and return its plan tree (ADR-0344) without
-    /// executing it — the `EXPLAIN` plan as a structured `PlanNode`, for
-    /// callers that render it themselves: the CLI's terminal-width
-    /// rendering, tooling, and the later `PROFILE` phases. Admission runs
-    /// exactly as every statement's does — the health and
-    /// failed-transaction gates, parse, lower, plan, and the compile-time
-    /// gates of [`Self::admit_statement`], on the connection's 64 MiB
-    /// worker (ADR-0259), never the caller's stack — so a statement that
-    /// cannot be planned fails with the same typed error `EXPLAIN`
-    /// reports, and a planned write leaves the graph untouched. No
-    /// parameters are bound: a statement referencing one fails with the
-    /// same typed error as a plain [`Self::query`] without parameters.
-    pub fn explain_plan(&mut self, cypher: &str) -> Result<crate::PlanNode> {
-        let result = self.dispatch_plan(cypher);
-        if result.is_err() {
-            // Same epilogue as `run_cancellable`: a panicking worker may
-            // have left an explicit transaction's scratch in an unknown
-            // state; fail it like any other query error.
-            self.fail_txn();
-        }
-        // Planning admits no read, so the health check always applies.
-        self.inner.check_healthy()?;
-        result
-    }
-
-    /// Spawn the connection worker on first use, then plan there (the
-    /// `dispatch_query` shape: parse/lower/plan recurse proportionally to
-    /// input nesting, so they run on the 64 MiB worker).
-    #[cfg(not(target_arch = "wasm32"))]
-    fn dispatch_plan(&mut self, cypher: &str) -> Result<crate::PlanNode> {
-        // Planning admits no read and reports no progress: the wait is
-        // untimed (ADR-0312), so no heartbeat is armed.
-        Self::run_on_worker(self.worker_slot(), || self.plan_body(cypher), None)?
-    }
-
-    /// wasm32 has no threads. The host stack is whatever the environment gave us.
-    #[cfg(target_arch = "wasm32")]
-    fn dispatch_plan(&mut self, cypher: &str) -> Result<crate::PlanNode> {
-        self.plan_body(cypher)
-    }
-
     /// wasm32 has no worker to dispatch to: the statement runs on this
     /// thread through the one `run_query` body, so there is nothing to
     /// wait for and a heartbeat can never be due (ADR-0312) — the twin of
-    /// `dispatch_plan`'s wasm arm, and the target the mode-free
+    /// `dispatch_plan_only`'s wasm arm (plan.rs), and the target the
+    /// mode-free
     /// `run_cancellable` calls on every architecture.
     #[cfg(target_arch = "wasm32")]
     fn dispatch_query(
@@ -371,25 +646,10 @@ impl Connection {
         cypher: &str,
         params: BTreeMap<String, Value>,
         token: &CancelToken,
-        heartbeat: Option<Heartbeat<'_>>,
+        _heartbeat: Option<Heartbeat<'_>>,
+        stream: Option<&mut stream::ConsumerStream<'_>>,
     ) -> QueryOutcome {
-        drop(heartbeat);
-        self.run_query(cypher, params, token)
-    }
-
-    /// The plan body, run on the connection's worker thread (ADR-0259):
-    /// the one admission sequence, then the tree build — the estimates
-    /// (ADR-0218) read from the store under a read guard, like the
-    /// admission's own planning above. ADR-0503: this path bypasses the
-    /// plan cache (no lookup, no insert) so the tree keeps spelling the
-    /// statement as written — a cached, auto-parameterized plan would
-    /// render `$__AUTO_*__` in its seek lines.
-    fn plan_body(&mut self, cypher: &str) -> Result<crate::PlanNode> {
-        let params = BTreeMap::new();
-        let admission = self.admit_statement(cypher, &params, CacheUse::Bypass)?;
-        let _read = self.inner.read_guard()?;
-        let stats = crate::stats::GraphPatternStats::new(&self.inner.graph, &params);
-        Ok(crate::plan_node::plan_tree(&admission.logical, &stats).root)
+        self.run_query(cypher, params, token, stream)
     }
 
     pub fn query_with_params(
@@ -397,8 +657,16 @@ impl Connection {
         cypher: &str,
         params: BTreeMap<String, Value>,
     ) -> Result<QueryResult> {
-        self.run_cancellable(cypher, params, &CancelToken::new(), None)
-            .and_then(Executed::into_result)
+        let token = if self.polled_sources().is_empty() {
+            self.idle_cancel_token.clone()
+        } else {
+            CancelToken::new()
+        };
+        let result = self.query_collecting(cypher, params, &token);
+        if self.idle_cancel_token.is_cancelled() {
+            self.idle_cancel_token = CancelToken::new();
+        }
+        result
     }
 
     /// Like [`Self::query_with_params`], but the query can be stopped by
@@ -433,8 +701,7 @@ impl Connection {
         params: BTreeMap<String, Value>,
         token: CancelToken,
     ) -> Result<QueryResult> {
-        self.run_cancellable(cypher, params, &token, None)
-            .and_then(Executed::into_result)
+        self.query_collecting(cypher, params, &token)
     }
 
     /// Shared worker-thread wrapper for every query entry point: the
@@ -447,6 +714,7 @@ impl Connection {
         params: BTreeMap<String, Value>,
         token: &CancelToken,
         heartbeat: Option<Heartbeat<'_>>,
+        stream: Option<&mut stream::ConsumerStream<'_>>,
     ) -> Result<Executed> {
         // ADR-0259: parse, front-end lowering/validation, planning, and
         // execution all recurse proportionally to input nesting, so the
@@ -460,23 +728,23 @@ impl Connection {
         // the fast path for a connection whose caller asserted the
         // worker's own stack budget, the worker body for every other — so
         // this shared epilogue stays mode-free.
-        let outcome = self.dispatch_query(cypher, params, token, heartbeat);
-        if matches!(outcome.result, Ok(Executed::Rows(_))) {
+        let _armed = self.arm_polled_sources(token);
+        let mut outcome = self.dispatch_query(cypher, params, token, heartbeat, stream);
+        // The deadline's cause rewrites the cancellation, whether the
+        // statement failed outright or as a staged execution failure.
+        if let Some(error) = outcome.error_mut() {
+            self.rewrite_deadline(token, error);
+        }
+        if outcome.produced_rows() {
             log_logical_bytes(&self.inner);
         }
-        // A retryable admission refusal never ran the statement, so an
-        // explicit transaction stays usable (ADR-0333). Every other error,
-        // including a worker panic that may have left the scratch unknown,
-        // fails the transaction so a rollback is required. Ordinary query
-        // errors already failed it inside `run_query`; this is then a no-op.
-        let retryable_refusal = matches!(
-            outcome.result,
-            Err(crate::Error::ResourceLimit {
-                retryable: true,
-                ..
-            })
-        );
-        if !matches!(outcome.result, Ok(Executed::Rows(_))) && !retryable_refusal {
+        // An outcome that produced rows, or a retryable admission refusal
+        // that never ran the statement (ADR-0333), leaves an explicit
+        // transaction usable. Every other outcome fails it, including
+        // a worker panic that may have left the scratch unknown, so a
+        // rollback is required. Ordinary query errors already failed it
+        // inside `run_query`; this is then a no-op.
+        if !outcome.produced_rows() && !outcome.is_retryable_refusal() {
             self.fail_txn();
         }
         // An already admitted read owns a pin to the last safe snapshot and
@@ -484,6 +752,6 @@ impl Connection {
         if !outcome.admitted {
             self.inner.check_healthy()?;
         }
-        outcome.result
+        outcome.into_positioned(cypher)
     }
 }

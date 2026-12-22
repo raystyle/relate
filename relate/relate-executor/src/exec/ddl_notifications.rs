@@ -31,10 +31,10 @@ use relate_model::{ConstraintType, EntityKind};
 use relate_names::SmallName;
 use relate_parser::{OptionsForm, SchemaName};
 
-use crate::exec::catalog_schema::{constraint_create_gate, constraint_def};
-use crate::exec::ddl::{
-    default_index_name, drop_target_exists, index_conflict_gate, ExistingRule, Gate, IndexFacts,
-    SchemaTarget,
+use crate::exec::catalog_schema::constraint_def;
+use crate::exec::ddl::{default_index_name, drop_target_exists, SchemaTarget};
+use crate::exec::schema_conflict::{
+    constraint_create_gate, index_conflict_gate, ExistingRule, Gate, IndexFacts,
 };
 use crate::graph_type::standalone_verb;
 use crate::overlay::ExecGraph;
@@ -59,17 +59,13 @@ pub fn ddl_notifications(
             if_not_exists,
             label,
             property,
-        } => {
-            // Text renders: the notification layer owns String text.
-            let name_text = name.as_ref().map(|n| n.to_string());
-            legacy_create_index_notifications(
-                graph,
-                name_text.as_deref(),
-                *if_not_exists,
-                label,
-                property,
-            )
-        }
+        } => legacy_create_index_notifications(
+            graph,
+            name.as_deref(),
+            *if_not_exists,
+            label,
+            property,
+        ),
         relate_ir::Clause::DropIndex { if_exists, target } => {
             Ok(legacy_drop_index_notifications(graph, *if_exists, target))
         }
@@ -343,7 +339,7 @@ fn vector_dimensions_given(c: &relate_parser::CreateIndexClause) -> bool {
             .iter()
             .filter(|(key, _)| key == super::ddl_options::KEY_INDEX_CONFIG)
             .any(|(_, value)| {
-                let relate_parser::Expr::Map(pairs) = value else {
+                let relate_parser::ExprKind::Map(pairs) = &value.kind else {
                     return false;
                 };
                 pairs.iter().any(|pair| pair.key == "vector.dimensions")
@@ -453,7 +449,7 @@ fn literal_options_text(options: Option<&[(String, relate_parser::Expr)]>) -> Op
     }
     let mut entries = Vec::with_capacity(options.len());
     for (key, value) in options {
-        let relate_parser::Expr::Map(pairs) = value else {
+        let relate_parser::ExprKind::Map(pairs) = &value.kind else {
             return None;
         };
         let inner = pairs
@@ -470,22 +466,22 @@ fn literal_options_text(options: Option<&[(String, relate_parser::Expr)]>) -> Op
 /// A scalar expression's literal text; `None` for anything that is not a
 /// literal at plan time.
 fn simple_expr_text(expr: &relate_parser::Expr) -> Option<String> {
-    match expr {
-        relate_parser::Expr::Literal(relate_parser::LiteralValue::Integer(value)) => {
+    match &expr.kind {
+        relate_parser::ExprKind::Literal(relate_parser::LiteralValue::Integer(value)) => {
             Some(value.to_string())
         }
-        relate_parser::Expr::Literal(relate_parser::LiteralValue::Float(value)) => {
+        relate_parser::ExprKind::Literal(relate_parser::LiteralValue::Float(value)) => {
             // The one float spelling (`Value::to_cypher_literal` → core's
             // canonical `float_literal`), never a second `format!`.
             Some(relate_core::Value::Float(*value).to_cypher_literal())
         }
-        relate_parser::Expr::Literal(relate_parser::LiteralValue::Bool(value)) => {
+        relate_parser::ExprKind::Literal(relate_parser::LiteralValue::Bool(value)) => {
             Some(value.to_string())
         }
         // The one scalar spelling (`Value::to_cypher_literal`): a string's
         // quotes are escaped, so the quoted command text stays valid Cypher
         // whatever the user's OPTIONS literal holds.
-        relate_parser::Expr::Literal(relate_parser::LiteralValue::String(value)) => {
+        relate_parser::ExprKind::Literal(relate_parser::LiteralValue::String(value)) => {
             Some(relate_core::Value::String(value.as_str().into()).to_cypher_literal())
         }
         _ => None,
@@ -514,7 +510,7 @@ fn create_constraint_notifications(
     // validation can only turn the statement into an error (the statement's
     // own, which propagates), so the version cannot change the skip
     // evidence. Only a skip carries evidence for a note.
-    let gate = constraint_create_gate(graph, c, &def, constraint_type, params, None)?;
+    let gate = constraint_create_gate(graph, c, &def, constraint_type, params)?;
     let Gate::Skip(rule) = gate else {
         return Ok(Vec::new());
     };
@@ -879,6 +875,38 @@ mod tests {
         assert_eq!(
             index_descriptor_tail(IndexKindSpec::Lookup, EntityKind::Node, &[], &[], &[]),
             Some("FOR (e) ON EACH labels(e)".to_string())
+        );
+    }
+
+    #[test]
+    fn duplicate_lookup_if_not_exists_raises_already_exists_note() {
+        let g = Graph::default();
+        let node_note = assert_single_note(
+            &g,
+            "EXPLAIN CREATE LOOKUP INDEX l IF NOT EXISTS FOR (n) ON EACH labels(n)",
+            NotificationKind::SchemaIndexOrConstraintAlreadyExists,
+            "00NA0",
+        );
+        assert!(
+            node_note
+                .description()
+                .contains("LOOKUP INDEX index_460996c0 FOR (e) ON EACH labels(e)"),
+            "{}",
+            node_note.description()
+        );
+
+        let rel_note = assert_single_note(
+            &g,
+            "EXPLAIN CREATE LOOKUP INDEX lr IF NOT EXISTS FOR ()-[r]-() ON EACH type(r)",
+            NotificationKind::SchemaIndexOrConstraintAlreadyExists,
+            "00NA0",
+        );
+        assert!(
+            rel_note
+                .description()
+                .contains("LOOKUP INDEX index_1b9dcc97 FOR ()-[e]-() ON EACH type(e)"),
+            "{}",
+            rel_note.description()
         );
     }
 }

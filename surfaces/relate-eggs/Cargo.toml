@@ -6,6 +6,9 @@ publish = false
 license.workspace = true
 description = "Hidden REPL dot commands and the Archie banner and prompt glyph for the relate CLI (ADR-0543)"
 
+[lints]
+workspace = true
+
 [features]
 # The playable terminal games (`.life`, `.snake`, `.tetris`; ADR-0547): the
 # one feature that links `crossterm`. Enabled by the CLI's `eggs` feature.

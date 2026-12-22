@@ -16,11 +16,15 @@
 //! - [`reference`] — plain-query execution against Neo4j (Query API v2)
 //! - [`report`] — per-query outcome rendering (the run report document, the
 //!   apoc capture) over the record model
-//! - [`record`] — the result record model (`QueryResult`, `Outcome`,
-//!   `Summary`) and the shared per-dataset grouping
+//! - [`record`] — the result record model (`QueryResult`, `RecordKind`,
+//!   `StatementOutcome`, `ExecutedOutcome`, `Summary`) and the shared
+//!   per-dataset grouping
 //! - [`setup`] (internal) — the pull/setup plumbing of a dataset run's
 //!   artifact, pull and open phases (artifacts, CLI pull, opening the
 //!   pulled copy; registration is one call made in the suite)
+//! - [`sandbox`] — one whole sandbox run (dataset selection, dumps,
+//!   reference boot, the bounded per-dataset runs, records out), shared by
+//!   the docker-gated integration test and its A/B driver
 //! - [`timings`] (internal) — engine-side query timing statistics
 //!   (per-dataset p50/p95/max, slowest, the >100 ms outlier itemization)
 //! - [`suite`] — one dataset's end-to-end differential run
@@ -32,6 +36,8 @@
 //!
 //! The differential run itself lives in `tests/differential.rs`, gated on
 //! docker + `RELATE_BIN` + network.
+
+#![forbid(unsafe_code)]
 
 pub mod adoc;
 pub mod cache;
@@ -45,8 +51,10 @@ pub mod pull;
 pub mod record;
 pub mod reference;
 pub mod report;
+pub mod sandbox;
 mod setup;
 pub mod suite;
+mod table;
 pub mod timebox;
 mod timings;
 

@@ -1,0 +1,15 @@
+# The ADR vault's store config (ADR-0719).
+#
+# yaml-language-server: $schema=https://raw.githubusercontent.com/relatedb/relate/main/relate/relate-storage/schema/relate-yaml-1.schema.json
+#
+# The store's client contract, committed with the vault: every machine
+# that opens docs/ as a markdown store resolves the same preview
+# surface — the db.ontology.* procedures / MCP get_ontology (`ontology`)
+# and MCP ontology tool exposure (`ontology-tools`, ADR-0912) that this
+# vault's committed schema (ontology.yaml) exists to serve. The engine
+# reads this file and never writes it; an edit is a dialect change for
+# every machine that opens the vault — review it like DDL.
+version: 1
+preview:
+  - ontology
+  - ontology-tools

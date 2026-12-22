@@ -1,0 +1,16 @@
+diff --git a/relate/relate-executor/src/exec/aggregate/group.rs b/relate/relate-executor/src/exec/aggregate/group.rs
+index 5f02ef20f..af8fcc58b 100644
+--- a/relate/relate-executor/src/exec/aggregate/group.rs
++++ b/relate/relate-executor/src/exec/aggregate/group.rs
+@@ -389,6 +389,11 @@ impl<'a> Aggregation<'a> {
+                     ItemRole::Key(slot) => key_values[slot].clone(),
+                     ItemRole::Leaf => match seed_row {
+                         Some(row) => eval(graph, row, &p.expr, params)?,
++                        None if relate_core::corpus_trigger!("B468", true)
++                            && relate_core::corpus_on!("B468") =>
++                        {
++                            Value::Null
++                        }
+                         None => eval_row_invariant(&p.expr, graph, params)?.unwrap_or(Value::Null),
+                     },
+                 };

@@ -1,29 +1,64 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+
+use std::sync::{Arc, Mutex, RwLock};
 
 use relate_catalog::{Catalog, ConstraintDef, IndexDef};
 use relate_core::{Namespace, Node, NodeId, RelId, Relationship, Result, Value};
+use relate_names::LabelId;
 
-use crate::adjacency::{SealedAdj, TypedAdj};
+use crate::adjacency::{SealedArena, TypedAdj};
 use crate::group_key::GroupKey;
 use crate::memory::ChainShape;
 use crate::pull_identity::PullIdentityIndex;
-use crate::redo::{self, PullKind, RedoOp};
+use crate::redo::{self, RedoOp};
 use crate::store::{Interner, LiveNode, LiveRel, RelTypes};
 
-use adjacency::{adj_insert, adj_reposition};
 use constraint_keys::ConstraintKeyIndex;
 use count_state::{CountDelta, CountStats};
 
 // The count-only reader's probe shape (LABS-370 round 3, F-1-5): re-exported
 // for the recognizer in `exec` — the window itself lives on `Graph`.
-pub(crate) use count_state::CountProbe;
+pub(crate) use count_state::{CountProbe, LabelSetCount};
+// The GRAPH COUNTS payload's per-kind entry shape, from the snapshot
+// sibling that owns the whole payload family.
+pub(crate) use count_snapshot::TokenCounts;
+pub(crate) use homogeneity::{EndpointLabelFilter, HomogeneityProof};
 
+/// A live entity addressed by kind: an id alone does not say whether it names
+/// a node or a relationship, so every kind-dependent decision takes this pair
+/// rather than a bare id beside a separate selector. The maintained
+/// constraint-key map stores its holders as one (`graph/constraint_keys`) and
+/// the overlay's delete accounting nets a create per kind (`overlay/writes`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum EntityId {
+    Node(NodeId),
+    Rel(RelId),
+}
+
+mod access;
+#[allow(unused_imports)]
+pub(crate) use access::{NodeScanRange, DEFAULT_SCAN_CHUNK};
+mod accounting;
+#[cfg(any(test, feature = "test-hooks"))]
+pub(crate) mod build_counter;
+mod label_set;
+#[cfg(test)]
+pub(crate) use build_counter::BuildCounter;
+pub(crate) use label_set::LabelIdRange;
 mod engine_api;
 
+mod adj_guards;
+pub(crate) use adj_guards::{
+    AdjReadGuards, LabelRequest, MorselReadGuards, NodeReadGuard, RelReadGuard,
+};
 mod adjacency;
 mod apply_redo;
+mod homogeneity;
+mod write_window;
+use write_window::WriteWindow;
+#[cfg(test)]
+mod write_phase_tests;
 // The research-only heap-census harness (ADR-0476 quarantine shape): the
 // testing example of the same name reads it through the research feature.
 // Private module with root re-exports only (one public path per item).
@@ -32,25 +67,60 @@ pub(crate) mod census;
 mod chain;
 mod conflict;
 pub(crate) mod constraint_keys;
+mod contains_memo;
+mod count_snapshot;
 mod count_state;
 mod declared;
+pub use declared::RangeIndexGroup;
 mod degree_stats;
 mod degree_stats_estimate;
 mod degree_stats_incident;
 mod derived_migration;
+mod dirty_span;
 mod entity_mutation;
+mod fulltext_corpus_cache;
+mod fulltext_edit_journal;
+pub(crate) use fulltext_corpus_cache::{CacheBuild, CacheServe, StaleCorpus};
 mod id_vec;
 mod index;
 mod index_lookup;
 mod index_postings;
+pub(crate) mod index_reads;
+mod key_stats;
+mod two_hop_stats;
+#[cfg(test)]
+mod two_hop_stats_tests;
+pub(crate) use key_stats::{
+    heavy_count as key_heavy_count, is_admitted as key_value_admitted, PublishedKeyStats,
+};
 mod label_mutation;
 mod label_probe;
+mod label_reclaim;
+mod paging;
+mod pair_postings;
+mod pin;
 mod prop_read;
+mod prop_store;
+mod property_counts;
+pub(crate) use prop_store::ViewScratch;
+pub use prop_store::{PropFold, PropStore, PublishedRow};
 mod query_stats;
+#[cfg(feature = "vortex-store")]
+mod vortex_store;
+pub use pin::{DetachedPin, PinHandle, SnapshotPin};
+#[cfg(feature = "vortex-store")]
+pub use vortex_store::{attach_vortex_store, VortexStore};
+mod range_seek;
+mod rebuild;
+mod recheck;
 mod redo_preflight;
 mod rel_postings;
+pub(crate) use range_seek::{range_holds, EqualityValues, RangeSeek};
 mod restore;
+mod schema_api;
 mod services;
+mod shard;
+mod single_prop_seek;
 // Research-only (speed-of-light kernels), quarantined behind the
 // non-default `research` cargo feature (ADR-0476): absent from every
 // default build and every bundle.
@@ -64,12 +134,27 @@ mod research;
 #[cfg(test)]
 pub(crate) mod test_support;
 mod theater;
+mod token_changes;
+pub use token_changes::{AppliedTokenChanges, TokenSet};
+mod unposted;
+mod vector_companion;
+pub(crate) use vector_companion::Companion as VectorCompanion;
+mod vector_dirty;
 
-pub(crate) use declared::{spatial_holds, trigram_count, RangeSeek, SpatialSeek};
-use declared::{GramIndex, PointIndex, RangeIndex};
+use contains_memo::ContainsMemo;
 #[cfg(test)]
-pub(crate) use index::CONTAINS_SAMPLE_BOUND;
-use index::{ContainsMemo, Indexes};
+pub(crate) use contains_memo::CONTAINS_SAMPLE_BOUND;
+pub use declared::StringIndex;
+#[cfg(test)]
+pub(crate) use declared::WalkOutcome;
+pub(crate) use declared::NEAREST_MAX_K;
+pub(crate) use declared::{
+    spatial_holds, trigram_count, Extremum, OrderedPostedWalk, OrderedWalkStart, SpatialSeek,
+    StringSeek,
+};
+use declared::{GramIndex, PointIndex, RangeIndex};
+use fulltext_corpus_cache::FulltextWriteScope;
+use index::Indexes;
 // One canonical provenance type (LABS-643): defined beside the planner's
 // `PatternStats` contract that consumes it, re-exported so the executor's
 // construction sites and tests keep the one path.
@@ -82,6 +167,21 @@ pub use query_stats::QueryStats;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use index::take_index_rebuilds;
+// The vector companion's served-search count (ADR-0424), read by the facade's
+// differential test and the executor's own serve-path unit tests.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use vector_companion::take_vector_companion_serves;
+// The graph-level fulltext corpus cache's build and serve counts (ADR-0781).
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use fulltext_corpus_cache::{take_fulltext_corpus_builds, take_fulltext_corpus_serves};
+// The adjacency side the `test-hooks` sealed-chunk seam is read by, so the
+// storage open tests can name the direction across the crate boundary.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use adjacency::Side;
+pub(crate) use paging::{HopBuf, HopWalk, PeerHop, HOP_BATCH};
 pub use relate_planner::ContainsCount;
 pub(crate) use services::StoreServices;
 
@@ -93,76 +193,31 @@ use theater::TheaterData;
 /// must not use it.
 pub(crate) type CoreMap<K, V> = dashmap::DashMap<K, V, crate::hash_seed::FxBuildHasher>;
 
-/// The visible version at `ts` — the one walk every `*_at` read takes
-/// over a version chain (LABS-337's extraction of the previously
-/// five-times-spelled rev-find).
-fn visible_version<Live>(vers: &Chain<Live>, ts: u64) -> Option<VerRef<'_, Live>> {
-    vers.visible_at(ts)
-}
-
-/// The LIVE version — the last `xmax == 0` one, not a ts-probe: the
-/// maintained-statistics paths run inside the write window, where a rel
-/// created earlier in the same batch is invisible at `commit_ts` and one
-/// deleted in the batch keeps a live-looking pre-delete version. The
-/// `xmax == 0` convention is the one every live-version reader in the graph
-/// module uses (`live_label_ids`, the rebuild's live-rel scan, and the
-/// constraint_keys family's snapshots and backfills).
-fn live_version<Live>(vers: &Chain<Live>) -> Option<VerRef<'_, Live>> {
-    vers.live()
-}
-
-/// One live rel row of a wholesale adjacency build — the seam
-/// `rebuild_adj` materializes once and hands to `adjacency::adj_build`
-/// and both rebuild folds (`rebuild_degree_stats`,
-/// `rebuild_count_stats`) consume. It lives here beside [`LabelCache`],
-/// not in the adjacency-accessor sibling: the folds read it without
-/// touching adjacency. Named fields rather than a positional tuple:
-/// `start` and `end` share a type, so a swapped pair would compile and
-/// only the adjacency tests would catch it.
-pub(in crate::graph) struct RelRow {
-    pub(in crate::graph) id: RelId,
-    pub(in crate::graph) start: NodeId,
-    pub(in crate::graph) type_id: u32,
-    pub(in crate::graph) end: NodeId,
-    pub(in crate::graph) ts: Option<i64>,
-}
-
-/// The wholesale rebuild folds' shared label cache: one live-label
-/// read per distinct endpoint node ([`Graph::live_label_ids`]), the
-/// same seam [`Graph::rebuild_count_stats`] and
-/// [`Graph::rebuild_degree_stats`] both fold over — one spelling of
-/// the ensure-then-expect read, never a hand-rolled map per file.
-#[derive(Default)]
-pub(in crate::graph) struct LabelCache(HashMap<NodeId, Vec<u32>>);
-
-impl LabelCache {
-    /// Read `node`'s live labels into the cache exactly once.
-    pub(in crate::graph) fn ensure(&mut self, graph: &Graph, node: NodeId) {
-        self.0
-            .entry(node)
-            .or_insert_with(|| graph.live_label_ids(node));
-    }
-
-    /// The cached labels — the fold ensured the node's entry first, so
-    /// a miss is the fold's own invariant broken, loudly.
-    pub(in crate::graph) fn get(&self, node: NodeId) -> &[u32] {
-        self.0
-            .get(&node)
-            .expect("the fold cached every endpoint's labels")
-            .as_slice()
-    }
-}
-
 /// The store's token resolver (ADR-0541): the facade hands the graph to the
 /// planner beside its statistics, so plan-time resolution reads the same
 /// interner execution does.
 impl relate_names::TokenResolver for Graph {
-    fn resolve(&self, name: &str) -> relate_names::Token {
-        self.interner.resolve(name)
+    fn resolve_label(&self, name: &str) -> relate_names::Token<relate_names::LabelId> {
+        self.interner.resolve_label(name)
+    }
+
+    fn resolve_rel_type(&self, name: &str) -> relate_names::Token<relate_names::RelTypeId> {
+        self.interner.resolve_rel_type(name)
+    }
+
+    fn resolve_key(&self, name: &str) -> relate_names::Token<relate_names::PropKeyId> {
+        self.interner.resolve_key(name)
     }
 }
 
 impl Graph {
+    /// The store's token interner — where a live record's label-set id
+    /// resolves (the overlay's scan predicate and the fork helpers read it
+    /// through this accessor, ADR-0900 decision 7).
+    pub(crate) fn interner(&self) -> &Interner {
+        &self.interner
+    }
+
     /// A node's current live labels in the interned domain (u32 ids) —
     /// the histogram's key domain, read through [`live_version`] rather than
     /// a snapshot-visible one: the histogram is maintained at create time,
@@ -170,10 +225,13 @@ impl Graph {
     /// visible at `commit_ts` (the bug the first version of this read had —
     /// every bump looped over zero labels). The `xmax == 0` convention
     /// matches the rebuild's live-rel scan.
-    pub(in crate::graph) fn live_label_ids(&self, node: NodeId) -> Vec<u32> {
+    pub(in crate::graph) fn live_label_ids(&self, node: NodeId) -> Vec<LabelId> {
         self.nodes
             .get(&node)
-            .and_then(|vers| vers.live().map(|v| v.live.labels.clone()))
+            .and_then(|vers| {
+                vers.live()
+                    .map(|v| v.live.label_ids(&self.interner).to_vec())
+            })
             .unwrap_or_default()
     }
 }
@@ -181,49 +239,38 @@ impl Graph {
 pub(crate) use theater::{apply_show_overlay, DatabasesCatalog, ShowSchema};
 pub use theater::{CheckpointTheater, DatabaseEntry, SchemaSnapshot};
 
-/// `Atomic*::fetch_update` was renamed to `try_update` in Rust 1.95 and
-/// deprecated in 1.99. MSRV is 1.88, where `try_update` does not exist, so
-/// the call keeps the old name. `#[expect(deprecated)]` is wrong here: on
-/// 1.88 the lint does not fire and the build would fail.
-macro_rules! atomic_fetch_update {
-    ($atom:expr, $set:expr, $fetch:expr, $f:expr) => {{
-        #[allow(
-            deprecated,
-            reason = "fetch_update renamed to try_update in 1.99; try_update needs 1.95, MSRV is 1.88"
-        )]
-        {
-            $atom.fetch_update($set, $fetch, $f)
-        }
-    }};
-}
-
 /// An exhaustible `i64` id counter shared by the committed graph counters and
 /// the overlay scratch counters. Both allocate the current value and advance;
 /// both must fail rather than wrap once `i64::MAX` is reached. The two atomic
 /// widths exist because the overlay seeds its counters from the graph's.
 pub(crate) trait ExhaustibleIdCounter {
-    fn try_alloc_id(&self) -> std::result::Result<i64, i64>;
+    fn try_alloc_id(&self) -> Option<i64>;
 }
 
 impl ExhaustibleIdCounter for AtomicI64 {
-    fn try_alloc_id(&self) -> std::result::Result<i64, i64> {
-        atomic_fetch_update!(self, Ordering::Relaxed, Ordering::Relaxed, |id| {
+    fn try_alloc_id(&self) -> Option<i64> {
+        // `try_update` is `fetch_update`'s name since Rust 1.95 (the old
+        // name is deprecated in 1.99). It retries a lost race itself and
+        // returns `Err` only for the closure's `None` — the counter at
+        // its ceiling — so `.ok()` is "not allocated".
+        self.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
             if (0..i64::MAX).contains(&id) {
                 Some(id + 1)
             } else {
                 None
             }
         })
+        .ok()
     }
 }
 
 impl ExhaustibleIdCounter for AtomicU64 {
-    fn try_alloc_id(&self) -> std::result::Result<i64, i64> {
-        atomic_fetch_update!(self, Ordering::Relaxed, Ordering::Relaxed, |id| {
+    fn try_alloc_id(&self) -> Option<i64> {
+        self.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
             (id < i64::MAX as u64).then_some(id + 1)
         })
+        .ok()
         .map(|id| id as i64)
-        .map_err(|id| id as i64)
     }
 }
 
@@ -253,7 +300,7 @@ pub(crate) fn missing_rel_endpoint_error() -> relate_core::Error {
 pub(crate) fn alloc_exhaustible_id(counter: &impl ExhaustibleIdCounter, what: &str) -> Result<i64> {
     counter
         .try_alloc_id()
-        .map_err(|_| relate_core::Error::execution(format!("{what} ID exhausted")))
+        .ok_or_else(|| relate_core::Error::execution(format!("{what} ID exhausted")))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -266,7 +313,8 @@ pub struct Procedure {
     pub rows: Vec<BTreeMap<String, Value>>,
 }
 
-use chain::{Chain, Ver, VerRef};
+use access::{live_version, visible_version};
+use chain::{Chain, Ver};
 use id_vec::IdVec;
 
 /// The one MVCC version-chain record: node and rel chains share the shape
@@ -286,24 +334,21 @@ pub(crate) fn rel_version_stride() -> u64 {
 /// One id slot, including the discriminant. The floor charges the vector
 /// of these, not a hash-map entry (ADR-0532).
 pub(crate) fn node_slot() -> u64 {
-    std::mem::size_of::<Option<Chain<LiveNode>>>() as u64
+    id_vec::slot::<Chain<LiveNode>>()
 }
 
 pub(crate) fn rel_slot() -> u64 {
-    std::mem::size_of::<Option<Chain<LiveRel>>>() as u64
+    id_vec::slot::<Chain<LiveRel>>()
 }
 
 pub(crate) fn adj_slot() -> u64 {
-    std::mem::size_of::<Option<TypedAdj>>() as u64
+    id_vec::slot::<TypedAdj>()
 }
 
-/// One sealed side-table id slot, the stride of the sealed stores' arrays.
+/// One sealed span-table id slot, the stride of the sealed arena's dense
+/// span array (ADR-0599) — the span table's own one spelling of it.
 fn sealed_slot() -> u64 {
-    std::mem::size_of::<Option<SealedAdj>>() as u64
-}
-
-fn sealed_value() -> u64 {
-    std::mem::size_of::<SealedAdj>() as u64
+    crate::adjacency::span_stride()
 }
 
 pub(crate) fn node_value() -> u64 {
@@ -318,9 +363,8 @@ fn adj_value() -> u64 {
     std::mem::size_of::<TypedAdj>() as u64
 }
 
-/// Copy-on-write over `id`'s slot ([`Chain::cow`]) at the write timestamp.
-fn cow<Live: Clone>(write_ts: &AtomicU64, map: &IdVec<Chain<Live>>, id: i64) -> Option<Live> {
-    let ts = write_ts.load(Ordering::Acquire);
+/// Copy-on-write over `id`'s slot ([`Chain::cow`]) at `ts`.
+fn cow<Live: Clone>(ts: u64, map: &IdVec<Chain<Live>>, id: i64) -> Option<Live> {
     map.get_mut(&id)?.cow(ts)
 }
 
@@ -341,23 +385,32 @@ pub struct Graph {
     /// [`Graph::configure_load_csv`], [`Graph::configure_preview`] and
     /// [`Graph::share_services_from`].
     services: Arc<StoreServices>,
+    /// The attached experimental property store's whole state (ADR-0665):
+    /// the shared cell, the publication feed's pending rows, and their
+    /// write-lifecycle hooks — the bundle lives beside its contract in
+    /// [`prop_store`](super::prop_store).
+    attached_store: prop_store::AttachedStore,
     next_node_id: AtomicI64,
     next_rel_id: AtomicI64,
     /// Last published commit (ADR-0012 / ADR-0013). Stored after apply (ADR-0018).
     published_ts: AtomicU64,
-    write_ts: AtomicU64,
-    in_write: AtomicBool,
-    record_redo: AtomicBool,
+    /// Monotonic counter incremented on every write start and abort rebuild so
+    /// optimistic degree-count readers detect any intervening write without
+    /// ABA races (ADR-0739).
+    write_epoch: AtomicU64,
+    /// Explicit restore/idle/write lifecycle and buffered redo log.
+    write_window: WriteWindow,
     nodes: IdVec<Chain<LiveNode>>,
     rels: IdVec<Chain<LiveRel>>,
     out_adj: IdVec<TypedAdj>,
     in_adj: IdVec<TypedAdj>,
-    /// The sealed tier, one side table per direction keyed by node (ADR-0551):
-    /// a node's compressed chunks and versioned tombstones. An entry exists
-    /// only where a fold or a delete's tombstone landed, so a node that never
-    /// folds pays nothing; the delta slot stays 24 bytes.
-    sealed_out: IdVec<SealedAdj>,
-    sealed_in: IdVec<SealedAdj>,
+    /// The sealed tier, one graph-level node-major arena per direction
+    /// (ADR-0551 / ADR-0599): a node's compressed chunks and versioned
+    /// tombstones. An entry exists only where a fold or a delete's tombstone
+    /// landed, so a node that never folds pays nothing; the delta slot stays
+    /// 24 bytes.
+    sealed_out: SealedArena,
+    sealed_in: SealedArena,
     /// LABS-851 (the structure round): the counting operator's count
     /// state — per-type rel counts, (start-label, type, end-label) pair
     /// counts, per-label live node counts, and the total live node
@@ -369,6 +422,10 @@ pub struct Graph {
     /// sibling lock. Per-field semantics, charges, and the bump/rebuild
     /// discipline live with the type in `graph/count_state.rs`.
     count_stats: Mutex<CountStats>,
+    /// ADR-0864: the exact per-key property counts of both kinds, moved at
+    /// the sites that install, change or remove a live row's properties
+    /// (`graph/property_counts.rs`).
+    property_counts: Mutex<property_counts::PropertyCounts>,
     /// LABS-351: per-(label, rel-type) out-degree histogram, log2-bucketed
     /// (bucket k counts nodes of the label whose out-degree on the rel type
     /// is 2^k..2^(k+1)-1). The mean degree (`rel_type_rows / label_rows`)
@@ -382,7 +439,10 @@ pub struct Graph {
     /// adjacency rebuild recomputes it from the live rels in one pass.
     /// Estimate state the counting operator never reads — it stays
     /// beside the count bundle, not inside it.
-    degree_histograms: Mutex<HashMap<(u32, u32), [u64; Self::DEGREE_BUCKETS]>>,
+    degree_histograms: Mutex<degree_stats::DegreeHistograms>,
+    /// Bounded exact two-hop (Markov-2) middle-node counts computed at
+    /// seal/compaction and wholesale rebuild (`two_hop_stats.rs`).
+    two_hop_stats: Mutex<two_hop_stats::TwoHopTable>,
     /// ADR-0439: the maintained, single-version per-constraint committed
     /// tuple map (`unique`/`key` constraints, node and relationship). Unlike
     /// the lazily built postings in [`Indexes`], this map is eagerly current;
@@ -396,6 +456,8 @@ pub struct Graph {
     interner: Interner,
     catalog: Mutex<Catalog>,
     pub(crate) theater: Mutex<TheaterData>,
+    /// Cached committed `SchemaSnapshot` for read admission (`schema_api.rs`).
+    schema_cache: schema_api::SchemaSnapshotCache,
     /// Exact old definitions whose enforcement was absent from a legacy image/WAL.
     legacy_unenforced: Mutex<HashMap<String, ConstraintDef>>,
     stats: Mutex<QueryStats>,
@@ -410,15 +472,20 @@ pub struct Graph {
     /// per-row start-selection estimate must not resample per row. See
     /// [`ContainsMemo`] for the epoch reset and the cap.
     contains_memo: Mutex<ContainsMemo>,
-    pending_redo: Mutex<Vec<RedoOp>>,
     /// Source-scoped pull identity (ADR-0080).
     pull_identity: PullIdentityIndex,
+    /// ADR-0687: the interned tokens the applied writes changed since the
+    /// last publication drained the set, plus whether a schema op landed.
+    /// The mutation seams report here while they hold the entity's version;
+    /// `Shared`'s commit tail folds the drained set into the per-token
+    /// last-changed table.
+    changed_tokens: Mutex<AppliedTokenChanges>,
     /// Ids mutated since the last successful checkpoint (ADR-0022).
     dirty_nodes: Mutex<HashSet<NodeId>>,
     dirty_rels: Mutex<HashSet<RelId>>,
-    /// In-flight snapshot pins (ADR-0038). Each slot is free / claiming / ts+1.
-    pins: Box<[AtomicU64]>,
-    pin_cursor: AtomicU64,
+
+    /// In-flight snapshot pins (ADR-0038); slot encoding and lifecycle live in [`pin::PinSlots`].
+    pin_slots: pin::PinSlots,
     /// Live graph + index logical bytes (ADR-0042).
     used_bytes: AtomicU64,
 }
@@ -430,73 +497,39 @@ impl Default for Graph {
         Self {
             namespace: Namespace::Neo4j,
             services: Arc::new(StoreServices::default()),
+            attached_store: Default::default(),
             next_node_id: AtomicI64::new(0),
             next_rel_id: AtomicI64::new(0),
             published_ts: AtomicU64::new(0),
-            write_ts: AtomicU64::new(0),
-            in_write: AtomicBool::new(false),
-            record_redo: AtomicBool::new(true),
+            write_epoch: AtomicU64::new(0),
+            write_window: WriteWindow::default(),
             nodes: IdVec::default(),
             rels: IdVec::default(),
             out_adj: IdVec::default(),
             in_adj: IdVec::default(),
-            sealed_out: IdVec::default(),
-            sealed_in: IdVec::default(),
+            sealed_out: SealedArena::default(),
+            sealed_in: SealedArena::default(),
             count_stats: Mutex::new(CountStats::default()),
-            degree_histograms: Mutex::new(HashMap::new()),
+            property_counts: Mutex::new(property_counts::PropertyCounts::default()),
+            degree_histograms: Mutex::new(degree_stats::DegreeHistograms::default()),
+            two_hop_stats: Mutex::new(two_hop_stats::TwoHopTable::default()),
             constraint_keys: Mutex::new(ConstraintKeyIndex::default()),
             interner,
             catalog: Mutex::new(Catalog::default()),
             theater: Mutex::new(TheaterData::default()),
+            schema_cache: schema_api::SchemaSnapshotCache::default(),
             indexes,
             contains_memo: Mutex::new(ContainsMemo::default()),
             legacy_unenforced: Mutex::new(HashMap::new()),
             stats: Mutex::new(QueryStats::default()),
-            pending_redo: Mutex::new(Vec::new()),
             pull_identity: PullIdentityIndex::default(),
+            changed_tokens: Mutex::new(AppliedTokenChanges::default()),
             dirty_nodes: Mutex::new(HashSet::new()),
+
             dirty_rels: Mutex::new(HashSet::new()),
-            pins: (0..PIN_SLOTS).map(|_| AtomicU64::new(PIN_FREE)).collect(),
-            pin_cursor: AtomicU64::new(0),
+            pin_slots: pin::PinSlots::default(),
             used_bytes: AtomicU64::new(0),
         }
-    }
-}
-
-/// 256 in-flight statements; excess pins retry a bounded number of times and
-/// then fail with a typed "snapshot pin" error (ADR-0038, ADR-0111).
-const PIN_SLOTS: usize = 256;
-const PIN_FREE: u64 = 0;
-const PIN_CLAIMING: u64 = u64::MAX;
-/// Bounded retry budget for a full pin table. Each retry scans all 256 slots
-/// and yields once; the budget is deliberately small so a saturated table
-/// fails in microseconds to low milliseconds rather than stalling forever
-/// (ADR-0111). The slot array and lock-free protocol are unchanged (ADR-0038).
-const PIN_ACQUIRE_RETRIES: u32 = 1024;
-
-/// Registered `snapshot_ts` until drop (ADR-0023 / ADR-0038).
-pub struct SnapshotPin<'a> {
-    graph: &'a Graph,
-    ts: u64,
-    slot: usize,
-}
-
-impl SnapshotPin<'_> {
-    pub fn ts(&self) -> u64 {
-        self.ts
-    }
-
-    /// Keep the pin after this guard is forgotten (explicit txn, ADR-0028 / ADR-0038).
-    pub fn detach(self) -> usize {
-        let slot = self.slot;
-        std::mem::forget(self);
-        slot
-    }
-}
-
-impl Drop for SnapshotPin<'_> {
-    fn drop(&mut self) {
-        self.graph.unpin_slot(self.slot);
     }
 }
 
@@ -526,6 +559,22 @@ fn matching_enforced_label(def: &ConstraintDef, c: &relate_model::Constraint) ->
         && c.enforced_label
             .as_deref()
             .is_some_and(|label| !label.is_empty())
+}
+
+/// ADR-0450's one legacy-resolution rule, one row at a time: a field-less
+/// catalog row resolves its enforced label from its current-shape twin —
+/// the derived record under its own name, whose label the caller holds.
+/// A row that already carries the label keeps it, and a field-less row
+/// resolves to the same identity its twin would have, so an upgraded
+/// store keeps its old skip behavior.
+/// [`crate::overlay::catalog::resolve_enforced_labels`] maps this rule
+/// over a whole set (the twin's label looked up by name in the derived
+/// index); the replay plan's held-row comparison applies it to the one
+/// row under a derived name.
+pub(crate) fn resolve_enforced_label(def: &mut ConstraintDef, twin_label: Option<&str>) {
+    if def.enforced_label.is_none() {
+        def.enforced_label = twin_label.map(str::to_string);
+    }
 }
 
 /// Whether a derived record names an enforced label at all: its kind
@@ -571,367 +620,18 @@ impl Graph {
     /// concurrent reader must not answer from them (the count-only
     /// short-circuit's exactness precondition, LABS-370 v1 follow-up).
     pub(crate) fn in_write_window(&self) -> bool {
-        self.in_write.load(Ordering::Acquire)
+        self.write_window.is_writing()
+    }
+
+    /// Snapshot of monotonic `write_epoch` used to verify that no write
+    /// started, committed, or aborted across an optimistic degree-count pass
+    /// (ADR-0739).
+    pub(crate) fn write_epoch_snapshot(&self) -> u64 {
+        self.write_epoch.load(Ordering::Acquire)
     }
 
     pub fn set_commit_ts(&self, ts: u64) {
         self.published_ts.store(ts, Ordering::Release);
-    }
-
-    /// Live graph + index logical bytes (ADR-0042, ADR-0202).
-    pub fn used_bytes(&self) -> u64 {
-        self.used_bytes
-            .load(Ordering::Relaxed)
-            .saturating_add(self.interner.bytes())
-    }
-
-    /// Full walk of retained versions, adjacency, and the interner
-    /// (test / `rebuild_indexes` oracle).
-    pub fn accounted_bytes(&self) -> u64 {
-        self.structure_bytes().saturating_add(self.interner.bytes())
-    }
-
-    fn structure_bytes(&self) -> u64 {
-        let charge = self.index_charge();
-        let mut n = 0u64;
-        n = n.saturating_add(self.nodes.array_bytes());
-        self.nodes.for_each(|_id, vers| {
-            n = n.saturating_add(crate::memory::node_chain_bytes(vers.shape()));
-            for v in vers.iter() {
-                n = n.saturating_add(crate::memory::live_node_account_live(
-                    v.live,
-                    &self.interner,
-                    &charge,
-                ));
-            }
-        });
-        n = n.saturating_add(self.rels.array_bytes());
-        self.rels.for_each(|_id, vers| {
-            n = n.saturating_add(crate::memory::rel_chain_bytes(vers.shape()));
-            for v in vers.iter() {
-                n = n.saturating_add(crate::memory::live_rel_account_live(v.live));
-            }
-        });
-        n = n.saturating_add(self.out_adj.array_bytes());
-        n = n.saturating_add(self.in_adj.array_bytes());
-        self.out_adj
-            .for_each(|_id, adj| n = n.saturating_add(adj.floor_bytes()));
-        self.in_adj
-            .for_each(|_id, adj| n = n.saturating_add(adj.floor_bytes()));
-        // The sealed side tables (ADR-0551) are retained structure: each
-        // entry's compressed chunks and tombstones, the floor ADR-0551
-        // prices, plus the slot arrays that hold them — the term the heap
-        // census reads as `slot_bytes`.
-        n = n.saturating_add(self.sealed_out.array_bytes());
-        n = n.saturating_add(self.sealed_in.array_bytes());
-        for sealed in [&self.sealed_out, &self.sealed_in] {
-            sealed.for_each(|_id, region| n = n.saturating_add(region.floor_bytes()));
-        }
-        // LABS-351 / LABS-370: the degree histograms and the count
-        // bundle's charged maps are retained structure — the recount
-        // oracle must include them or the incremental entry charges
-        // drift from it (the #398 lesson). Each family's term lives
-        // with the family (graph/degree_stats.rs,
-        // graph/count_state.rs) and composes here, at the oracle's
-        // one site, beside the constraint-key term.
-        n = n.saturating_add(self.degree_stats_structure_bytes());
-        n = n.saturating_add(self.count_state_structure_bytes());
-        // ADR-0439: the committed constraint-key map is retained structure
-        // too; it carries the bytes each entry was charged, so the recount
-        // and the incremental charge cannot drift.
-        n = n.saturating_add(self.constraint_keys_structure_bytes());
-        n
-    }
-
-    pub fn recompute_used(&self) {
-        self.used_bytes
-            .store(self.structure_bytes(), Ordering::Relaxed);
-    }
-
-    /// Live-size delta of `ops`. Nodes are accounted under the charge in
-    /// force after `ops`; when that differs from the current charge (DDL in
-    /// the batch), every retained version — including ones `ops` tombstone —
-    /// is moved from the old charge to the new one. A delete keeps its
-    /// record until GC, so it adds nothing. A copy-on-write set adds the
-    /// new version.
-    pub fn estimate_redo_delta(&self, ops: &[RedoOp]) -> i64 {
-        self.estimate_redo_delta_with_constraint_growth(ops, None)
-            .total
-    }
-
-    /// [`Graph::estimate_redo_delta`] with the constraint-key entry-growth
-    /// term optionally supplied by the caller. The group-commit admission
-    /// loop classifies each slot once and passes the delta its walk produced,
-    /// so the slot's ops are not re-classified here (ADR-0439).
-    #[doc(hidden)]
-    pub fn estimate_redo_delta_with_constraint_growth(
-        &self,
-        ops: &[RedoOp],
-        constraint_growth: Option<i64>,
-    ) -> crate::memory::RedoDelta {
-        let before = self.index_charge();
-        let after = self.charge_after_ops(ops);
-        let crate::memory::RedoDelta {
-            total: mut delta,
-            tombstone_spill,
-        } = crate::memory::estimate_redo_delta(
-            &self.interner,
-            ops,
-            |id| self.node(id),
-            |id| self.rel_form(id),
-            |id| self.node_chain_shape(id),
-            |id| self.rel_chain_shape(id),
-            self.nodes.span(),
-            self.rels.span(),
-            &after,
-        );
-        delta += self.estimate_adj_delta(ops);
-        delta += self.estimate_intern_delta(ops);
-        // LABS-370 (security follow-up): the count family's entry growth
-        // is committed structure too — an oversized-label write must be
-        // rejected at admission, not after its entries land past the cap
-        // (graph/degree_stats.rs owns the term).
-        delta += self.estimate_stats_entry_growth(ops);
-        // ADR-0439: a constrained write's new entries are committed
-        // structure too — refused at admission, never after they land. The
-        // group path supplies the delta its admission walk already computed.
-        delta += match constraint_growth {
-            Some(growth) => growth,
-            None => self.estimate_constraint_key_entry_growth(ops),
-        };
-        if before.as_ref() != &after {
-            self.nodes.for_each(|id, vers| {
-                for v in vers.iter() {
-                    let n = v.live.to_node(id, &self.interner);
-                    delta += crate::memory::live_node_account(&n, &after) as i64
-                        - crate::memory::live_node_account(&n, &before) as i64;
-                }
-            });
-        }
-        crate::memory::RedoDelta {
-            total: delta,
-            tombstone_spill,
-        }
-    }
-
-    fn estimate_adj_delta(&self, ops: &[RedoOp]) -> i64 {
-        let mut out: HashMap<NodeId, Vec<(u32, usize)>> = HashMap::new();
-        let mut inn: HashMap<NodeId, Vec<(u32, usize)>> = HashMap::new();
-        let mut fresh_ids = FreshIds::new();
-        let mut delta = 0i64;
-        let slot = adj_slot();
-        let overflow = crate::memory::overflow_entry_bytes(adj_value());
-        let mut out_span = self.out_adj.span();
-        let mut in_span = self.in_adj.span();
-        let mut out_side = HashSet::new();
-        let mut in_side = HashSet::new();
-        for op in ops {
-            let RedoOp::CreateRel {
-                start,
-                end,
-                rel_type,
-                ..
-            } = op
-            else {
-                continue;
-            };
-            let type_id = fresh_ids.resolve(self, rel_type);
-            if !self.out_adj.contains_key(start) {
-                delta += span_growth(&mut out_span, *start, slot, overflow, &mut out_side);
-            }
-            if !self.in_adj.contains_key(end) {
-                delta += span_growth(&mut in_span, *end, slot, overflow, &mut in_side);
-            }
-            delta += bump_adj(&mut out, *start, type_id, || {
-                hop_counts(&self.out_adj, &self.sealed_out, *start)
-            });
-            delta += bump_adj(&mut inn, *end, type_id, || {
-                hop_counts(&self.in_adj, &self.sealed_in, *end)
-            });
-        }
-        // A delete of a hop in a type that never sealed records the type's
-        // first tombstone on an on-demand zero-hop region (ADR-0551), one per
-        // endpoint that does not hold one yet. The key carries the side: a
-        // self-loop's two endpoints are one node, but two side tables.
-        let mut regions: HashSet<(bool, NodeId, u32)> = HashSet::new();
-        let mut sealed_out_span = self.sealed_out.span();
-        let mut sealed_in_span = self.sealed_in.span();
-        let mut sealed_out_side = HashSet::new();
-        let mut sealed_in_side = HashSet::new();
-        let sealed_slot = sealed_slot();
-        let sealed_overflow = crate::memory::overflow_entry_bytes(sealed_value());
-        for op in ops {
-            let RedoOp::DeleteRel { id } = op else {
-                continue;
-            };
-            let Some((start, end, type_id)) = self.rels.get(id).map(|vers| {
-                // Every version of one rel id shares its endpoints and type.
-                let newest = vers.last();
-                (newest.live.start, newest.live.end, newest.live.type_id)
-            }) else {
-                continue;
-            };
-            for (incoming, node, sealed) in [
-                (false, start, &self.sealed_out),
-                (true, end, &self.sealed_in),
-            ] {
-                let region = sealed.get(&node);
-                let sealed = region
-                    .as_ref()
-                    .is_some_and(|region| region.chunk(type_id).is_some());
-                if !sealed && regions.insert((incoming, node, type_id)) {
-                    // A brand-new side-table entry also grows the slot array.
-                    if region.is_none() {
-                        let (span, side) = if incoming {
-                            (&mut sealed_in_span, &mut sealed_in_side)
-                        } else {
-                            (&mut sealed_out_span, &mut sealed_out_side)
-                        };
-                        delta += span_growth(span, node, sealed_slot, sealed_overflow, side);
-                    }
-                    delta += crate::adjacency::fresh_sealed_region_bytes() as i64;
-                }
-            }
-        }
-        delta
-    }
-
-    fn estimate_intern_delta(&self, ops: &[RedoOp]) -> i64 {
-        let mut seen = HashSet::new();
-        let mut extra = 0i64;
-        let mut consider = |s: &str| {
-            if !seen.insert(s.to_string()) {
-                return;
-            }
-            if self.interner.get_id(s).is_none() {
-                extra += crate::memory::interned_string_bytes(s.len()) as i64;
-            }
-        };
-        for op in ops {
-            match op {
-                RedoOp::CreateNode {
-                    labels, properties, ..
-                } => {
-                    for label in labels.iter() {
-                        consider(label);
-                    }
-                    for key in properties.keys() {
-                        consider(key);
-                    }
-                }
-                RedoOp::CreateRel {
-                    rel_type,
-                    properties,
-                    ..
-                } => {
-                    consider(rel_type);
-                    for key in properties.keys() {
-                        consider(key);
-                    }
-                }
-                RedoOp::SetNodeProp { key, .. }
-                | RedoOp::RemoveNodeProp { key, .. }
-                | RedoOp::SetRelProp { key, .. }
-                | RedoOp::RemoveRelProp { key, .. } => consider(key),
-                RedoOp::AddLabels { labels, .. } | RedoOp::RemoveLabels { labels, .. } => {
-                    for label in labels {
-                        consider(label);
-                    }
-                }
-                _ => {}
-            }
-        }
-        extra
-    }
-
-    fn index_charge(&self) -> Arc<crate::memory::IndexCharge> {
-        Arc::clone(&self.indexes.charge_cache.lock().unwrap())
-    }
-
-    fn refresh_index_charge(&self) {
-        let charge = {
-            let theater = self.theater.lock().unwrap();
-            Arc::new(crate::memory::IndexCharge::from_details(
-                theater.index_details.values(),
-            ))
-        };
-        *self.indexes.charge_cache.lock().unwrap() = charge;
-    }
-
-    fn charge_after_ops(&self, ops: &[RedoOp]) -> crate::memory::IndexCharge {
-        let theater = self.theater.lock().unwrap();
-        let mut details = theater.index_details.clone();
-        drop(theater);
-        crate::redo::project_index_details(&mut details, ops);
-        crate::memory::IndexCharge::from_details(details.values())
-    }
-
-    fn charge(&self, delta: i64) {
-        if delta > 0 {
-            self.used_bytes.fetch_add(delta as u64, Ordering::Relaxed);
-        } else if delta < 0 {
-            let sub = (-delta) as u64;
-            atomic_fetch_update!(self.used_bytes, Ordering::Relaxed, Ordering::Relaxed, |u| {
-                Some(u.saturating_sub(sub))
-            })
-            .ok();
-        }
-    }
-
-    fn charge_node_swap(&self, before: Option<&Node>, after: Option<&Node>) {
-        let charge = self.index_charge();
-        let b = before
-            .map(|n| crate::memory::live_node_account(n, &charge))
-            .unwrap_or(0);
-        let a = after
-            .map(|n| crate::memory::live_node_account(n, &charge))
-            .unwrap_or(0);
-        self.charge(a as i64 - b as i64);
-    }
-
-    fn charge_rel_after_edit(&self, id: RelId, before_bytes: u64, before_shape: ChainShape) {
-        let after_shape = self.rel_chain_shape(id);
-        let after_bytes = self.visible_rel_account(id);
-        if after_shape != before_shape {
-            let growth = crate::memory::rel_chain_bytes(after_shape) as i64
-                - crate::memory::rel_chain_bytes(before_shape) as i64;
-            self.charge(after_bytes as i64 + growth);
-        } else {
-            self.charge(after_bytes as i64 - before_bytes as i64);
-        }
-    }
-
-    #[cfg(test)]
-    fn node_chain_len(&self, id: NodeId) -> usize {
-        self.nodes.get(&id).map_or(0, |v| v.len())
-    }
-
-    fn node_chain_shape(&self, id: NodeId) -> ChainShape {
-        self.nodes
-            .get(&id)
-            .map_or(ChainShape::Absent, |v| v.shape())
-    }
-
-    fn rel_chain_shape(&self, id: RelId) -> ChainShape {
-        self.rels.get(&id).map_or(ChainShape::Absent, |v| v.shape())
-    }
-
-    /// Copy-on-write keeps the previous version. An in-place edit replaces it.
-    fn charge_node_after_edit(&self, id: NodeId, before: Option<&Node>, before_shape: ChainShape) {
-        let after = self.node(id);
-        let after_shape = self.node_chain_shape(id);
-        if after_shape != before_shape {
-            let charge = self.index_charge();
-            let added = after
-                .as_ref()
-                .map(|n| crate::memory::live_node_account(n, &charge))
-                .unwrap_or(0);
-            let growth = crate::memory::node_chain_bytes(after_shape) as i64
-                - crate::memory::node_chain_bytes(before_shape) as i64;
-            self.charge(added as i64 + growth);
-        } else {
-            self.charge_node_swap(before, after.as_ref());
-        }
     }
 
     pub fn next_node_id(&self) -> NodeId {
@@ -942,118 +642,43 @@ impl Graph {
         self.next_node_id.store(id, Ordering::Relaxed);
     }
 
+    /// Raise the next-node-id floor to `id`, never lower it — the
+    /// [`GraphImport::bump_next_node_id`](relate_engine_api::GraphImport::bump_next_node_id)
+    /// seeding op.
+    pub fn bump_next_node_id(&self, id: NodeId) {
+        self.next_node_id.fetch_max(id, Ordering::Relaxed);
+    }
+
     pub fn next_rel_id(&self) -> RelId {
         self.next_rel_id.load(Ordering::Relaxed)
     }
 
     fn mark_node_dirty(&self, id: NodeId) {
         self.dirty_nodes.lock().unwrap().insert(id);
+        // The attached store's publication feed (ADR-0665 versioning
+        // step 1): the same choke point the checkpoint dirty set reads.
+        // One acquire load when nothing is attached — the default path
+        // never pays the second mutex for a set nobody drains.
+        self.attached_store.mark_dirty(id);
     }
 
     fn mark_rel_dirty(&self, id: RelId) {
         self.dirty_rels.lock().unwrap().insert(id);
     }
 
-    /// Pin `commit_ts` so GC cannot drop versions this statement still sees.
-    ///
-    /// The slot protocol is lock-free (ADR-0038). When every slot is
-    /// occupied the wait is bounded: the array is retried a fixed number of
-    /// times and then acquisition fails with a typed
-    /// `Error::Execution("snapshot pin: …")` instead of spinning forever
-    /// (ADR-0111).
-    pub fn pin_now(&self) -> Result<SnapshotPin<'_>> {
-        self.pin_now_with_retry(std::thread::yield_now)
-    }
-
-    /// Run the callback once after each unsuccessful full-table scan.
-    fn pin_now_with_retry(&self, mut retry: impl FnMut()) -> Result<SnapshotPin<'_>> {
-        let start = self.pin_cursor.fetch_add(1, Ordering::Relaxed) as usize;
-        for _ in 0..PIN_ACQUIRE_RETRIES {
-            for i in 0..PIN_SLOTS {
-                let slot = (start + i) % PIN_SLOTS;
-                if self.pins[slot]
-                    .compare_exchange(PIN_FREE, PIN_CLAIMING, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    let ts = self.commit_ts();
-                    self.pins[slot].store(ts.saturating_add(1), Ordering::Release);
-                    return Ok(SnapshotPin {
-                        graph: self,
-                        ts,
-                        slot,
-                    });
-                }
-            }
-            retry();
-        }
-        Err(relate_core::Error::execution(format!(
-            "snapshot pin: all {PIN_SLOTS} slots are held"
-        )))
-    }
-
-    pub fn unpin_slot(&self, slot: usize) {
-        self.pins[slot].store(PIN_FREE, Ordering::Release);
-    }
-
-    /// True while any statement or explicit transaction holds a snapshot pin.
-    pub fn snapshot_pinned(&self) -> bool {
-        self.pins
-            .iter()
-            .any(|slot| slot.load(Ordering::Acquire) != PIN_FREE)
-    }
-
-    /// Lowest timestamp that may still be read. Dead iff `xmax != 0 && xmax <= horizon`.
-    pub fn gc_horizon(&self) -> u64 {
-        let commit = self.commit_ts();
-        let mut min_pin: Option<u64> = None;
-        for slot in self.pins.iter() {
-            let v = slot.load(Ordering::Acquire);
-            if v == PIN_CLAIMING {
-                return 0;
-            }
-            if v != PIN_FREE {
-                let ts = v - 1;
-                min_pin = Some(min_pin.map_or(ts, |m| m.min(ts)));
-            }
-        }
-        min_pin.unwrap_or(commit).min(commit)
-    }
-
     pub fn set_next_rel_id(&self, id: RelId) {
         self.next_rel_id.store(id, Ordering::Relaxed);
     }
 
+    /// Raise the next-rel-id floor to `id`, never lower it — the
+    /// [`GraphImport::bump_next_rel_id`](relate_engine_api::GraphImport::bump_next_rel_id)
+    /// seeding op.
+    pub fn bump_next_rel_id(&self, id: RelId) {
+        self.next_rel_id.fetch_max(id, Ordering::Relaxed);
+    }
+
     fn read_ts(&self) -> u64 {
-        if self.in_write.load(Ordering::Acquire) {
-            self.write_ts.load(Ordering::Acquire)
-        } else {
-            self.commit_ts()
-        }
-    }
-
-    /// Begin a write statement: versions get xmin = commit_ts+1 until publish.
-    /// Returns `Execution` if the next timestamp is the unsupported sentinel.
-    pub fn begin_write(&self) -> Result<()> {
-        let ts = self
-            .commit_ts()
-            .checked_add(1)
-            .filter(|ts| *ts < u64::MAX)
-            .ok_or_else(|| relate_core::Error::execution("write timestamp exhausted"))?;
-        self.begin_write_at(ts)
-    }
-
-    /// Begin a write with an explicit txn id (ADR-0015 optimistic snapshot).
-    /// Returns `Execution` if `write_ts` is the unsupported sentinel.
-    pub fn begin_write_at(&self, write_ts: u64) -> Result<()> {
-        if write_ts == u64::MAX {
-            return Err(relate_core::Error::execution("write timestamp exhausted"));
-        }
-        self.in_write.store(true, Ordering::Release);
-        self.write_ts.store(write_ts, Ordering::Release);
-        self.pending_redo.lock().unwrap().clear();
-        self.record_redo.store(true, Ordering::Release);
-        self.reset_stats();
-        Ok(())
+        self.pending_commit_ts()
     }
 
     fn alloc_node_id(&self) -> Result<NodeId> {
@@ -1062,31 +687,6 @@ impl Graph {
 
     fn alloc_rel_id(&self) -> Result<RelId> {
         alloc_exhaustible_id(&self.next_rel_id, "relationship")
-    }
-
-    pub fn pending_commit_ts(&self) -> u64 {
-        self.write_ts.load(Ordering::Acquire)
-    }
-
-    pub fn take_redo(&self) -> Vec<RedoOp> {
-        std::mem::take(&mut *self.pending_redo.lock().unwrap())
-    }
-
-    /// Publish after WAL fsync.
-    pub fn commit_write(&self) {
-        self.set_commit_ts(self.write_ts.load(Ordering::Acquire));
-        self.in_write.store(false, Ordering::Release);
-        self.pending_redo.lock().unwrap().clear();
-    }
-
-    pub fn abort_write(&self) {
-        let ts = self.write_ts.load(Ordering::Acquire);
-        self.nodes.retain(|_, vers| vers.abort(ts));
-        self.rels.retain(|_, vers| vers.abort(ts));
-        self.in_write.store(false, Ordering::Release);
-        self.pending_redo.lock().unwrap().clear();
-        self.rebuild_adj();
-        self.rebuild_indexes();
     }
 
     pub fn reset_stats(&self) {
@@ -1104,7 +704,8 @@ impl Graph {
     /// property map per node (the profile-hot `CompactProps::to_map` path).
     pub fn node_labels_at(&self, id: NodeId, ts: u64) -> Option<Vec<String>> {
         self.nodes.get(&id).and_then(|vers| {
-            visible_version(&vers, ts).map(|v| v.live.label_strings(&self.interner))
+            visible_version(&vers, ts)
+                .map(|v| (*self.interner.label_set_strings(v.live.labels)).clone())
         })
     }
 
@@ -1121,6 +722,18 @@ impl Graph {
             .and_then(|vers| visible_version(&vers, ts).map(|v| (v.live.start, v.live.end)))
     }
 
+    /// Snapshot-visible `(start, end, type_id)` without materializing properties
+    /// (ADR-0739).
+    pub(crate) fn rel_identity_at(
+        &self,
+        id: RelId,
+        ts: u64,
+    ) -> Option<(NodeId, NodeId, relate_names::RelTypeId)> {
+        self.rels.get(&id).and_then(|vers| {
+            visible_version(&vers, ts).map(|v| (v.live.start, v.live.end, v.live.type_id))
+        })
+    }
+
     /// The rel's LIVE identity — its endpoints and type (round 3,
     /// LABS-370 F-1-2): the live version found by [`live_version`], not
     /// a ts-probe — the maintained-statistics paths run inside the write
@@ -1130,7 +743,7 @@ impl Graph {
     /// rides along because a re-used rel id can come back as a different
     /// rel type: a live-incidence match must hold on all three axes,
     /// not the endpoints alone.
-    fn rel_live_identity(&self, id: RelId) -> Option<(NodeId, NodeId, u32)> {
+    fn rel_live_identity(&self, id: RelId) -> Option<(NodeId, NodeId, relate_names::RelTypeId)> {
         self.rels.get(&id).and_then(|vers| {
             live_version(&vers).map(|v| (v.live.start, v.live.end, v.live.type_id))
         })
@@ -1145,27 +758,26 @@ impl Graph {
     pub fn rel_stub_at(&self, id: RelId, ts: u64) -> Option<Relationship> {
         self.rels
             .get(&id)
-            .and_then(|vers| visible_version(&vers, ts).map(|v| v.live.stub(id)))
+            .and_then(|vers| visible_version(&vers, ts).map(|v| v.live.stub(id, &self.interner)))
     }
 
     pub fn node_prop_at(&self, id: NodeId, ts: u64, key: &str) -> Option<Value> {
-        self.nodes.get(&id).and_then(|vers| {
-            visible_version(&vers, ts).and_then(|v| v.live.prop(&self.interner, key))
-        })
+        self.interner
+            .key_id(key)
+            .and_then(|kid| self.node_prop_id_at(id, ts, kid))
     }
 
     pub fn rel_prop_at(&self, id: RelId, ts: u64, key: &str) -> Option<Value> {
-        self.rels.get(&id).and_then(|vers| {
-            visible_version(&vers, ts).and_then(|v| v.live.payload.get(&self.interner, key))
-        })
+        self.interner
+            .key_id(key)
+            .and_then(|kid| self.rel_prop_id_at(id, ts, kid))
     }
 
     pub fn node_prop_keys_at(&self, id: NodeId, ts: u64) -> Vec<String> {
         self.nodes
             .get(&id)
             .and_then(|vers| {
-                vers.visible_at(ts)
-                    .map(|v| v.live.props.keys_as_strings(&self.interner))
+                visible_version(&vers, ts).map(|v| v.live.props.keys_as_strings(&self.interner))
             })
             .unwrap_or_default()
     }
@@ -1174,8 +786,7 @@ impl Graph {
         self.rels
             .get(&id)
             .and_then(|vers| {
-                vers.visible_at(ts)
-                    .map(|v| v.live.payload.keys(&self.interner))
+                visible_version(&vers, ts).map(|v| v.live.props.keys_as_strings(&self.interner))
             })
             .unwrap_or_default()
     }
@@ -1190,28 +801,36 @@ impl Graph {
         self.node_at(id, self.read_ts())
     }
 
+    /// [`Self::node`] with a fresh label list — the redo estimate's read.
+    /// The estimate must stay a pure measurement: `node` shares the set's
+    /// label strings, whose first build charges the interner's byte
+    /// account, a charge the estimate would then attribute to the batch.
+    fn node_uncached(&self, id: NodeId) -> Option<Node> {
+        let ts = self.read_ts();
+        self.nodes.get(&id).and_then(|vers| {
+            visible_version(&vers, ts).map(|v| v.live.to_node_uncached(id, &self.interner))
+        })
+    }
+
     pub fn rel(&self, id: RelId) -> Option<Relationship> {
         self.rel_at(id, self.read_ts())
     }
 
     /// Account of the relationship version visible at the read timestamp.
-    /// Uses the stored `Triple` / `Other` form, not the materialized map.
     fn visible_rel_account(&self, id: RelId) -> u64 {
         let ts = self.read_ts();
         self.rels
             .get(&id)
             .and_then(|vers| {
-                vers.visible_at(ts)
-                    .map(|v| crate::memory::live_rel_account_live(v.live))
+                visible_version(&vers, ts).map(|v| crate::memory::live_rel_account_live(v.live))
             })
             .unwrap_or(0)
     }
 
-    fn rel_form(&self, id: RelId) -> Option<crate::store::PayloadForm> {
+    fn rel_props(&self, id: RelId) -> Option<BTreeMap<String, Value>> {
         let ts = self.read_ts();
         self.rels.get(&id).and_then(|vers| {
-            vers.visible_at(ts)
-                .map(|v| v.live.payload.form(&self.interner))
+            visible_version(&vers, ts).map(|v| v.live.props.to_map(&self.interner))
         })
     }
 
@@ -1227,15 +846,28 @@ impl Graph {
         self.all_node_ids().len()
     }
 
-    /// True inside a write that records redo; replay (`apply_redo_inner`) does not.
+    /// O(1) one-sided upper estimate of visible nodes (dense slot span plus
+    /// overflow entries, holes and deleted version chains included). Because
+    /// this never under-estimates live rows, cost gates comparing it against
+    /// visible label counts stay conservative under delete churn without
+    /// scanning or allocating.
+    pub(crate) fn approx_node_count(&self) -> u64 {
+        self.nodes.upper_len() as u64
+    }
+
+    /// O(1) one-sided upper estimate of visible relationships (dense slot span
+    /// plus overflow entries, holes and deleted version chains included). Never
+    /// under-estimates live relationships, without scanning or allocating.
+    pub(crate) fn approx_rel_count(&self) -> usize {
+        self.rels.upper_len()
+    }
+
     fn recording(&self) -> bool {
-        self.in_write.load(Ordering::Acquire) && self.record_redo.load(Ordering::Acquire)
+        self.write_window.is_recording()
     }
 
     fn push_redo(&self, op: RedoOp) {
-        if self.recording() {
-            self.pending_redo.lock().unwrap().push(op);
-        }
+        self.write_window.push_redo(op);
     }
 
     fn bump_stats(&self, f: impl FnOnce(&mut QueryStats)) {
@@ -1243,133 +875,16 @@ impl Graph {
     }
 
     fn xmin_for_install(&self) -> u64 {
-        if self.in_write.load(Ordering::Acquire) {
-            self.write_ts.load(Ordering::Acquire)
+        let ts = self.pending_commit_ts();
+        if ts == 0 {
+            self.set_commit_ts(1);
+            1
         } else {
-            let ts = self.commit_ts();
-            if ts == 0 {
-                self.set_commit_ts(1);
-                1
-            } else {
-                ts
-            }
+            ts
         }
-    }
-
-    pub fn named_indexes(&self) -> Vec<IndexDef> {
-        self.catalog
-            .lock()
-            .unwrap()
-            .indexes
-            .values()
-            .cloned()
-            .collect()
-    }
-
-    /// Capture named indexes, constraints and their SHOW metadata at one
-    /// admission boundary. Embedded callers hold the publication read guard
-    /// across this call and `pin_now`; direct callers must serialize with
-    /// their own graph writers in the same way.
-    pub fn schema_snapshot(&self) -> SchemaSnapshot {
-        self.schema_snapshot_with_hook(|| {})
-    }
-
-    fn schema_snapshot_with_hook(&self, after_catalog: impl FnOnce()) -> SchemaSnapshot {
-        let (indexes, constraints) = {
-            let catalog = self.catalog.lock().unwrap();
-            (
-                catalog.indexes.values().cloned().collect(),
-                catalog.constraints.values().cloned().collect(),
-            )
-        };
-        after_catalog();
-        // Publication serialization makes these non-overlapping captures
-        // (catalog above, then databases + theater in capture_show_schema)
-        // atomic to embedded readers, without ever nesting catalog/theater
-        // locks.
-        let show = self.capture_show_schema();
-        SchemaSnapshot {
-            indexes,
-            constraints,
-            show,
-        }
-    }
-
-    /// The committed SHOW metadata at this instant: the store-level
-    /// databases table plus this graph's theater, under the theater lock.
-    pub(crate) fn capture_show_schema(&self) -> ShowSchema {
-        ShowSchema::capture(self.databases().snapshot(), &self.theater.lock().unwrap())
-    }
-
-    pub fn named_constraints(&self) -> Vec<ConstraintDef> {
-        self.catalog
-            .lock()
-            .unwrap()
-            .constraints
-            .values()
-            .cloned()
-            .collect()
-    }
-
-    /// Install one catalog constraint row. Restore paths only: this mutates
-    /// the catalog WITHOUT the maintained constraint-key map (ADR-0439), so
-    /// the caller must finish with `rebuild_indexes` / `finish_restore`,
-    /// which builds the map from the catalog ∪ the theater's derived set.
-    /// Calling it on a live graph would leave a uniqueness constraint the
-    /// admission probe cannot see.
-    pub fn install_named_constraint(&self, def: ConstraintDef) -> Result<()> {
-        self.catalog.lock().unwrap().insert_constraint(def)
-    }
-
-    pub fn named_index(&self, name: &str) -> Option<IndexDef> {
-        self.catalog.lock().unwrap().indexes.get(name).cloned()
-    }
-
-    /// By-name constraint probe, the constraint side of [`Self::named_index`].
-    pub fn has_constraint(&self, name: &str) -> bool {
-        self.catalog.lock().unwrap().constraints.contains_key(name)
-    }
-
-    pub fn named_index_by_schema(&self, label: &str, property: &str) -> Option<IndexDef> {
-        self.catalog
-            .lock()
-            .unwrap()
-            .index_by_schema(label, property)
-            .cloned()
-    }
-
-    pub fn install_named_index(&self, def: IndexDef) -> relate_core::Result<()> {
-        self.catalog.lock().unwrap().insert_index(def)
-    }
-
-    pub fn node_value(&self, id: NodeId) -> Value {
-        self.node(id).map(Value::from_node).unwrap_or(Value::Null)
-    }
-
-    pub fn rel_value(&self, id: RelId) -> Value {
-        self.rel(id)
-            .map(Value::from_relationship)
-            .unwrap_or(Value::Null)
-    }
-
-    pub fn pull_identity_get(&self, source: &str, kind: PullKind, remote_id: &str) -> Option<i64> {
-        self.pull_identity.get(source, kind, remote_id)
-    }
-
-    pub fn pull_identity_put(
-        &self,
-        source: String,
-        kind: PullKind,
-        remote_id: String,
-        local_id: i64,
-    ) {
-        self.pull_identity.put(source, kind, remote_id, local_id);
-    }
-
-    pub fn drop_pull_identity(&self, kind: PullKind, local_id: i64) {
-        self.pull_identity.remove(kind, local_id);
     }
 }
+
 /// Whether a graph-type spec could carry property default values
 /// (CIP-262): any element type's property declares one, or any implied
 /// label identifies another node element type (whose chain may inherit
@@ -1395,137 +910,30 @@ pub(crate) fn spec_has_property_defaults(spec: &crate::graph_type::GraphTypeSpec
         .any(|e| e.properties.iter().any(|p| p.default_value.is_some()))
 }
 
-fn hop_counts(map: &IdVec<TypedAdj>, sealed: &IdVec<SealedAdj>, node: NodeId) -> Vec<(u32, usize)> {
-    map.get(&node)
-        .map(|adj| {
-            adj.chunk_lens(sealed.get(&node).as_deref())
-                .map(|(type_id, delta, sealed)| (type_id, delta + sealed))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// The admission estimates' fresh-name resolver (LABS-425, stellar round
-/// 1): a name the interner does not know — a label or rel type the
-/// not-yet-applied batch mints — resolves to a descending id below the
-/// committed range, one id per distinct name. Both estimate terms
-/// ([`Graph::estimate_adj_delta`] here,
-/// [`Graph::estimate_stats_entry_growth`] in
-/// graph/degree_stats_estimate.rs) resolved this ladder by hand before;
-/// the descending-id collision invariant (fresh ids never collide with
-/// committed ids or each other) now lives in exactly one place.
-struct FreshIds {
-    fresh: HashMap<String, u32>,
-    next: u32,
-}
-
-impl FreshIds {
-    fn new() -> Self {
-        Self {
-            fresh: HashMap::new(),
-            next: u32::MAX,
-        }
-    }
-
-    /// The interned id, else this batch's earlier mint, else a new
-    /// descending id minted and memoized.
-    fn resolve(&mut self, g: &Graph, name: &str) -> u32 {
-        g.interner
-            .get_id(name)
-            .or_else(|| self.fresh.get(name).copied())
-            .unwrap_or_else(|| {
-                let id = self.next;
-                self.next = self.next.saturating_sub(1);
-                self.fresh.insert(name.to_string(), id);
-                id
-            })
-    }
-}
-
-/// Bytes the slot array gains when `id` extends `span`. An id the store
-/// will not place in the array adds one side-map entry, once per id in
-/// this batch.
-fn span_growth(
-    span: &mut usize,
-    id: NodeId,
-    slot: u64,
-    overflow: u64,
-    side: &mut HashSet<NodeId>,
-) -> i64 {
-    let Some(idx) = usize::try_from(id).ok() else {
-        return 0;
-    };
-    let need = idx.saturating_add(1);
-    if need <= *span {
-        return 0;
-    }
-    let Some(after) = crate::memory::reservable_span_bytes(need, slot) else {
-        return if side.insert(id) { overflow as i64 } else { 0 };
-    };
-    let before = crate::memory::id_vec_bytes(*span, slot);
-    *span = need;
-    after as i64 - before as i64
-}
-
-/// One node's adjacency floor in one direction: the delta hop bytes plus its
-/// sealed side-table entry's compressed chunks and tombstones.
-fn adj_floor(map: &IdVec<TypedAdj>, sealed: &IdVec<SealedAdj>, node: NodeId) -> u64 {
-    map.get(&node).map(|adj| adj.floor_bytes()).unwrap_or(0)
-        + sealed.get(&node).map_or(0, |region| region.floor_bytes())
-}
-
-fn bump_adj(
-    sim: &mut HashMap<NodeId, Vec<(u32, usize)>>,
-    node: NodeId,
-    type_id: u32,
-    init: impl FnOnce() -> Vec<(u32, usize)>,
-) -> i64 {
-    let chunks = sim.entry(node).or_insert_with(init);
-    let before =
-        crate::memory::adjacency_bytes(&chunks.iter().map(|(_, n)| *n).collect::<Vec<_>>());
-    if let Some(slot) = chunks.iter_mut().find(|c| c.0 == type_id) {
-        slot.1 += 1;
-    } else {
-        chunks.push((type_id, 1));
-    }
-    let after = crate::memory::adjacency_bytes(&chunks.iter().map(|(_, n)| *n).collect::<Vec<_>>());
-    after as i64 - before as i64
-}
 impl Graph {
-    pub fn all_rel_ids(&self) -> Vec<RelId> {
-        self.all_rel_ids_at(self.read_ts())
+    /// The one label-selection policy of the degree and count statistics families:
+    /// `None` selects every label, `Some(wanted)` exactly that one.
+    pub(crate) fn selects(wanted: Option<LabelId>, label: LabelId) -> bool {
+        wanted.is_none_or(|wanted| wanted == label)
     }
 
-    pub fn all_rel_ids_at(&self, ts: u64) -> Vec<RelId> {
-        let mut ids: Vec<_> = self
-            .rels
-            .keys()
-            .into_iter()
-            .filter(|id| self.rel_visible_at(*id, ts))
-            .collect();
-        ids.sort();
-        ids
-    }
-
-    pub fn all_node_ids(&self) -> Vec<NodeId> {
-        self.all_node_ids_at(self.read_ts())
-    }
-
-    pub fn all_node_ids_at(&self, ts: u64) -> Vec<NodeId> {
-        let mut ids: Vec<_> = self
-            .nodes
-            .keys()
-            .into_iter()
-            .filter(|id| self.node_visible_at(*id, ts))
-            .collect();
-        ids.sort();
-        ids
+    /// The one type-selection policy of the degree and count statistics families:
+    /// `None` selects every type, `Some(wanted)` the listed ids.
+    pub(crate) fn selects_type(
+        wanted: Option<&[relate_names::RelTypeId]>,
+        type_id: relate_names::RelTypeId,
+    ) -> bool {
+        wanted.is_none_or(|wanted| wanted.contains(&type_id))
     }
 
     pub(crate) fn node_visible_at(&self, id: NodeId, ts: u64) -> bool {
         self.nodes
             .get(&id)
             .is_some_and(|vers| visible_version(&vers, ts).is_some())
+    }
+
+    pub(crate) fn invalidate_schema_snapshot(&self) {
+        self.schema_cache.invalidate();
     }
 }
 

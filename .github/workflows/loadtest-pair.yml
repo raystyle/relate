@@ -1,0 +1,199 @@
+name: Loadtest pair (same machine)
+
+# Opt-in per-PR performance comparison on ONE host (REL8-3534, #1930).
+#
+# The frozen-baseline gate in ci.yml (`loadtest-baselines`) compares a PR run
+# against an envelope frozen on whatever CPU the pool handed out that day:
+# the runner pool rotates EPYC SKUs under one class label (ADR-0831), so a
+# frozen-vs-PR delta mixes the PR with the hardware. This lane removes the
+# hardware from the comparison by construction: ONE job on ONE runner builds
+# and runs the fraud and identity loadtests for the merge commit's first
+# parent (base) and then for the merge commit (head), with the same recipe,
+# fixtures and limits, and renders head against base. Because both runs live
+# in one job there is no queue to reserve and no host affinity to guarantee.
+#
+# Reporting, not gating, and opt-in: it runs when a maintainer adds the
+# `loadtest-pair` label to a same-repository PR, or by manual dispatch for a
+# PR number. The frozen envelopes stay the separate historical reference.
+on:
+  pull_request:
+    branches: [main]
+    types: [labeled, synchronize]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "Pull request number to compare (its merge commit against the merge commit's first parent)"
+        required: true
+      rounds:
+        description: "Alternating base/head rounds (the last round is reported; every round is kept in the artifact)"
+        required: false
+        default: "1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: loadtest-pair-${{ github.event.pull_request.number || inputs.pr }}
+  cancel-in-progress: true
+
+env:
+  DO_NOT_TRACK: "1"
+
+jobs:
+  pair:
+    name: Loadtest pair (base vs head, one host)
+    # A PR run needs the label, a non-draft PR and a same-repository head
+    # (this job runs PR code on the loadtest host with a comment token).
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       !github.event.pull_request.draft &&
+       contains(github.event.pull_request.labels.*.name, 'loadtest-pair'))
+    runs-on: ${{ vars.LOADTEST_RUNNER }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      BASELINE_RUNNER: github-actions:${{ vars.LOADTEST_RUNNER }}
+      PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr }}
+      ROUNDS: ${{ inputs.rounds || '1' }}
+    steps:
+      # A dispatch skips the event-level guard above, so apply the same one
+      # to the named PR before any of its code is checked out.
+      - name: Guard the dispatched PR (same repository, not a draft, labelled)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          info="$(gh pr view "$PR_NUMBER" --json isCrossRepository,isDraft,labels \
+            --jq '[.isCrossRepository, .isDraft, ([.labels[].name] | index("loadtest-pair") != null)] | @tsv')"
+          read -r cross draft labelled <<<"$info"
+          if [ "$cross" != false ] || [ "$draft" != false ] || [ "$labelled" != true ]; then
+            echo "::error::PR #${PR_NUMBER} must be a same-repository, non-draft PR labelled loadtest-pair (cross-repo=$cross draft=$draft labelled=$labelled)"
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # A dispatch has no merge ref in the event: fetch the PR's.
+          ref: ${{ github.event_name == 'pull_request' && github.sha || format('refs/pull/{0}/merge', inputs.pr) }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Resolve the pair (merge commit and its first parent)
+        run: |
+          set -euo pipefail
+          head_sha="$(git rev-parse HEAD)"
+          base_sha="$(git rev-parse HEAD^1)"
+          echo "HEAD_SHA=${head_sha}" >> "$GITHUB_ENV"
+          echo "BASE_SHA=${base_sha}" >> "$GITHUB_ENV"
+          git worktree add --detach "$RUNNER_TEMP/base" "${base_sha}"
+          echo "base ${base_sha}"
+          echo "head ${head_sha}"
+
+      - name: Log in to Docker Hub
+        if: env.DOCKERHUB_USERNAME != ''
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # The pull runs the BASE commit's script (the merge commit's first
+      # parent, already on main) and the credentials are removed before any PR
+      # code runs, so the PR's code never sees the Docker Hub token.
+      - name: Pull baseline images
+        run: |
+          set -euo pipefail
+          bash "$RUNNER_TEMP/base/scripts/baseline-env.sh" pull
+          docker logout >/dev/null 2>&1 || true
+
+      # Each round runs base, then head, in the same recipe on this host;
+      # the host fingerprint is recorded before every run so a host that
+      # changed under the job (it cannot, but the report says so) is
+      # visible rather than assumed.
+      - name: Run base and head loadtests
+        run: |
+          set -uo pipefail
+          out="$RUNNER_TEMP/pair"
+          mkdir -p "$out"
+          failed=0
+          for round in $(seq 1 "$ROUNDS"); do
+            for side in base head; do
+              tree="$GITHUB_WORKSPACE"
+              [ "$side" = base ] && tree="$RUNNER_TEMP/base"
+              dest="$out/round-${round}/${side}"
+              mkdir -p "$dest"
+              lscpu | grep -E 'Model name|^CPU\(s\)' > "$dest/host.txt" || true
+              echo "::group::round ${round} ${side}"
+              # baseline-env.sh bind-mounts $GITHUB_WORKSPACE when it is set, so
+              # the base side must name its own tree there or it would build and
+              # measure the head checkout and write its reports into head's target/.
+              if ! ( cd "$tree" && GITHUB_WORKSPACE="$tree" make fraud-loadtest identity-loadtest ); then
+                echo "::warning::round ${round} ${side}: loadtest failed"
+                failed=1
+              fi
+              cp "$tree"/target/fraud-loadtest.json "$tree"/target/identity-loadtest.json "$dest/" \
+                || echo "::warning::round ${round} ${side}: loadtest reports missing under $tree/target"
+              rm -f "$tree"/target/fraud-loadtest.json "$tree"/target/identity-loadtest.json
+              echo "::endgroup::"
+            done
+          done
+          echo "ROUNDS_FAILED=${failed}" >> "$GITHUB_ENV"
+
+      # Presentation, never a gate: head against base from the last round.
+      # A side that is missing, or a host that differs between the two
+      # sides, is "not comparable" with no performance verdict.
+      - name: Render the pair comparison
+        if: always()
+        run: |
+          set -uo pipefail
+          out="$RUNNER_TEMP/pair"
+          last="$out/round-${ROUNDS}"
+          doc="$out/loadtest-pair.md"
+          comparable=yes
+          for f in fraud-loadtest.json identity-loadtest.json; do
+            [ -f "$last/base/$f" ] && [ -f "$last/head/$f" ] || comparable=no
+          done
+          cmp -s "$last/base/host.txt" "$last/head/host.txt" || comparable=no
+          {
+            echo "Base \`${BASE_SHA:0:9}\` (merge commit's first parent) against head \`${HEAD_SHA:0:9}\` (merge commit), same job and host, ${ROUNDS} round(s)."
+            echo
+            echo "Host: $(tr '\n' ' ' < "$last/head/host.txt" 2>/dev/null)"
+            echo
+          } > "$doc"
+          if [ "$comparable" = yes ]; then
+            BASELINES="$last/base" REPORTS_DIR="$last/head" COMPARISON_OUT="$doc.tables" \
+              bash scripts/compare-baselines.sh --render-only || true
+            cat "$doc.tables" >> "$doc" 2>/dev/null || true
+          else
+            {
+              echo "**Status:** warning"
+              echo
+              echo "Not comparable: a side is missing or the host differs between the two runs. No performance verdict."
+            } >> "$doc"
+          fi
+          cat "$doc" >> "$GITHUB_STEP_SUMMARY"
+          echo "PAIR_DOC=${doc}" >> "$GITHUB_ENV"
+
+      - name: Upload the pair reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: loadtest-pair-${{ env.PR_NUMBER }}
+          path: ${{ runner.temp }}/pair
+          if-no-files-found: warn
+
+      - name: Post the pair comment on the PR
+        if: always() && env.PAIR_DOC != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          bash scripts/update-pr-comment.sh "$PR_NUMBER" \
+            --marker '<!-- relate:loadtest-pair -->' \
+            --title 'Loadtest pair: base vs head on one host' \
+            --doc "$PAIR_DOC"

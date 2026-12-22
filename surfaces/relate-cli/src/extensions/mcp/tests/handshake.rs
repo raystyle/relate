@@ -67,15 +67,14 @@ fn the_initialize_result_carries_the_host_facts() {
 fn the_initialize_facts_report_whole_import_and_the_fresh_store_requirement() {
     let db = Database::open(":memory:").unwrap();
     let mut conn = db.connect_typed(Namespace::Neo4j).unwrap();
-    let mut session = Session::new(
+    let session = Session::new(
         BufReader::new(Cursor::new(format!("{}\n", initialize(1)).into_bytes())),
         Vec::new(),
         Caps::MOUNT,
         &command("whole-import", true),
     );
-    let result = session.drive(&db, &mut conn).unwrap();
-    assert!(result.is_none(), "no summary was reported");
-    let out = session.into_out();
+    let (result, out) = session.drive_capturing(&db, &mut conn);
+    assert!(result.unwrap().is_none(), "no summary was reported");
     let response: Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(response["result"]["commitPolicy"], json!("whole-import"));
     assert_eq!(response["result"]["freshStoreRequired"], json!(true));
@@ -199,4 +198,41 @@ fn the_tools_list_answers_the_five_tools() {
     // The host serves the kit's one catalog: the response is that table, not
     // a second copy the host could drift from.
     assert_eq!(outcome.responses[1]["result"], mcp::extension_tools_list());
+}
+
+#[test]
+fn session_phase_lifecycle_transitions() {
+    let mut phase = SessionPhase::new(Vec::<u8>::new(), Duration::from_millis(50));
+    assert!(!phase.is_established());
+    assert!(!phase.is_initialized());
+    assert!(!phase.is_closed());
+    assert!(phase.sink_mut().is_some());
+
+    phase.establish();
+    assert!(phase.is_established());
+    assert!(!phase.is_initialized());
+
+    phase.mark_initialized();
+    assert!(phase.is_established());
+    assert!(phase.is_initialized());
+
+    assert!(phase.close().is_some());
+    assert!(phase.is_closed());
+    assert!(!phase.is_established());
+    assert!(!phase.is_initialized());
+    assert!(phase.sink_mut().is_none());
+    assert!(phase.close().is_none());
+}
+
+#[test]
+fn respond_on_closed_session_returns_session_closed_error() {
+    let mut session = Session::new(
+        BufReader::new(Cursor::new(Vec::<u8>::new())),
+        Vec::new(),
+        caps(),
+        &command("per-batch", false),
+    );
+    assert!(session.phase.close().is_some());
+    let err = session.respond("{\"jsonrpc\":\"2.0\"}").unwrap_err();
+    assert_eq!(err.to_string(), "the extension MCP session is closed");
 }

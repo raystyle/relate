@@ -1,0 +1,10 @@
+MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company)
+RETURN p.name, p.email, c.name AS company, c.city ORDER BY p.id
+
+MATCH (a:Person)-[k:KNOWS]->(b:Person) RETURN a.name, b.name, k.since ORDER BY k.since
+
+MATCH (g:Person {id: 3})-[w:WORKS_AT]->(:Company) DELETE w
+WITH g MATCH (c:Company {id: 'globex'}), (m:Person {id: 5})
+SET g.email = 'grace@globex.test'
+CREATE (g)-[:WORKS_AT]->(c)
+CREATE (m)-[:KNOWS {since: date('2026-12-11')}]->(g)

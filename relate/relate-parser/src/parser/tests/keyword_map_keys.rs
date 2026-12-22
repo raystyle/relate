@@ -27,13 +27,19 @@ fn probe_key_rows_accepted_by_neo4j_parse() {
 fn map_literal_keys_keep_the_keyword_spelling() {
     let stmt = parse_ok("RETURN {as: 1, union: 2} AS m");
     match &stmt.clauses[0] {
-        Clause::Return(r) => match &r.items[0].expr {
-            Expr::Map(pairs) => {
+        Clause::Return(r) => match &r.items[0].expr.kind {
+            ExprKind::Map(pairs) => {
                 assert_eq!(pairs.len(), 2);
                 assert_eq!(pairs[0].key, "as");
                 assert_eq!(pairs[1].key, "union");
-                assert_eq!(pairs[0].value, Expr::Literal(LiteralValue::Integer(1)));
-                assert_eq!(pairs[1].value, Expr::Literal(LiteralValue::Integer(2)));
+                assert_eq!(
+                    pairs[0].value,
+                    Expr::unspanned(ExprKind::Literal(LiteralValue::Integer(1)))
+                );
+                assert_eq!(
+                    pairs[1].value,
+                    Expr::unspanned(ExprKind::Literal(LiteralValue::Integer(2)))
+                );
             }
             other => panic!("expected map literal, got {other:?}"),
         },
@@ -42,8 +48,8 @@ fn map_literal_keys_keep_the_keyword_spelling() {
 
     let stmt = parse_ok("RETURN {MATCH: 1, AS: 2} AS m");
     match &stmt.clauses[0] {
-        Clause::Return(r) => match &r.items[0].expr {
-            Expr::Map(pairs) => {
+        Clause::Return(r) => match &r.items[0].expr.kind {
+            ExprKind::Map(pairs) => {
                 assert_eq!(pairs[0].key, "MATCH");
                 assert_eq!(pairs[1].key, "AS");
             }
@@ -59,16 +65,16 @@ fn map_literal_keys_keep_the_keyword_spelling() {
 fn map_projection_keyword_property_and_key_items() {
     let stmt = parse_ok("WITH {a: 1} AS m RETURN m {.as, where: 2} AS x");
     match &stmt.clauses[1] {
-        Clause::Return(r) => match &r.items[0].expr {
-            Expr::MapProjection(mp) => {
-                assert_eq!(mp.expr, Expr::Variable("m".into()));
+        Clause::Return(r) => match &r.items[0].expr.kind {
+            ExprKind::MapProjection(mp) => {
+                assert_eq!(mp.expr, Expr::unspanned(ExprKind::Variable("m".into())));
                 assert_eq!(
                     mp.items,
                     vec![
                         MapProjectionItem::Property("as".into()),
                         MapProjectionItem::KeyValue(
                             "where".into(),
-                            Expr::Literal(LiteralValue::Integer(2))
+                            Expr::unspanned(ExprKind::Literal(LiteralValue::Integer(2)))
                         ),
                     ]
                 );
@@ -86,8 +92,8 @@ fn map_projection_keyword_property_and_key_items() {
 fn map_projection_keyword_variable_and_property_selectors() {
     let stmt = parse_ok("WITH 1 AS `MATCH`, {x: 2} AS n RETURN n{MATCH} AS m");
     match &stmt.clauses[1] {
-        Clause::Return(r) => match &r.items[0].expr {
-            Expr::MapProjection(mp) => {
+        Clause::Return(r) => match &r.items[0].expr.kind {
+            ExprKind::MapProjection(mp) => {
                 assert_eq!(mp.items, vec![MapProjectionItem::Variable("MATCH".into())])
             }
             other => panic!("expected map projection, got {other:?}"),
@@ -97,8 +103,8 @@ fn map_projection_keyword_variable_and_property_selectors() {
 
     let stmt = parse_ok("WITH {MATCH: 1} AS n RETURN n{.MATCH} AS m");
     match &stmt.clauses[1] {
-        Clause::Return(r) => match &r.items[0].expr {
-            Expr::MapProjection(mp) => {
+        Clause::Return(r) => match &r.items[0].expr.kind {
+            ExprKind::MapProjection(mp) => {
                 assert_eq!(mp.items, vec![MapProjectionItem::Property("MATCH".into())])
             }
             other => panic!("expected map projection, got {other:?}"),
@@ -107,35 +113,38 @@ fn map_projection_keyword_variable_and_property_selectors() {
     }
 }
 
-/// ADR-0191 point 5: node and relationship pattern property maps both call
-/// `parse_map_literal`, so both accept a keyword key with its spelling.
+/// ADR-0191 point 5 / the map-key grammar split: node and relationship
+/// pattern property maps both call `parse_map_literal` under the wider
+/// `MapKeyGrammar::NameOrString`, so every key spelling that grammar
+/// accepts — a keyword (`MATCH`, `WHERE`) and a quoted string literal
+/// (`'a'`, `"b"`) — parses with its spelling kept.
 #[test]
-fn pattern_property_map_keys_accept_keywords() {
-    let stmt = parse_ok("MATCH (n {MATCH: 1}) RETURN n");
-    match &stmt.clauses[0] {
-        Clause::Match(m) => match &m.pattern[0].elements[0] {
+fn pattern_property_map_keys_accept_keyword_and_quoted_string_spellings() {
+    for (query, element, expected_key, expected_value) in [
+        ("MATCH (n {MATCH: 1}) RETURN n", 0, "MATCH", 1),
+        ("MATCH (n {'a': 1}) RETURN n", 0, "a", 1),
+        ("MATCH ()-[r {WHERE: 2}]->() RETURN r", 1, "WHERE", 2),
+        ("MATCH ()-[r {\"b\": 2}]->() RETURN r", 1, "b", 2),
+    ] {
+        let stmt = parse_ok(query);
+        let m = match_clause(&stmt);
+        let properties = match &m.pattern[0].elements[element] {
             PatternElement::Node(n) => {
-                assert!(n.has_properties);
-                assert_eq!(n.properties.len(), 1);
-                assert_eq!(n.properties[0].0, "MATCH");
-                assert_eq!(n.properties[0].1, Expr::Literal(LiteralValue::Integer(1)));
+                assert!(n.properties.is_present(), "{query}");
+                n.properties.map_entries()
             }
-            other => panic!("expected node pattern, got {other:?}"),
-        },
-        other => panic!("expected match clause, got {other:?}"),
-    }
-
-    let stmt = parse_ok("MATCH ()-[r {WHERE: 2}]->() RETURN r");
-    match &stmt.clauses[0] {
-        Clause::Match(m) => match &m.pattern[0].elements[1] {
-            PatternElement::Relationship(rel) => {
-                assert_eq!(rel.properties.len(), 1);
-                assert_eq!(rel.properties[0].0, "WHERE");
-                assert_eq!(rel.properties[0].1, Expr::Literal(LiteralValue::Integer(2)));
+            PatternElement::Relationship(rel) => rel.properties.map_entries(),
+            other @ PatternElement::Quantified(_) => {
+                panic!("{query}: expected a node or relationship pattern, got {other:?}")
             }
-            other => panic!("expected relationship pattern, got {other:?}"),
-        },
-        other => panic!("expected match clause, got {other:?}"),
+        };
+        assert_eq!(properties.len(), 1, "{query}");
+        assert_eq!(properties[0].0, expected_key, "{query}");
+        assert_eq!(
+            properties[0].1,
+            Expr::unspanned(ExprKind::Literal(LiteralValue::Integer(expected_value))),
+            "{query}"
+        );
     }
 }
 
@@ -148,7 +157,7 @@ fn subquery_keyword_roots_with_projection_fillers_are_map_projections() {
     let key_one = || {
         vec![MapProjectionItem::KeyValue(
             "match".into(),
-            Expr::Literal(LiteralValue::Integer(1)),
+            Expr::unspanned(ExprKind::Literal(LiteralValue::Integer(1))),
         )]
     };
     for (query, root, items) in [
@@ -165,7 +174,7 @@ fn subquery_keyword_roots_with_projection_fillers_are_map_projections() {
                 MapProjectionItem::Variable("match".into()),
                 MapProjectionItem::KeyValue(
                     "other".into(),
-                    Expr::Literal(LiteralValue::Integer(2)),
+                    Expr::unspanned(ExprKind::Literal(LiteralValue::Integer(2))),
                 ),
             ],
         ),
@@ -183,11 +192,11 @@ fn subquery_keyword_roots_with_projection_fillers_are_map_projections() {
     ] {
         let stmt = parse_ok(query);
         match &stmt.clauses[0] {
-            Clause::Return(r) => match &r.items[0].expr {
-                Expr::MapProjection(mp) => {
+            Clause::Return(r) => match &r.items[0].expr.kind {
+                ExprKind::MapProjection(mp) => {
                     assert_eq!(
                         mp.expr,
-                        Expr::Variable(SmallName::from_name(root)),
+                        Expr::unspanned(ExprKind::Variable(SmallName::from_name(root))),
                         "{query}"
                     );
                     assert_eq!(mp.items, items, "{query}");
@@ -208,7 +217,13 @@ fn subquery_keyword_roots_with_clause_bodies_stay_subqueries() {
     let stmt = parse_ok("MATCH (n) WHERE EXISTS { MATCH (n)-[:KNOWS]->() } RETURN n");
     match &stmt.clauses[0] {
         Clause::Match(m) => assert!(
-            matches!(m.where_expr.as_ref().unwrap(), Expr::ExistsSubquery(_)),
+            matches!(
+                m.where_expr.as_ref().unwrap(),
+                Expr {
+                    kind: ExprKind::ExistsSubquery(_),
+                    ..
+                }
+            ),
             "expected EXISTS subquery, got {:?}",
             m.where_expr
         ),
@@ -218,7 +233,7 @@ fn subquery_keyword_roots_with_clause_bodies_stay_subqueries() {
     let stmt = parse_ok("RETURN COUNT { MATCH (a) RETURN a } AS c");
     match &stmt.clauses[0] {
         Clause::Return(r) => assert!(
-            matches!(&r.items[0].expr, Expr::CountSubquery(_)),
+            matches!(&r.items[0].expr.kind, ExprKind::CountSubquery(_)),
             "expected COUNT subquery, got {:?}",
             r.items[0].expr
         ),
@@ -228,7 +243,7 @@ fn subquery_keyword_roots_with_clause_bodies_stay_subqueries() {
     let stmt = parse_ok("MATCH (p) RETURN COLLECT { MATCH (p)-[:F]->(f) RETURN f.name } AS xs");
     match &stmt.clauses[1] {
         Clause::Return(r) => assert!(
-            matches!(&r.items[0].expr, Expr::CollectSubquery(_)),
+            matches!(&r.items[0].expr.kind, ExprKind::CollectSubquery(_)),
             "expected COLLECT subquery, got {:?}",
             r.items[0].expr
         ),

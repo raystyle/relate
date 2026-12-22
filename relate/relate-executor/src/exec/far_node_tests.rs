@@ -1,3 +1,4 @@
+use super::far_probe::take_far_equality_materializations;
 use super::far_probe::take_far_node_index_rejects;
 use super::far_probe::take_far_range_materializations;
 use super::test_support::exec_autocommit;
@@ -132,13 +133,35 @@ fn far_node_index_prefilters_a_comma_joined_second_pattern() {
 }
 
 #[test]
-fn far_node_without_an_index_stays_on_the_residual_path() {
+fn far_node_without_a_declared_index_prefilters_from_the_lazy_postings() {
     let g = far_node_index_graph();
     let _ = take_far_node_index_rejects();
     let r = exec_cypher(
         &g,
         "MATCH (a:A {id: 1})-[:R]->(b:B) \
          WHERE b.loose = 1 RETURN b.code AS code ORDER BY code",
+    );
+    assert_eq!(r.rows, vec![vec![Value::Int(1)], vec![Value::Int(3)]]);
+    // ADR-0614: the undeclared (B, loose) pair serves the probe from
+    // the lazy equality postings, so the prefilter arms — the loose-0
+    // neighbour is rejected by the probe, not left to the residual
+    // path. (Pre-ADR-0614 this pinned the opposite: no declared pair,
+    // no probe, the residual path.)
+    assert_eq!(take_far_node_index_rejects(), 1);
+}
+
+/// The residual path stays for a probe the postings cannot serve: a
+/// comparison window on the undeclared pair — the lazy postings answer
+/// equalities only, so the prefilter cannot arm and the walk checks the
+/// predicate per candidate (0 rejects, the same rows).
+#[test]
+fn far_node_comparison_window_without_an_index_stays_on_the_residual_path() {
+    let g = far_node_index_graph();
+    let _ = take_far_node_index_rejects();
+    let r = exec_cypher(
+        &g,
+        "MATCH (a:A {id: 1})-[:R]->(b:B) \
+         WHERE b.loose > 0 RETURN b.code AS code ORDER BY code",
     );
     assert_eq!(r.rows, vec![vec![Value::Int(1)], vec![Value::Int(3)]]);
     assert_eq!(take_far_node_index_rejects(), 0);
@@ -316,4 +339,149 @@ fn repeated_small_frontiers_materialize_once_their_total_catches_the_estimate() 
     // plan (0 rejects); its dedup behavior stays pinned by the
     // comma-joined prefilter shapes.
     assert_eq!(take_far_node_index_rejects(), 0);
+}
+
+/// Twenty `M` memories mention two `E` entities (ten each); no index, so a
+/// `WHERE r.user = ...` far-node seek is served from the lazy equality
+/// postings, which have no count without building the bucket.
+fn lazy_equality_graph() -> Graph {
+    let g = Graph::default();
+    g.begin_write().unwrap();
+    let entities: Vec<_> = (0..2)
+        .map(|k| {
+            g.create_node(
+                vec!["E".into()],
+                BTreeMap::from([("key".into(), Value::Int(k))]),
+            )
+            .unwrap()
+        })
+        .collect();
+    for i in 0..20_i64 {
+        let m = g
+            .create_node(
+                vec!["M".into()],
+                BTreeMap::from([
+                    ("id".into(), Value::Int(i)),
+                    ("user".into(), Value::String(format!("u{}", i % 4).into())),
+                ]),
+            )
+            .unwrap();
+        g.create_rel(
+            m,
+            entities[(i % 2) as usize],
+            "MENTIONS".into(),
+            BTreeMap::new(),
+        )
+        .unwrap();
+    }
+    g.commit_write();
+    g
+}
+
+#[test]
+fn far_node_lazy_equality_seek_waits_for_the_frontier() {
+    // The aggregate carries `e` into the second MATCH, so no one-hop fold
+    // serves it: each input row prepares its own far probe. Each `e` has
+    // ten neighbors, fewer than the twenty `M` ids the label count bounds
+    // the bucket by, so the probe filters the walked neighbors and never
+    // builds the `user` bucket. Unpriced, it built the bucket per row.
+    const QUERY: &str = "UNWIND [0, 1, 2, 3] AS b MATCH (m:M {id: b})-[:MENTIONS]->(e:E) \
+         WITH e, count(*) AS c \
+         MATCH (e)<-[:MENTIONS]-(r:M) WHERE r.user = 'u0' \
+         RETURN r.id AS id ORDER BY id";
+    let g = lazy_equality_graph();
+    let _ = take_far_equality_materializations();
+    let r = exec_cypher(&g, QUERY);
+    let expected: Vec<Vec<Value>> = (0..20).step_by(4).map(|i| vec![Value::Int(i)]).collect();
+    assert_eq!(r.rows, expected);
+    assert_eq!(take_far_equality_materializations(), 0);
+}
+
+#[test]
+fn equality_row_estimate_counts_the_bucket() {
+    let g = far_node_index_graph();
+    assert_eq!(
+        g.pattern_equality_rows("B", "code", &Value::Int(1)),
+        Some(1)
+    );
+    assert_eq!(
+        g.pattern_equality_rows("B", "code", &Value::Int(9)),
+        Some(0)
+    );
+    assert_eq!(g.pattern_equality_rows("B", "loose", &Value::Int(1)), None);
+}
+
+/// The probe's far-node property-map arm is lenient on shape alone: a
+/// malformed map means no property seeks, but a cancelled statement and a
+/// blown expression budget are statement-level failures that must reach the
+/// caller, not degrade the plan into a seekless one. Each test prepares the
+/// probe directly over `MATCH (a:A)-[:R]->(b:B {code: <expr>})` — `b` is the
+/// far node whose map the probe evaluates.
+mod far_probe_errors {
+    use super::super::far_probe::FarProbe;
+    use super::super::pushdown::Residual;
+    use super::*;
+    use crate::overlay::ExecGraph;
+    use crate::row::Row;
+    use relate_core::{CancelToken, Error, Result};
+
+    fn prepare(graph: &ExecGraph<'_>, cypher: &str) -> Result<FarProbe> {
+        let patterns = crate::exec::test_support::patterns(cypher);
+        FarProbe::prepare(
+            graph,
+            &patterns[0],
+            &Row::new(),
+            &BTreeMap::new(),
+            &Residual::empty(),
+        )
+    }
+
+    /// A map whose evaluation walks a comprehension long enough to cross
+    /// the statement's cancellation sampling window.
+    const SLOW_MAP: &str =
+        "MATCH (a:A)-[:R]->(b:B {code: size([x IN range(1, 5000) | x])}) RETURN b";
+
+    #[test]
+    fn a_cancelled_statement_aborts_the_probe_instead_of_dropping_its_seeks() {
+        let g = Graph::default();
+        let token = CancelToken::new();
+        token.cancel();
+        let view = ExecGraph::read(&g).with_cancel(Some(&token));
+        let outcome = prepare(&view, SLOW_MAP);
+        assert!(
+            matches!(outcome, Err(Error::Cancelled)),
+            "{:?}",
+            outcome.err()
+        );
+    }
+
+    #[test]
+    fn an_expression_capped_map_fails_with_the_capacity_error() {
+        let mut g = Graph::default();
+        g.configure_expression_memory_limit(Some(1024));
+        let view = ExecGraph::read(&g);
+        let outcome = prepare(&view, SLOW_MAP);
+        assert!(
+            matches!(outcome, Err(Error::Capacity { .. })),
+            "{:?}",
+            outcome.err()
+        );
+    }
+
+    #[test]
+    fn a_malformed_map_stays_lenient_and_yields_no_property_seeks() {
+        let g = Graph::default();
+        let view = ExecGraph::read(&g);
+        // A non-map value and a non-storable entry are shape errors: the
+        // probe prepares without a seek for that node (the funnel raises the
+        // typed error when it evaluates the same map).
+        for malformed in [
+            "MATCH (a:A)-[:R]->(b:B {code: 1 + 'x' + [1]}) RETURN b",
+            "MATCH (a:A)-[:R]->(b:B {code: {nested: 1}}) RETURN b",
+        ] {
+            let probe =
+                prepare(&view, malformed).expect("a shape error is not the probe's to raise");
+            assert!(!probe.blocks_path(), "{malformed}");
+        }
+    }
 }

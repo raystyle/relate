@@ -1,19 +1,15 @@
 # Example: select a namespace over Bolt
 
-Every store has the fixed namespaces `neo4j`, `system` and
-`system_ontologies` (ADR-0116). Official Neo4j drivers select one the way
-they select a Neo4j database — `session(database=…)` or
-`execute_query(database_=…)` — which Bolt 4.x sends as `db` in the `BEGIN`
-or auto-commit `RUN` extra (ADR-0117). Absent, `null` or `""` means `neo4j`,
-and the selection never carries over to the next request. The final
-`PULL`/`DISCARD` SUCCESS reports the namespace the query ran in as `db`; an
-unknown name fails with `Graph not found: <name>` (ADR-0146).
-`system_ontologies` is listed but not queryable (ADR-0229): only the
-ADR-0116 §2 database-administration commands (`SHOW DATABASES`, `ALTER
-DATABASE … SET DEFAULT LANGUAGE`) still run while routed to it — every
-other statement, reads included, fails with the 42N17 text `This database
-is not queryable. Use the db.ontology.* procedures on the user database
-'neo4j' instead.`
+Every store has the fixed namespaces `neo4j` and `system` (ADR-0116,
+ADR-0830). Official Neo4j drivers select one the way they select a Neo4j
+database — `session(database=…)` or `execute_query(database_=…)` — which
+Bolt 4.x sends as `db` in the `BEGIN` or auto-commit `RUN` extra
+(ADR-0117). Absent, `null` or `""` means `neo4j`, and the selection never
+carries over to the next request. The final `PULL`/`DISCARD` SUCCESS
+reports the namespace the query ran in as `db`; an unknown name fails with
+`Graph not found: <name>` (ADR-0146). `system` runs SHOW commands,
+supported administration commands and procedure calls only (ADR-0116 §4);
+a data query routed there fails.
 
 In one terminal, run from the repository root:
 
@@ -29,9 +25,8 @@ from the repository root:
 python3 docs/api/bolt/examples/namespace.py
 ```
 
-The example runs `SHOW DATABASES` on `system_ontologies` with `database_=`
-(the one statement kind that still runs there), shows a data query routed
-there fails with the 42N17 text, shows the selection does not carry over,
-and surfaces the unknown-database failure — its CE text and Neo4j's
-`Neo.ClientError.Database.DatabaseNotFound` code. CI runs this same script
-in the `relate-bolt` job.
+The example runs `SHOW DATABASES` on `system` with `database_=` (two
+rows), shows a data query routed there fails, shows the selection does not
+carry over, and surfaces the unknown-database failure — its CE text and
+Neo4j's `Neo.ClientError.Database.DatabaseNotFound` code. CI runs this
+same script in the `relate-bolt` job.

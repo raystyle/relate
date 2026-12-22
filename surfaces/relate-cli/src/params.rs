@@ -111,11 +111,24 @@ pub(crate) fn parse_param_assignment(raw: &str) -> Result<(String, serde_json::V
     use serde_json::Value as Json;
 
     let (name, trimmed) = split_param_assignment(raw)?;
-    let json = match serde_json::from_str::<Json>(trimmed) {
+    let json = match parse_param_json(trimmed)? {
         Ok(v) => v,
         Err(_) => Json::String(trimmed.to_string()),
     };
     Ok((name.to_string(), json))
+}
+
+/// The one text step both `--param` decoders (`query` and `pull`) share:
+/// parse as JSON and, only on a parse, apply the ADR-0860 integer check. The
+/// outer `Err` is an out-of-range integer; the inner one is "not JSON", left
+/// to each caller's own bare-string classification.
+fn parse_param_json(text: &str) -> Result<Result<serde_json::Value, serde_json::Error>, String> {
+    let parsed = serde_json::from_str::<serde_json::Value>(text);
+    if parsed.is_ok() {
+        relate_model::serde_value::check_integer_tokens(text.as_bytes())
+            .map_err(|e| format!("$: {e}"))?;
+    }
+    Ok(parsed)
 }
 
 pub(crate) fn parse_param_pair(s: &str) -> Result<(String, CypherValue), String> {
@@ -126,7 +139,7 @@ pub(crate) fn parse_param_pair(s: &str) -> Result<(String, CypherValue), String>
 
 fn parse_param_value(s: &str) -> Result<CypherValue, String> {
     let trimmed = s.trim();
-    match serde_json::from_str::<serde_json::Value>(trimmed) {
+    match parse_param_json(trimmed)? {
         Ok(value) => try_json_to_param_value(&value).map_err(|e| e.to_string()),
         Err(e)
             if trimmed.starts_with(['{', '[', '"'])
@@ -164,7 +177,7 @@ mod param_decoder_tests {
             .contains("parameter p: invalid parameter JSON"));
         assert!(parse_param_pair(r#"p={"nested":[18446744073709551615]}"#)
             .unwrap_err()
-            .contains("parameter p: $.nested[0]: integer exceeds i64 range"));
+            .contains("parameter p: $: integer exceeds i64 range"));
         assert_eq!(
             parse_param_pair("p=bare").unwrap().1,
             CypherValue::Str("bare".into())

@@ -60,27 +60,32 @@ impl Connection {
         token: CancelToken,
         heartbeat: Option<Heartbeat<'_>>,
     ) -> Result<Executed> {
-        self.run_cancellable(cypher, params, &token, heartbeat)
+        self.run_cancellable(cypher, params, &token, heartbeat, None)
     }
 
     /// [`Self::commit`], ticking `heartbeat` on this thread while the
-    /// flush runs (ADR-0312) — including its return: the committed
-    /// transaction's bookmark (ADR-0502 §7), `None` when the transaction
-    /// committed nothing. One shape for every connection (ADR-0504): the
-    /// commit prepares on the connection thread — the preconditions
-    /// first (a failed transaction errors before anything else runs,
-    /// ADR-0028), then the drained redo, the commit's own routing fact
-    /// (`None`: the no-op; `Some`: the flush).
-    /// An empty drain is the no-op, flushed inline with nothing waiting
+    /// commit's gate and flush run (ADR-0312) — including its return: the
+    /// committed transaction's bookmark (ADR-0502 §7), `None` when the
+    /// transaction committed nothing. One shape for every connection
+    /// (ADR-0504): the commit drains on the connection thread — the
+    /// preconditions first (a failed transaction errors before anything
+    /// else runs, ADR-0028), then the drained redo, the commit's own
+    /// routing fact (`None`: the no-op; `Some`: the gate and the flush).
+    /// An empty drain is the no-op, finished inline with nothing waiting
     /// (a no-op cannot outlive any interval, so no wait shape is lost).
-    /// A redo drain may be large: it flushes on the connection's worker —
-    /// the running one, or one spawned for the flush — keeping the
-    /// heartbeat's wait shape. A worker-spawn failure never drops the
-    /// prepared work: the flush completes inline instead, the commit's
-    /// data safety taking precedence over the one lost wait shape (the
-    /// no-worker inline flush is the pre-fast-path behavior, and the
-    /// flush is not the input-proportional recursion ADR-0259 provisions
-    /// the worker against). The degraded path logs one line to stderr.
+    /// A redo drain may be large, and on a folder store whose codec checks
+    /// commits (ADR-0837) its gate may wait for another commit's turn and
+    /// call the codec: both run on the connection's worker — the running
+    /// one, or one spawned for them — keeping the heartbeat's wait shape,
+    /// under the statement deadline the drain armed. A worker-spawn
+    /// failure never drops the drained work: the gate and the flush
+    /// complete inline instead, the commit's data safety taking
+    /// precedence over the one lost wait shape (the no-worker inline flush
+    /// is the pre-fast-path behavior, and the flush is not the
+    /// input-proportional recursion ADR-0259 provisions the worker
+    /// against). The degraded path logs one line to stderr. On wasm32
+    /// there is no worker: the commit runs inline on this thread, so its
+    /// heartbeat is never due.
     ///
     /// ```
     /// use std::time::Duration;
@@ -101,38 +106,44 @@ impl Connection {
         // nothing waits and the heartbeat is never due.
         #[cfg(target_arch = "wasm32")]
         {
-            drop(heartbeat);
-            return self.commit();
+            // State the drop that actually happens: nothing ticked it, and
+            // a stub heartbeat carries no resource to release first.
+            let _ = heartbeat;
+            self.commit()
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            // Prepare on the connection thread: the preconditions (a
-            // failed transaction errors here, before any worker is
-            // spawned for a doomed flush), then the drained work — the
-            // variant is the routing decision, the commit's own, not a
-            // second derivation of it.
-            let Some(redo) = self.prepare_commit()? else {
+            let token = CancelToken::new();
+            let shared = std::sync::Arc::clone(&self.inner);
+            // Drain on the connection thread: the preconditions (a failed
+            // transaction errors here, before any worker is spawned for a
+            // doomed commit), then the drained work — the variant is the
+            // routing decision, the commit's own, not a second derivation
+            // of it.
+            let Some(drained) =
+                self.drain_commit(&shared, super::txn::TxnMode::Explicit, &token)?
+            else {
                 // The no-op commit: nothing to flush, nothing waits — and
                 // no bookmark (ADR-0502 §7: none is fabricated for a
                 // commit that crossed no WAL boundary).
                 return Ok(None);
             };
-            // A redo flush may be large: the worker keeps the wait shape.
-            // A spawn failure must not drop the drained redo — the point
-            // of no return is behind us — so the flush completes inline
+            // The gate's wait and check and the redo flush may be long:
+            // the worker keeps the wait shape. A spawn failure must not
+            // drop the drained redo, so the commit completes inline
             // instead (the doc above states the boundary).
             match self.worker_slot() {
                 Ok(slot) => slot
-                    .run_with_heartbeat(|| self.flush_commit(redo), Some(heartbeat))?
+                    .run_with_heartbeat(|| self.admit_and_flush(drained, &token), Some(heartbeat))?
                     .map(Some),
                 Err(err) => {
-                    // Observable degradation: the inline flush is untimed
+                    // Observable degradation: the inline commit is untimed
                     // and unticked, so leave a line to correlate with a
                     // client timing out during the commit.
                     eprintln!(
                         "relate: commit worker unavailable, flushing inline without heartbeat: {err}"
                     );
-                    self.flush_commit(redo).map(Some)
+                    self.admit_and_flush(drained, &token).map(Some)
                 }
             }
         }

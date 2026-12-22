@@ -1,0 +1,99 @@
+schema: https://neo4j.com/docs/ontology-graph-spec/2.0.0/schema.json
+version: "1"
+id: package-json
+nodes:
+  package:
+    labels: {identifier: Package}
+    properties:
+      path: {type: STRING}
+      name: {type: STRING}
+      version: {type: STRING}
+  dependency:
+    labels: {identifier: Dependency}
+    properties:
+      package: {type: STRING}
+      name: {type: STRING}
+      range: {type: STRING}
+  script:
+    labels: {identifier: Script}
+    properties:
+      package: {type: STRING}
+      name: {type: STRING}
+      command: {type: STRING}
+relationships:
+  requires:
+    type: REQUIRES
+    from: {node: package}
+    to: {node: dependency}
+  runs:
+    type: RUNS
+    from: {node: package}
+    to: {node: script}
+extensions:
+  data_source_tables:
+    packages:
+      source: local
+      columns:
+        - {name: path, custom: {relate: {path: $file}}}
+        - {name: name}
+        - {name: version}
+      custom:
+        relate: {files: "**/package.json"}
+    dependencies:
+      source: local
+      columns:
+        - {name: package, custom: {relate: {path: $file}}}
+        - {name: name, custom: {relate: {path: $key(0)}}}
+        - {name: range, custom: {relate: {path: "@"}}}
+      custom:
+        relate: {files: "**/package.json", rows: "$.dependencies.*"}
+    scripts:
+      source: local
+      columns:
+        - {name: package, custom: {relate: {path: $file}}}
+        - {name: name, custom: {relate: {path: $key(0)}}}
+        - {name: command, custom: {relate: {path: "@"}}}
+      custom:
+        relate: {files: "**/package.json", rows: "$.scripts.*"}
+  data_source_mappings:
+    npm:
+      - type: NODE
+        node: package
+        table: packages
+        identifying_properties: [path]
+        properties:
+          path: {column: path}
+          name: {column: name}
+          version: {column: version}
+      - type: NODE
+        node: dependency
+        table: dependencies
+        identifying_properties: [package, name]
+        properties:
+          package: {column: package}
+          name: {column: name}
+          range: {column: range}
+      - type: NODE
+        node: script
+        table: scripts
+        identifying_properties: [package, name]
+        properties:
+          package: {column: package}
+          name: {column: name}
+          command: {column: command}
+      - type: RELATIONSHIP
+        relationship: requires
+        table: dependencies
+        from_node_identifier:
+          - {node_property: path, relationship_column: package}
+        to_node_identifier:
+          - {node_property: package, relationship_column: package}
+          - {node_property: name, relationship_column: name}
+      - type: RELATIONSHIP
+        relationship: runs
+        table: scripts
+        from_node_identifier:
+          - {node_property: path, relationship_column: package}
+        to_node_identifier:
+          - {node_property: package, relationship_column: package}
+          - {node_property: name, relationship_column: name}

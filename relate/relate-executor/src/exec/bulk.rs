@@ -31,15 +31,20 @@
 //! mid-run error with earlier batches committed, like any other
 //! mid-statement failure.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use relate_ir::{Clause, Expr, PathPattern, RemoveItem, SetItem};
+use relate_ir::{Clause, Direction, Expr, PathPattern, RemoveItem, SetItem};
 use relate_names::SmallName;
 
 use crate::graph::Graph;
 use relate_planner::LogicalPlan;
 
+use super::create_admission::{
+    compact_pattern, create_patterns_eligible, node_is_bare_endpoint, refs_within,
+    rel_has_static_edge_shape,
+};
 use super::label_expr_ok;
+use super::scope::is_star_item;
 
 mod run;
 
@@ -97,18 +102,13 @@ pub(super) enum BulkKind {
 pub struct BulkWrite {
     pub(super) kind: BulkKind,
     pub(super) factors: Vec<Factor>,
-    pub(super) cypher_version: Option<u32>,
 }
 
 /// Whether `pattern` is a bare node pattern `(<var> [:labels…])`: named,
 /// no relationship, no properties, no predicates anywhere, no label
 /// expression, no path variable, no GPM-only features.
 fn bare_node_factor(pattern: &PathPattern) -> Option<Factor> {
-    if pattern.has_path_name()
-        || !pattern.rels.is_empty()
-        || pattern.nodes.len() != 1
-        || pattern.needs_gpm()
-    {
+    if !compact_pattern(pattern) || !pattern.rels.is_empty() || pattern.nodes.len() != 1 {
         return None;
     }
     let node = &pattern.nodes[0];
@@ -128,33 +128,29 @@ fn bare_node_factor(pattern: &PathPattern) -> Option<Factor> {
     })
 }
 
-/// Whether `pattern` is a bare relationship pattern
+/// Whether `pattern` is a bare directed relationship pattern
 /// `()-[<var> [:types…]]->()`: both endpoints anonymous and bare, the
 /// relationship named, fixed length, no properties or predicates.
 fn bare_rel_factor(pattern: &PathPattern) -> Option<Factor> {
-    if pattern.has_path_name()
-        || pattern.nodes.len() != 2
-        || pattern.rels.len() != 1
-        || pattern.needs_gpm()
-    {
+    if !compact_pattern(pattern) || pattern.nodes.len() != 2 || pattern.rels.len() != 1 {
         return None;
     }
     for node in &pattern.nodes {
-        if node.variable.is_some()
-            || !node.labels.is_empty()
-            || node.label_expr.is_some()
-            || node.properties.is_some()
-            || node.where_clause.is_some()
-        {
+        // Anonymous endpoints only, each bare (no labels, properties or
+        // predicate of its own).
+        if node.variable.is_some() || !node_is_bare_endpoint(node) {
             return None;
         }
     }
     let rel = &pattern.rels[0];
-    if rel.var_length
-        || rel.quantified
-        || !label_expr_ok(&rel.type_expr, &rel.types)
+    // An undirected pattern matches every non-loop relationship once per
+    // orientation; the factor's target set holds each id once (issue 70),
+    // so the shape stays on the unbatched path. A property map would make
+    // the row's effect depend on a per-element value the factor target
+    // space does not carry.
+    if rel.direction == Direction::Both
+        || !rel_has_static_edge_shape(rel)
         || rel.properties.is_some()
-        || rel.where_clause.is_some()
     {
         return None;
     }
@@ -166,8 +162,14 @@ fn bare_rel_factor(pattern: &PathPattern) -> Option<Factor> {
     })
 }
 
-/// The variable a `SET`/`REMOVE` target expression roots at:
-/// `n`, `n.k`, or `n[k]` with `n` a plain variable.
+/// The variable a `SET`/`REMOVE` target expression roots at, for the bulk
+/// eligibility rule below: `n`, `n.k`, or `n[k]` with `n` a plain
+/// variable. Deliberately one level deep — a deeper access chain
+/// (`n[x][y]`) is not eligible here, because the bulk path's per-row
+/// effect must depend on a single matched variable. The recursive twin
+/// ([`relate_ir::root_variable`], REL8-1813) answers the different
+/// question the write-target class decision asks — "is this target
+/// variable-rooted at all" — and must not replace this test.
 fn target_root_var(expr: &Expr) -> Option<&SmallName> {
     match expr {
         Expr::Variable(name) => Some(name),
@@ -177,18 +179,6 @@ fn target_root_var(expr: &Expr) -> Option<&SmallName> {
         },
         _ => None,
     }
-}
-
-/// The variables `expr` references, via the IR walker.
-fn referenced_vars(expr: &Expr) -> HashSet<String> {
-    let mut out = HashSet::new();
-    relate_ir::expr_vars(expr, &mut out);
-    out
-}
-
-/// `expr` references no variable outside `allowed`.
-fn refs_within(expr: &Expr, allowed: &HashSet<String>) -> bool {
-    referenced_vars(expr).is_subset(allowed)
 }
 
 /// Shared per-item eligibility rule for `SET`/`REMOVE`: every target
@@ -254,48 +244,29 @@ fn remove_items_eligible(items: &[RemoveItem], scope: &HashSet<String>) -> bool 
         )
 }
 
-/// Whether the `CREATE` patterns are batch-safe: no graph-sensitive
-/// expressions, compact (non-GPM) patterns, matched variables appear
-/// only as bare node endpoints, and property expressions reference only
-/// matched variables.
-fn create_patterns_eligible(patterns: &[PathPattern], scope: &HashSet<String>) -> bool {
-    !patterns.is_empty()
-        && !super::create::patterns_have_graph_sensitive_expr(patterns)
-        && patterns.iter().all(|pattern| {
-            if pattern.has_path_name() || pattern.needs_gpm() {
-                return false;
-            }
-            pattern.nodes.iter().all(|node| {
-                let endpoint_ok = match &node.variable {
-                    // A matched variable is a bare endpoint: no labels,
-                    // properties, or predicates of its own.
-                    Some(var) if var.with_str(|text| scope.contains(text)) => {
-                        node.labels.is_empty()
-                            && node.label_expr.is_none()
-                            && node.properties.is_none()
-                            && node.where_clause.is_none()
-                    }
-                    // A fresh (or anonymous) variable: created here.
-                    _ => {
-                        node.properties
-                            .as_ref()
-                            .is_none_or(|p| refs_within(p, scope))
-                            && label_expr_ok(&node.label_expr, &node.labels)
-                            && node.where_clause.is_none()
-                    }
-                };
-                endpoint_ok
-            }) && pattern.rels.iter().all(|rel| {
-                !rel.var_length
-                    && !rel.quantified
-                    && label_expr_ok(&rel.type_expr, &rel.types)
-                    && rel.where_clause.is_none()
-                    && rel
-                        .properties
-                        .as_ref()
-                        .is_none_or(|p| refs_within(p, scope))
-            })
-        })
+/// The `SET` target kind — eligible when every item reads only the
+/// final scope's variables ([`set_items_eligible`]'s own contract).
+fn set_kind(items: &[SetItem], scope: &HashSet<String>) -> Option<BulkKind> {
+    set_items_eligible(items, scope).then(|| BulkKind::Set {
+        items: items.to_vec(),
+    })
+}
+
+/// The `REMOVE` target kind — eligible when every item reads only the
+/// final scope's variables ([`remove_items_eligible`]'s own contract).
+fn remove_kind(items: &[RemoveItem], scope: &HashSet<String>) -> Option<BulkKind> {
+    remove_items_eligible(items, scope).then(|| BulkKind::Remove {
+        items: items.to_vec(),
+    })
+}
+
+/// The `CREATE` target kind — eligible when every pattern's refs stay
+/// within the final scope ([`create_patterns_eligible`]'s own
+/// contract).
+fn create_kind(patterns: &[PathPattern], scope: &HashSet<String>) -> Option<BulkKind> {
+    create_patterns_eligible(patterns, scope).then(|| BulkKind::Create {
+        patterns: patterns.to_vec(),
+    })
 }
 
 /// Whether the `DELETE` clause is batch-safe, and its kind when it is:
@@ -332,16 +303,24 @@ fn delete_kind(detach: bool, expressions: &[Expr], factors: &[Factor]) -> Option
     })
 }
 
-/// A pure-rename `WITH` clause: whether it carries `*`, plus the
-/// old → new name pair of each explicit variable item.
-struct RenameProjection {
-    star: bool,
-    renames: Vec<(String, String)>,
+/// A pure-rename `WITH` clause's shape: `*` (every factor survives, its
+/// aliases identity only — a real rename would bind two names to one
+/// entity) or the old → new map of its explicit variable items (the
+/// decoder declines a second target for one source, and two sources
+/// sharing a target — either would shadow a surviving factor).
+enum RenameProjection {
+    Star,
+    Renamed(HashMap<String, String>),
 }
 
-/// Whether a `WITH` clause is a pure rename projection: no aggregation,
-/// distinct, ordering, paging, or filter, and every item a variable or
-/// `*`. `None` when the clause is not a pure rename.
+/// Whether a `WITH` clause is a pure rename projection. `None` when the
+/// clause is any of: not a `WITH`; carrying `DISTINCT`, a grouping,
+/// ordering, `SKIP`, `LIMIT`, or `WHERE`; holding an item that is neither
+/// a variable nor `*`; renaming one source twice (two names for one
+/// entity, which the one-entry-per-variable factor list cannot carry);
+/// giving two sources one target (the second would shadow the first); or
+/// pairing `*` with a real (non-identity) alias. The inline comments in the
+/// body own the per-shape reasons.
 fn with_rename_projection(clause: &Clause) -> Option<RenameProjection> {
     let Clause::With {
         distinct,
@@ -366,55 +345,61 @@ fn with_rename_projection(clause: &Clause) -> Option<RenameProjection> {
         return None;
     }
     let mut star = false;
-    let mut renames = Vec::new();
-    for item in items {
-        match &item.expr {
-            Expr::Star => star = true,
-            Expr::Variable(name) => {
-                // Text render: the rename list is the projection's
-                // String column domain.
-                renames.push((
-                    name.to_string(),
-                    item.alias
-                        .as_ref()
-                        .map(|alias| alias.to_string())
-                        .unwrap_or_else(|| name.to_string()),
-                ));
-            }
-            _ => return None,
+    let mut renames = HashMap::with_capacity(items.len());
+    let mut targets = HashSet::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        if is_star_item(item) {
+            star = true;
+            continue;
+        }
+        let Expr::Variable(name) = &item.expr else {
+            return None;
+        };
+        // Text render: the rename map is the projection's String column
+        // domain. A source named twice, or a target two sources share, is
+        // declined: the first binds two names to one entity, the second
+        // shadows one of them.
+        let old = name.to_string();
+        let new = item.output_name(index);
+        if renames.insert(old, new.clone()).is_some() || !targets.insert(new) {
+            return None;
         }
     }
-    Some(RenameProjection { star, renames })
-}
-
-/// Apply one pure-rename `WITH` to the surviving factors, following the
-/// clause's simultaneous-assignment semantics: every item reads the
-/// incoming scope, so each factor's name is rewritten by at most one
-/// item (its first match), and a factor no item mentions survives only
-/// under `*`. Returns `None` when the projection would make the scope
-/// ambiguous for batched targeting: `*` mixed with a real rename binds
-/// two names to one entity, and an alias colliding with another
-/// surviving factor's name shadows it.
-fn apply_rename_projection(factors: &mut Vec<Factor>, projection: &RenameProjection) -> Option<()> {
-    if projection.star && projection.renames.iter().any(|(old, new)| old != new) {
+    // Under `*` every factor survives, so only identity aliases are a pure
+    // rename — a real one would bind two names to one entity.
+    if star && renames.iter().any(|(old, new)| old != new) {
         return None;
     }
+    Some(if star {
+        RenameProjection::Star
+    } else {
+        RenameProjection::Renamed(renames)
+    })
+}
+
+/// Rewrite the factors through one pure-rename `WITH`. The projection
+/// must cover the factors exactly: under `*` every factor survives
+/// unchanged, and without `*` every factor must be renamed — a factor no
+/// item mentions is dropped, and a dropped factor still multiplies the row
+/// space (its emptiness empties the write, its multiplicity scales it —
+/// REL8-2023 issues 72 and 77's WITH shape), which the batched path,
+/// targeting the surviving factors' entities once each, can see neither.
+/// The input is consumed whole, so a decline never leaves a half-rewritten
+/// scope behind.
+fn apply_rename_projection(
+    factors: Vec<Factor>,
+    projection: &RenameProjection,
+) -> Option<Vec<Factor>> {
+    let renames = match projection {
+        RenameProjection::Star => return Some(factors),
+        RenameProjection::Renamed(renames) => renames,
+    };
     let mut kept = Vec::with_capacity(factors.len());
-    for mut factor in factors.drain(..) {
-        match projection
-            .renames
-            .iter()
-            .find(|(old, _)| *old == factor.var)
-        {
-            Some((_, new)) => factor.var = new.clone(),
-            None if projection.star => {}
-            None => continue,
-        }
+    for mut factor in factors {
+        factor.var = renames.get(factor.var.as_str())?.clone();
         kept.push(factor);
     }
-    *factors = kept;
-    let names: HashSet<&str> = factors.iter().map(|f| f.var.as_str()).collect();
-    (names.len() == factors.len()).then_some(())
+    Some(kept)
 }
 
 /// Plan-time detection of a batchable global bulk write (ADR-0209 §1).
@@ -464,11 +449,45 @@ impl BulkWrite {
     }
 }
 
-pub fn analyze_bulk_write(plan: &LogicalPlan) -> Option<BulkWrite> {
-    if plan.parts.len() != 1 || !plan.union_all.is_empty() || plan.next.is_some() {
-        return None;
+/// Whether two relationship factors of one `MATCH` clause can bind the
+/// same relationship: an empty type list means "any type", and two
+/// non-empty disjoint lists never collide (a relationship carries one
+/// type).
+fn rel_types_overlap(a: &[String], b: &[String]) -> bool {
+    a.is_empty() || b.is_empty() || a.iter().any(|ty| b.contains(ty))
+}
+
+/// Whether any two relationship factors of one `MATCH` clause can bind the
+/// same relationship. Cypher relationship uniqueness forbids it, and the
+/// batched cross product has no such filter (issue 71), so any overlapping
+/// pair declines batching.
+fn breaks_relationship_uniqueness(factors: &[Factor]) -> bool {
+    let mut seen: Vec<&[String]> = Vec::new();
+    for types in factors.iter().filter_map(|factor| match &factor.source {
+        FactorSource::Rels { types } => Some(types.as_slice()),
+        FactorSource::Nodes { .. } => None,
+    }) {
+        if seen.iter().any(|other| rel_types_overlap(other, types)) {
+            return true;
+        }
+        seen.push(types);
     }
-    let clauses = &plan.parts[0];
+    false
+}
+
+/// Whether every factor's variable is distinct — a repeated variable is a
+/// self-join, not a cross product of independent factors.
+fn factor_vars_are_distinct(factors: &[Factor]) -> bool {
+    factors
+        .iter()
+        .map(|factor| factor.var.as_str())
+        .collect::<HashSet<_>>()
+        .len()
+        == factors.len()
+}
+
+pub fn analyze_bulk_write(plan: &LogicalPlan) -> Option<BulkWrite> {
+    let clauses = plan.single_part()?;
     let mut factors: Vec<Factor> = Vec::new();
     let mut i = 0;
     while let Some(Clause::Match {
@@ -482,9 +501,14 @@ pub fn analyze_bulk_write(plan: &LogicalPlan) -> Option<BulkWrite> {
         if *optional || where_clause.is_some() || search.is_some() || patterns.is_empty() {
             return None;
         }
+        let mut clause_factors: Vec<Factor> = Vec::with_capacity(patterns.len());
         for pattern in patterns {
-            factors.push(bare_node_factor(pattern).or_else(|| bare_rel_factor(pattern))?);
+            clause_factors.push(bare_node_factor(pattern).or_else(|| bare_rel_factor(pattern))?);
         }
+        if breaks_relationship_uniqueness(&clause_factors) {
+            return None;
+        }
+        factors.extend(clause_factors);
         i += 1;
     }
     if factors.is_empty() {
@@ -492,41 +516,40 @@ pub fn analyze_bulk_write(plan: &LogicalPlan) -> Option<BulkWrite> {
     }
     // A repeated variable across patterns is a self-join in the
     // unbatched engine, not a cross product of independent factors.
-    if factors.iter().map(|f| &f.var).collect::<HashSet<_>>().len() != factors.len() {
+    if !factor_vars_are_distinct(&factors) {
         return None;
     }
-    // Pure-rename WITHs only; the write clause references the final names.
-    while let Some(clause @ Clause::With { .. }) = clauses.get(i) {
-        let projection = with_rename_projection(clause)?;
-        apply_rename_projection(&mut factors, &projection)?;
+    // Pure-rename WITHs only; the write clause references the final
+    // names. The decoder owns the `With` variant test — this loop owns
+    // only the phase boundary: any clause the pure-rename decoder
+    // declines, `With` or not, ends the phase here, and the terminal
+    // checks below decline the leftover shape either way.
+    while let Some(clause) = clauses.get(i) {
+        let Some(projection) = with_rename_projection(clause) else {
+            break;
+        };
+        factors = apply_rename_projection(factors, &projection)?;
         i += 1;
     }
-    // Exactly one terminal write clause; nothing may follow it.
-    if i + 1 != clauses.len() {
+    // Exactly one terminal write clause; nothing may follow it — the
+    // one binding that carries both the arity and the scrutinee.
+    let [write] = &clauses[i..] else {
         return None;
-    }
+    };
     let scope: HashSet<String> = factors.iter().map(|f| f.var.clone()).collect();
-    let kind = match &clauses[i] {
+    // One constructor shape per write kind — eligibility is each
+    // constructor's own `Option`; anything else is not a terminal
+    // write clause, and the recognizer declines.
+    let kind = match write {
         Clause::Delete {
             detach,
             expressions,
-        } => delete_kind(*detach, expressions, &factors)?,
-        Clause::Set { items } if set_items_eligible(items, &scope) => BulkKind::Set {
-            items: items.clone(),
-        },
-        Clause::Remove { items } if remove_items_eligible(items, &scope) => BulkKind::Remove {
-            items: items.clone(),
-        },
-        Clause::Create { patterns } if create_patterns_eligible(patterns, &scope) => {
-            BulkKind::Create {
-                patterns: patterns.clone(),
-            }
-        }
+            ..
+        } => delete_kind(*detach, expressions, &factors),
+        Clause::Set { items, .. } => set_kind(items, &scope),
+        Clause::Remove { items, .. } => remove_kind(items, &scope),
+        Clause::Create { patterns, .. } => create_kind(patterns, &scope),
         _ => return None,
-    };
-    Some(BulkWrite {
-        kind,
-        factors,
-        cypher_version: plan.cypher_version,
-    })
+    }?;
+    Some(BulkWrite { kind, factors })
 }

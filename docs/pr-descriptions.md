@@ -42,7 +42,15 @@ incident, a rejection record. Otherwise the why stays in Summary.>
 ## User-facing impact
 <Only when something a user touches changed — API, CLI, config, UI,
 output. What users now see or do differently. Drop the section entirely
-for internal-only changes.>
+for internal-only changes. A kept section carries a duty: the PR adds
+its matching changelog fragment — a new `.changes/<PR-number>-<slug>.md`
+file (format: `.changes/README.md`) — in the same change. CHANGELOG.md
+itself is release-owned: CI (`scripts/check_changelog_placement.py`)
+refuses any edit to it in a pull request, and the release cut collects
+the fragments into the version section. These two sections are what the
+release-notes generator reads when it writes the published notes.
+Notable but not user-facing? A `### Notes` block in the PR's fragment
+instead — maintainer record, never release-notes material.>
 
 ## Example usage
 <Only when user-facing, immediately after impact: concrete before/after —
@@ -89,7 +97,7 @@ await db.run("CREATE (c:Customer {region: $region})", {region: ""});
 ## Verification
 - [x] `cargo test -p relate-ffi` — 48/48, including the new `(NULL, 0)`
       round-trip test (fails pre-fix, passes post-fix)
-- [x] workspace clippy @1.88 `-D warnings` + fmt clean
+- [x] workspace clippy @1.99 `-D warnings` + fmt clean
 - [ ] Bolt driver smoke against the built dylib (ready-gate CI)
 
 Fixes LABS-1198.

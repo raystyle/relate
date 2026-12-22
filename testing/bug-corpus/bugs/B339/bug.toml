@@ -1,0 +1,12 @@
+id = "B339"
+prs = [1252]
+fix_sha = "84fa6eeb2ac7fbf8821d957480cd56badfb2e55a"
+class = "WRONG-RESULT"
+components = ["relate-core"]
+kind = "switch"
+base_sha = "ddaa520f288d26e4fe572915eb19dcd09c34c678"
+port_tier = 3
+witness = ["relate-core::an_unsigned_year_past_four_digits_is_unparseable"]
+fix_tests = ["an_unsigned_year_past_four_digits_is_unparseable", "an_unsigned_expanded_year_from_a_property_is_rejected", "unsigned_years_past_four_digits_error_per_kind", "week_form_unsigned_years_outside_four_digits_error_per_kind", "a_week_form_year_from_a_property_is_rejected"]
+predicate_kind = "guard"
+status = "verified"

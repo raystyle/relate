@@ -1,9 +1,10 @@
 """Unit-test the ADR-0482 spec-harness coverage report
 (scripts/spec-harness-coverage.py): the shape contract (the @fails
-exclusion invariant, one totals vocabulary), the coverage math, the
-traffic-light bands, the markdown rendering, the step-summary append, and
-the exit codes — 0 for any coverage number (reporting, not gating), 1 only
-for a summary the contract does not recognize.
+exclusion invariant, one totals vocabulary, the two category rollups), the
+coverage math, the traffic-light bands, the markdown rendering (including
+the skip breakdown), the step-summary append, and the exit codes — 0 for
+any coverage number (reporting, not gating), 1 only for a summary the
+contract does not recognize.
 
 The subprocess helper scrubs the Actions reporting pair the way the
 sibling suites do (scripts/tests/child_env.py, the one home of the
@@ -52,14 +53,24 @@ REAL_CATEGORIES = {
     "setup-failed-syntax": 2,
     "setup-failed-semantic": 1,
 }
+# The per-reason rollup behind REAL_TOTALS's `skipped: 1766` (the harness's
+# `skip_categories`): the by-design graphengine suite, the Cypher-5-era
+# expectations, and the skip-list's process-aborting skips.
+REAL_SKIPS = {
+    "graphengine": 1024,
+    "cypher-5": 612,
+    "skip-list": 130,
+}
 
 
-def summary(totals=None, categories=None):
+def summary(totals=None, categories=None, skips=None, suites=None):
     """A summary.json in the harness's shape. The totals vocabulary is the
     module's own [`TOTALS_KEYS`] (every bucket present, zero unless
     overridden), so a new bucket is exercised by default and the fixture
     cannot drift from the vocabulary. Categories default to the
-    genuine-failure breakdown that sums to `failed`."""
+    genuine-failure breakdown that sums to `failed`; `skips` defaults to
+    the empty rollup an older harness emits; `suites` defaults to empty
+    (no per-suite buckets)."""
     values = {key: 0 for key, _ in coverage_script.TOTALS_KEYS}
     values.update(totals or {})
     if categories is None:
@@ -69,18 +80,18 @@ def summary(totals=None, categories=None):
         "generated": "2026-11-02T00:00:00+00:00",
         "command": "behave",
         "totals": values,
-        "suites": {},
+        "suites": {} if suites is None else suites,
         "failure_categories": categories,
-        "skip_categories": {},
+        "skip_categories": {} if skips is None else skips,
         "features": {},
     }
 
 
-def summary_absent(key, totals=None, categories=None):
-    """A summary whose `key` bucket is absent — the one absence-fixture
-    policy for every optional bucket: build the prefilled fixture, then
-    delete the key the way a real summary omits it (delete, don't zero)."""
-    fixture = summary(totals, categories)
+def summary_absent(key, totals=None):
+    """A summary whose totals bucket `key` is absent — the one
+    absence-fixture policy: build the prefilled fixture, then delete the
+    key the way a real summary omits it (delete, don't zero)."""
+    fixture = summary(totals)
     del fixture["totals"][key]
     return fixture
 
@@ -103,7 +114,7 @@ class Shape(unittest.TestCase):
 
     def test_a_contract_honoring_summary_parses(self):
         parsed, diags = coverage_script.parse_summary(
-            summary(REAL_TOTALS, REAL_CATEGORIES)
+            summary(REAL_TOTALS, REAL_CATEGORIES, REAL_SKIPS)
         )
         self.assertEqual(diags, [])
         self.assertEqual((parsed.passed, parsed.failed), (13097, 960))
@@ -112,6 +123,9 @@ class Shape(unittest.TestCase):
         # The non-zero filter is the parser's policy: a zero context
         # bucket is not reported at all.
         self.assertNotIn("untested", parsed.context)
+        # The skip breakdown rides the summary beside the skipped total —
+        # it is what makes that one number legible.
+        self.assertEqual(parsed.skip_categories, REAL_SKIPS)
 
     def test_categories_summing_past_failed_breaks_the_fails_exclusion(self):
         # The pre-patch harness shape: @fails failures inside the rollup.
@@ -121,7 +135,21 @@ class Shape(unittest.TestCase):
 
     def test_a_missing_required_total_is_a_shape_failure_not_a_zero(self):
         self.assert_shape_failure(
-            summary_absent("failed", REAL_TOTALS), "totals.failed"
+            summary_absent("passed", REAL_TOTALS), "totals.passed"
+        )
+
+    def test_an_absent_failed_total_is_zero_an_all_green_run(self):
+        # The harness omits a zero `failed`: that is a clean run (the state
+        # the gate wants), not a shape failure.
+        parsed, diags = coverage_script.parse_summary(
+            summary_absent("failed", {"passed": 100})
+        )
+        self.assertEqual(diags, [])
+        self.assertEqual((parsed.passed, parsed.failed), (100, 0))
+
+    def test_a_misshapen_failed_total_is_still_a_shape_failure(self):
+        self.assert_shape_failure(
+            summary({"passed": 100, "failed": "none"}), "totals.failed"
         )
 
     def test_a_misshapen_context_total_is_a_shape_failure(self):
@@ -156,6 +184,50 @@ class Shape(unittest.TestCase):
             summary({"passed": 1, "failed": 1}, {"bad name!": 1}),
             "failure_categories",
         )
+
+    def test_a_missing_failure_categories_is_named_as_absence(self):
+        # Absence is named as absence, like the totals walk: a missing
+        # member is a different fact from a present-but-malformed one.
+        fixture = summary({"passed": 10, "failed": 2})
+        del fixture["failure_categories"]
+        self.assert_shape_failure(fixture, "failure_categories is missing")
+
+    def test_a_null_failure_categories_is_malformed_not_missing(self):
+        # A JSON null is *present*, so it is malformed, not absent — the
+        # same distinction the totals walk draws for a null context bucket.
+        fixture = summary({"passed": 10, "failed": 2})
+        fixture["failure_categories"] = None
+        self.assert_shape_failure(fixture, "is not a map")
+
+    def test_a_non_identifier_skip_category_name_is_rejected(self):
+        # Same shape contract as the failure rollup: the names travel into
+        # the bot's PR comment.
+        self.assert_shape_failure(
+            summary({"passed": 1, "failed": 1}, skips={"bad name!": 1}),
+            "skip_categories",
+        )
+
+    def test_a_misshapen_skip_category_count_is_rejected(self):
+        self.assert_shape_failure(
+            summary({"passed": 1, "failed": 1}, skips={"graphengine": "many"}),
+            "skip_categories",
+        )
+
+    def test_an_absent_skip_categories_rollup_is_fine(self):
+        # Older harnesses predate the member: absence is not a shape
+        # failure, and the summary still parses with an empty breakdown.
+        fixture = summary({"passed": 10, "failed": 0}, skips=REAL_SKIPS)
+        del fixture["skip_categories"]
+        parsed, diags = coverage_script.parse_summary(fixture)
+        self.assertEqual(diags, [])
+        self.assertEqual(parsed.skip_categories, {})
+
+    def test_a_null_skip_categories_is_malformed_not_absent(self):
+        # A JSON null is *present*, so it is malformed — the same
+        # distinction the totals walk draws for a null context bucket.
+        fixture = summary({"passed": 10, "failed": 0})
+        fixture["skip_categories"] = None
+        self.assert_shape_failure(fixture, "skip_categories")
 
     def test_a_malformed_error_total_is_a_shape_failure(self):
         # The errored bucket is counted, so a malformed value is a shape
@@ -251,6 +323,32 @@ class Rendering(unittest.TestCase):
         # they never reach the table.
         self.assertNotIn("nondeterministic", text)
 
+    def test_the_skip_breakdown_renders_as_its_own_table(self):
+        # The `skipped` bullet stays one total; the breakdown behind it is
+        # its own table, ordered by descending count then name (the
+        # failure table's order).
+        text = coverage_script.render_markdown(
+            parse(summary({"passed": 10, "skipped": 1766}, skips=REAL_SKIPS)),
+            harness_sha=None,
+        )
+        self.assertIn("skipped (not counted): 1766", text)
+        self.assertIn("| skipped category | count |", text)
+        self.assertIn("| graphengine | 1024 |", text)
+        self.assertIn("| cypher-5 | 612 |", text)
+        self.assertLess(text.index("| graphengine |"), text.index("| cypher-5 |"))
+        # The failure table keeps its own header: the two breakdowns never
+        # share one table.
+        self.assertNotIn("| failure category | count |", text)
+
+    def test_the_skip_table_renders_only_when_the_rollup_has_rows(self):
+        # An empty (or absent) rollup renders no table — an empty table
+        # would be noise, not visibility.
+        empty = coverage_script.render_markdown(
+            parse(summary({"passed": 10, "skipped": 5})), harness_sha=None
+        )
+        self.assertIn("skipped (not counted): 5", empty)
+        self.assertNotIn("skipped category", empty)
+
     def test_the_errored_row_renders_only_when_nonzero(self):
         # Value gating is the policy: the row appears for a non-zero
         # count, whether the bucket was present-non-zero or absent.
@@ -266,6 +364,57 @@ class Rendering(unittest.TestCase):
             parse(summary({"passed": 10, "failed": 2})), harness_sha=None
         )
         self.assertNotIn("errored", clean)
+
+    def test_the_preview_corpus_line_renders_from_its_suite_bucket(self):
+        # The preview-gated suite is outside the totals by contract; its
+        # per-suite bucket renders as its own not-counted line.
+        text = coverage_script.render_markdown(
+            parse(summary(
+                {"passed": 10, "failed": 2},
+                suites={"cip-preview": {"passed": 90, "failed": 5}},
+            )),
+            harness_sha=None,
+            preview={"passed": 90, "failed": 5},
+        )
+        self.assertIn(
+            "preview corpus (not counted): **95** run (passed 90, failed 5)",
+            text,
+        )
+
+    def test_the_preview_line_counts_errored_scenarios(self):
+        text = coverage_script.render_markdown(
+            parse(summary({"passed": 10})),
+            harness_sha=None,
+            preview={"passed": 8, "failed": 1, "error": 1},
+        )
+        self.assertIn(
+            "preview corpus (not counted): **10** run "
+            "(passed 8, failed 1, errored 1)",
+            text,
+        )
+
+    def test_no_preview_bucket_renders_no_preview_line(self):
+        text = coverage_script.render_markdown(
+            parse(summary({"passed": 10})), harness_sha=None
+        )
+        self.assertNotIn("preview corpus", text)
+
+    def test_preview_counts_reads_only_a_well_shaped_bucket(self):
+        read = coverage_script.preview_counts
+        self.assertIsNone(read({}))
+        self.assertIsNone(read({"suites": {}}))
+        self.assertIsNone(read({"suites": {"cip-preview": {}}}))
+        self.assertIsNone(read({"suites": {"cip-preview": "nope"}}))
+        self.assertIsNone(
+            read({"suites": {"cip-preview": {"passed": "90"}}})
+        )
+        self.assertIsNone(
+            read({"suites": {"cip-preview": {"passed": True}}})
+        )
+        self.assertEqual(
+            read({"suites": {"cip-preview": {"passed": 90, "failed": 5}}}),
+            {"passed": 90, "failed": 5},
+        )
 
     def test_the_runtime_row_appears_only_when_measured(self):
         parsed = parse(summary({"passed": 10, "failed": 2}))

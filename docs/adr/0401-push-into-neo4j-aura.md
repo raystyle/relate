@@ -1,13 +1,26 @@
-# 0401. `push` into Neo4j/Aura: constraint-keyed MERGE, batched UNWIND, additive by default
+---
+type: adr
+area: cli
+claim: 157fe4a42bfc87d45893bc5c9639c9490968cb19
+date: 2026-10-24
+deciders: CypherLite maintainers
+name: 0401-push-into-neo4j-aura
+status: accepted
+tags:
+  - commands
+  - load
+title: |-
+  `push` into Neo4j/Aura: constraint-keyed MERGE, batched UNWIND, additive by default
+REFERENCES:
+  - "[[adr/0080-cli-pull-command]]"
+  - "[[adr/0158-streaming-single-process-pull]]"
+---
 
-- **Status**: Proposed
-- **Date**: 2026-10-24
-- **Deciders**: CypherLite maintainers (Linear LABS-9, LABS-36)
-Claim: 157fe4a42bfc87d45893bc5c9639c9490968cb19
+# 0401. `push` into Neo4j/Aura: constraint-keyed MERGE, batched UNWIND, additive by default
 
 ## Context
 
-`cypherlite pull` (ADR-0080, ADR-0158) loads a Neo4j/Aura subgraph into a
+`cypherlite pull` ([ADR-0080](./0080-cli-pull-command.md), [ADR-0158](./0158-streaming-single-process-pull.md)) loads a Neo4j/Aura subgraph into a
 local `.cl` store over the HTTP Query API v2, upserting source-scoped data.
 The reverse direction — pushing local CypherLite data into Aura — does not
 exist. Linear **LABS-9** ("Aura migration — one connection string") asks
@@ -70,28 +83,33 @@ relationship batch is
 `UNWIND $rows AS row MATCH (a {…row.start}) MATCH (b {…row.end}) …`.
 All statements are parameterized; no values are interpolated into text.
 
-**The request wire is the typed form under the versioned
-`Content-Type: application/vnd.neo4j.query.v1.2`** — exactly the
-official Query API v2 typed request form ([the typed JSON
-docs](https://neo4j.com/docs/query-api/current/typed-json/)): every
-parameter value is a `{"$type", "_value"}` envelope, **containers
+**The request wire is the typed form under the versioned typed-JSON
+family** — exactly the official Query API v2 typed request form ([the
+typed JSON docs](https://neo4j.com/docs/query-api/current/typed-json/)):
+every parameter value is a `{"$type", "_value"}` envelope, **containers
 included** — the batch's `rows` travel as a `List` envelope whose
 elements are `Map` envelopes, whose inner maps (keys, endpoints,
 properties) are `Map` envelopes in turn, so dates, points, durations,
-and vectors keep their Cypher type remotely by construction. All of
-this is verified empirically (the docker and Aura e2e of this PR): the
-**unversioned** `application/vnd.neo4j.query` is not a request media
-type — every server (5.26, 2025.10, 2026.09 Enterprise, Aura) answers
-400 to it; a plain JSON array of envelope objects answers 400 (the
-fully enveloped form answers 202); an envelope under plain
+and vectors keep their Cypher type remotely by construction. The
+dialect is versioned and a server answers HTTP 415 to every version
+newer than itself (`Vector` arrives with `.v1.1`, Neo4j 2025.11;
+`UUID` with `.v1.2`, Neo4j 2026.07 — a 2026.04 server accepts
+`.v1.0`/`.v1.1` and rejects `.v1.2`), so **each batch is sent at the
+lowest version that carries its values**: base types travel as
+`Content-Type: application/vnd.neo4j.query.v1.0`, a batch carrying a
+vector or a UUID raises its request to `.v1.1`/`.v1.2`, and a 415
+fails loudly naming the dialect and the values that gated it (the
+version is derived from the batch in the same walk that encodes it).
+A plain JSON array of envelope objects answers 400 (the fully
+enveloped form answers 202); an envelope under plain
 `application/json` arrives remotely as a map, not a coerced value; and
 a plain JSON object nested in the typed structure reads as a typed
 value whose `$type` is null ("Type null is not supported"). Values with
 no parameter representation (byte arrays, elements in property
 position) are refused loudly, never silently stringified. Servers
-older than the typed request dialect (5.26 answers 415) need a plain
-`application/json` fallback — a follow-up, not part of this ADR: push
-targets Aura and current self-hosted servers.
+older than the typed request dialect (5.26 answers 415 even to
+`.v1.0`) need a plain `application/json` fallback — a follow-up, not
+part of this ADR: push targets Aura and current self-hosted servers.
 
 ### 3. Update policies, scoped per labels/types/all
 
@@ -215,6 +233,21 @@ rejects a merge key fails loudly with the remote's own error); a future
   removal today must delete on the remote explicitly.
 
 ## Later references
+
+The 2026.04 media-type fix (2026-12-01) changed §2's request wire: the
+typed request `Content-Type` is no longer fixed at `.v1.2` but derived
+per batch — the lowest typed-JSON version that carries the batch's
+values (`.v1.0` for base types, `.v1.1` for a batch carrying a VECTOR,
+`.v1.2` for UUID), computed in the same row walk that encodes the
+batch. A community report against Neo4j 2026.04 showed the fixed
+`.v1.2` request rejected with HTTP 415 on a server that accepts
+`.v1.0`/`.v1.1` — `UUID` typed JSON only arrives with Neo4j 2026.07 —
+so every push to it failed on the first write batch while `pull`
+(the plain-JSON pre-reads aside, the typed *response* ladder
+negotiates server-side) worked. A 415 now fails loudly naming the
+dialect and the values that gated it; the plain-JSON fallback for
+servers with no typed request support (5.26) remains the deferred
+follow-up noted in §2.
 
 The LABS-907 fix (2026-11-04, amended same day) tightened §2's
 grouping: nodes are grouped by their **full sorted label set**, not by

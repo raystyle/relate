@@ -6,6 +6,16 @@ import Testing
 @Suite struct ValueTests {
     let conn = try! Database.inMemory().connect()
 
+    @Test func everyKindHasItsErrorTextName() {
+        // A mismatch reports the kind it found by this name, and callers
+        // match on it, so each spelling is pinned.
+        #expect(CypherValueKind.allCases.map(\.name) == [
+            "null", "bool", "int", "float", "string", "node", "relationship", "path", "list", "map",
+            "point", "date", "time", "localTime", "dateTime", "localDateTime", "duration", "vector",
+            "uuid", "bytes",
+        ])
+    }
+
     @Test func scalarsRoundTrip() throws {
         let r = try conn.query(
             "RETURN 1 AS i, 1.0 AS f, true AS b, 'x' AS s, null AS n, [1, 'a'] AS l, {k: 2} AS m")
@@ -39,9 +49,12 @@ import Testing
 
     @Test func mapKeyWithInteriorNULIsRefusedNotTruncated() throws {
         // map_get reads keys NUL-terminated, so 'a\0b' would otherwise
-        // resolve to the 'a' entry's value.
+        // resolve to the 'a' entry's value. The key rides in through a
+        // pattern property map: a string-literal key is a syntax error in
+        // a map-literal expression (as in Neo4j), while a pattern
+        // property map still accepts one.
         #expect(throws: RelateError.self) {
-            _ = try conn.query("RETURN {'a\\u0000b': 1, a: 2} AS m")
+            _ = try conn.query("CREATE (n {'a\\u0000b': 1, a: 2}) RETURN properties(n) AS m")
         }
     }
 

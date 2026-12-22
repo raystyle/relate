@@ -36,7 +36,10 @@ python3 docs/api/bolt/examples/load_csv.py
 ```
 
 The example verifies the two imported names and that a file one byte over
-the default 8 MiB (8,388,608-byte) cap returns a generic error without
-exposing its path. Without the root or `RELATE_LOAD_CSV_DIR`, local
-`LOAD CSV` fails with `LOAD CSV file unavailable`; each source is bounded
-to 8 MiB by default.
+the default 8 MiB (8,388,608-byte) cap returns a generic error naming the
+configured cap without exposing its path. Without the root or
+`RELATE_LOAD_CSV_DIR`, local
+`LOAD CSV` fails with `LOAD CSV file unavailable: local files are not enabled;
+set a directory with --load-csv-dir DIR or RELATE_LOAD_CSV_DIR`; each source is bounded
+to 8 MiB by default, raised per file with `--load-csv-max-bytes` or
+`RELATE_LOAD_CSV_MAX_BYTES` (1 byte through 64 MiB, ADR-0081).

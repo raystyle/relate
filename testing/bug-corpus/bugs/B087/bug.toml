@@ -1,0 +1,12 @@
+id = "B087"
+prs = [306]
+fix_sha = "615ff5de90d2d6c3aed9ef523a93941921928bf9"
+class = "WRONG-RESULT"
+components = ["relate-executor"]
+kind = "switch"
+base_sha = "ddaa520f288d26e4fe572915eb19dcd09c34c678"
+port_tier = 1
+witness = ["relate-executor::a_non_point_argument_yields_null_not_an_error"]
+fix_tests = ["a_non_point_argument_yields_null_not_an_error"]
+predicate_kind = "guard"
+status = "verified"

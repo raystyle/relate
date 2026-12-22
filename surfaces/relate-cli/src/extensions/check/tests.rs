@@ -62,6 +62,23 @@ mod package {
         check(&tmp.path().join("pkg"), TEST_DEADLINE)
     }
 
+    /// `extension check .` (or `..`, `/`) names no package directory:
+    /// the manifest stage's typed refusal, exit 2 — never a panic.
+    #[test]
+    fn a_path_naming_no_package_directory_fails_the_manifest_stage() {
+        for dir in [".", "..", "/"] {
+            let report = check(Path::new(dir), TEST_DEADLINE);
+            assert_failure(&report, Stage::Manifest, 2);
+            assert_eq!(
+                line(&report, Stage::Manifest),
+                format!(
+                    "manifest: failed: '{dir}' names no package directory: name the package by \
+                     its directory (for example, ../my-package)"
+                ),
+            );
+        }
+    }
+
     #[test]
     fn a_malformed_manifest_fails_the_manifest_stage() {
         let tmp = package("{ nope", None);
@@ -148,7 +165,8 @@ mod package {
 
     /// The manifest's protocol is the mount's one revision (ADR-0447): a
     /// package that declares another is refused before anything runs, with
-    /// the `run` grammar's own wording.
+    /// the install's own wording (the one served-protocol text every kind
+    /// shares).
     #[test]
     fn a_declared_protocol_this_host_does_not_speak_fails_the_manifest_stage() {
         let tmp = package(
@@ -159,8 +177,8 @@ mod package {
         assert_failure(&report, Stage::Manifest, 2);
         assert_eq!(
             line(&report, Stage::Manifest),
-            "manifest: failed: extension 'greet' declares protocol '1999-01-01'; this host speaks \
-             '2025-06-18'"
+            "manifest: failed: package 'greet' 0.1.0 speaks protocol '1999-01-01', but this host \
+             speaks '2025-06-18'"
         );
     }
 
@@ -228,6 +246,7 @@ mod running {
     use super::*;
     use crate::extensions::kit::mcp_kit;
     use crate::extensions::testkit::{mcp_child_body, sh_fixture};
+    use relate_wire::mcp::MCP_PROTOCOL_VERSION;
 
     /// The check's deadline for a stalled fixture: short, so the stall
     /// tests cost milliseconds.
@@ -488,6 +507,8 @@ mod running {
 // ---------------------------------------------------------------------
 
 mod pin_report {
+    use std::path::PathBuf;
+
     use super::*;
     use crate::extensions::provenance::{Pin, MARKER_FILE};
     use crate::extensions::trust::{trust_path, TrustStore};
@@ -529,14 +550,12 @@ mod pin_report {
     }
 
     /// The trust store under `root` with `entry` recorded for `name` — the
-    /// real store file, written through its own writer.
-    fn trust_store(root: &Path, name: &str, entry: Option<Pin>) -> PathBuf {
+    /// real store file, written through its own writer (`record` persists
+    /// the entry: the install's own commit step).
+    fn trust_store(root: &Path, name: &str, entry: Pin) -> PathBuf {
         let path = trust_path(root);
         let mut store = TrustStore::load(&path).unwrap();
-        if let Some(entry) = entry {
-            store.insert(name.to_string(), entry);
-        }
-        store.write().unwrap();
+        store.record(name.to_string(), entry).unwrap();
         path
     }
 
@@ -547,7 +566,7 @@ mod pin_report {
     #[test]
     fn an_approved_pin_reports_approved() {
         let tmp = package(Some(&github_marker(COMMIT_A)), "exit 0\n");
-        let trust = trust_store(tmp.path(), "greet", Some(pin("v1.2.3", COMMIT_A)));
+        let trust = trust_store(tmp.path(), "greet", pin("v1.2.3", COMMIT_A));
         assert_eq!(
             line_for(&tmp, Some(&trust)),
             format!("pin: approved (owner/repo@v1.2.3 commit {COMMIT_A})")
@@ -557,7 +576,7 @@ mod pin_report {
     #[test]
     fn a_drifted_pin_reports_drifted_with_the_remedy() {
         let tmp = package(Some(&github_marker(COMMIT_A)), "exit 0\n");
-        let trust = trust_store(tmp.path(), "greet", Some(pin("v1.0.0", COMMIT_B)));
+        let trust = trust_store(tmp.path(), "greet", pin("v1.0.0", COMMIT_B));
         assert_eq!(
             line_for(&tmp, Some(&trust)),
             format!(
@@ -573,7 +592,7 @@ mod pin_report {
     #[test]
     fn a_github_package_with_no_store_entry_reports_drifted() {
         let tmp = package(Some(&github_marker(COMMIT_A)), "exit 0\n");
-        let trust = trust_store(tmp.path(), "other", Some(pin("v1.2.3", COMMIT_A)));
+        let trust = trust_store(tmp.path(), "other", pin("v1.2.3", COMMIT_A));
         assert_eq!(
             line_for(&tmp, Some(&trust)),
             format!(
@@ -628,9 +647,14 @@ mod pin_report {
             Some("{\"tier\":\"github-pin\",\"source\":\"owner/repo@v1.2.3\"}\n"),
             "exit 0\n",
         );
-        assert_eq!(
-            line_for(&tmp, None),
-            "pin: unknown (the provenance marker records the github-pin tier without a pin)"
+        let line = line_for(&tmp, None);
+        assert!(
+            line.starts_with("pin: unknown (invalid provenance marker "),
+            "{line}"
+        );
+        assert!(
+            line.contains("records the github-pin tier without a pin"),
+            "{line}"
         );
     }
 
@@ -657,7 +681,7 @@ mod pin_report {
             Some(&github_marker(COMMIT_A)),
             &crate::extensions::testkit::mcp_child_body("greet", "exit 0"),
         );
-        let trust = trust_store(tmp.path(), "greet", Some(pin("v1.0.0", COMMIT_B)));
+        let trust = trust_store(tmp.path(), "greet", pin("v1.0.0", COMMIT_B));
         let report = check_with(&tmp.path().join("pkg"), TEST_DEADLINE, Some(&trust));
         assert_eq!(report.failure, None, "{:?}", report.lines);
         assert_eq!(report.exit_code(), 0);

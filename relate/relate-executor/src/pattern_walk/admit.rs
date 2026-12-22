@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use relate_core::{Error, NodeId, RelId, Result, Value};
 use relate_ir::{pattern_prop_key, Expr, NodePattern, PathPattern, RelPattern};
-use relate_names::NamedToken;
+use relate_names::{NamedToken, PropKeyId, SmallName};
 
 use crate::eval::{eval, label_expr_matches};
 use crate::overlay::ExecGraph;
@@ -32,7 +32,7 @@ use crate::props::{admit_props, props_all_match, NullPolicy};
 use crate::row::{Row, RowRung};
 use crate::store::RelTypes;
 
-use super::binds::commit_trail;
+use super::binds::{bind_rel_stub, commit_trail};
 use super::{binding, hop_bounds, within_hop_bounds, PathRow, UsedRels, VarWalk};
 
 /// The one canonical pattern-property evaluator (LABS-668, F-1-1): every
@@ -41,7 +41,8 @@ use super::{binding, hop_bounds, within_hop_bounds, PathRow, UsedRels, VarWalk};
 /// GPM walk's rel admission, the eval walker's node/rel admission
 /// (pattern comprehensions, pattern predicates, expression shortest
 /// paths), and the one-hop folds — evaluates it here, with one error
-/// policy: a null map is empty, a non-storable value is the typed
+/// policy: a null map is a type error for every role (live Neo4j rejects
+/// `CREATE (n:L $p)` with a null `$p` rather than create an empty node), a non-storable value is the typed
 /// `InvalidPropertyType` verdict of the crate-root property-policy walk
 /// ([`crate::props::admit_props`]), a non-map value is a typed error,
 /// and no caller silently rejects on a malformed map. Null *entries*
@@ -52,28 +53,36 @@ pub(crate) fn map_from_expr(
     expr: &Expr,
     role: PatternMapRole,
     params: &BTreeMap<String, Value>,
-    cypher_version: Option<u32>,
 ) -> Result<BTreeMap<String, Value>> {
-    match eval(graph, row, expr, params, cypher_version)? {
+    match eval(graph, row, expr, params)? {
         Value::Map(m) => admit_props(Arc::unwrap_or_clone(m), role.nulls()),
-        // A null map constrains nothing and stores nothing: the
-        // absent-map meaning, the same for both roles.
-        Value::Null => Ok(BTreeMap::new()),
-        _ => Err(Error::ty("pattern properties must be a map")),
+        // A null map is the typed error a non-map value is, for a reader and
+        // a writer alike: reading it as empty would match everything, and
+        // storing it as empty would create an element from data that was
+        // never a map. The front end rejects a whole-map parameter in a
+        // MATCH or MERGE pattern before execution; this keeps the evaluator
+        // uniform whichever caller reaches it.
+        _ => Err(not_a_map()),
     }
 }
 
+/// The one rejection of a pattern property map that is not a map: a
+/// non-map value, and a null one.
+fn not_a_map() -> Error {
+    Error::ty("pattern properties must be a map")
+}
+
 /// What a pattern element's property map is evaluated for — the one fact
-/// that picks its [`NullPolicy`]. Only the two pattern policies are
-/// representable: a pattern map is never `SET +=`'s removal map, so the
-/// evaluator cannot be handed a policy whose null source it rejects.
+/// that picks its [`NullPolicy`] and what a null map means (empty for a
+/// reader, a type error for a writer). The evaluator owns both and the
+/// non-map error text, so the policy carries the entry half alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PatternMapRole {
     /// CREATE/MERGE materialization: the map is stored ([`NullPolicy::Drop`]
     /// — a null is not stored).
     Create,
     /// Every match reader: the map is a conjunction of equalities
-    /// ([`NullPolicy::KeepAsUnmatchable`] — `{k: null}` matches nothing).
+    /// ([`NullPolicy::Keep`] — `{k: null}` matches nothing).
     Match,
 }
 
@@ -82,7 +91,7 @@ impl PatternMapRole {
     pub(crate) fn nulls(self) -> NullPolicy {
         match self {
             PatternMapRole::Create => NullPolicy::Drop,
-            PatternMapRole::Match => NullPolicy::KeepAsUnmatchable,
+            PatternMapRole::Match => NullPolicy::Keep,
         }
     }
 }
@@ -95,18 +104,17 @@ impl PatternMapRole {
 /// binding arm (bound as a lazy thunk, `|| pattern_props(…)`, so the
 /// map is evaluated at most once and only where needed), CREATE/MERGE
 /// materialization (create_or_bind_node, create_rel), and the far
-/// probe's property seeks (lenient by design — a malformed map just
-/// means no seeks).
+/// probe's property seeks (lenient on shape alone — a malformed map just
+/// means no seeks; `Cancelled` and `Capacity` still propagate).
 pub(crate) fn pattern_props(
     graph: &ExecGraph<'_>,
     row: &Row,
     properties: Option<&Expr>,
     role: PatternMapRole,
     params: &BTreeMap<String, Value>,
-    cypher_version: Option<u32>,
 ) -> Result<BTreeMap<String, Value>> {
     match properties {
-        Some(e) => map_from_expr(graph, row, e, role, params, cypher_version),
+        Some(e) => map_from_expr(graph, row, e, role, params),
         None => Ok(BTreeMap::new()),
     }
 }
@@ -119,22 +127,43 @@ pub(crate) fn pattern_match_props(
     graph: &ExecGraph<'_>,
     row: &Row,
     properties: Option<&Expr>,
-    prop_keys: &[NamedToken],
+    prop_keys: &[NamedToken<PropKeyId>],
     params: &BTreeMap<String, Value>,
-    cypher_version: Option<u32>,
-) -> Result<Vec<(NamedToken, Value)>> {
-    let want = pattern_props(
-        graph,
-        row,
-        properties,
-        PatternMapRole::Match,
-        params,
-        cypher_version,
-    )?;
+) -> Result<Vec<(NamedToken<PropKeyId>, Value)>> {
+    if let Some(Expr::Map(entries)) = properties {
+        let mut out: Vec<(NamedToken<PropKeyId>, Value)> = Vec::with_capacity(entries.len());
+        for (k, expr) in entries {
+            let v = crate::props::prepare_property_value(eval(graph, row, expr, params)?)?;
+            let key = pattern_prop_key(prop_keys, k);
+            if let Some(existing) = out.iter_mut().find(|(ek, _)| ek.0 == key.0) {
+                existing.1 = v;
+            } else {
+                out.push((key, v));
+            }
+        }
+        return Ok(out);
+    }
+    let want = pattern_props(graph, row, properties, PatternMapRole::Match, params)?;
     Ok(want
         .into_iter()
         .map(|(name, value)| (pattern_prop_key(prop_keys, &name), value))
         .collect())
+}
+
+/// One canonical single-entry helper: evaluates the single property of a 1-label,
+/// 1-property node pattern, returning `Some((label, key, val))` or `None` if
+/// the pattern does not have exactly one label and one property entry.
+pub(crate) fn single_label_single_prop<'a>(
+    graph: &ExecGraph<'_>,
+    row: &Row,
+    np: &'a NodePattern,
+    params: &BTreeMap<String, Value>,
+) -> Result<Option<(&'a SmallName, &'a str, Value)>> {
+    let Some((label, k, expr)) = np.single_label_single_prop() else {
+        return Ok(None);
+    };
+    let v = crate::props::prepare_property_value(eval(graph, row, expr, params)?)?;
+    Ok(Some((label, k, v)))
 }
 
 /// The eval walk engine's node admission, shared with the expression
@@ -150,7 +179,6 @@ pub(crate) fn pattern_node_ok(
     np: &NodePattern,
     row: &Row,
     params: &BTreeMap<String, Value>,
-    cypher_version: Option<u32>,
 ) -> Result<bool> {
     // Visibility first — through the label read when the pattern has a
     // label expression to check (an invisible node has no labels), the
@@ -161,15 +189,7 @@ pub(crate) fn pattern_node_ok(
             let Some(labels) = graph.node_labels(id) else {
                 return Ok(false);
             };
-            if !label_expr_matches(
-                graph,
-                row,
-                params,
-                label_expr,
-                &labels,
-                false,
-                cypher_version,
-            )? {
+            if !label_expr_matches(graph, row, params, label_expr, &labels, false)? {
                 return Ok(false);
             }
         }
@@ -179,14 +199,7 @@ pub(crate) fn pattern_node_ok(
             }
         }
     }
-    let want = pattern_match_props(
-        graph,
-        row,
-        np.properties.as_ref(),
-        &np.prop_keys,
-        params,
-        cypher_version,
-    )?;
+    let want = pattern_match_props(graph, row, np.properties.as_ref(), &np.prop_keys, params)?;
     // the wanted entries only, read key by key from the store
     Ok(props_all_match(&want, |key| {
         graph.node_prop_resolved(id, key)
@@ -207,7 +220,6 @@ pub(crate) fn rel_props_ok(
     rp: &RelPattern,
     row: &Row,
     params: &BTreeMap<String, Value>,
-    cypher_version: Option<u32>,
 ) -> Result<bool> {
     let Some(props) = rp.properties.as_ref() else {
         return Ok(true);
@@ -215,19 +227,56 @@ pub(crate) fn rel_props_ok(
     if !graph.rel_exists(rid) {
         return Ok(false);
     }
-    let want = pattern_match_props(
-        graph,
-        row,
-        Some(props),
-        &rp.prop_keys,
-        params,
-        cypher_version,
-    )?;
+    let want = pattern_match_props(graph, row, Some(props), &rp.prop_keys, params)?;
     // the wanted entries only, read key by key from the store — never
     // the rel's whole property map (LABS-853)
     Ok(props_all_match(&want, |key| {
         graph.rel_prop_resolved(rid, key)
     }))
+}
+
+/// The row an inline per-relationship predicate reads — the binder name
+/// bound to the one relationship's stub in a clone of `row` — the one
+/// per-edge predicate-row spelling (ADR-0776): the GPM walk's
+/// per-neighbor admission (the rel's variable), the shortest route's
+/// per-relationship admission (the same), and each lowered fold's
+/// per-relationship body (the fold's iteration variable) evaluate their
+/// predicates over this same binding, so a route's per-edge verdict
+/// matches the walk's and the fold's. Property reads go through the
+/// graph (`prop`'s graph-first policy). The caller owns the clone
+/// policy: the walk keeps this off its no-WHERE candidates, the route's
+/// memo pays it once per relationship.
+pub(crate) fn rel_predicate_row(
+    graph: &ExecGraph<'_>,
+    row: &Row,
+    binder: Option<&relate_names::SmallName>,
+    rid: RelId,
+) -> Row {
+    let mut predicate_row = row.clone();
+    if let Some(name) = binder {
+        predicate_row.insert(name.to_string(), bind_rel_stub(graph, rid));
+    }
+    predicate_row
+}
+
+/// One relationship's inline `WHERE` over its per-edge predicate row
+/// (ADR-0776): the crate's one absent gate opened exactly once, the
+/// stub row built only where a predicate reads it, and the caller's
+/// `read` as the one differing knob — the GPM walk defers an unready
+/// predicate to its completion check, the shortest route's admission
+/// answers it strictly (the guard admitted only decidable predicates,
+/// so an unready one cannot arise there).
+pub(crate) fn rel_inline_where_ok(
+    graph: &ExecGraph<'_>,
+    row: &Row,
+    rel: &RelPattern,
+    rid: RelId,
+    read: impl FnOnce(&Row, &Expr) -> Result<bool>,
+) -> Result<bool> {
+    crate::eval::optional_gate(rel.where_clause.as_ref(), |predicate| {
+        let predicate_row = rel_predicate_row(graph, row, rel.variable.as_ref(), rid);
+        read(&predicate_row, predicate)
+    })
 }
 
 /// One rel pattern's resolved walk facts (LABS-801), computed once at the
@@ -278,7 +327,6 @@ pub(crate) fn rel_edge_ok(
     hop: RelHop<'_>,
     row: &Row,
     params: &BTreeMap<String, Value>,
-    cypher_version: Option<u32>,
 ) -> Result<bool> {
     let rp = hop.pattern;
     if let Some(type_expr) = &rp.type_expr {
@@ -286,20 +334,12 @@ pub(crate) fn rel_edge_ok(
             let Some(rel) = graph.rel_stub(rid) else {
                 return Ok(false);
             };
-            if !label_expr_matches(
-                graph,
-                row,
-                params,
-                type_expr,
-                std::slice::from_ref(&rel.rel_type),
-                true,
-                cypher_version,
-            )? {
+            if !label_expr_matches(graph, row, params, type_expr, &[rel.rel_type()], true)? {
                 return Ok(false);
             }
         }
     }
-    if !rel_props_ok(graph, rid, rp, row, params, cypher_version)? {
+    if !rel_props_ok(graph, rid, rp, row, params)? {
         return Ok(false);
     }
     Ok(true)
@@ -341,7 +381,6 @@ pub(crate) fn admit_hop(
     graph: &ExecGraph<'_>,
     row: &Row,
     params: &BTreeMap<String, Value>,
-    cypher_version: Option<u32>,
     hop: RelHop<'_>,
     traverse: relate_ir::Direction,
     used: &UsedRels,
@@ -352,7 +391,7 @@ pub(crate) fn admit_hop(
     if used.contains(rid) || trail.contains(&rid) {
         return Ok(None);
     }
-    if !rel_edge_ok(graph, rid, hop, row, params, cypher_version)? {
+    if !rel_edge_ok(graph, rid, hop, row, params)? {
         return Ok(None);
     }
     Ok(graph.hop(current, rid, traverse))
@@ -449,7 +488,7 @@ pub(crate) fn walk_exact_trail(
         ids,
         graph,
         rel_idx,
-        path.has_path_name(),
+        path.binds_path_value(),
         rung,
     ) {
         return Ok(());
@@ -501,6 +540,30 @@ pub(crate) fn walk_exact_trail(
 // The admit closure's type is the admission's own coordinate set (the
 // same argument family `admit_hop` carries) — spelled inline, not
 // aliased away.
+/// Explicit-stack DFS frame for [`walk_var_length`]: one frame per active
+/// hop depth so native stack usage is `O(1)` regardless of hop bound
+/// (finishing the explicit-stack invariant of ADR-0758 for both the classic
+/// var-length walker and the eval-side pattern walker).
+struct VarWalkFrame {
+    current: NodeId,
+    neighbors: Vec<RelId>,
+    cursor: usize,
+}
+
+fn collect_neighbors(
+    graph: &ExecGraph<'_>,
+    node: NodeId,
+    dir: relate_ir::Direction,
+    types: &RelTypes,
+) -> Result<Vec<RelId>> {
+    let mut out = Vec::new();
+    graph.try_for_each_neighbor_resolved::<Error>(node, dir, types, |rid| {
+        out.push(rid);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn walk_var_length(
     graph: &ExecGraph<'_>,
@@ -508,79 +571,140 @@ pub(crate) fn walk_var_length(
     rel_idx: usize,
     types: &RelTypes,
     rung: &RowRung,
-    current: NodeId,
+    start: NodeId,
     state: PathRow,
     vw: VarWalk,
     admit: &dyn Fn(&Row, &UsedRels, &[RelId], NodeId, RelId) -> Result<Option<NodeId>>,
-    descend: &mut dyn FnMut(Row, UsedRels, NodeId) -> Result<bool>,
+    descend: &mut dyn FnMut(Row, UsedRels, NodeId, u32) -> Result<bool>,
 ) -> Result<bool> {
     let PathRow { row, used } = state;
     let VarWalk {
         min_h,
         max_h,
-        hops,
-        trail,
+        hops: base_hops,
+        mut trail,
     } = vw;
     let rp = &path.rels[rel_idx];
-    let mut halted = false;
-    if within_hop_bounds(min_h, max_h, hops) {
+    let binds_path = path.binds_path_value();
+
+    // Check the initial stop at `base_hops` (pre-order, identical to the
+    // former recursive entry).
+    if within_hop_bounds(min_h, max_h, base_hops) {
         let mut row2 = row.clone();
         let mut used2 = used.clone();
         // The one commit step (reconcile → bind → consume, stamping the
         // walk's precomputed rel rung); a trail that does not reconcile
         // with a pre-bound binding is skipped as an answer, never a
-        // prune of the walk (LABS-811): a pre-bound trail longer than
-        // this prefix extends through the rejected prefix, so the
-        // enumeration below must keep going.
+        // prune of the walk: a pre-bound trail longer than this prefix
+        // extends through the rejected prefix, so the enumeration below
+        // must keep going.
         if commit_trail(
-            &mut row2,
-            &mut used2,
-            rp,
-            &trail,
-            graph,
-            rel_idx,
-            path.has_path_name(),
-            rung,
-        ) {
-            halted = descend(row2, used2, current)?;
+            &mut row2, &mut used2, rp, &trail, graph, rel_idx, binds_path, rung,
+        ) && descend(row2, used2, start, base_hops)?
+        {
+            return Ok(true);
         }
     }
-    if hops >= max_h || halted {
-        return Ok(halted);
+    if base_hops >= max_h {
+        return Ok(false);
     }
-    // The recursion's halt answer is the find-sentinel: `Ok(true)`
-    // stops the neighbor loop (the found rel is discarded), so a halt
-    // deep in the walk leaves the edges past it unvisited. The caller
-    // resolved the rel's type filter once for the whole walk
-    // (LABS-801); the enumeration compares interned ids.
-    let found = graph.try_find_neighbor_resolved::<Error>(current, rp.direction, types, |rid| {
+
+    let first_neighbors = collect_neighbors(graph, start, rp.direction, types)?;
+    if first_neighbors.is_empty() {
+        return Ok(false);
+    }
+    let mut stack: Vec<VarWalkFrame> = vec![VarWalkFrame {
+        current: start,
+        neighbors: first_neighbors,
+        cursor: 0,
+    }];
+    let mut budget = super::TrailWalkBudget::default();
+
+    while let Some(frame) = stack.last_mut() {
+        if frame.cursor >= frame.neighbors.len() {
+            stack.pop();
+            if !stack.is_empty() {
+                trail.pop();
+            }
+            continue;
+        }
+        let rid = frame.neighbors[frame.cursor];
+        frame.cursor += 1;
+        let cur = frame.current;
+
+        budget.charge()?;
         graph.cancel_tick()?;
-        let Some(next) = admit(&row, &used, &trail, current, rid)? else {
-            return Ok(false);
+        let Some(next) = admit(&row, &used, &trail, cur, rid)? else {
+            continue;
         };
-        let mut trail2 = trail.clone();
-        trail2.push(rid);
-        let halted = walk_var_length(
-            graph,
-            path,
-            rel_idx,
-            types,
-            rung,
-            next,
-            PathRow {
-                row: row.clone(),
-                used: used.clone(),
-            },
-            VarWalk {
-                min_h,
-                max_h,
-                hops: hops + 1,
-                trail: trail2,
-            },
-            admit,
-            descend,
-        )?;
-        Ok(halted)
-    })?;
-    Ok(found.is_some())
+        trail.push(rid);
+        let hops = base_hops + stack.len() as u32;
+
+        if within_hop_bounds(min_h, max_h, hops) {
+            let mut row2 = row.clone();
+            let mut used2 = used.clone();
+            if commit_trail(
+                &mut row2, &mut used2, rp, &trail, graph, rel_idx, binds_path, rung,
+            ) && descend(row2, used2, next, hops)?
+            {
+                return Ok(true);
+            }
+        }
+
+        if hops < max_h {
+            let next_neighbors = collect_neighbors(graph, next, rp.direction, types)?;
+            if !next_neighbors.is_empty() {
+                stack.push(VarWalkFrame {
+                    current: next,
+                    neighbors: next_neighbors,
+                    cursor: 0,
+                });
+                continue;
+            }
+        }
+        trail.pop();
+    }
+
+    Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::Graph;
+
+    fn admit(role: PatternMapRole, value: Value) -> Result<BTreeMap<String, Value>> {
+        let graph = Graph::default();
+        let params = BTreeMap::from([("p".to_string(), value)]);
+        map_from_expr(
+            &ExecGraph::read(&graph),
+            &Row::new(),
+            &Expr::Parameter("p".into()),
+            role,
+            &params,
+        )
+    }
+
+    /// A null map is the one typed error in every role, so the evaluator
+    /// never reads it as an empty (match-everything) map; the front end
+    /// rejects a whole-map parameter in a MATCH or MERGE before it gets
+    /// here, so only this direct call reaches the reader arm.
+    #[test]
+    fn a_null_map_is_a_typed_error_for_every_role() {
+        for role in [PatternMapRole::Match, PatternMapRole::Create] {
+            let err = admit(role, Value::Null).expect_err("a null map is not a map");
+            assert!(
+                err.to_string().contains("pattern properties must be a map"),
+                "{role:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_map_still_admits_in_every_role() {
+        let map = Value::map(BTreeMap::from([("a".to_string(), Value::Int(1))]));
+        for role in [PatternMapRole::Match, PatternMapRole::Create] {
+            assert_eq!(admit(role, map.clone()).expect("a map admits").len(), 1);
+        }
+    }
 }

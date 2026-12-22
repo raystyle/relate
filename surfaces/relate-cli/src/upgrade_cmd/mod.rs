@@ -9,9 +9,11 @@
 //! set, falls back to the authenticated GitHub API asset route for all three
 //! assets (ADR-0358).
 //!
-//! Platform scope matches the ADR-0068 installer (macOS/Linux): a running
-//! Windows `.exe` cannot replace itself, so Windows gets a not-supported
-//! error pointing at the README's manual download.
+//! The replace's platform scope matches the ADR-0068 installer
+//! (macOS/Linux): a running Windows `.exe` cannot replace itself, so a
+//! Windows upgrade gets a not-supported error pointing at the PowerShell
+//! installer (ADR-0586). `--check` reads no asset and replaces nothing, so
+//! it reports current-vs-latest on every platform, Windows included.
 //!
 //! Every network operation lives behind
 //! [`releases_json::fetch_latest_release`] and the [`download_route`] probe
@@ -25,13 +27,17 @@
 //! base and the GitHub API base through the one [`seam`] policy helper (its
 //! core is [`env_nonempty`], shared with the `GITHUB_TOKEN` read), so tests
 //! can point the fetches at a fixture server.
+//!
+//! Before either mode touches the network, [`provenance`] decides whether a
+//! package manager installed this binary: such an install is never replaced,
+//! and `--check` advises the package's own upgrade command.
 
 use std::path::{Path, PathBuf};
 
 use crate::parse_error::ParseError;
 use crate::release_channel::download_route::{probe_route_at, release_download_base};
 use crate::release_channel::signing::{verify, SigningError};
-use crate::release_channel::{env_nonempty, platform_for, sha256_hex, Platform};
+use crate::release_channel::{env_nonempty, platform_check, sha256_hex, Platform, Unsupported};
 
 /// The signed `SHA256SUMS` manifest contract (ADR-0115, ADR-0457): the
 /// version header, its binding to the requested release, and the entry
@@ -43,7 +49,14 @@ mod manifest;
 /// fetch.
 mod releases_json;
 
+/// The package-managed marker: a package manager's install declares itself
+/// beside the real binary, and `upgrade` defers to the package's own upgrade
+/// command instead of replacing it. Read-only here — the package recipe
+/// writes the marker.
+mod provenance;
+
 use manifest::{bind_signed_version, legacy_ceiling_label, sha256sums_entry, ManifestBinding};
+use provenance::PackageManaged;
 use releases_json::fetch_latest_release;
 
 /// Single-sourced from the crate's `Cargo.toml` (`version.workspace = true`).
@@ -59,13 +72,29 @@ const SUMS_SIG_ASSET: &str = "SHA256SUMS.sig";
 /// The documented reinstall one-liner (README / install.sh header), offered
 /// whenever `upgrade` cannot proceed: release discovery failed (ADR-0250 §4),
 /// the signed manifest's version did not bind to the requested release
-/// (ADR-0457 §2), or the in-place replace failed.
+/// (ADR-0457 §2), or the in-place replace failed. A Windows build offers the
+/// PowerShell installer's one-liner instead (ADR-0586): `install.sh` installs
+/// nothing there.
+#[cfg(not(windows))]
 const INSTALL_ONE_LINER: &str = "curl -sSfL https://relatedb.ai/install.sh | bash";
+#[cfg(windows)]
+const INSTALL_ONE_LINER: &str = WINDOWS_INSTALL_ONE_LINER;
+
+/// The PowerShell installer's documented one-liner (README, `install.ps1`
+/// header; ADR-0586), in the `powershell -c` form that runs from any shell
+/// — PowerShell, `cmd`, or Git Bash. Spelled once: the Windows refusal
+/// names it on every host, and a Windows build's [`INSTALL_ONE_LINER`] is
+/// it.
+const WINDOWS_INSTALL_ONE_LINER: &str =
+    "powershell -ExecutionPolicy ByPass -c \"irm https://relatedb.ai/install.ps1 | iex\"";
 
 /// Options for `relate upgrade`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UpgradeOpts {
-    /// Auto-accept the post-upgrade skill refresh (`--yes`).
+    /// First-install consent (`--yes`, ADR-0632): install the skill when
+    /// no detected agent has it, without asking — installed skills
+    /// update regardless, and a mixed set's missing agents are never
+    /// touched by it.
     pub yes: bool,
     /// Report current-vs-latest only; download and modify nothing (`--check`).
     pub check: bool,
@@ -105,6 +134,20 @@ pub fn run(opts: UpgradeOpts) -> i32 {
 }
 
 fn run_inner(opts: &UpgradeOpts) -> Result<(), UpgradeError> {
+    // Provenance first, in both modes: a package-managed install is never
+    // replaced, and `--check`'s advice names the package's own command
+    // instead of `relate upgrade`. The lookup is local — no platform gate,
+    // no token read, no request — so a package's refusal cannot be
+    // preempted by a network failure.
+    let managed = provenance::detect()?;
+    if opts.check {
+        return run_check(managed.as_ref());
+    }
+    if let Some(managed) = &managed {
+        return Err(UpgradeError::new(managed.refusal()));
+    }
+    // Only the replace needs a supported os/arch pair; an unsupported one
+    // refuses here, before any network request.
     let platform = platform_support()?;
 
     // GITHUB_TOKEN is read exactly once and used only as an
@@ -118,63 +161,47 @@ fn run_inner(opts: &UpgradeOpts) -> Result<(), UpgradeError> {
 
     // Release discovery reads the website's releases.json (ADR-0250): no
     // token, no retry, no GitHub API fallback. The version triple was proven
-    // at the parse boundary, so the comparison below never re-parses the tag.
+    // and the tag sanitized at the parse boundary, so nothing below
+    // re-parses or re-strips it.
     let (release, latest_version) = fetch_latest_release()?;
-    // Every string below comes from the release metadata and must be
-    // stripped of control characters before it reaches stdout/stderr (a
-    // compromised document could embed ESC/CSI sequences in the tag to
-    // spoof output).
-    let tag = relate_formatter::strip_unsafe_output_chars(&release.tag);
-    let latest = strip_v_prefix(&tag);
-    let newer = version_is_newer(latest_version, VERSION);
-
-    if opts.check {
-        println!("current version: {VERSION}");
-        println!("latest release:  {latest}");
-        if newer {
-            println!("upgrade available: run `relate upgrade` to install {latest}");
-        } else {
-            println!("relate is up to date");
-        }
-        return Ok(());
-    }
-    if !newer {
+    let tag = release.tag.as_str();
+    let latest = strip_v_prefix(tag);
+    if !version_is_newer(latest_version, VERSION) {
         println!("relate {VERSION} is up to date (latest release: {latest})");
         return Ok(());
     }
 
     let asset = asset_name(&platform);
-    release.require_asset(&asset)?;
-    release.require_asset(SUMS_ASSET)?;
-    release.require_asset(SUMS_SIG_ASSET)?;
+    // The three upgrade downloads, probe asset (SUMS_ASSET) included: the
+    // one spelling of the needed set, checked against releases.json here
+    // and handed to the route probe below.
+    let needed = [asset.as_str(), SUMS_ASSET, SUMS_SIG_ASSET];
+    for name in needed {
+        release.require_asset(name)?;
+    }
 
     println!("upgrading relate {VERSION} -> {latest} ({asset})");
     // Cheap first: the manifest and its signature are small; the binary is
     // the 512 MiB-capped download and must not start until the manifest is
     // authenticated. That one manifest request doubles as the route probe
-    // (ADR-0358 §1): the route it selects serves all three assets. The
-    // needed set is the three upgrade downloads, probe asset included.
+    // (ADR-0358 §1): the route it selects serves all three assets.
     // The direct-route base is resolved here (the env seam, ADR-0358 §8)
     // and threaded into the probe — the one entry point both channel
     // flows share.
     let direct_base = release_download_base()?;
-    let needed = [SUMS_ASSET, SUMS_SIG_ASSET, asset.as_str()];
     let probe = probe_route_at(
         crate::release_channel::REPO,
         &direct_base,
-        &tag,
+        tag,
         SUMS_ASSET,
         &needed,
         token.as_deref(),
         Some(&format!("reinstall manually: {INSTALL_ONE_LINER}")),
     )?;
-    if let Some(note) = &probe.note {
-        // ADR-0358 §6: the one fallback note, through the shared sanitized
-        // stderr writer like every other interpolated diagnostic. The route
-        // module returns the note instead of printing it, so all console
-        // output stays here.
-        crate::print_error(note);
-    }
+    // ADR-0358 §6's one fallback note, through the shared advisory sink
+    // (the route module returns the note instead of printing it, so all
+    // console output stays here).
+    crate::print_advisory_note(probe.note.as_deref());
     let sig_bytes = probe.route.download(SUMS_SIG_ASSET)?;
     // Authenticate the manifest before trusting any hash it carries
     // (ADR-0115): the signature must verify over the exact SHA256SUMS bytes.
@@ -186,9 +213,11 @@ fn run_inner(opts: &UpgradeOpts) -> Result<(), UpgradeError> {
     // (ADR-0457 §2), before trusting any entry or paying for the binary. A
     // legacy manifest gets a warning; it was only accepted because the
     // requested version predates the header (ADR-0457 §3).
-    match bind_signed_version(&sums, &tag, latest_version)? {
+    match bind_signed_version(&sums, tag, latest_version)? {
         ManifestBinding::Authenticated => {}
-        ManifestBinding::Legacy => crate::print_error(format!(
+        // A run-continuing advisory like the fallback note above: the
+        // notice sink, so it never spends the hint's latch.
+        ManifestBinding::Legacy => crate::print_notice(format!(
             "warning: SHA256SUMS from {tag} has no signed version header (legacy manifest, \
              accepted only at or below {})",
             legacy_ceiling_label()
@@ -264,13 +293,51 @@ impl From<crate::release_channel::ChannelError> for UpgradeError {
     }
 }
 
+/// `relate upgrade --check`: report current-vs-latest and the advice, then
+/// stop. It downloads no asset and replaces nothing, so it runs on every
+/// platform (ADR-0586), and a package-managed install's or an unsupported
+/// pair's refusal becomes its advice rather than its error.
+fn run_check(managed: Option<&PackageManaged>) -> Result<(), UpgradeError> {
+    let (release, latest_version) = fetch_latest_release()?;
+    let label = strip_v_prefix(&release.tag);
+    let newer = version_is_newer(latest_version, VERSION);
+    println!("current version: {VERSION}");
+    println!("latest release:  {label}");
+    println!(
+        "{}",
+        check_verdict(&platform_support(), managed, newer, label)
+    );
+    Ok(())
+}
+
+/// The `--check` report's last line: up to date, or the upgrade advice — the
+/// package's own upgrade command for a package-managed install, `relate
+/// upgrade` where the replace is supported, else the platform's refusal (on
+/// Windows, the PowerShell installer one-liner), so the report never advises
+/// a command that would refuse.
+fn check_verdict(
+    platform: &Result<Platform, UpgradeError>,
+    managed: Option<&PackageManaged>,
+    newer: bool,
+    latest: &str,
+) -> String {
+    match (newer, managed, platform) {
+        (false, _, _) => "relate is up to date".to_string(),
+        (true, Some(managed), _) => format!("upgrade available: {latest}; {}", managed.refusal()),
+        (true, None, Ok(_)) => {
+            format!("upgrade available: run `relate upgrade` to install {latest}")
+        }
+        (true, None, Err(refusal)) => format!("upgrade available: {latest}; {refusal}"),
+    }
+}
+
 /// The host platform for this flow, or why self-upgrade cannot run here:
 /// the shared release-channel table (ADR-0068) decides the os/arch pair —
 /// the same vocabulary the extension index's per-platform rows speak
 /// (ADR-0431 §1), so the os/arch picking is one shared table, not one per
 /// flow — and this flow renders its own refusal over the table's `None`:
-/// the Windows arm points at the manual `.exe` download, every other
-/// unsupported pair at the README.
+/// the Windows arm points at the PowerShell installer (ADR-0586), every
+/// other unsupported pair at the README's install section.
 fn platform_support() -> Result<Platform, UpgradeError> {
     platform_support_for(std::env::consts::OS, std::env::consts::ARCH)
 }
@@ -280,29 +347,31 @@ fn platform_support() -> Result<Platform, UpgradeError> {
 /// the `None` vocabulary are pinned once, in
 /// `release_channel::platform_for`'s tests — the one table.
 fn platform_support_for(os: &str, arch: &str) -> Result<Platform, UpgradeError> {
-    match platform_for(os, arch) {
-        Some(platform) => Ok(platform),
+    match platform_check(os, arch) {
+        Ok(platform) => Ok(platform),
         // unsupported_platform: self-upgrade on this OS/arch is out of scope
-        // (ADR-0069 §6) — Windows gets the manual .exe pointer.
-        None if os == "windows" => Err(UpgradeError::new(
+        // (ADR-0069 §6) — Windows gets the PowerShell installer pointer
+        // (ADR-0586), which installs the verified relate-windows-amd64.exe.
+        Err(Unsupported::Windows) => Err(UpgradeError::new(format!(
             "self-upgrade is not supported on Windows (a running .exe cannot replace itself); \
-             download the latest relate-windows-amd64.exe manually — see the README: \
-             https://github.com/relatedb/relate#prebuilt-binaries"
-                .to_string(),
-        )),
+             reinstall with the PowerShell installer to upgrade: {WINDOWS_INSTALL_ONE_LINER}"
+        ))),
         // unsupported_platform: an OS/arch pair with no release asset.
-        None => Err(UpgradeError::new(format!(
+        Err(Unsupported::Other {
+            input_os: os,
+            input_arch: arch,
+        }) => Err(UpgradeError::new(format!(
             "self-upgrade is not supported on {os}/{arch} (supported: macOS and Linux, \
              amd64 and arm64); see the README for manual downloads: \
-             https://github.com/relatedb/relate#prebuilt-binaries"
+             https://github.com/relatedb/relate#install"
         ))),
     }
 }
 
 /// The release asset name for a supported platform, e.g.
 /// `relate-darwin-arm64`. Windows never reaches here: `platform_for`
-/// rejects it before any download is attempted (the manual-download message
-/// names the `.exe` asset itself).
+/// rejects it before any download is attempted (the refusal points at the
+/// PowerShell installer, which downloads the `.exe` asset itself).
 fn asset_name(platform: &Platform) -> String {
     format!("relate-{}-{}", platform.os, platform.arch)
 }
@@ -450,17 +519,6 @@ mod tests {
     }
 
     #[test]
-    fn release_tag_is_sanitized_before_display() {
-        // Mirrors run_inner's order: sanitize the remote tag with the shared
-        // formatter fn, then strip `v`.
-        let evil = "v0.5.0\x1b[31m";
-        let tag = relate_formatter::strip_unsafe_output_chars(evil);
-        assert_eq!(tag, "v0.5.0[31m");
-        assert_eq!(strip_v_prefix(&tag), "0.5.0[31m");
-        assert!(!tag.contains('\x1b'), "escape survived: {tag:?}");
-    }
-
-    #[test]
     fn version_is_newer_orders_triples_numerically() {
         // newer / older / equal
         assert!(version_is_newer((0, 5, 0), "0.4.0"));
@@ -512,7 +570,7 @@ mod tests {
     #[test]
     fn platform_support_for_windows_is_not_supported() {
         // Any Windows arch is unsupported; the message must point at the
-        // README's manual .exe download.
+        // PowerShell installer, never at a README anchor that can rot.
         for arch in ["x86_64", "aarch64"] {
             let err = platform_support_for("windows", arch).unwrap_err();
             let msg = err.stderr_message();
@@ -521,11 +579,75 @@ mod tests {
                 "missing not-supported: {msg}"
             );
             assert!(
-                msg.contains("relate-windows-amd64.exe"),
-                "missing .exe pointer: {msg}"
+                msg.contains(WINDOWS_INSTALL_ONE_LINER),
+                "missing the install.ps1 one-liner: {msg}"
             );
-            assert!(msg.contains("README"), "missing README pointer: {msg}");
+            assert!(!msg.contains('#'), "no README anchor: {msg}");
         }
+    }
+
+    #[test]
+    fn windows_one_liner_names_the_powershell_installer() {
+        assert!(WINDOWS_INSTALL_ONE_LINER.contains("https://relatedb.ai/install.ps1"));
+        // A Windows build's reinstall advice is the PowerShell one-liner;
+        // every other build keeps install.sh's.
+        if cfg!(windows) {
+            assert_eq!(INSTALL_ONE_LINER, WINDOWS_INSTALL_ONE_LINER);
+        } else {
+            assert!(INSTALL_ONE_LINER.contains("https://relatedb.ai/install.sh"));
+        }
+    }
+
+    #[test]
+    fn check_verdict_never_advises_a_refused_upgrade() {
+        let supported = Ok(Platform {
+            os: "linux",
+            arch: "amd64",
+        });
+        let windows = platform_support_for("windows", "x86_64");
+        assert_eq!(
+            check_verdict(&supported, None, false, "1.2.3"),
+            "relate is up to date"
+        );
+        assert_eq!(
+            check_verdict(&windows, None, false, "1.2.3"),
+            "relate is up to date"
+        );
+        assert_eq!(
+            check_verdict(&supported, None, true, "1.2.3"),
+            "upgrade available: run `relate upgrade` to install 1.2.3"
+        );
+        let advice = check_verdict(&windows, None, true, "1.2.3");
+        assert!(
+            advice
+                .starts_with("upgrade available: 1.2.3; self-upgrade is not supported on Windows"),
+            "{advice}"
+        );
+        assert!(advice.contains(WINDOWS_INSTALL_ONE_LINER), "{advice}");
+        assert!(!advice.contains("run `relate upgrade`"), "{advice}");
+    }
+
+    #[test]
+    fn check_verdict_advises_the_packages_own_command() {
+        // A package-managed install is never `relate upgrade`'s to replace,
+        // on any platform: the advice carries the package's command instead.
+        let supported = Ok(Platform {
+            os: "linux",
+            arch: "amd64",
+        });
+        let managed = PackageManaged::Declared {
+            manager: "homebrew".to_string(),
+            upgrade: "brew upgrade relate".to_string(),
+        };
+        assert_eq!(
+            check_verdict(&supported, Some(&managed), true, "1.2.3"),
+            "upgrade available: 1.2.3; relate was installed by homebrew; \
+             upgrade it with: brew upgrade relate"
+        );
+        assert_eq!(
+            check_verdict(&supported, Some(&managed), false, "1.2.3"),
+            "relate is up to date"
+        );
     }
 
     #[test]
@@ -543,6 +665,10 @@ mod tests {
             "missing the supported set: {msg}"
         );
         assert!(msg.contains("README"), "missing README pointer: {msg}");
+        assert!(
+            msg.contains("https://github.com/relatedb/relate#install"),
+            "the README pointer must name the Install section: {msg}"
+        );
     }
 
     #[test]

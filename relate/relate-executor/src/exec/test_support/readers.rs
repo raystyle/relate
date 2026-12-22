@@ -51,6 +51,31 @@ pub(crate) fn list_cell(value: &Value) -> Option<Value> {
     }
 }
 
+/// The `Arc` behind a list cell, borrowed — the form the allocation-sharing
+/// tests compare with [`Arc::ptr_eq`]. A cell of any other variant panics.
+pub(crate) fn list_arc(value: &Value) -> &Arc<Vec<Value>> {
+    match value {
+        Value::List(items) => items,
+        other => panic!("a list, got {other:?}"),
+    }
+}
+
+/// Every row of `result` holds the one list allocation in column `index`:
+/// the closed-expression contract (ADR-0768) — one build, shared by all rows.
+pub(crate) fn assert_list_shared(result: &QueryResult, index: usize, context: &str) {
+    let first = list_arc(&result.rows[0][index]);
+    for row in &result.rows {
+        assert!(Arc::ptr_eq(first, list_arc(&row[index])), "{context}");
+    }
+}
+
+/// Any cell as is: always `Some` — the identity reader beside
+/// [`string_cell`] and [`int_cell`] for a column whose cells are mixed or
+/// legitimately `null`, so no test spells the pass-through closure inline.
+pub(crate) fn value_cell(value: &Value) -> Option<Value> {
+    Some(value.clone())
+}
+
 /// The integer cell of a value: `Some` for [`Value::Int`], `None` for any
 /// other variant — the int-column reader beside [`string_cell`], so no
 /// test spells the extraction conditional inline. Stricter than
@@ -92,4 +117,15 @@ pub(crate) fn path_value(value: &Value) -> Option<Arc<relate_core::Path>> {
         return None;
     };
     Some(Arc::clone(p))
+}
+
+/// The one count cell of a one-row, one-column result.
+pub(crate) fn count_of(result: &QueryResult) -> i64 {
+    let [row] = result.rows.as_slice() else {
+        panic!("one row, got {:?}", result.rows);
+    };
+    let [cell] = row.as_slice() else {
+        panic!("one cell, got {row:?}");
+    };
+    int_cell(cell).unwrap_or_else(|| panic!("an integer cell, got {cell:?}"))
 }

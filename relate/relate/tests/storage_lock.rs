@@ -49,9 +49,8 @@ fn storage_lock_child() {
             extern "C" {
                 fn umask(mask: u32) -> u32;
             }
-            unsafe {
-                umask(0);
-            }
+            // SAFETY: umask(0) has no memory-safety precondition.
+            unsafe { umask(0) };
             let db = Database::open(uri(&path)).unwrap();
             let mut conn = db.connect().unwrap();
             conn.query("CREATE (:Person {name: 'Private'})").unwrap();

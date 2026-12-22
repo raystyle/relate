@@ -8,17 +8,22 @@ use crate::Result;
 
 use super::super::format::{MONTH_NAMES, WEEKDAY_NAMES};
 use super::super::range_err;
-use super::super::zone::{parse_offset, zone_from_short_name};
+use super::super::zone::{is_zone_designator_byte, parse_offset, tz_of, zone_from_short_name};
 use super::token::{FieldKind, Token};
 use super::{as_u32, nanos_from_fraction, read_literal, read_number, Digits};
 
 /// The era a pattern's `G` field named; a year-of-era under `Bc` is
 /// shifted by one (44 BC is proleptic year -43).
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Era {
-    #[default]
     Ad,
     Bc,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum YearField {
+    Proleptic(i64),
+    YearOfEra(i64),
 }
 
 /// The field values an instant pattern collected, before the target kind
@@ -26,7 +31,7 @@ pub(super) enum Era {
 /// checkmarks is parsed but ignored).
 #[derive(Default, Clone)]
 pub(super) struct Fields {
-    pub(super) year: Option<i64>,
+    pub(super) year: Option<YearField>,
     pub(super) week_year: Option<i64>,
     pub(super) month: Option<u32>,
     pub(super) day: Option<u32>,
@@ -46,10 +51,9 @@ pub(super) struct Fields {
     pub(super) milli_of_day: Option<i64>,
     pub(super) nano_of_day: Option<i64>,
     pub(super) am_pm: Option<bool>,
-    /// The `y` spelling is year-of-era; `u` is the proleptic year.
-    pub(super) year_of_era: bool,
-    /// A parsed `BC`/`BCE` era shifts a year-of-era by one.
-    pub(super) era: Era,
+    /// The parsed era, when the pattern named one: `BC`/`BCE` shifts a
+    /// year-of-era by one, an absent era reads as `AD`.
+    pub(super) era: Option<Era>,
     pub(super) offset: Option<i32>,
     pub(super) zone: Option<Tz>,
 }
@@ -58,12 +62,9 @@ impl Fields {
     /// The proleptic year: a `BC`/`BCE` era shifts a year-of-era (`y`) by
     /// one (44 BC is year -43); a proleptic `u` year is already absolute.
     pub(super) fn proleptic_year(&self) -> Option<i64> {
-        self.year.map(|year| {
-            if self.year_of_era && self.era == Era::Bc {
-                1 - year
-            } else {
-                year
-            }
+        self.year.map(|year| match year {
+            YearField::YearOfEra(y) if self.era == Some(Era::Bc) => 1 - y,
+            YearField::YearOfEra(y) | YearField::Proleptic(y) => y,
         })
     }
 
@@ -167,11 +168,15 @@ fn read_field(
             };
             match raw {
                 Some(raw) => {
-                    fields.year_of_era = letter == 'y';
-                    fields.year = Some(if count == 2 {
+                    let value = if count == 2 {
                         2000 + raw.value.rem_euclid(100)
                     } else {
                         raw.value
+                    };
+                    fields.year = Some(if letter == 'y' {
+                        YearField::YearOfEra(value)
+                    } else {
+                        YearField::Proleptic(value)
                     });
                     true
                 }
@@ -239,16 +244,8 @@ fn read_field(
             true
         }
         FieldKind::Era => {
-            let era =
-                read_alpha(input, p).and_then(|era| match era.to_ascii_uppercase().as_str() {
-                    "AD" | "CE" => Some(Era::Ad),
-                    "BC" | "BCE" => Some(Era::Bc),
-                    _ => None,
-                });
-            if let Some(era) = era {
-                fields.era = era;
-            }
-            era.is_some()
+            fields.era = read_alpha(input, p).and_then(era_from_name);
+            fields.era.is_some()
         }
         FieldKind::ZoneId => read_zone_id(input, p, fields),
         FieldKind::ZoneName => read_zone_name(input, p, fields),
@@ -283,7 +280,9 @@ fn read_zone_id(input: &str, pos: &mut usize, fields: &mut Fields) -> bool {
 /// (a shape mismatch) otherwise. The one zone-id acceptance rule for `VV`
 /// and `z`.
 fn accept_zone(name: &str, fields: &mut Fields) -> bool {
-    let Ok(zone) = name.parse::<Tz>() else {
+    // The one zone lookup ([`tz_of`]): the short ids the reference engine
+    // refuses as regions (`EST`) are no zone id here either.
+    let Some(zone) = tz_of(name) else {
         return false;
     };
     fields.zone = Some(zone);
@@ -380,10 +379,17 @@ fn read_quarter(input: &str, pos: &mut usize) -> Option<u32> {
     Some(quarter)
 }
 
-/// A `X`/`x`/`Z` zone offset: `Z` for UTC, otherwise a signed `HH`,
-/// `HHMM`, `HH:MM` (optionally with seconds) run.
+/// A `X`/`x`/`Z` zone offset: the designator spelling — either case,
+/// through the one designator table the offset grammar and the zone
+/// classifier read ([`is_zone_designator_byte`]) — for UTC, otherwise a
+/// signed `HH`, `HHMM`, `HH:MM` (optionally with seconds) run.
 fn read_offset(input: &str, pos: &mut usize) -> Option<i32> {
-    if matches!(input.as_bytes().get(*pos), Some(b'Z' | b'z')) {
+    if input
+        .as_bytes()
+        .get(*pos)
+        .copied()
+        .is_some_and(is_zone_designator_byte)
+    {
         *pos += 1;
         return Some(0);
     }
@@ -404,6 +410,14 @@ fn match_name(name: &str, table: &[&str]) -> Option<usize> {
     })
 }
 
+fn era_from_name(name: &str) -> Option<Era> {
+    match name.to_ascii_uppercase().as_str() {
+        "AD" | "CE" => Some(Era::Ad),
+        "BC" | "BCE" => Some(Era::Bc),
+        _ => None,
+    }
+}
+
 fn month_from_name(name: &str) -> Option<u32> {
     match_name(name, &MONTH_NAMES).map(|index| index as u32 + 1)
 }
@@ -411,4 +425,29 @@ fn month_from_name(name: &str) -> Option<u32> {
 fn weekday_from_name(name: &str) -> Option<Weekday> {
     let index = match_name(name, &WEEKDAY_NAMES)?;
     Weekday::try_from(u8::try_from(index).ok()?).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn year_field_resolves_proleptic_and_era_years() {
+        let mut fields = Fields::default();
+        assert_eq!(fields.proleptic_year(), None);
+
+        fields.year = Some(YearField::YearOfEra(44));
+        fields.era = Some(Era::Bc);
+        assert_eq!(fields.proleptic_year(), Some(-43));
+
+        fields.era = Some(Era::Ad);
+        assert_eq!(fields.proleptic_year(), Some(44));
+
+        fields.era = None;
+        assert_eq!(fields.proleptic_year(), Some(44));
+
+        fields.year = Some(YearField::Proleptic(44));
+        fields.era = Some(Era::Bc);
+        assert_eq!(fields.proleptic_year(), Some(44));
+    }
 }

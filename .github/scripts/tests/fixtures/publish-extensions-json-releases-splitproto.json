@@ -1,0 +1,17 @@
+[
+  {
+    "tagName": "relate-extensions-splitproto-0.1.0",
+    "publishedAt": "2026-10-20T09:30:00Z",
+    "isDraft": false,
+    "isPrerelease": false,
+    "body": "",
+    "assets": [
+      {
+        "name": "splitproto-0.1.0-darwin-arm64.tar.gz"
+      },
+      {
+        "name": "splitproto-0.1.0-linux-amd64.tar.gz"
+      }
+    ]
+  }
+]

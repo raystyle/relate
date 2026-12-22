@@ -213,3 +213,32 @@ proptest! {
         prop_assert!(records_equal(&first, &round_tripped));
     }
 }
+
+/// The shrunk input of the once-seen replay panic (the committed
+/// `wal_proptest.proptest-regressions` seed): a node with an incident rel is
+/// deleted and re-created under the same id with a label inside one commit,
+/// then the label is removed in the next. The re-created node is born over the
+/// deleted rel's retained out-adjacency hops, so the label's degree-histogram
+/// release finds no entry; replay must apply it, twice, to the same state.
+#[test]
+fn recreate_over_retained_hops_then_label_removal_replays() {
+    let no_props = || relate_core::PropertyMap::default();
+    let commits = vec![
+        vec![RedoOp::create_node(3, Vec::new(), no_props())],
+        vec![RedoOp::create_node(2, Vec::new(), no_props())],
+        vec![
+            RedoOp::create_rel(0, 3, 2, "A".into(), no_props()),
+            RedoOp::delete_node(3),
+            RedoOp::create_node(3, vec!["T".to_string()], no_props()),
+        ],
+        vec![RedoOp::remove_labels(3, vec!["T".to_string()])],
+    ];
+    let vfs: Arc<dyn Vfs> = Arc::new(MemoryVfs::new());
+    let mut wal = Wal::open(Arc::clone(&vfs), WAL_PREFIX, 0).expect("open WAL");
+    append_all(&mut wal, &apply_commits(&commits));
+    let records = wal.replay(0).expect("replay");
+    assert_eq!(
+        materialize(&records).expect("first materialize"),
+        materialize(&records).expect("second materialize")
+    );
+}

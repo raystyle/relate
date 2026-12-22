@@ -6,6 +6,11 @@
 //! HTTP Query API v2 + env-file credentials (original `--sync` UX);
 //! extract + source-scoped upsert + checkpoint (cloud seed path).
 
+#![forbid(unsafe_code)]
+// ADR-0963: every waiver is a reasoned `#[expect]`; the workspace table
+// adopts this once every crate is converted.
+#![deny(clippy::allow_attributes, clippy::allow_attributes_without_reason)]
+
 mod creds;
 mod error;
 mod extract;
@@ -24,8 +29,7 @@ pub use creds::{strip_assigned, Credentials};
 pub use error::{LoadError, QueryApiError, TypedWireError};
 pub use extract::{subgraph_from_v2, Subgraph, SubgraphNode, SubgraphRel};
 pub use http::{
-    identity_source, query_api_url, run_query, run_query_streaming, run_query_typed_params,
-    TYPED_ACCEPT_HEADER, TYPED_CONTENT_TYPE,
+    identity_source, query_api_url, run_query, run_query_streaming, TYPED_ACCEPT_HEADER,
 };
 pub use materialize::{load_into_database, load_subgraph};
 pub use push::{
@@ -36,9 +40,9 @@ pub use schema::SchemaStats;
 pub use shape::split_statements;
 pub use shape::{assert_graph_shape, looks_like_path, resolve_shape_query};
 pub use stream::{load_streaming, StreamingLoad};
-// The decoder's error type is public because `TypedWireError::error`
-// exposes it; `decode_value` itself stays crate-internal (ADR-0181 item 7).
-pub use typed_value::DecodeError;
+// The decoder itself and its error type are the facade's one tag table
+// (ADR-0743): `TypedWireError::error` exposes `relate::TypedValueError`,
+// named through the facade — the pull path's pins live in `typed_value`.
 
 /// Source connection and shape query for [`load_streaming`].
 #[derive(Debug, Clone)]

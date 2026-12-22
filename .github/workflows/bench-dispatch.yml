@@ -1,0 +1,124 @@
+name: Benchmark a PR (label)
+
+# Opt-in per-PR benchmark run on the private benchmarks harness (REL8-4093).
+#
+# A maintainer adds the `bench` label to a same-repository, non-draft PR; this
+# workflow dispatches relatedb/relate-benchmarks-private `benchmarks.yml` twice
+# (the nightly tier's suites): once for the PR head and once for the PR's
+# merge base with main, so the two records come from the same recipe and can be
+# compared with `dashboard/run.sh compare BASE HEAD`. It then comments the two
+# run links on the PR. Reporting, not gating.
+#
+# Security posture (same rule as loadtest-pair, #1953): `pull_request_target`,
+# so the workflow file that runs is the one on main, never the PR's copy,
+# which is the only reason the dispatch token is safe to hand to this job.
+# The job checks out NOTHING: it never executes PR code. The PR's code is
+# built later, in the benchmarks repository, on its own runners, and only for
+# a head that passed the guard below (same repository, not a draft, labelled).
+# The head sha is read from the live PR and validated as 40 hex digits. Only
+# the `labeled` event fires it, never a push: one `bench` label authorizes one
+# run for the head at that moment, and a later push needs the label removed and
+# added again.
+on:
+  # zizmor: ignore[dangerous-triggers] pull_request_target is the point: the
+  # workflow text that runs is main's, so the dispatch token never runs from
+  # PR-controlled workflow text; the job checks out no PR code (header above).
+  pull_request_target:
+    branches: [main]
+    types: [labeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-dispatch-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  dispatch:
+    name: Dispatch the benchmark runs
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft &&
+      contains(github.event.pull_request.labels.*.name, 'bench') &&
+      github.event.label.name == 'bench'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      # The dispatch needs a fine-grained token with Actions: write on the
+      # benchmarks repository only (BENCHMARKS_DISPATCH_TOKEN). Unset is a
+      # configuration state, not a broken PR: warn and stop, like sqlite-gate.
+      - id: token
+        env:
+          DISPATCH_TOKEN: ${{ secrets.BENCHMARKS_DISPATCH_TOKEN }}
+        run: |
+          if [ -n "${DISPATCH_TOKEN}" ]; then
+            echo "have=yes" >> "$GITHUB_OUTPUT"
+          else
+            echo "have=no" >> "$GITHUB_OUTPUT"
+            echo "::warning::BENCHMARKS_DISPATCH_TOKEN is not set: no benchmark run was dispatched. Set a fine-grained PAT with Actions: write on relatedb/relate-benchmarks-private."
+          fi
+
+      - name: Re-check the guard against the live PR, resolve the revisions
+        if: steps.token.outputs.have == 'yes'
+        id: rev
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # The payload can be stale by the time this runs: read the PR again.
+          info="$(gh pr view "$PR_NUMBER" --json isCrossRepository,isDraft,headRefOid,labels \
+            --jq '[.isCrossRepository, .isDraft, .headRefOid, ([.labels[].name] | index("bench") != null)] | @tsv')"
+          read -r cross draft head labelled <<<"$info"
+          if [ "$cross" != false ] || [ "$draft" != false ] || [ "$labelled" != true ]; then
+            echo "::error::PR #${PR_NUMBER} must be a same-repository, non-draft PR labelled bench (cross-repo=$cross draft=$draft labelled=$labelled)"
+            exit 1
+          fi
+          # The live head, not the payload's, is what gets benchmarked.
+          printf '%s' "$head" | grep -Eq '^[0-9a-f]{40}$' || { echo "::error::head is not a sha: $head"; exit 1; }
+          # The merge base with main: the commit the PR's own change starts from.
+          mb="$(gh api "repos/${GH_REPO}/compare/main...${head}" --jq .merge_base_commit.sha)"
+          printf '%s' "$mb" | grep -Eq '^[0-9a-f]{40}$' || { echo "::error::merge base is not a sha: $mb"; exit 1; }
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+          echo "base=$mb" >> "$GITHUB_OUTPUT"
+
+      - name: Dispatch the head and merge-base runs
+        if: steps.token.outputs.have == 'yes'
+        env:
+          GH_TOKEN: ${{ secrets.BENCHMARKS_DISPATCH_TOKEN }}
+          BENCH_REPO: relatedb/relate-benchmarks-private
+          HEAD: ${{ steps.rev.outputs.head }}
+          BASE: ${{ steps.rev.outputs.base }}
+        run: |
+          set -euo pipefail
+          for rev in "$BASE" "$HEAD"; do
+            gh workflow run benchmarks.yml --repo "$BENCH_REPO" --ref main \
+              -f tier=nightly -f scorecard=true -f ldbc=true -f snw=true -f lsqb=true -f snap=true \
+              -f relate_ref="$rev"
+          done
+
+      - name: Comment the run links on the PR
+        if: steps.token.outputs.have == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD: ${{ steps.rev.outputs.head }}
+          BASE: ${{ steps.rev.outputs.base }}
+        run: |
+          set -euo pipefail
+          runs="https://github.com/relatedb/relate-benchmarks-private/actions/workflows/benchmarks.yml"
+          {
+            echo "**Benchmark runs dispatched** (label \`bench\`, nightly tier: scorecard, LDBC, social-network, LSQB, SNAP)."
+            echo
+            echo "- head \`${HEAD:0:9}\`, merge base \`${BASE:0:9}\`: ${runs} (run names carry the revision)"
+            echo "- compare the two records in the benchmarks repository: \`dashboard/run.sh compare <base> <head>\`; a pair on different runner CPUs reads NOT COMPARABLE"
+            echo "- reporting only; nothing here gates the PR"
+          } > body.md
+          gh pr comment "$PR_NUMBER" --body-file body.md

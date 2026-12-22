@@ -9,7 +9,7 @@ use relate_model::CypherValue;
 
 use crate::escape::escape_control;
 use crate::layout::{compute_layout, separator_line, write_row_lines};
-use crate::notifications::format_complete_notifications;
+use crate::notifications::{format_complete_notifications, format_notifications};
 use crate::{Formatter, StatementMeta};
 
 impl Formatter {
@@ -21,42 +21,19 @@ impl Formatter {
         rows: &[IndexMap<String, CypherValue>],
         meta: StatementMeta<'_>,
     ) -> std::io::Result<()> {
-        // The plan presentation ACCOMPANIES the data (LABS-373): a PROFILE
-        // result keeps the wrapped statement's own rows, so the data table
-        // prints first and the plan table follows it, separated by a blank
-        // line. EXPLAIN carries no rows (ADR-0359), so its plan table
-        // prints alone — and a zero-column PROFILE (bare CREATE/SET/DELETE)
-        // shows its plan without an empty data table.
-        // This is the one owner of table-mode plan routing: the data table
-        // goes to `w`, the plan table and its notification block go to the
-        // caller's diagnostic writer (or `w` itself when there is none).
-        match meta.plan {
-            Some(view) => {
-                if !columns.is_empty() {
-                    self.write_data_table(w, columns, rows)?;
-                    // The separator belongs to the shared stream only; a
-                    // separate diagnostic writer starts with its own plan
-                    // table.
-                    if diagnostics.is_none() {
-                        writeln!(w)?;
-                    }
-                }
-                let plan_w: &mut dyn Write = match diagnostics {
-                    Some(diagnostics) => diagnostics,
-                    None => w,
-                };
-                write_plan_presentation(plan_w, &view, self.width)
+        if !columns.is_empty() {
+            self.write_data_table(w, columns, rows)?;
+            if meta.kind.has_plan() && diagnostics.is_none() {
+                writeln!(w)?;
             }
-            None => {
-                if columns.is_empty() {
-                    return Ok(());
-                }
-                // A plain run carries no plan and therefore no notification
-                // list (`StatementMeta::notifications` derives the empty
-                // list from the absent view), so no block follows the data.
-                self.write_data_table(w, columns, rows)?;
-                Ok(())
-            }
+        }
+        let sink: &mut dyn Write = match diagnostics {
+            Some(diagnostics) => diagnostics,
+            None => w,
+        };
+        match meta.plan() {
+            Some(view) => write_plan_presentation(sink, view, self.width),
+            None => format_notifications(sink, meta.notifications()),
         }
     }
 
@@ -135,7 +112,7 @@ impl Formatter {
         // CLI's stderr warning, the surface that owns the flag — never a
         // spelling in this shared crate (http/bolt/wasm/load have no such
         // flag to name).
-        if let Some(cap) = meta.row_cap {
+        if let Some(cap) = meta.row_cap() {
             writeln!(w, "> truncated: {} of {} rows shown", rows.len(), cap.total)?;
         }
         Ok(())
@@ -154,6 +131,22 @@ fn format_cell(val: &CypherValue) -> String {
     match val {
         CypherValue::Null => "<null>".to_string(),
         v => format!("{v}"),
+    }
+}
+
+/// The longest cell, in characters, a table or markdown grid renders
+/// (ADR-0691). A shared-payload value can expand to megabytes of text
+/// inside one cell; a grid cell that wraps over thousands of lines reads
+/// as noise, so the grid shows the head and an ellipsis. Presentation
+/// only: the JSON, CSV and wire formats carry the whole value.
+pub(crate) const MAX_CELL_CHARS: usize = 4096;
+
+/// `cell`, cut to [`MAX_CELL_CHARS`] characters with a trailing `…` when it
+/// is longer; the cell unchanged otherwise.
+fn elide_cell(cell: &str) -> std::borrow::Cow<'_, str> {
+    match cell.char_indices().nth(MAX_CELL_CHARS) {
+        Some((end, _)) => format!("{}…", &cell[..end]).into(),
+        None => cell.into(),
     }
 }
 
@@ -177,7 +170,10 @@ fn materialize_cells(
         .map(|row| {
             columns
                 .iter()
-                .map(|col| escape_control(&format_cell(crate::cell(row, col)), escape_pipe))
+                .map(|col| {
+                    let cell = format_cell(crate::cell(row, col));
+                    escape_control(&elide_cell(&cell), escape_pipe)
+                })
                 .collect()
         })
         .collect();

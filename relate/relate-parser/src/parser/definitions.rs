@@ -10,7 +10,8 @@
 //! <definition statement>   ::= DEFINE <procedure definition>
 //!                             | DEFINE <function definition>
 //! <procedure definition>   ::= PROCEDURE <qualified name> <callable input
-//!                              signature> [ <typed> ( <output fields> ) ]
+//!                              signature> [ <typed> ( <output fields> )
+//!                              | <typed> VOID ]
 //!                              { <procedure specification> }
 //! <function definition>    ::= FUNCTION <qualified name> <callable input
 //!                              signature> [ <typed> <value type> ]
@@ -39,7 +40,7 @@
 use super::*;
 use relate_names::SmallName;
 
-/// CIP-231 `<typed>`: the `::` separator or the `TYPED` marker word.
+/// `<typed>`: the `::` separator or the `TYPED` marker word.
 const TYPED_MARKER: &str = "typed";
 
 impl<'a> Parser<'a> {
@@ -98,7 +99,7 @@ impl<'a> Parser<'a> {
         let params = self.parse_local_input_signature(&name)?;
 
         let output = if self.at_typed_marker() {
-            Some(self.parse_local_output(kind, &name)?)
+            self.parse_local_output(kind, &name)?
         } else {
             None
         };
@@ -178,12 +179,9 @@ impl<'a> Parser<'a> {
                     // the front end (`local_callables`), which owns the
                     // shared statement/expression walkers; the literal
                     // type check below is local to the parse.
-                    if let (Some(t), Expr::Literal(lit)) = (&type_expr, &expr) {
-                        if let Some(rendered) = literal_type_mismatch(lit, t) {
-                            return Err(self.error(format!(
-                                "Type mismatch: expected to be {rendered} but was {}",
-                                literal_kind_name(lit)
-                            )));
+                    if let (Some(t), ExprKind::Literal(lit)) = (&type_expr, &expr.kind) {
+                        if let Some(message) = literal_argument_mismatch(lit, t) {
+                            return Err(self.error(message));
                         }
                     }
                     Some(expr)
@@ -258,14 +256,20 @@ impl<'a> Parser<'a> {
     /// Parses the declared output type after the `<typed>` marker:
     /// a procedure's `( field [:: type] , ... )` field list (42NAJ on
     /// `NOT NULL`) or a function's `<value type>` return type (42NAK).
+    /// A procedure's `VOID` declares no output at all -- the same
+    /// declaration as omitting the output list, so it returns `None`.
     fn parse_local_output(
         &mut self,
         kind: LocalCallableKind,
         callable: &SmallName,
-    ) -> ParseResult<LocalOutput> {
+    ) -> ParseResult<Option<LocalOutput>> {
         self.consume_typed_marker();
         match kind {
             LocalCallableKind::Procedure => {
+                if self.peek_is_ident("void") {
+                    self.next_token();
+                    return Ok(None);
+                }
                 self.expect(TokenType::LeftParen)?;
                 let mut fields = Vec::new();
                 if self.peek_type() != TokenType::RightParen {
@@ -303,7 +307,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 self.expect(TokenType::RightParen)?;
-                Ok(LocalOutput::Fields(fields))
+                Ok(Some(LocalOutput::Fields(fields)))
             }
             LocalCallableKind::Function => {
                 let t = self.parse_value_type()?;
@@ -315,7 +319,7 @@ impl<'a> Parser<'a> {
                         callable
                     )));
                 }
-                Ok(LocalOutput::Type(t))
+                Ok(Some(LocalOutput::Type(t)))
             }
         }
     }
@@ -395,6 +399,31 @@ fn literal_type_mismatch(lit: &LiteralValue, t: &TypeExpr) -> Option<String> {
     } else {
         Some(render_type(t))
     }
+}
+
+/// The 22NB1-style mismatch text for a literal call argument against the
+/// written parameter type, or `None` when it matches (or the type is too
+/// rich to contradict a literal -- runtime checking stays the doc'd
+/// deferral, ADR-0382). The same literal-only rule the parse applies to a
+/// literal default, read at the call site.
+pub fn literal_argument_mismatch(lit: &LiteralValue, t: &TypeExpr) -> Option<String> {
+    // Parameter types are nullable (`NOT NULL` is a parse error in a
+    // signature), so a NULL argument fits every type; an INTEGER argument
+    // widens to FLOAT.
+    if matches!(lit, LiteralValue::Null) {
+        return None;
+    }
+    if matches!(lit, LiteralValue::Integer(_))
+        && literal_type_mismatch(&LiteralValue::Float(0.0), t).is_none()
+    {
+        return None;
+    }
+    literal_type_mismatch(lit, t).map(|rendered| {
+        format!(
+            "Type mismatch: expected to be {rendered} but was {}",
+            literal_kind_name(lit)
+        )
+    })
 }
 
 /// The literal's own kind name for the 22NB1-style mismatch text.
@@ -509,7 +538,9 @@ mod tests {
                 assert_eq!(inner.definitions.len(), 1);
                 assert_eq!(inner.definitions[0].name, "isEven");
             }
-            other => panic!("expected a query body, got {other:?}"),
+            other @ crate::ast::LocalDefinitionBody::Expression(_) => {
+                panic!("expected a query body, got {other:?}")
+            }
         }
     }
 
@@ -585,6 +616,24 @@ mod tests {
             error.contains("is not supported as local function return type"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_procedure_declares_no_output_with_void() {
+        let definitions = |query: &str| parse(query).expect("parses").definitions;
+        let voided = definitions("DEFINE PROCEDURE foo() :: VOID { FINISH } CALL foo()");
+        let omitted = definitions("DEFINE PROCEDURE foo() { FINISH } CALL foo()");
+        assert_eq!(voided[0].output, omitted[0].output);
+        assert!(voided[0].output.is_none());
+        // Case-insensitive.
+        let lower = definitions("DEFINE PROCEDURE foo() :: void { FINISH } CALL foo()");
+        assert!(lower[0].output.is_none());
+    }
+
+    #[test]
+    fn void_is_not_a_function_return_type() {
+        let error = definition_err("DEFINE FUNCTION foo() :: VOID = 1 RETURN foo()");
+        assert!(error.contains("VOID"), "{error}");
     }
 
     #[test]

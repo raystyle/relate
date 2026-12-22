@@ -27,8 +27,9 @@ use serde::Serialize;
 
 use crate::answers;
 use crate::report::{git_state, write_pretty_json, Git, StoreOrigin};
-use crate::run::{execute, Stats, Watchdog};
+use crate::run::{execute, Stats};
 use crate::suite::{connect, open_graph, GraphOptions};
+use crate::watchdog::Watchdog;
 use crate::workload::{expected, query, IndexProfile, Query};
 use crate::{work_root, Result};
 use relate_test_support::profiler::sample;
@@ -148,9 +149,8 @@ pub fn query_loop(
     let t = Instant::now();
     let mut engine = Vec::new();
     while engine.is_empty() || t.elapsed() < seconds {
-        let (r, _) = execute(conn, &q.text, timeout, watchdog).map_err(|(status, msg)| {
-            format!("q{} iteration {}: {status}: {msg}", q.qid, engine.len() + 1)
-        })?;
+        let (r, _) = execute(conn, &q.text, timeout, watchdog)
+            .map_err(|err| format!("q{} iteration {}: {err}", q.qid, engine.len() + 1))?;
         engine.push(r.header.elapsed);
     }
     Ok(LoopStats {
@@ -214,7 +214,7 @@ pub fn profile(opts: &ProfileOptions) -> Result<ProfileSummary> {
     // The checked warmup: a query that answers wrongly is not worth
     // profiling.
     let (first, _) = execute(&mut conn, &q.text, opts.timeout, &watchdog)
-        .map_err(|(status, msg)| format!("q{} warmup: {status}: {msg}", q.qid))?;
+        .map_err(|err| format!("q{} warmup: {err}", q.qid))?;
     if let Some(exp) = expected.get(&q.qid) {
         if let Some(diff) = answers::diff(&first, exp) {
             return Err(format!(

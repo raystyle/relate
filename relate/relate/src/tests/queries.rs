@@ -121,7 +121,9 @@ fn auto_parameterized_return_keeps_authored_column_names() {
 }
 
 /// `all(x IN [1, 2] WHERE …)` and `all(x IN ['Clara'] WHERE …)` share a
-/// template. The string list is still a compile-time type error.
+/// template. The string list is still a compile-time type error — this
+/// pins REL8-1120's optimistic-hit retry leg from the plain-query side;
+/// `tests/plan_cache`'s retry test asserts the cache-served antecedent.
 #[test]
 fn all_quantifier_over_a_string_list_stays_a_compile_error() {
     let db = Database::open(":memory:").unwrap();
@@ -490,7 +492,7 @@ fn match9_var_length_rel_list() {
             let nums: Vec<_> = xs
                 .iter()
                 .map(|v| match v {
-                    Value::Relationship(rel) => rel.properties.get("num").cloned(),
+                    Value::Relationship(rel) => rel.properties().get("num").cloned(),
                     other => panic!("not a rel: {other:?}"),
                 })
                 .collect();
@@ -597,7 +599,7 @@ fn cip_expression_types_reductions_and_values() {
     assert_eq!(r.rows[0][2], Value::Float(5.0));
     assert!(matches!(
         &r.rows[0][3],
-        Value::Vector { values, .. } if values.len() == 3
+        Value::Vector { coords, .. } if coords.len() == 3
     ));
 
     let r = c
@@ -656,9 +658,26 @@ fn cip_expression_types_reductions_and_values() {
         .unwrap();
     assert_eq!(r.rows, vec![vec![Value::Float(f64::INFINITY)]]);
 }
+
+/// `eq_non_null` answers false for a null on either side, which is what
+/// lets `nullif` drop its own null guard: a null operand keeps the first
+/// value (three-valued NULLIF).
+#[test]
+fn nullif_keeps_the_first_value_on_a_null_operand() {
+    let db = Database::open(":memory:").unwrap();
+    let mut c = db.connect().unwrap();
+    let r = c
+        .query(
+            "RETURN NULLIF(null, 1) AS null_first, NULLIF(1, null) AS null_second, \
+             NULLIF(null, null) AS both_null",
+        )
+        .unwrap();
+    assert_eq!(r.rows[0], vec![Value::Null, Value::Int(1), Value::Null]);
+}
+
 /// A deleted entity stays addressable through the variable that bound it:
 /// the row keeps an **empty tombstone** (the same id, no labels, no
-/// properties — a returned deleted node renders `()`, CIP-202 [21]-[24]),
+/// properties — a returned deleted node renders `()`),
 /// so a later `MATCH` on the same variable still matches it while the
 /// store no longer holds the node. Property *reads* against the deleted
 /// entity are refused (`DeletedEntityAccess`).
@@ -673,8 +692,8 @@ fn deleted_node_binding_remains_as_empty_tombstone() {
     let Value::Node(node) = &result.rows[0][0] else {
         panic!("deleted binding should remain a node value");
     };
-    assert!(node.labels.is_empty());
-    assert!(node.properties.is_empty());
+    assert!(node.labels().is_empty());
+    assert!(node.properties().is_empty());
 }
 
 /// A later `MATCH` on the deleted-but-bound variable still matches it: the
@@ -704,11 +723,11 @@ fn symbol_file(path: &str, names: &[&str]) -> Value {
         .map(|name| {
             let mut symbol = BTreeMap::new();
             symbol.insert("name".to_string(), Value::String((*name).into()));
-            Value::Map(symbol.into())
+            Value::map(symbol)
         })
         .collect();
     file.insert("symbols".to_string(), Value::List(symbols.into()));
-    Value::Map(file.into())
+    Value::map(file)
 }
 
 #[test]

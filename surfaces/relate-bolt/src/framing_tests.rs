@@ -112,15 +112,17 @@ fn signatures(batch: &[Vec<u8>]) -> Vec<u8> {
 
 #[test]
 fn the_chunk_rule_tells_noop_end_and_body_and_enforces_the_cap() {
-    assert_eq!(chunk(0, 0).unwrap(), Chunk::Noop);
-    assert_eq!(chunk(0, 5).unwrap(), Chunk::End);
-    assert_eq!(chunk(7, 0).unwrap(), Chunk::Body(7));
+    assert_eq!(chunk(0, 0, MAX_MESSAGE_BYTES).unwrap(), Chunk::Noop);
+    assert_eq!(chunk(0, 5, MAX_MESSAGE_BYTES).unwrap(), Chunk::End);
+    assert_eq!(chunk(7, 0, MAX_MESSAGE_BYTES).unwrap(), Chunk::Body(7));
     assert_eq!(
-        chunk(u16::MAX, MAX_MESSAGE_BYTES - 65535).unwrap(),
+        chunk(u16::MAX, MAX_MESSAGE_BYTES - 65535, MAX_MESSAGE_BYTES).unwrap(),
         Chunk::Body(65535)
     );
     assert_eq!(
-        chunk(1, MAX_MESSAGE_BYTES).unwrap_err().kind(),
+        chunk(1, MAX_MESSAGE_BYTES, MAX_MESSAGE_BYTES)
+            .unwrap_err()
+            .kind(),
         ErrorKind::InvalidData
     );
 }
@@ -219,30 +221,32 @@ fn a_partial_message_past_the_buffer_bound_fails() {
 fn a_trickled_message_carries_its_scan_cursor() {
     let message = chunked(&[b"ab", b"cd", b"ef"]);
     let mut framer = Framer::new();
-    // One complete chunk and a partial second body: the cursor holds that
-    // body and its accumulated payload, and waits on the second header.
     framer.pending.extend_from_slice(&message[..7]);
     let framed = framer.frame_complete().unwrap();
     assert!(framed.messages.is_empty());
-    assert_eq!(framer.scan.at, 4);
-    assert_eq!(framer.scan.payload_len, 2);
-    assert_eq!(framer.scan.bodies, bodies(&[(2, 4)]));
-    // The body completes and the third header is parsed: the cursor moves
-    // past both without re-parsing the first chunk.
+    assert_eq!(
+        framer.scan,
+        Scan::Partial {
+            payload_len: 2,
+            bodies: bodies(&[(2, 4)]),
+        }
+    );
+    assert_eq!(framer.scan.header_offset(0), 4);
     framer.pending.extend_from_slice(&message[7..12]);
     let framed = framer.frame_complete().unwrap();
     assert!(framed.messages.is_empty());
-    assert_eq!(framer.scan.at, 12);
-    assert_eq!(framer.scan.payload_len, 6);
-    assert_eq!(framer.scan.bodies, bodies(&[(2, 4), (6, 8), (10, 12)]));
-    // The terminator assembles the payload from the carried ranges, and
-    // the drained buffer leaves the cursor at a fresh message.
+    assert_eq!(
+        framer.scan,
+        Scan::Partial {
+            payload_len: 6,
+            bodies: bodies(&[(2, 4), (6, 8), (10, 12)]),
+        }
+    );
+    assert_eq!(framer.scan.header_offset(0), 12);
     framer.pending.extend_from_slice(&message[12..]);
     let framed = framer.frame_complete().unwrap();
     assert_eq!(framed.messages, [b"abcdef".to_vec()]);
-    assert_eq!(framer.scan.at, 0);
-    assert_eq!(framer.scan.payload_len, 0);
-    assert!(framer.scan.bodies.is_empty());
+    assert_eq!(framer.scan, Scan::Idle);
     assert!(framer.pending.is_empty());
 }
 
@@ -256,8 +260,7 @@ fn a_trickled_multi_chunk_message_frames_once() {
     let mut stream = reads(message.iter().map(|byte| vec![*byte]).collect());
     let batch = framer.next_batch(&mut stream, None).unwrap().unwrap();
     assert_eq!(batch, [payload]);
-    assert_eq!(framer.scan.at, 0);
-    assert!(framer.scan.bodies.is_empty());
+    assert_eq!(framer.scan, Scan::Idle);
     assert!(framer.next_batch(&mut stream, None).unwrap().is_none());
 }
 

@@ -2,12 +2,10 @@
 //! clause family, the fold's declines, and the error texts — the sibling of
 //! the lowering code they exercise.
 
+use super::test_support::lower;
 use super::*;
+use relate_model::Spanned;
 use relate_test_support::run_with_big_stack;
-
-fn lower(query: &str) -> mdb::Query {
-    lower_statement(&cl::parse(query).unwrap()).unwrap()
-}
 
 fn lower_err(query: &str) -> String {
     lower_statement(&cl::parse(query).unwrap())
@@ -24,39 +22,38 @@ fn depth_cap_message() -> String {
     )
 }
 
+/// The optional `CYPHER <version>` statement preamble is a parse-level no-op
+/// (ADR-0584: CYPHER 25 is the one admitted spelling): the formerly
+/// gated Cypher-25-only forms — string interpolation (CIP-261), the
+/// `vector()` value function (CIP-214), the `SEARCH` clause (CIP-224),
+/// the two-argument temporal constructor (CIP-228), and the plain
+/// `RETURN 1 AS n` body — lower to exactly the same IR under an
+/// explicit `CYPHER 25` and no prefix at all, for any whitespace after
+/// the preamble (the historical query-text prefix sniff missed
+/// `CYPHER 25\n…`).
 #[test]
-fn lowers_cypher_version_preamble_regardless_of_whitespace() {
-    // The preamble is tokenized, not textual: space, newline, and tab
-    // between `CYPHER 5` and the statement body all lower to the same
-    // typed `cypher_version`.
-    for src in [
-        "CYPHER 5 RETURN 1 AS n",
-        "CYPHER 5\nRETURN 1 AS n",
-        "CYPHER 5\tRETURN 1 AS n",
+fn formerly_gated_forms_lower_identically_under_every_spelling() {
+    for body in [
+        "RETURN s'a{1}b' AS r",
+        "RETURN vector([1.0], 2, FLOAT32) AS v",
+        "MATCH (n:Doc) SEARCH n IN (VECTOR INDEX docs FOR [1.0] LIMIT 2) RETURN n",
+        "RETURN date('2024-06-27', 'yyyy-MM-dd') AS x",
+        "RETURN 1 AS n NEXT RETURN 2 AS m",
+        "RETURN 1 AS n",
     ] {
-        assert_eq!(lower(src).cypher_version, Some(5), "for {src:?}");
+        let unprefixed = lower(body);
+        for prefixed in [
+            format!("CYPHER 25 {body}"),
+            format!("CYPHER 25\n{body}"),
+            format!("CYPHER 25\t{body}"),
+        ] {
+            assert_eq!(
+                lower(&prefixed),
+                unprefixed,
+                "the preamble changes the lowering of {body:?}"
+            );
+        }
     }
-    assert_eq!(lower("CYPHER 25 RETURN 1 AS n").cypher_version, Some(25));
-    assert_eq!(lower("RETURN 1 AS n").cypher_version, None);
-}
-
-#[test]
-fn next_stages_inherit_cypher_version() {
-    let query = lower("CYPHER 5 RETURN 1 AS n NEXT RETURN 2 AS m");
-    assert_eq!(query.cypher_version, Some(5));
-    let next = query.next.as_deref().expect("NEXT stage");
-    assert_eq!(next.cypher_version, Some(5));
-}
-
-#[test]
-fn subquery_bodies_do_not_carry_the_preamble() {
-    // Nested bodies observe the enclosing statement's version through the
-    // executor's QueryCtx at runtime; the lowered IR itself stays `None`.
-    let query = lower("CYPHER 5 CALL { RETURN 1 AS x } RETURN x");
-    let mdb::Clause::CallSubquery { query: inner, .. } = &query.parts[0].clauses[0] else {
-        panic!("expected CALL subquery")
-    };
-    assert_eq!(inner.cypher_version, None);
 }
 
 #[test]
@@ -89,7 +86,7 @@ fn preserves_dynamic_label_and_property_ir() {
             ..
         })
     ));
-    let mdb::Clause::Set { items } = &clauses[1] else {
+    let mdb::Clause::Set { items, .. } = &clauses[1] else {
         panic!("expected SET")
     };
     assert!(matches!(
@@ -104,7 +101,7 @@ fn preserves_dynamic_label_and_property_ir() {
         mdb::SetItem::Labels { ref labels, .. }
             if matches!(labels.as_slice(), [mdb::LabelExpr::Dynamic { .. }])
     ));
-    let mdb::Clause::Remove { items } = &clauses[2] else {
+    let mdb::Clause::Remove { items, .. } = &clauses[2] else {
         panic!("expected REMOVE")
     };
     assert!(matches!(
@@ -113,6 +110,57 @@ fn preserves_dynamic_label_and_property_ir() {
             target: mdb::Expr::DynamicProperty { .. }
         }
     ));
+}
+
+/// A pattern-position label expression lowers with its positive base in
+/// the retained list and the complete expression beside it: a static
+/// conjunction's base is its whole operand list (a grouped spelling
+/// flattened exactly a flat chain's), a mixed expression's base is the
+/// `And` spine's plain leaves — the names every matching node carries,
+/// which a seek keys on — and a bare negation or disjunction answers an
+/// empty base, its requirement staying in the expression alone.
+#[test]
+fn pattern_label_expression_lowers_with_its_positive_base() {
+    let lowered = |cypher: &str| -> (Vec<String>, Option<String>) {
+        let query = lower(cypher);
+        let mdb::Clause::Match { patterns, .. } = &query.parts[0].clauses[0] else {
+            panic!("{cypher}: expected MATCH");
+        };
+        let node = &patterns[0].nodes[0];
+        (
+            node.label_names().map(|label| label.to_string()).collect(),
+            node.label_expr.as_ref().map(|expr| format!("{expr:?}")),
+        )
+    };
+    assert_eq!(
+        lowered("MATCH (n:A&B) RETURN n"),
+        (
+            vec!["A".to_string(), "B".to_string()],
+            Some("And([Label(A), Label(B)])".to_string())
+        )
+    );
+    assert_eq!(
+        lowered("MATCH (n:Cell&!Symbol) RETURN n"),
+        (
+            vec!["Cell".to_string()],
+            Some("And([Label(Cell), Not(Label(Symbol))])".to_string())
+        )
+    );
+    assert_eq!(
+        lowered("MATCH (n:!Symbol) RETURN n"),
+        (Vec::new(), Some("Not(Label(Symbol))".to_string()))
+    );
+    assert_eq!(
+        lowered("MATCH (n:A|B) RETURN n"),
+        (Vec::new(), Some("Or([Label(A), Label(B)])".to_string()))
+    );
+    assert_eq!(
+        lowered("MATCH (n:C&(A|B)) RETURN n"),
+        (
+            vec!["C".to_string()],
+            Some("And([Label(C), Or([Label(A), Label(B)])])".to_string())
+        )
+    );
 }
 
 #[test]
@@ -208,9 +256,13 @@ fn var_length_lowering_matches_parenthesized_group_ir() {
     // The compact `nodes`/`rels` view is retained (the eval-pattern
     // engine walks it); the group form never had one. The ENGINE path
     // is the elements — identical above.
-    assert_eq!(compact.rels[0].min_hops, 1);
-    assert_eq!(compact.rels[0].max_hops, Some(2));
-    assert!(compact.rels[0].var_length);
+    assert_eq!(
+        compact.rels[0].quantification,
+        mdb::RelQuantification::VarLength {
+            min: 1,
+            max: Some(2),
+        }
+    );
 }
 
 /// The postfix quantifier (`-{m,n}`, CIP-28 Form 5) and the path-mode
@@ -236,11 +288,21 @@ fn postfix_quantifier_and_mode_prefix_share_the_quantified_ir() {
     let (legacy_rel, postfix_rel) = (rel_of(&legacy_qpp), rel_of(&postfix_qpp));
     assert_eq!(legacy_rel.types, postfix_rel.types);
     assert_eq!(legacy_rel.direction, postfix_rel.direction);
-    assert!(!legacy_rel.var_length && !postfix_rel.var_length);
-    assert_eq!((legacy_rel.min_hops, legacy_rel.max_hops), (1, Some(1)));
-    // The postfix spelling keeps its `quantified` marker: an inline
-    // rel WHERE keeps its per-traversed-edge semantics there.
-    assert!(!legacy_rel.quantified && postfix_rel.quantified);
+    assert_eq!(
+        legacy_rel.quantification,
+        mdb::RelQuantification::SingleFixed
+    );
+    assert_eq!(
+        postfix_rel.quantification,
+        mdb::RelQuantification::PostfixQuantified
+    );
+    assert_eq!(
+        postfix.rels[0].quantification,
+        mdb::RelQuantification::PostfixVarLength {
+            min: 1,
+            max: Some(2),
+        }
+    );
 
     let trailed = pattern_of("MATCH p = TRAIL (x)-[:knows*1..2]-(y) RETURN p");
     let trailed_group = pattern_of("MATCH p = TRAIL (x)(()-[:knows]-()){1,2}(y) RETURN p");
@@ -289,23 +351,27 @@ fn var_length_chain_keeps_interior_nodes_as_group_targets() {
 /// applies its own accounting before these ever reach lowering).
 fn wrap_in_call(stmt: cl::Statement) -> cl::Statement {
     cl::Statement {
-        clauses: vec![cl::Clause::CallSubquery(cl::CallSubqueryClause {
-            statement: stmt,
-            scope: cl::CallScope::None,
-            optional: false,
-            in_transactions: None,
-        })],
+        clauses: vec![cl::Clause::CallSubquery(Spanned::synthetic(
+            cl::CallSubqueryClause {
+                statement: stmt,
+                scope: cl::CallScope::None,
+                optional: false,
+                in_transactions: None,
+                origin: relate_parser::CallOrigin::Written,
+            },
+        ))],
         ..cl::Statement::default()
     }
 }
 
 fn return_one_statement() -> cl::Statement {
     cl::Statement {
-        clauses: vec![cl::Clause::Return(cl::ReturnClause {
+        clauses: vec![cl::Clause::Return(Spanned::synthetic(cl::ReturnClause {
             group_by: None,
             distinct: false,
             items: vec![cl::ReturnItem {
-                expr: cl::Expr::Literal(cl::LiteralValue::Integer(1)),
+                alias_span: Default::default(),
+                expr: cl::Expr::unspanned(cl::ExprKind::Literal(cl::LiteralValue::Integer(1))),
                 // Aliased: this statement is also wrapped in `CALL { … }`
                 // bodies by `nested_call_statement`, and a CALL-subquery
                 // RETURN item must be aliased (Neo4j 42N21).
@@ -316,7 +382,7 @@ fn return_one_statement() -> cl::Statement {
             order_by: vec![],
             skip: None,
             limit: None,
-        })],
+        }))],
         ..cl::Statement::default()
     }
 }
@@ -339,6 +405,7 @@ fn union_chain_statement(arms: usize) -> cl::Statement {
         stmt = cl::Statement {
             clauses: return_one_statement().clauses,
             union: Some(Box::new(cl::UnionPart {
+                span: Default::default(),
                 all: false,
                 statement: stmt,
             })),
@@ -370,7 +437,7 @@ fn nested_call_subquery_limit_is_rejected_like_top_level() {
 
 #[test]
 fn conditional_and_foreach_bodies_are_validated_like_top_level() {
-    // CIP-135 `WHEN ... THEN { ... }` branch bodies are full statements.
+    // `WHEN ... THEN { ... }` branch bodies are full statements.
     let err = lower_err("WHEN true THEN { RETURN 1 AS x LIMIT -1 } ELSE { RETURN 2 AS x }");
     assert!(err.contains("NegativeIntegerArgument"), "{err}");
     // FOREACH bodies share the enclosing scope and take the write rules.
@@ -397,6 +464,37 @@ fn param_property_shorthand_inside_subquery_expressions_is_rejected() {
             "wrong error for {query}: {err}"
         );
     }
+}
+
+#[test]
+fn param_property_shorthand_inside_expression_patterns_is_rejected() {
+    // The pattern an expression embeds -- a WHERE pattern predicate (the
+    // bare spelling and the exists() argument), a pattern comprehension,
+    // a shortestPath() argument -- is a MATCH pattern exactly like a
+    // MATCH clause's own; the `$props` whole-map shorthand is CREATE-only
+    // in all of them, whatever boolean structure nests it.
+    for query in [
+        "MATCH (a:L1), (b) WHERE (a:L1 $props)-[:R]->(b) RETURN a",
+        "MATCH (a:L1), (b) WHERE exists((a:L1 $props)-[:R]->(b)) RETURN a",
+        "MATCH (a) RETURN [(a:L1 $props)-[:R]->(b) | b] AS y",
+        "MATCH p = shortestPath((a:L1 $props)-[:R]->(b)) RETURN p",
+        "MATCH (a:L1) WITH a WHERE NOT ((a:L1 $props)-[:R]->(a)) OR true RETURN a",
+        // A relationship element's own shorthand, in the same predicate,
+        // and a pattern predicate inside an element-pattern WHERE.
+        "MATCH (a:L1), (b) WHERE (a:L1)-[r:R $props]->(b) RETURN a",
+        "MATCH (x WHERE (b:L1 $props)-[:R]->(x)) RETURN x",
+    ] {
+        let err = lower_err(query);
+        assert!(
+            err.contains("InvalidParameterUse"),
+            "wrong error for {query}: {err}"
+        );
+    }
+    // The legal spellings keep lowering: a literal map with a parameter
+    // *value* is not the whole-map shorthand, and CREATE keeps it.
+    lower("MATCH (a:L1 {t: $v})-[:R]->(b) RETURN a");
+    lower("MATCH (a:L1)-[:R {w: $v}]->(b) RETURN a");
+    lower("CREATE (n:L1 $props)");
 }
 
 #[test]
@@ -717,4 +815,18 @@ fn temporal_fold_declines_parameters_and_clock_forms() {
         matches!(folded, mdb::Expr::RuntimeValue(_)),
         "date({{year: 1984}}) must fold, got {folded:?}"
     );
+}
+/// A shipped list-returning collection function in a boolean position
+/// answers ADR-0715's coercion rule through the boundary's own validation
+/// sequence: the name is default surface, so no admission gate answers
+/// first.
+#[test]
+fn a_shipped_list_returning_call_in_a_boolean_position_answers_the_coercion_rule() {
+    let error = lower_err("RETURN true AND coll.zip([1], [2])");
+    assert!(
+        error.contains("Cannot coerce LIST to BOOLEAN")
+            || error.contains("Coercion of list to boolean"),
+        "the boolean-position rule must answer for a shipped name: {error}"
+    );
+    assert!(!error.contains("UnknownFunction"), "{error}");
 }

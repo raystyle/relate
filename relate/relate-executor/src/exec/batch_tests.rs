@@ -224,6 +224,29 @@ fn error_parity_on_a_bad_bound_operand() {
     .unwrap();
 }
 
+/// A non-string subject under `=~` is null for its row — the same
+/// answer on both paths, never a query error: `length` is an integer, a
+/// string and missing across the population, and only the string row
+/// whole-matches.
+#[test]
+fn a_non_string_regex_subject_is_null_on_both_paths() {
+    let g = comments();
+    let matched = differential(
+        &g,
+        "MATCH (c:Comment) WHERE c.length =~ 'm.*' RETURN c.id LIMIT 99",
+        true,
+    )
+    .unwrap();
+    assert_eq!(ids(&matched, "c.id"), vec!["textual"]);
+    let none = differential(
+        &g,
+        "MATCH (c:Comment) WHERE c.length =~ 'a.*' RETURN c.id LIMIT 99",
+        true,
+    )
+    .unwrap();
+    assert!(none.rows.is_empty());
+}
+
 /// The engagement gate's declines: every shape the chain cannot prove
 /// keeps the per-row path, answering identically.
 #[test]
@@ -234,14 +257,6 @@ fn the_gate_declines_every_unsupported_shape() {
         "MATCH (c:Comment)-[:T]->(:Root) WHERE c.length > 1000 RETURN count(c.id)",
         // OPTIONAL keeps the per-row null-binding arm.
         "OPTIONAL MATCH (c:Comment) WHERE c.length > 1000 RETURN count(c.id)",
-        // A pattern property map stays with node_ok's map check.
-        "MATCH (c:Comment {length: 2000}) RETURN count(c.id)",
-        // OR / NOT keep the per-row tree walk.
-        "MATCH (c:Comment) WHERE c.length > 1000 OR c.archived IS NULL RETURN count(c.id)",
-        "MATCH (c:Comment) WHERE NOT c.length > 1000 RETURN count(c.id)",
-        // Two properties of the row compared: the bound is not
-        // row-invariant.
-        "MATCH (c:Comment) WHERE c.length > c.archived RETURN count(c.id)",
         // A function over the row.
         "MATCH (c:Comment) WHERE size(c.id) > 3 RETURN count(c.id)",
         // Bindings carried into the clause: not the unbound seed row.
@@ -249,17 +264,36 @@ fn the_gate_declines_every_unsupported_shape() {
         // A sink projection runs in the match sink.
         "MATCH (c:Comment) WHERE c.length > 1000 RETURN c.id",
         "MATCH (c:Comment) WHERE c.length > 1000 RETURN c.id ORDER BY c.id",
-        // DISTINCT + LIMIT takes the cap.
-        "MATCH (c:Comment) WHERE c.length > 1000 RETURN DISTINCT c.id LIMIT 2",
         // A second pattern in the same MATCH.
         "MATCH (c:Comment), (r:Root) WHERE c.length > 1000 RETURN count(c.id)",
         // A named path.
-        "MATCH p = (c:Comment) WHERE c.length > 1000 RETURN count(p)",
-        // A mirrored comparison keeps the per-row spelling.
-        "MATCH (c:Comment) WHERE 1000 < c.length RETURN count(c.id)",
+        "MATCH p = (c:Comment) WHERE c.length > 1000 RETURN p",
     ] {
         differential(&g, cypher, false).unwrap();
     }
+    // Inline scope-invariant property maps are admitted by ZeroHopBatchPlan.
+    differential(
+        &g,
+        "MATCH (c:Comment {length: 2000}) RETURN count(c.id)",
+        true,
+    )
+    .unwrap();
+}
+
+/// A named `DISTINCT` feeds the clause's first-seen pass (ADR-0555 §3,
+/// ADR-0660), so the chain serves the shape unbounded and pushes each row
+/// into the seen-set — the answer is the per-row path's, and no `LIMIT`
+/// rides the scan (a distinct suffix's `want` is the distinct cap's, which a
+/// `WHERE`-bearing clause takes from the walker).
+#[test]
+fn a_distinct_fold_opens_the_gate_for_a_distinct_suffix() {
+    let g = comments();
+    differential(
+        &g,
+        "MATCH (c:Comment) WHERE c.length > 1000 RETURN DISTINCT c.id LIMIT 2",
+        true,
+    )
+    .unwrap();
 }
 
 /// A nondeterministic bound keeps its per-row evaluation (its value may
@@ -393,4 +427,112 @@ fn fallback_columns_never_skip() {
     .unwrap();
     assert_eq!(past.rows, vec![vec![Value::Int(0)]]);
     assert_eq!(take_zone_skips(), 0, "no bounds, no skip");
+}
+
+#[test]
+fn single_node_boolean_bytecode_predicate_engages_and_matches_walker() {
+    let g = Builder::new().done();
+    exec_autocommit(
+        &g,
+        "CREATE (:Person {age: 25, score: 2, min_score: 5}),
+               (:Person {age: 15, score: 3, min_score: 1}),
+               (:Person {age: 30, score: 10, min_score: 8}),
+               (:Person {age: 18, score: 8, min_score: 12})",
+    )
+    .unwrap();
+    // OR
+    let res = differential(
+        &g,
+        "MATCH (n:Person) WHERE n.age > 20 OR n.score < 5 RETURN n LIMIT 10",
+        true,
+    )
+    .unwrap();
+    assert_eq!(res.rows.len(), 3);
+
+    let counted = differential(
+        &g,
+        "MATCH (n:Person) WHERE n.age > 20 OR n.score < 5 RETURN count(n)",
+        true,
+    )
+    .unwrap();
+    assert_eq!(counted.rows, vec![vec![Value::Int(3)]]);
+
+    // NOT (...)
+    let not_res = differential(
+        &g,
+        "MATCH (n:Person) WHERE NOT (n.age <= 20) RETURN count(n)",
+        true,
+    )
+    .unwrap();
+    assert_eq!(not_res.rows, vec![vec![Value::Int(2)]]);
+
+    // Mirrored comparison (bound < prop)
+    let mirrored = differential(
+        &g,
+        "MATCH (n:Person) WHERE 20 < n.age RETURN count(n)",
+        true,
+    )
+    .unwrap();
+    assert_eq!(mirrored.rows, vec![vec![Value::Int(2)]]);
+
+    // Two-property comparison (n.score > n.min_score)
+    let two_prop = differential(
+        &g,
+        "MATCH (n:Person) WHERE n.score > n.min_score RETURN count(n)",
+        true,
+    )
+    .unwrap();
+    assert_eq!(two_prop.rows, vec![vec![Value::Int(2)]]);
+}
+
+#[test]
+fn batch_predicate_syntactic_perturbations_engage_identically() {
+    let g = Builder::new().done();
+    exec_autocommit(
+        &g,
+        "CREATE (:Person {age: 25, score: 2, min_score: 5}),
+               (:Person {age: 15, score: 3, min_score: 1}),
+               (:Person {age: 30, score: 10, min_score: 8}),
+               (:Person {age: 18, score: 8, min_score: 12})",
+    )
+    .unwrap();
+
+    // Base query: clause WHERE
+    let q_base = "MATCH (n:Person) WHERE n.age > 20 RETURN count(n)";
+    let res_base = differential(&g, q_base, true).unwrap();
+
+    // Perturbation 1: inline WHERE (engages batch chain identically, answers identically)
+    let q_inline = "MATCH (n:Person WHERE n.age > 20) RETURN count(n)";
+    let res_inline = differential(&g, q_inline, true).unwrap();
+    assert_eq!(res_base.rows, res_inline.rows);
+
+    // Perturbation 2: Mirrored comparison
+    let q_mirrored = "MATCH (n:Person) WHERE 20 < n.age RETURN count(n)";
+    let res_mirrored = differential(&g, q_mirrored, true).unwrap();
+    assert_eq!(res_base.rows, res_mirrored.rows);
+
+    // Perturbation 3: $param vs literal
+    let mut params = BTreeMap::new();
+    params.insert("target_age".into(), Value::Int(20));
+    let batched_p = try_exec_cypher_params(
+        &g,
+        "MATCH (n:Person) WHERE n.age > $target_age RETURN count(n)",
+        &params,
+    )
+    .unwrap();
+    assert_eq!(take_batch_engagements(), 1);
+    assert_eq!(res_base.rows, batched_p.rows);
+
+    // Perturbation 4: Multi-predicate boolean combinations (OR, NOT, 2-prop)
+    let q_or = "MATCH (n:Person) WHERE n.age > 20 OR n.score > 5 RETURN count(n)";
+    let res_or = differential(&g, q_or, true).unwrap();
+    assert_eq!(res_or.rows, vec![vec![Value::Int(3)]]);
+
+    let q_not = "MATCH (n:Person) WHERE NOT (n.age <= 20) RETURN count(n)";
+    let res_not = differential(&g, q_not, true).unwrap();
+    assert_eq!(res_not.rows, res_base.rows);
+
+    let q_2prop = "MATCH (n:Person) WHERE n.score > n.min_score RETURN count(n)";
+    let res_2prop = differential(&g, q_2prop, true).unwrap();
+    assert_eq!(res_2prop.rows, vec![vec![Value::Int(2)]]);
 }

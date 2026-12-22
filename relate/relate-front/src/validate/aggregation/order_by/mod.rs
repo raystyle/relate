@@ -10,14 +10,16 @@
 //!   `WHERE` may name after a DISTINCT or aggregating projection.
 
 use relate_error::{EngineError, ErrorKind};
-use relate_parser::{Clause, Expr};
+use relate_parser::{Clause, Expr, ExprKind};
 
 use super::{is_direct_aggregation, is_projected_item, projection_parts, ProjectionParts};
-use crate::agg::{contains_aggregation, projection_aggregates};
-use crate::ast::collect::interp_embeds;
+use crate::agg::{
+    contains_aggregation, historical_enter_child, infix_sides, projection_aggregates,
+};
+use crate::ast::tree::{walk_expr_with, SubqueryDescent};
 
 mod projection;
-pub(super) use self::projection::{check_projection_order_by, check_projection_where};
+pub(super) use self::projection::check_projection_subclauses;
 
 /// The three-way ORDER BY mode of a projection (ADR-0453), classified once
 /// from the same inputs every consumer reads: `DISTINCT` (its items are the
@@ -32,7 +34,7 @@ enum ProjectionMode {
 
 /// Classify a projection's ORDER BY mode once — the single owner of the
 /// three-way decision both [`validate_order_by_aggregation`] and
-/// [`check_projection_order_by`] route on.
+/// [`check_projection_subclauses`] route on.
 fn projection_mode(parts: &ProjectionParts) -> ProjectionMode {
     if parts.distinct {
         ProjectionMode::Distinct
@@ -64,7 +66,7 @@ pub fn validate_order_by_aggregation(clauses: &[Clause]) -> Result<(), EngineErr
                 // No aggregate item, no GROUP BY, no DISTINCT — ORDER BY
                 // must not use aggregation.
                 ProjectionMode::Plain => {
-                    return Err(EngineError::semantic(ErrorKind::InvalidAggregation, "aggregation functions are not allowed in ORDER BY when clause has no aggregation".to_string()));
+                    return Err(EngineError::semantic(ErrorKind::InvalidAggregation, "aggregation functions are not allowed in ORDER BY when clause has no aggregation".to_string()).located(ob.expr.span));
                 }
                 // An aggregating or DISTINCT clause (ADR-0453): an ORDER BY
                 // aggregation expression recomputes over the group — only
@@ -78,76 +80,35 @@ pub fn validate_order_by_aggregation(clauses: &[Clause]) -> Result<(), EngineErr
     Ok(())
 }
 
-/// Recursively check an ORDER BY expression that contains aggregation:
-/// every aggregation sub-expression is valid (it recomputes over the
-/// group, ADR-0453); every non-aggregate part must be simple.
+/// Check an ORDER BY expression that contains aggregation: every
+/// aggregation sub-expression is valid (it recomputes over the group,
+/// ADR-0453); every non-aggregate side of a mixed Binary, Comparison, or
+/// ChronologicalCompare must be simple.
 ///
-/// Entry invariant: `contains_aggregation(expr)`. Every call site — the
-/// top-level guard in `validate_order_by_aggregation` and the per-side /
-/// per-arg dispatch below — only reaches this function with an expression
-/// that contains aggregation.
+/// Rides the shared self-capping walker over [`historical_enter_child`],
+/// pruning at direct aggregation calls (whose arguments are the aggregation's
+/// own inputs) and descending only into children that contain aggregation.
 fn check_ob_agg_sub_exprs(
     expr: &Expr,
     items: &[relate_parser::ReturnItem],
 ) -> Result<(), EngineError> {
     debug_assert!(contains_aggregation(expr));
-
-    // A direct aggregation call recomputes over the group: valid wherever
-    // it appears (its arguments are the aggregation's own inputs).
-    if is_direct_aggregation(expr) {
-        return Ok(());
-    }
-
-    match expr {
-        Expr::Binary(b) => check_ob_agg_mixed_sides(&b.left, &b.right, items),
-        Expr::Comparison(c) => check_ob_agg_mixed_sides(&c.left, &c.right, items),
-        Expr::Unary(u) => check_ob_agg_sub_exprs(&u.expr, items),
-        Expr::Paren(inner) => check_ob_agg_sub_exprs(inner, items),
-        // Match contains_aggregation's base-only reach, excluding keys/indices/bounds.
-        Expr::Property(p) => check_ob_agg_sub_exprs(&p.expr, items),
-        Expr::Subscript(s) => check_ob_agg_sub_exprs(&s.expr, items),
-        Expr::FunctionCall(fc) => {
-            // An aggregation function was already answered above; a
-            // non-aggregating call's aggregating arguments recompute over
-            // the group like any other aggregation sub-expression.
-            for arg in &fc.args {
-                if contains_aggregation(arg) {
-                    check_ob_agg_sub_exprs(arg, items)?;
+    let mut visit = |node: &Expr| {
+        if let Some((left, right)) = infix_sides(node) {
+            for side in [left, right] {
+                if !contains_aggregation(side) {
+                    validate_ob_non_agg_part(side, items)?;
                 }
             }
-            Ok(())
         }
-        Expr::StringInterp(parts) => {
-            for e in interp_embeds(parts) {
-                if contains_aggregation(e) {
-                    check_ob_agg_sub_exprs(e, items)?;
-                }
-            }
-            Ok(())
-        }
-        _ => Ok(()),
-    }
-}
-
-/// Two-sided dispatch shared by the Binary and Comparison arms: recurse
-/// into an aggregating side, validate a non-aggregating one. The planner's
-/// IR lowers comparisons to the same `Expr::Binary` node and checks them
-/// identically, so the front end does too (stellar F-3-3 — the missing
-/// Comparison arm let a mixed comparison escape the mixed-side validation
-/// its Binary equivalent gets).
-fn check_ob_agg_mixed_sides(
-    left: &Expr,
-    right: &Expr,
-    items: &[relate_parser::ReturnItem],
-) -> Result<(), EngineError> {
-    for side in [left, right] {
-        if contains_aggregation(side) {
-            check_ob_agg_sub_exprs(side, items)?;
-        } else {
-            validate_ob_non_agg_part(side, items)?;
-        }
-    }
-    Ok(())
+        Ok(())
+    };
+    let enter_child = |parent: &Expr, child: &Expr| {
+        !is_direct_aggregation(parent)
+            && historical_enter_child(parent, child)
+            && contains_aggregation(child)
+    };
+    walk_expr_with(expr, &mut visit, enter_child, SubqueryDescent::Opaque)
 }
 
 /// Validate that a non-aggregate part of an ORDER BY expression in an aggregation context
@@ -173,14 +134,15 @@ fn validate_ob_non_agg_part(
     if is_projected_item(items, expr) {
         return Ok(());
     }
-    match expr {
-        Expr::Binary(_) => {
+    match &expr.kind {
+        ExprKind::Binary(_) => {
             // Complex expression: ambiguous even if it matches a grouping key
             Err(EngineError::semantic(
                 ErrorKind::AmbiguousAggregationExpression,
                 "complex non-aggregate expressions cannot be mixed with aggregation in ORDER BY"
                     .to_string(),
-            ))
+            )
+            .located(expr.span))
         }
         // Deliberate leniency (see the doc comment for the backstops).
         _ => Ok(()),
@@ -263,7 +225,7 @@ mod tests {
     // identically to the equivalent Binary form.
     #[test]
     fn comparison_mixed_sides_match_binary_verdicts() {
-        // Rejected: `n.x * 2` parses as a bare `Expr::Binary`, so the
+        // Rejected: `n.x * 2` parses as a bare `ExprKind::Binary`, so the
         // non-aggregate side is a complex expression — the Binary form has
         // always rejected this shape as ambiguous, and the Comparison form
         // now rejects it with the same error kind.
@@ -279,7 +241,7 @@ mod tests {
             );
         }
 
-        // Accepted: `(n.x + 1)` parses as `Expr::Paren`, which the
+        // Accepted: `(n.x + 1)` parses as `ExprKind::Paren`, which the
         // non-aggregate-part check deliberately lets through (see
         // `validate_ob_non_agg_part`), and an aggregate on the other side
         // is fine — both forms accept.

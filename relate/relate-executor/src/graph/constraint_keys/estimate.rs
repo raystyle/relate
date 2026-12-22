@@ -130,10 +130,13 @@ impl Graph {
     /// family's canonical exact readers, which answer 0 for a name no entity
     /// carries — no separate interner probe is needed.
     pub(super) fn estimate_backfill_charge(&self, spec: &KeySpec) -> i64 {
-        let label = self.interner.get(spec.label_id());
         let count = match spec.side {
-            super::SpecSide::Rel { .. } => self.pattern_rel_type_rows(&label),
-            super::SpecSide::Node { .. } => self.pattern_label_count_exact(&label),
+            super::SpecSide::Rel { type_id } => {
+                self.pattern_rel_type_rows(self.interner.rel_type_name(type_id))
+            }
+            super::SpecSide::Node { label_id } => {
+                self.pattern_label_count_exact(self.interner.label_name(label_id))
+            }
         };
         let per_entry = CONSTRAINT_KEY_ENTRY_BYTES
             .saturating_add(HOLDER_BYTES)

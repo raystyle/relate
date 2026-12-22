@@ -24,9 +24,8 @@
 /// The Unicode version of the tables in this file.
 ///
 /// Read by the crate's tests and kept as the pinned version marker (ADR-0182);
-/// the parser itself needs only the tables, so this is allowed to be unused
-/// in the non-test build.
-#[allow(dead_code)]
+/// the parser itself needs only the tables.
+#[cfg(test)]
 pub const UNICODE_VERSION: (u8, u8, u8) = (13, 0, 0);
 
 /// Identifier-start ranges: `General_Category` in

@@ -1,16 +1,14 @@
-//! The corpus run's report types (ADR-0479): one entry's outcome and
-//! its expectation, and the whole run's JSON report and console table —
-//! the shapes `report-corpus-<workload>[-sf<SF>].json` writes — plus
-//! the report-side shared vocabulary the lanes consume: the graph-benchmark-ldbc store
-//! origin's one-line provenance ([`graph_benchmark_ldbc_store_line`]), the one spelling
-//! of that fact the graph-benchmark-ldbc-store lanes (pathdb, snb-bi, agg-stress)
-//! share.
+//! The corpus run's JSON report and console table (ADR-0479): the
+//! shapes `report-corpus-<workload>[-sf<SF>].json` writes, plus the
+//! graph-benchmark-ldbc store origin's one-line provenance
+//! ([`graph_benchmark_ldbc_store_line`]).
 
 use std::path::Path;
 
 use serde::Serialize;
 
-use super::{Classification, CorpusQuery, SeedPolicy};
+use super::outcome::CorpusEntry;
+use super::{Classification, SeedPolicy};
 use crate::report::{write_pretty_json, Git, StoreOrigin};
 use crate::run::Status;
 use crate::workload::ScaleFactor;
@@ -18,7 +16,8 @@ use crate::Result;
 
 /// The report's one-line graph provenance for a graph-benchmark-ldbc
 /// store origin — the one spelling of the fact, shared by the lanes that
-/// run over the graph-benchmark-ldbc store (pathdb, snb-bi, agg-stress).
+/// run over the graph-benchmark-ldbc store (pathdb, snb-bi, agg-stress,
+/// equi-join).
 pub(super) fn graph_benchmark_ldbc_store_line(origin: StoreOrigin) -> String {
     match origin {
         StoreOrigin::Loaded { store, .. } => {
@@ -30,10 +29,10 @@ pub(super) fn graph_benchmark_ldbc_store_line(origin: StoreOrigin) -> String {
     }
 }
 
-/// Bumped when a report field changes meaning or disappears. `2`:
-/// `sf` and `seed_policy` became lane-scoped (a fraud report records
-/// neither).
-pub const CORPUS_SCHEMA: u32 = 2;
+/// Bumped when a report field changes meaning or disappears. `3`:
+/// `timeout_ms` split out of `first_ms`, and absent phase-scoped fields
+/// omit uniformly instead of mixing `null`, omitted keys and `0`.
+pub const CORPUS_SCHEMA: u32 = 3;
 
 /// A seed the policy re-resolved differently than the params file
 /// records (an expected outcome of a re-frozen data set): both sides,
@@ -47,72 +46,45 @@ pub struct SeedDiff {
     pub resolved_degree: u64,
 }
 
-/// One entry's outcome.
-#[derive(Debug, Clone, Serialize)]
-pub struct CorpusEntry {
-    pub id: String,
-    pub classification: Classification,
-    pub query_sha256: String,
-    pub status: Status,
-    /// Rows of the checked execution; `None` for `kept` entries, which
-    /// are planned, never executed, and for `error-pin` entries, which
-    /// fail on purpose.
-    pub rows: Option<usize>,
-    /// The first execution's wall time — `None` for every entry that
-    /// never completed one (planned, pinned, or failed before
-    /// measuring): 'not executed' has the one encoding across the
-    /// entry. The one exception a `timeout` entry carries: the timeout
-    /// itself as its bound (`timeout * 1000`), not a measurement — the
-    /// entry did not complete, and the report still names the bound it
-    /// was cancelled against.
+#[derive(Serialize)]
+struct CorpusEntryWire<'a> {
+    id: &'a str,
+    classification: &'a Classification,
+    query_sha256: &'a str,
+    status: Status,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub first_ms: Option<f64>,
+    rows: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub min_ms: Option<f64>,
+    first_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub med_ms: Option<f64>,
-    /// Timed repeats that errored or timed out, so a median over a
-    /// degraded sample is visible in the report — never silently
-    /// smaller than the configured repeats.
-    pub failed_repeats: usize,
+    timeout_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
+    min_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    med_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failed_repeats: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<&'a str>,
 }
 
-impl CorpusEntry {
-    /// The base of every recorded entry: the identity fields from the
-    /// query, the outcome, and the single-execution defaults (no repeat
-    /// statistics). Callers set `min_ms`/`med_ms`/`failed_repeats` only
-    /// when repeats ran.
-    pub(super) fn of(
-        q: &CorpusQuery,
-        status: Status,
-        rows: Option<usize>,
-        first_ms: Option<f64>,
-        detail: Option<String>,
-    ) -> Self {
-        Self {
-            id: q.id.clone(),
-            classification: q.classification.clone(),
-            query_sha256: q.sha256.clone(),
-            status,
-            rows,
-            first_ms,
-            min_ms: None,
-            med_ms: None,
-            failed_repeats: 0,
-            detail,
+impl Serialize for CorpusEntry {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        let f = self.facts();
+        CorpusEntryWire {
+            id: &self.id,
+            classification: &self.classification,
+            query_sha256: &self.query_sha256,
+            status: f.status,
+            rows: f.rows,
+            first_ms: f.first_ms,
+            timeout_ms: f.timeout_ms,
+            min_ms: f.repeats.map(|r| r.min_ms),
+            med_ms: f.repeats.map(|r| r.med_ms),
+            failed_repeats: f.repeats.map(|r| r.failed_repeats),
+            detail: f.detail,
         }
-    }
-
-    /// Whether the entry met its classification's expectation: the
-    /// ratchet for `ok`, a successful plan for `kept`, the authored
-    /// error for `error-pin`.
-    pub fn expectation_met(&self) -> bool {
-        match self.classification {
-            Classification::Ok | Classification::Kept => self.status == Status::Ok,
-            Classification::ErrorPin { .. } => self.status == Status::Error,
-        }
+        .serialize(s)
     }
 }
 
@@ -144,6 +116,10 @@ pub struct CorpusReport {
     pub config: CorpusConfigReport,
     /// Where the graph came from, in one line (the graph-benchmark-ldbc store origin, or
     /// the fraud generator / fixture).
+    ///
+    /// Decided (REL8-3379): this stays a one-line string. A typed
+    /// graph-provenance enum would need a [`CORPUS_SCHEMA`] bump for an
+    /// interface change with little gain.
     pub graph: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fraud: Option<FraudReport>,
@@ -216,37 +192,43 @@ impl CorpusReport {
 
     /// The console table: one line per entry.
     pub fn table(&self) -> String {
+        fn cell<T: std::fmt::Display>(value: Option<T>) -> String {
+            match value {
+                Some(v) => v.to_string(),
+                None => "-".into(),
+            }
+        }
         let mut s = format!(
             "{:<22} {:<10} {:<8} {:>6} {:>10} {:>10}\n",
             "entry", "class", "status", "rows", "first ms", "median ms"
         );
-        let opt = |ms: &Option<f64>| match ms {
-            Some(v) => format!("{v:.1}"),
-            None => "-".into(),
-        };
+        let mut repeat_notes = Vec::new();
+        let mut failure_notes = Vec::new();
         for e in &self.entries {
+            let f = e.facts();
             s += &format!(
                 "{:<22} {:<10} {:<8} {:>6} {:>10} {:>10}\n",
                 e.id,
                 e.classification.as_str(),
-                e.status,
-                e.rows.map(|r| r.to_string()).unwrap_or_else(|| "-".into()),
-                opt(&e.first_ms),
-                opt(&e.med_ms),
+                f.status,
+                cell(f.rows),
+                cell(f.first_ms.map(|v| format!("{v:.1}"))),
+                cell(f.repeats.map(|r| format!("{:.1}", r.med_ms))),
             );
-        }
-        for e in &self.entries {
-            if e.failed_repeats > 0 {
-                s += &format!(
+            if let Some(r) = f.repeats.filter(|r| r.failed_repeats > 0) {
+                repeat_notes.push(format!(
                     "{}: {} timed repeat(s) failed; the median is over the rest\n",
-                    e.id, e.failed_repeats
-                );
+                    e.id, r.failed_repeats
+                ));
+            }
+            if !f.expectation_met {
+                if let Some(d) = f.detail {
+                    failure_notes.push(format!("{}: {d}\n", e.id));
+                }
             }
         }
-        for e in self.failures() {
-            if let Some(d) = &e.detail {
-                s += &format!("{}: {d}\n", e.id);
-            }
+        for note in repeat_notes.into_iter().chain(failure_notes) {
+            s += &note;
         }
         s
     }
@@ -254,56 +236,13 @@ impl CorpusReport {
 
 #[cfg(test)]
 mod tests {
+    use super::super::outcome::{
+        EntryOutcome, ExecutedVerdict, PinOutcome, PlanOutcome, RepeatStats,
+    };
     use super::*;
 
     #[test]
-    fn the_base_constructor_carries_the_querys_identity() {
-        let q = CorpusQuery {
-            id: "r008".into(),
-            classification: Classification::Kept,
-            text: "RETURN 1".into(),
-            sha256: "abc".into(),
-        };
-        let e = CorpusEntry::of(&q, Status::Ok, None, None, Some("planned (X)".into()));
-        assert_eq!((e.id.as_str(), e.query_sha256.as_str()), ("r008", "abc"));
-        assert_eq!(e.classification, Classification::Kept);
-        assert_eq!((e.min_ms, e.med_ms, e.failed_repeats), (None, None, 0));
-    }
-
-    #[test]
-    fn the_ratchet_judges_each_classification_by_its_own_expectation() {
-        let entry = |c: Classification, status: Status| CorpusEntry {
-            id: "x".into(),
-            classification: c,
-            query_sha256: String::new(),
-            status,
-            rows: Some(1),
-            first_ms: Some(1.0),
-            min_ms: None,
-            med_ms: None,
-            failed_repeats: 0,
-            detail: None,
-        };
-        // ok: only ok passes — a new timeout is the ratchet failure.
-        assert!(entry(Classification::Ok, Status::Ok).expectation_met());
-        assert!(!entry(Classification::Ok, Status::Timeout).expectation_met());
-        assert!(!entry(Classification::Ok, Status::Error).expectation_met());
-        assert!(!entry(Classification::Ok, Status::Wrong).expectation_met());
-        // kept: a successful plan is ok; anything else fails.
-        assert!(entry(Classification::Kept, Status::Ok).expectation_met());
-        assert!(!entry(Classification::Kept, Status::Error).expectation_met());
-        // error-pin: the error is the expectation.
-        let pin = Classification::ErrorPin {
-            error: "UnsafeRepeatableElements".into(),
-        };
-        assert!(entry(pin.clone(), Status::Error).expectation_met());
-        assert!(!entry(pin, Status::Ok).expectation_met());
-    }
-
-    #[test]
     fn a_report_tables_its_entries_and_failures() {
-        // A fraud-shaped report: no scale factor and no seed policy —
-        // neither fact ran, neither is recorded.
         let report = CorpusReport {
             schema: CORPUS_SCHEMA,
             suite: "query-latency",
@@ -330,49 +269,50 @@ mod tests {
                     id: "f06-sample-ring".into(),
                     classification: Classification::Ok,
                     query_sha256: "x".into(),
-                    status: Status::Ok,
-                    rows: Some(1),
-                    first_ms: Some(0.4),
-                    min_ms: Some(0.3),
-                    med_ms: Some(0.4),
-                    failed_repeats: 0,
-                    detail: None,
+                    outcome: EntryOutcome::Executed {
+                        rows: 1,
+                        first_ms: 0.4,
+                        verdict: ExecutedVerdict::Ok {
+                            repeats: Some(RepeatStats {
+                                min_ms: 0.3,
+                                med_ms: 0.4,
+                                failed_repeats: 0,
+                            }),
+                        },
+                    },
                 },
                 CorpusEntry {
                     id: "f04-bipartite-unbounded".into(),
                     classification: Classification::Kept,
                     query_sha256: "y".into(),
-                    status: Status::Ok,
-                    rows: None,
-                    first_ms: None,
-                    min_ms: None,
-                    med_ms: None,
-                    failed_repeats: 0,
-                    detail: Some("planned (Argument)".into()),
+                    outcome: EntryOutcome::Planned(PlanOutcome::Ok {
+                        detail: "planned (Argument)".into(),
+                    }),
                 },
                 CorpusEntry {
                     id: "f01-monopartite-cycle".into(),
                     classification: Classification::Ok,
                     query_sha256: "z".into(),
-                    status: Status::Timeout,
-                    rows: None,
-                    first_ms: Some(10_000.0),
-                    min_ms: None,
-                    med_ms: None,
-                    failed_repeats: 0,
-                    detail: Some("cancelled after 10.0 s".into()),
+                    outcome: EntryOutcome::TimedOut {
+                        bound_ms: 10_000.0,
+                        detail: "cancelled after 10.0 s".into(),
+                    },
                 },
                 CorpusEntry {
                     id: "f02-simple-cycle".into(),
                     classification: Classification::Ok,
                     query_sha256: "w".into(),
-                    status: Status::Ok,
-                    rows: Some(8),
-                    first_ms: Some(0.9),
-                    min_ms: Some(0.8),
-                    med_ms: Some(0.9),
-                    failed_repeats: 2,
-                    detail: None,
+                    outcome: EntryOutcome::Executed {
+                        rows: 8,
+                        first_ms: 0.9,
+                        verdict: ExecutedVerdict::Ok {
+                            repeats: Some(RepeatStats {
+                                min_ms: 0.8,
+                                med_ms: 0.9,
+                                failed_repeats: 2,
+                            }),
+                        },
+                    },
                 },
             ],
         };
@@ -394,13 +334,80 @@ mod tests {
             "a fraud report records neither a scale factor nor a seed policy"
         );
         assert_eq!(json["entries"][0]["classification"], "ok");
+        assert_eq!(json["entries"][0]["status"], "ok");
+        assert_eq!(json["entries"][0]["rows"], 1);
+        assert_eq!(json["entries"][0]["first_ms"], 0.4);
+        assert!(json["entries"][0].get("timeout_ms").is_none());
+        assert_eq!(json["entries"][0]["min_ms"], 0.3);
+        assert_eq!(json["entries"][0]["med_ms"], 0.4);
+        assert_eq!(json["entries"][0]["failed_repeats"], 0);
+        assert!(json["entries"][0].get("detail").is_none());
         assert_eq!(json["entries"][1]["classification"], "kept");
-        assert_eq!(json["entries"][1]["rows"], serde_json::Value::Null);
+        assert!(json["entries"][1].get("rows").is_none());
         assert!(
             json["entries"][1].get("first_ms").is_none(),
             "a planned-never-executed entry serializes no first_ms"
         );
+        assert!(json["entries"][1].get("failed_repeats").is_none());
+        assert_eq!(json["entries"][2]["status"], "timeout");
+        assert!(json["entries"][2].get("rows").is_none());
+        assert!(json["entries"][2].get("first_ms").is_none());
+        assert_eq!(json["entries"][2]["timeout_ms"], 10_000.0);
+        assert!(json["entries"][2].get("min_ms").is_none());
+        assert!(json["entries"][2].get("med_ms").is_none());
+        assert!(json["entries"][2].get("failed_repeats").is_none());
         assert_eq!(json["entries"][3]["failed_repeats"], 2);
+    }
+
+    #[test]
+    fn outcome_variants_expose_phase_specific_fields_and_wire_shape() {
+        let failed = CorpusEntry {
+            id: "f".into(),
+            classification: Classification::Ok,
+            query_sha256: "h".into(),
+            outcome: EntryOutcome::Failed {
+                detail: "boom".into(),
+            },
+        };
+        let failed_json = serde_json::to_value(&failed).unwrap();
+        assert_eq!(failed_json["status"], "error");
+        assert!(failed_json.get("rows").is_none());
+        assert!(failed_json.get("first_ms").is_none());
+        assert!(failed_json.get("timeout_ms").is_none());
+        assert!(failed_json.get("min_ms").is_none());
+        assert!(failed_json.get("failed_repeats").is_none());
+        assert_eq!(failed_json["detail"], "boom");
+
+        let pinned_timeout = CorpusEntry {
+            id: "pt".into(),
+            classification: Classification::ErrorPin {
+                error: "UnsafeRepeatableElements".into(),
+            },
+            query_sha256: "h".into(),
+            outcome: EntryOutcome::Pinned(PinOutcome::TimedOut {
+                bound_ms: 5_000.0,
+                detail: "timed out".into(),
+            }),
+        };
+        let pt_json = serde_json::to_value(&pinned_timeout).unwrap();
+        assert_eq!(pt_json["status"], "timeout");
+        assert_eq!(pt_json["timeout_ms"], 5_000.0);
+        assert!(pt_json.get("first_ms").is_none());
+
+        let pinned = CorpusEntry {
+            id: "p".into(),
+            classification: Classification::ErrorPin {
+                error: "UnsafeRepeatableElements".into(),
+            },
+            query_sha256: "h".into(),
+            outcome: EntryOutcome::Pinned(PinOutcome::Matched),
+        };
+        let pinned_json = serde_json::to_value(&pinned).unwrap();
+        assert!(pinned_json.get("rows").is_none());
+        assert!(pinned_json.get("detail").is_none());
+        assert!(pinned_json.get("first_ms").is_none());
+        assert!(pinned_json.get("timeout_ms").is_none());
+        assert!(pinned_json.get("failed_repeats").is_none());
     }
 
     /// The typed lane-scoped facts serialize as their one word — the

@@ -16,21 +16,26 @@
 //! bindings under `LIMIT` and the existence differentials ride the
 //! boolean-count fold — the two roads that reach the kernels.
 
-//! One file per family: the chain and hub-star differential suites,
-//! the LABS-990 halt suite, the semantics suites, and the engagement
-//! gate's suites — this module keeps the shared populations and the
-//! differential core.
+//! One file per family: the chain, chain-count, chain-gate and hub-star
+//! differential suites, the LABS-990 halt suite, the semantics suites,
+//! and the engagement gate's suites — this module keeps the shared
+//! populations and the differential core.
 
 mod chain;
+mod chain_count;
+mod chain_gate;
+mod chain_tally;
 mod gate;
 mod halt;
 mod hub_star;
 mod semantics;
 
+use relate_core::Result;
+
 use crate::graph::Graph;
 
 use super::kernels::{take_kernel_engagements, with_kernels_disabled};
-use super::test_support::{exec_autocommit, same_rows, try_exec_cypher, Builder};
+use super::test_support::{error_of, exec_autocommit, same_rows, try_exec_cypher, Builder};
 
 /// The populations the families run over: a chain corridor (Alpha → Beta
 /// → Gamma over R and S), hubs with typed spokes (A, B) into tags, and a
@@ -63,34 +68,96 @@ pub(super) fn families() -> Graph {
     g
 }
 
-/// The differential core: `cypher` must answer identically with the
-/// kernels on and forced off, and (when `engages`) a kernel must have
-/// taken it exactly once. Returns the kernel-path result; a run that
-/// errors panics naming the query (the helper's contract is to assert —
-/// a `Result` return advertised a failure mode no caller acted on; a
-/// fallible form gets its own helper only when a test needs it).
-pub(super) fn differential(g: &Graph, cypher: &str, engages: bool) -> super::QueryResult {
+/// The hand-built adversarial multigraph — the shared differential corpus
+/// ([`crate::graph::test_support::adversarial_multigraph`]) at its native
+/// one-rel-per-edge scale: self-loops at the start, middle and end,
+/// parallel same-type and cross-type edges, reciprocal pairs, a hub,
+/// unlabelled nodes.
+pub(super) fn adversarial_graph() -> Graph {
+    crate::graph::test_support::adversarial_multigraph(1).0
+}
+
+/// Whether a differential expects a kernel to take the statement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ExpectedEngagement {
+    /// A kernel takes the statement exactly once.
+    Engaged,
+    /// No kernel takes it (a gate decline).
+    Declined,
+}
+
+impl ExpectedEngagement {
+    /// The kernel-engagement count this expectation asserts.
+    fn count(self) -> u32 {
+        match self {
+            ExpectedEngagement::Engaged => 1,
+            ExpectedEngagement::Declined => 0,
+        }
+    }
+}
+
+/// The differential: `cypher` must answer identically with the kernels on
+/// and forced off, and (when [`ExpectedEngagement::Engaged`]) a kernel must have taken it exactly
+/// once. Returns the kernel-path result.
+pub(super) fn differential(
+    g: &Graph,
+    cypher: &str,
+    engages: ExpectedEngagement,
+) -> super::QueryResult {
+    differential_with(cypher, engages, || try_exec_cypher(g, cypher))
+}
+
+/// The differential core, over any run: `run` is the whole statement
+/// execution (a parameterized run, a run on an open transaction's scratch),
+/// done once with the kernels on and once forced off; `label` names the
+/// query in a failure. A run that errors panics naming the query (the
+/// helper's contract is to assert — a `Result` return advertised a failure
+/// mode no caller acted on; the error comparison has its own helper,
+/// [`error_differential`]).
+pub(super) fn differential_with(
+    label: &str,
+    engages: ExpectedEngagement,
+    run: impl Fn() -> Result<super::QueryResult>,
+) -> super::QueryResult {
     // The run first, the counter taken on both outcomes: an errored
     // kernel run must not leave its engagement count for a later assert
     // to read.
-    let ran = try_exec_cypher(g, cypher);
+    let ran = run();
     let engagements = take_kernel_engagements();
-    let kernaled = ran.unwrap_or_else(|error| panic!("the differential runs {cypher}: {error}"));
+    let kernaled = ran.unwrap_or_else(|error| panic!("the differential runs {label}: {error}"));
     assert_eq!(
         engagements,
-        u32::from(engages),
-        "engagement for {cypher}: expected {}, took {}",
-        u32::from(engages),
+        engages.count(),
+        "engagement for {label}: expected {}, took {}",
+        engages.count(),
         engagements
     );
-    let per_row = with_kernels_disabled(|| try_exec_cypher(g, cypher))
-        .unwrap_or_else(|error| panic!("the differential runs {cypher}: {error}"));
+    let per_row = with_kernels_disabled(run)
+        .unwrap_or_else(|error| panic!("the differential runs {label}: {error}"));
     assert_eq!(
         kernaled.columns, per_row.columns,
-        "columns diverge for {cypher}"
+        "columns diverge for {label}"
     );
     // The multiset comparison through the one spelling —
     // `test_support::same_rows`, never a local sort (F-3-4).
-    assert!(same_rows(&kernaled, &per_row), "rows diverge for {cypher}");
+    assert!(same_rows(&kernaled, &per_row), "rows diverge for {label}");
+    kernaled
+}
+
+/// The error differential: `cypher` errors on the kernel path and on the
+/// per-row path with the same message, and a kernel took it (a gate that
+/// stopped engaging the shape would silently turn both sides into the
+/// per-row path and the parity assert vacuous). The engagement take is also
+/// the drain: the errored run's count must not outlive the test. Returns
+/// the message.
+pub(super) fn error_differential(g: &Graph, cypher: &str) -> String {
+    let kernaled = error_of(try_exec_cypher(g, cypher));
+    assert_eq!(
+        take_kernel_engagements(),
+        1,
+        "the kernel path takes {cypher}"
+    );
+    let per_row = with_kernels_disabled(|| error_of(try_exec_cypher(g, cypher)));
+    assert_eq!(kernaled, per_row, "errors diverge for {cypher}");
     kernaled
 }

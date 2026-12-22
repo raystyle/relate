@@ -15,18 +15,24 @@ The package offers two API styles:
 
 ## Installation
 
-The package is not on PyPI yet (LABS-17), so there are two routes today.
+**From PyPI** (`relate-db`; import `relate`) — wheels for Linux (x86-64,
+aarch64), macOS (arm64, x86-64) and Windows (x86-64), Python 3.9+:
 
-**From a release wheel** — no Rust toolchain needed. Wheels are published for
-Linux (x86-64, aarch64), macOS (arm64) and Windows (x86-64) beside the CLI
-binaries on the [releases page](https://github.com/relatedb/relate/releases):
+```bash
+pip install relate-db
+# optional Arrow IPC decoding
+pip install relate-db[arrow]
+# optional DataFrame conversion (cursor.to_df())
+pip install relate-db[pandas]
+```
+
+**From a release wheel** — for a version predating a tagged PyPI release,
+wheels are also published beside the CLI binaries on the
+[releases page](https://github.com/relatedb/relate/releases):
 
 ```bash
 pip install relate_db-<version>-<platform>.whl
 ```
-
-Because it is not on an index, downstream projects cannot yet declare it as a
-dependency — vendoring the wheel or fetching it in CI is the workaround.
 
 **From a checkout** — requires the Rust toolchain:
 
@@ -40,15 +46,6 @@ Or, from the repository root, use the Make target (creates a virtualenv, install
 
 ```bash
 make install-python
-```
-
-Once the PyPI project is registered (trusted publishing on tagged releases) the
-install becomes (`relate-db`; import `relate`):
-
-```bash
-pip install relate-db
-# optional Arrow IPC decoding
-pip install relate-db[arrow]
 ```
 
 :::note
@@ -112,8 +109,9 @@ checkpoint.
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| `execute` | `(query, params=None) -> Cursor` | Execute a Cypher query |
+| `execute` | `(query, params=None, *, read_only=False) -> Cursor` | Execute a Cypher query; `read_only=True` refuses a write for this statement (ADR-0887) |
 | `executemany` | `(query, params_list) -> Cursor` | Execute a query for each parameter set |
+| `begin` | `(*, read_only=False) -> None` | Open a transaction now; `read_only=True` refuses writes until it ends (ADR-0887) |
 | `commit` | `() -> None` | Commit the open transaction (a no-op in autocommit mode) |
 | `rollback` | `() -> None` | Discard the open transaction (a no-op in autocommit mode) |
 | `flush` | `() -> None` | Checkpoint and recycle eligible WAL (no-op in-memory) |
@@ -154,12 +152,23 @@ except Exception:
 - **Switching back to autocommit commits.** Setting `autocommit = True` while a
   transaction is open durably ends it (it commits) before the mode changes, so
   the mode change cannot silently discard work.
+- **Read-only statements and transactions (ADR-0887).** To run stored,
+  user-supplied Cypher on a writable connection, pass
+  `execute(query, params, read_only=True)` for one statement, or open
+  `conn.begin(read_only=True)` for a transaction. A write is refused at
+  admission with `OperationalError` (`kind == "AccessMode"`, Neo4j code
+  `Neo.ClientError.Statement.AccessMode`) and nothing is written; a refusal
+  inside a transaction fails it, so `rollback()` ends it. Reads, a read-only
+  `CALL { … }`, `SHOW` and an `EXPLAIN` of a read run; a writing `CALL { … }`,
+  schema statements, `db.checkpoint` and an `EXPLAIN` of a write are refused.
+  Arming only narrows — it never lifts a read-only handle. Pair it with
+  `conn.statement_timeout` and a `LIMIT` of your own.
 - **`rollback()` is not a safety net for writes.** A write inside a transaction
   that is later rolled back leaves no trace and no error — the statement
-  reported success. To *refuse* writes rather than undo them, check the plan
-  classification (`query_type`, below) or open the store read-only
-  (`relate.connect(path, read_only=True)`, which opens a separate handle and
-  is therefore not available beside another writer).
+  reported success. To *refuse* writes rather than undo them, use
+  `read_only=True` / `begin(read_only=True)` (above), or open the store
+  read-only (`relate.connect(path, read_only=True)`, a separate snapshot
+  handle that is not available beside another writer).
 
 
 
@@ -265,7 +274,11 @@ row = cursor.fetchone()
 row["name"]        # "Alice" — DB-API habit
 row.name           # "Alice" — driver-style attribute access (read-only)
 row.keys()         # ["name", "age"] — column order, not insertion order
-row.data()         # {"name": "Alice", "age": 30} — a plain dict copy
+row.data()         # {"name": "Alice", "age": 30} — a plain dict copy, converted
+                   # like the driver: nodes/relationships become property dicts,
+                   # paths a list of node dicts and relationship types
+row.to_dict()      # JSON-ready copy that keeps ids, element ids, labels, types
+                   # and endpoints (see the API spec)
 ```
 
 Unaliased columns work too — `"p.name"` is a valid dict key, and attribute
@@ -391,7 +404,7 @@ is planned twice, and nothing stops the second plan from differing if the
 catalog changed in between), and it does not by itself bound what the query can
 consume — a pathological read still runs. An engine-level read-only transaction
 on a writable connection, which would replace this pattern with one guarantee,
-is tracked as LABS-692; query timeouts and cancellation as LABS-195.
+is tracked as LABS-692. `conn.statement_timeout` bounds a statement, and `conn.cancel()` (callable from another thread) ends a running one (ADR-0906).
 
 ## Threading
 
@@ -477,15 +490,25 @@ db = Database()          # in-memory (same as Database(":memory:"))
 db = Database("graph")   # persistent directory + WAL
 ```
 
+The `.rl` bundle's bytes open without a host file (ADR-0835):
+`Database.open_bytes(data)` is the ephemeral read-only view over `bytes`/
+`bytearray` — a downloaded artifact or in-process buffer — and
+`Database.clone_from_bytes(data, dest, to_snapshot_format=None)` copies
+those bytes into a new writable store at `dest` (`.rl` suffix = bundle,
+anything else a directory; refuse-if-exists; the source codec kept unless
+transcoded), which `Database(dest)` / `relate.connect(dest)` then opens.
+
 ### Methods
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
+| `open_bytes` | `(data, namespace="neo4j", preview=None) -> Database` | Classmethod: open `.rl` bundle bytes (`bytes`/`bytearray`) as an ephemeral read-only view (ADR-0835) — writes refuse, `reset()` raises `NotSupportedError`, no file or lock touched |
+| `clone_from_bytes` | `(data, dest, to_snapshot_format=None) -> None` | Classmethod: clone `.rl` bundle bytes into a new store at `dest` (exclusive create, kept or transcoded codec); opens nothing — open `dest` afterwards |
 | `execute` | `(query, params=None) -> QueryResult` | Execute a Cypher query (same parameter conversion as `Connection.execute`, ADR-0219) |
 | `execute_arrow` | `(query, params=None) -> bytes` | Execute and return Arrow IPC stream bytes (same parameter conversion) |
 | `flush` | `() -> None` | Checkpoint and recycle eligible WAL |
 | `close` | `() -> None` | Close the native handle |
-| `reset` | `() -> None` | Reopen the same path (in-memory: empty database; directory: reload) |
+| `reset` | `() -> None` | Reopen the same path (in-memory: empty database; directory: reload); refuses `NotSupportedError` on a bundle-bytes open |
 | `node_count` | `() -> int` | Number of nodes |
 | `relationship_count` | `() -> int` | Number of relationships |
 | `labels` | `() -> list[str]` | All node labels |
@@ -515,7 +538,7 @@ print(result.data)     # [{'name': 'Alice', 'age': 30}]
 
 ### Arrow interop
 
-`execute_arrow()` returns results as Arrow IPC stream bytes, enabling zero-copy transfer to PyArrow, Pandas, or Polars:
+`execute_arrow()` returns results as Arrow IPC stream bytes — one serialized conversion from engine rows, read directly by PyArrow, Pandas, or Polars:
 
 ```python
 from relate import Database
@@ -578,13 +601,13 @@ db = relate.connect(":memory:")
 db.execute("""
     CREATE (:Document {
         title: 'Graph Databases',
-        embedding: vector([0.1, 0.8, 0.3, 0.5])
+        embedding: vector([0.1, 0.8, 0.3, 0.5], 4)
     })
 """)
 db.execute("""
     CREATE (:Document {
         title: 'Relational DBs',
-        embedding: vector([0.9, 0.1, 0.4, 0.2])
+        embedding: vector([0.9, 0.1, 0.4, 0.2], 4)
     })
 """)
 
@@ -596,7 +619,7 @@ db.execute("""
 
 # Query similar documents
 cursor = db.execute("""
-    CALL db.index.vector.queryNodes('doc_embedding', 2, vector([0.1, 0.9, 0.3, 0.4]))
+    CALL db.index.vector.queryNodes('doc_embedding', 2, vector([0.1, 0.9, 0.3, 0.4], 4))
     YIELD node, score
     RETURN node.title, score
     ORDER BY score DESC

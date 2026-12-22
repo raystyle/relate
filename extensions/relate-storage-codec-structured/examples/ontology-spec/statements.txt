@@ -1,0 +1,11 @@
+MATCH (m:Model)-[:DEFINES]->(n:NodeType)
+OPTIONAL MATCH (n)-[:HAS_PROPERTY]->(p:Property)
+WITH m, n, p ORDER BY p.name
+RETURN m.id, n.label, collect(p.name + ': ' + p.type) AS properties ORDER BY m.id, n.label
+
+MATCH (a:NodeType)<-[:FROM]-(r:RelType)-[:TO]->(b:NodeType)
+RETURN a.label + '-[:' + r.type + ']->' + b.label AS pattern ORDER BY pattern
+
+MATCH (book:NodeType {id: 'book'}), (wrote:RelType {id: 'wrote'})
+SET wrote.type = 'AUTHORED'
+CREATE (book)-[:HAS_PROPERTY]->(:Property {file: book.file, node: 'book', name: 'isbn', type: 'STRING'})

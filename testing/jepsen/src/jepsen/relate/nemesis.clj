@@ -17,7 +17,7 @@
              signal counts). Recovery: `docker start`.
   - pause    `docker pause` — the cgroup freezer freezes every process;
              serve stays alive mid-whatever, still holding the
-             .cypherlite.writer flock (the freezer does not release file
+             .relate.writer flock (the freezer does not release file
              locks). Recovery: `docker unpause`, the thaw.
   - poweroff the lazyfs rig (docker-compose.lazyfs.yml, LABS-654): the
              store sits on a lazyfs FUSE mount INSIDE the container,
@@ -63,7 +63,8 @@
     lane's probe with the pinned identity — restart liveness, the
     flock-release invariant (ADR-0077): a restarted serve must retake
     the store and open cleanly, within restart-timeout-secs."
-  (:require [clojure.string :as str]
+  (:require [clojure.data.json :as json]
+            [clojure.string :as str]
             [clojure.tools.logging :refer [info warn]]
             [jepsen [nemesis :as nemesis]
                     [util :as util]]
@@ -96,7 +97,7 @@
 (def ^:const storage-locked-text
   "The typed error text the engine prints when another writer holds the
   store (ADR-0097): 'Error: Failed to open Relate: storage locked:
-  /data/graph/.cypherlite.writer'. Matched on the typed fragment, not
+  /data/graph/.relate.writer'. Matched on the typed fragment, not
   the path — the path is the store's business."
   "storage locked:")
 
@@ -104,6 +105,19 @@
   "The line serve prints when its SIGTERM handler runs (serve_cmd.rs):
   the observable difference between a clean shutdown and a crash."
   "serve: shutting down")
+
+(defn- require-impl-fn
+  "The surface-impl function `k` (:probe or :wait-up) from `impl`. The
+  :impl contract is mandatory: a nil or incomplete map must fail loudly
+  here, never as an NPE that the fault ops record as fault evidence (the
+  same guard db.clj's docker-db applies to :wait-up)."
+  [impl k]
+  (let [f (get impl k)]
+    (when-not (fn? f)
+      (throw (ex-info (str "the nemesis opts carry no " k
+                           " — pass surface-impl's map as :impl")
+                      {:impl impl :missing k})))
+    f))
 
 (defn- wire-down?
   "Client-side proof the DB is unreachable on the lane's wire: the
@@ -119,12 +133,13 @@
   mismatch, a harness bug — propagates and fails the op loudly; it is
   never evidence that the wire is down."
   [{:keys [uri auth-user auth-password impl]}]
-  (try ((:probe impl) uri auth-user auth-password)
-       false
-       (catch Throwable t
-         (if (c/connection-error? t)
-           true
-           (throw t)))))
+  (let [probe (require-impl-fn impl :probe)]
+    (try (probe uri auth-user auth-password)
+         false
+         (catch Throwable t
+           (if (c/connection-error? t)
+             true
+             (throw t))))))
 
 (def ^:const checkpoint-probe-timeout-secs
   "Budget for the throwaway busybox manifest read — a docker run that
@@ -151,18 +166,15 @@
   [{:keys [data-volume]}]
   ;; Only an ABSENT manifest is nil: the `[ ! -e ] ||` guard exits 0
   ;; with no output. Every other outcome that is not a sample — the
-  ;; docker run failing, a manifest with no checkpoint_lsn (grep's
-  ;; exit 1), an unreadable one — throws: the callers record the throw
-  ;; as failed fault evidence, never as 'no checkpoint yet'.
-  ;; -oE, not -o: POSIX BRE makes `+` a literal, so the digit run would
-  ;; never match; [[:space:]] covers the JSON's `": "` separator.
+  ;; docker run failing, a manifest that does not parse or carries no
+  ;; checkpoint_lsn — throws: the callers record the throw as failed
+  ;; fault evidence, never as 'no checkpoint yet'.
   (let [{:keys [exit out err]}
         (docker/run-result checkpoint-probe-timeout-secs
                            "run" "--rm" "-v" (str data-volume ":/data")
                            "busybox" "sh" "-c"
                            (str "[ ! -e " manifest-path " ] || "
-                                "grep -oE '\"checkpoint_lsn\":[[:space:]]*[0-9]+' "
-                                manifest-path))]
+                                "cat " manifest-path))]
     (cond
       (not (zero? exit))
       (throw (ex-info (str "checkpoint manifest read failed (exit " exit "): "
@@ -172,7 +184,12 @@
       (str/blank? out) nil
 
       :else
-      (parse-long (re-find #"[0-9]+$" out)))))
+      (let [lsn (get (json/read-str out) "checkpoint_lsn")]
+        (if (integer? lsn)
+          lsn
+          (throw (ex-info (str "checkpoint manifest has no integer checkpoint_lsn: "
+                               out)
+                          {:out out})))))))
 
 (def ^:const clear-cache-timeout-secs
   "Budget for the FIFO write. The write blocks until lazyfs reads the
@@ -305,9 +322,9 @@
     (try
       (docker/run verb (:db-container opts))
       (let [t0      (System/nanoTime)
-            impl    (:impl opts)
-            agent   ((:wait-up impl) (:uri opts) (:auth-user opts)
-                     (:auth-password opts) restart-timeout-secs)
+            wait-up (require-impl-fn (:impl opts) :wait-up)
+            agent   (wait-up (:uri opts) (:auth-user opts)
+                             (:auth-password opts) restart-timeout-secs)
             took-ms (quot (- (System/nanoTime) t0) (long 1e6))]
         (info "db" done "in" took-ms "ms, identity" agent)
         (assoc op
@@ -348,7 +365,15 @@
             exit-code (docker/exit-code container)
             down?     (wire-down? opts)
             after     (docker/logs container)
-            suffix    (subs after (min (count before) (count after)))
+            _         (when-not (str/starts-with? after before)
+                        ;; docker logs is capped (--tail), so a window that
+                        ;; slid past the baseline breaks the suffix diff —
+                        ;; a loud harness fault, never a silent mis-diff.
+                        (throw (ex-info (str "the container's log window slid: the"
+                                             " pre-signal baseline is no prefix of"
+                                             " the post-signal logs")
+                                        {:container container})))
+            suffix    (subs after (count before))
             clean?    (str/includes? suffix clean-shutdown-text)]
         (assoc op
                :type :info
@@ -364,7 +389,7 @@
 (defn- storage-lock-probe!
   "The flock pin (ADR-0097): while the DB container is paused — its
   serve process frozen but ALIVE and still holding the
-  .cypherlite.writer lease — start a SECOND serve, from the same stock
+  .relate.writer lease — start a SECOND serve, from the same stock
   product image, against the same /data volume. It must be rejected:
   nonzero exit and the typed storage-locked error on stderr.
 
@@ -389,20 +414,20 @@
             logs      (docker/logs probe-name)
             locked?   (boolean (and exited? exit-code (pos? exit-code)
                                     (str/includes? logs storage-locked-text)))]
-        (docker/try-run "rm" "-f" probe-name)
         {:storage-locked?  locked?
          :exit-code        exit-code
          :still-running?   (not exited?)
          :error-sample     (when-not (str/blank? logs)
                              (last (str/split-lines (str/trim logs))))})
       (catch Throwable t
-        (docker/try-run "rm" "-f" probe-name)
-        {:storage-locked? false :error (.getMessage ^Throwable t)}))))
+        {:storage-locked? false :error (.getMessage ^Throwable t)})
+      (finally
+        (docker/try-run "rm" "-f" probe-name)))))
 
 (defn- pause!
   "docker pause = the cgroup freezer: every process in the DB container
   is frozen mid-instruction — the serve process neither dies nor
-  releases the .cypherlite.writer flock. Verified like every fault:
+  releases the .relate.writer flock. Verified like every fault:
   State.Paused from docker inspect, and a Bolt probe that cannot
   connect. While the writer is frozen with the lock held, the schedule's
   storage-lock probe runs (see storage-lock-probe!) — its evidence rides

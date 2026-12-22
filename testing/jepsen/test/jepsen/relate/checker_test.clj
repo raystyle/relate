@@ -15,7 +15,7 @@
     against the docker-inspect shape each compose rig renders — the
     power-off lane's lazyfs rig in particular, which no CI gate runs
     live (it needs a FUSE host)"
-  (:require [clojure.test :refer [deftest is run-tests testing]]
+  (:require [clojure.test :refer [deftest is testing]]
             [jepsen [checker :as checker]]
             [jepsen.relate [checker :as cc]
                                [db :as cdb]
@@ -360,13 +360,3 @@
   (is (= :ok (guard {:store :volume :lane "full" :checkpoint-interval-secs 300}
                     (compose-env "full" "300")
                     (serve-argv "/data/graph")))))
-
-(defn -main
-  "Runs the suite (clojure -M:test) — the checker contracts here plus
-  the compare lane's engine contracts (compare-test) — and exits 0 only
-  when every test passes: the lane matrix's gate for both."
-  [& _]
-  (require 'jepsen.relate.compare-test)
-  (let [{:keys [fail error]} (run-tests 'jepsen.relate.checker-test
-                                        'jepsen.relate.compare-test)]
-    (System/exit (if (zero? (+ fail error)) 0 1))))

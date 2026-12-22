@@ -71,7 +71,7 @@ struct Size {
 /// redirected stdout. One zero policy for every source and both axes: a
 /// zero or unparsable answer is "cannot tell" (`None`), never a size.
 fn probe() -> Size {
-    size_from(ioctl_size(), &|k| std::env::var(k).ok())
+    size_from(ioctl_size(), &crate::env::real_env)
 }
 
 /// The policy half of [`probe`], pure: per axis, the terminal's answer
@@ -98,6 +98,7 @@ pub(crate) fn terminal_columns() -> Option<usize> {
 /// A `TIOCGWINSZ` probe on stdout as `(columns, rows)`; `None` when stdout
 /// is not a terminal.
 #[cfg(unix)]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "predates the lint")]
 fn ioctl_size() -> Option<(usize, usize)> {
     // SAFETY: a plain TIOCGWINSZ probe on the stdout descriptor with a
     // valid out-parameter; the kernel fills it or returns an error.

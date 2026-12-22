@@ -156,30 +156,42 @@ impl Kind {
     }
 }
 
-fn shard_props() -> WriterProperties {
-    WriterProperties::builder()
+fn shard_props(schema: &Schema) -> Result<WriterProperties> {
+    let builder = WriterProperties::builder()
         .set_compression(Compression::SNAPPY)
         .set_statistics_enabled(EnabledStatistics::None)
-        .set_max_row_group_size(ROW_GROUP_CAP)
-        .build()
+        // parquet 60 split the old set_max_row_group_size (rows) into
+        // row_count and bytes knobs; the cap is a ROW count — 1024, the
+        // page envelope's unit (ADR-0183), asserted against
+        // DECODE_BATCH_ROWS — so the row-count form is the successor.
+        // The bytes knob is pinned OFF explicitly rather than left at
+        // its default: the default today is None (unlimited), but the
+        // envelope's math assumes row groups are cut by the row cap
+        // ALONE — a future parquet default change must not silently
+        // reshape row groups under the assert.
+        .set_max_row_group_row_count(Some(ROW_GROUP_CAP))
+        .set_max_row_group_bytes(None);
+    wide::tune_vector_writer_properties(builder, schema)
 }
 
 /// Drive one shard write over `sink`: build the ArrowWriter, run `write`,
 /// close the writer, and classify a close failure through
 /// [`writer_error`] — the one build/write/close/classify skeleton every
 /// shard writer shares; each keeps only its sink setup (and the in-memory
-/// twin its preflight). `schema` is the part's schema: the kind's fixed
-/// schema, or a wide part's (ADR-0534).
+/// twin its preflight). `kind` and `columns` name the part's wide schema.
 fn drive_shard_writer<S, T>(
     sink: &mut S,
-    schema: Arc<Schema>,
+    kind: Kind,
+    columns: &[(String, wide::ColumnType)],
     write: impl FnOnce(&mut ShardWriter<&mut S>) -> std::result::Result<T, ShardError>,
 ) -> std::result::Result<T, ShardError>
 where
     S: Write + Send + OutputLimit,
 {
     // Building the writer only fills its own buffer, never the sink.
-    let writer = ArrowWriter::try_new(&mut *sink, Arc::clone(&schema), Some(shard_props()))
+    let schema = wide::wide_schema(kind, columns);
+    let props = shard_props(&schema)?;
+    let writer = ArrowWriter::try_new(&mut *sink, Arc::clone(&schema), Some(props))
         .map_err(|e| Error::storage(e.to_string()))?;
     let mut writer = ShardWriter { writer, schema };
     let value = write(&mut writer)?;
@@ -207,7 +219,7 @@ pub(crate) fn with_wide_shard_writer<T>(
     let mut bytes = Vec::new();
     let value = {
         let mut sink = CappedSink::new(&mut bytes, cap, shard_envelope_refusal());
-        drive_shard_writer(&mut sink, wide::wide_schema(kind, columns), write)?
+        drive_shard_writer(&mut sink, kind, columns, write)?
     };
     let bytes = Bytes::from(bytes);
     preflight(bytes.clone()).map_err(ShardError::Envelope)?;
@@ -227,7 +239,7 @@ pub(crate) fn with_part_shard_writer_to<T>(
     write: impl FnOnce(&mut ShardWriter<&mut CappedVfsWriter<'_>>) -> std::result::Result<T, ShardError>,
 ) -> std::result::Result<T, ShardError> {
     let mut sink = CappedVfsWriter::new(file, cap, shard_envelope_refusal());
-    drive_shard_writer(&mut sink, wide::wide_schema(kind, columns), write)
+    drive_shard_writer(&mut sink, kind, columns, write)
 }
 
 impl<W: Write + Send + OutputLimit> ShardWriter<W> {
@@ -268,13 +280,14 @@ impl<W: Write + Send + OutputLimit> ShardWriter<W> {
 /// under `columns` — the schema the shard writer was opened with, empty
 /// for the kind's fixed (legacy) schema, which is the wide schema with
 /// no promoted columns (ADR-0534): one encoder serves both encodings.
-/// Returns the row count. A row group closes on the row cap alone:
-/// rewrite-unit planning measures `ids` with a
+/// Returns the row count. A row group closes at most on [`ROW_GROUP_CAP`],
+/// scaled down by [`decode_batch_rows`](super::decode_batch_rows) for wide
+/// vector parts: rewrite-unit planning measures `ids` with a
 /// [`DecodedBudget`](super::DecodedBudget) first, and the written file
 /// is preflighted.
 pub(crate) fn encode_wide_rows<W: Write + Send + OutputLimit>(
     writer: &mut ShardWriter<W>,
-    graph: &dyn relate_engine_api::GraphImport,
+    graph: &dyn relate_engine_api::GraphExport,
     ts: u64,
     kind: Kind,
     ids: &[i64],
@@ -282,15 +295,20 @@ pub(crate) fn encode_wide_rows<W: Write + Send + OutputLimit>(
 ) -> std::result::Result<usize, ShardError> {
     #[cfg(test)]
     ENCODED_ROWS.set(ENCODED_ROWS.get() + ids.len());
+    let row_cap = ROW_GROUP_CAP.min(super::decode_batch_rows(wide::sum_vector_row_bytes(
+        columns,
+    )));
     match kind {
         Kind::Node => encode_live(
             writer,
+            row_cap,
             ids,
             |id| graph.node_at(id, ts),
             |rows| wide::node_wide_batch(columns, rows),
         ),
         Kind::Rel => encode_live(
             writer,
+            row_cap,
             ids,
             |id| graph.rel_at(id, ts),
             |rows| wide::rel_wide_batch(columns, rows),
@@ -300,6 +318,7 @@ pub(crate) fn encode_wide_rows<W: Write + Send + OutputLimit>(
 
 fn encode_live<T, W: Write + Send + OutputLimit>(
     writer: &mut ShardWriter<W>,
+    row_cap: usize,
     ids: &[i64],
     mut fetch: impl FnMut(i64) -> Option<T>,
     batch: impl Fn(&[T]) -> Result<RecordBatch>,
@@ -310,7 +329,7 @@ fn encode_live<T, W: Write + Send + OutputLimit>(
         let Some(row) = fetch(id) else {
             continue;
         };
-        if chunk.len() == ROW_GROUP_CAP {
+        if chunk.len() == row_cap {
             writer.write_rows(&batch(&chunk)?)?;
             rows += chunk.len();
             chunk.clear();

@@ -34,7 +34,8 @@ static ALLOCATOR: CountingAllocator = CountingAllocator;
 // SAFETY: System owns the allocations; counters only observe successful operations.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let ptr = System.alloc(layout);
+        // SAFETY: forwarded unchanged under this method's own `GlobalAlloc` contract.
+        let ptr = unsafe { System.alloc(layout) };
         if !ptr.is_null() {
             allocated(layout.size());
         }
@@ -42,7 +43,8 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let ptr = System.alloc_zeroed(layout);
+        // SAFETY: forwarded unchanged under this method's own `GlobalAlloc` contract.
+        let ptr = unsafe { System.alloc_zeroed(layout) };
         if !ptr.is_null() {
             allocated(layout.size());
         }
@@ -51,13 +53,15 @@ unsafe impl GlobalAlloc for CountingAllocator {
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
-        System.dealloc(ptr, layout);
+        // SAFETY: forwarded unchanged under this method's own `GlobalAlloc` contract.
+        unsafe { System.dealloc(ptr, layout) };
     }
 
     // A reallocation is counted as the worst case it may be: the old and the
     // new block both live while the bytes are copied.
     unsafe fn realloc(&self, ptr: *mut u8, old: Layout, new_size: usize) -> *mut u8 {
-        let next = System.realloc(ptr, old, new_size);
+        // SAFETY: forwarded unchanged under this method's own `GlobalAlloc` contract.
+        let next = unsafe { System.realloc(ptr, old, new_size) };
         if !next.is_null() {
             allocated(new_size);
             LIVE.fetch_sub(old.size(), Ordering::Relaxed);
@@ -104,7 +108,8 @@ fn concurrent_oversized_commits_peak_within_the_limit_plus_one_step() {
                     let mut ledger = TokenLedger::new(LIMIT, 0, pool);
                     let _installed = LedgerGuard::install(&mut ledger);
                     let mut charge = WorkspaceCharge::empty();
-                    let encoded = EncodedOps::encode(ops, &mut charge);
+                    let encoded =
+                        EncodedOps::encode(ops, &mut charge, Error::WAL_PAYLOAD_CAP_BYTES);
                     // Hold every success until all attempts have finished,
                     // as the commit slots hold theirs until the waiter
                     // completes.

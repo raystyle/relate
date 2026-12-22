@@ -60,6 +60,24 @@ impl PropertyMap {
         &self.entries
     }
 
+    /// Adopt sorted, unique entries, fitting the slot capacity.
+    pub(super) fn from_sorted(mut entries: Vec<(String, Value)>) -> Self {
+        fit_entries(&mut entries);
+        Self { entries }
+    }
+
+    /// Build a map from entries in any order, fitting the slot capacity once.
+    /// A repeated key keeps its last value, as repeated [`PropertyMap::insert`]
+    /// calls would, without the per-insert search and reallocation.
+    pub fn from_entries(entries: Vec<(String, Value)>) -> Self {
+        Self::from_sorted(sort_dedup_last(entries))
+    }
+
+    /// The sorted entries, moved out.
+    pub(super) fn into_entries(self) -> Vec<(String, Value)> {
+        self.entries
+    }
+
     pub fn keys(&self) -> impl Iterator<Item = &String> {
         self.entries.iter().map(|(key, _)| key)
     }
@@ -176,7 +194,28 @@ pub fn reserved_slot_count(len: usize) -> usize {
     }
 }
 
-fn fit_entries(entries: &mut Vec<(String, Value)>) {
+/// Sort entries by key and drop duplicates, the last occurrence winning (as
+/// `BTreeMap` collection does). The one normalization behind
+/// [`PropertyMap::from_entries`] and `ValueMap`'s `FromIterator`.
+pub(super) fn sort_dedup_last(mut entries: Vec<(String, Value)>) -> Vec<(String, Value)> {
+    // Already strictly ascending (the common case for a producer that
+    // orders its keys): neither a sort nor a second buffer is needed.
+    if entries.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+        return entries;
+    }
+    // Stable sort keeps duplicate order, so the last occurrence wins below.
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut deduped: Vec<(String, Value)> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match deduped.last_mut() {
+            Some(last) if last.0 == entry.0 => *last = entry,
+            _ => deduped.push(entry),
+        }
+    }
+    deduped
+}
+
+pub(super) fn fit_entries(entries: &mut Vec<(String, Value)>) {
     let want = reserved_slot_count(entries.len());
     if entries.capacity() == want {
         return;
@@ -192,6 +231,24 @@ fn fit_entries(entries: &mut Vec<(String, Value)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn from_entries_matches_repeated_inserts() {
+        let raw = vec![
+            ("b".to_string(), Value::Int(1)),
+            ("a".to_string(), Value::Int(2)),
+            ("b".to_string(), Value::Int(3)),
+            ("c".to_string(), Value::Int(4)),
+        ];
+        let mut inserted = PropertyMap::new();
+        for (k, v) in raw.clone() {
+            inserted.insert(k, v);
+        }
+        let built = PropertyMap::from_entries(raw);
+        assert_eq!(built, inserted);
+        assert_eq!(built.slot_capacity(), inserted.slot_capacity());
+        assert_eq!(PropertyMap::from_entries(Vec::new()), PropertyMap::new());
+    }
 
     #[test]
     fn two_entries_reserve_two_slots() {

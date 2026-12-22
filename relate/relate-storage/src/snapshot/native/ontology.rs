@@ -9,6 +9,12 @@
 
 use super::*;
 
+/// Reject an ontology document whose length exceeds the 16 MiB limit
+/// ([`ONTOLOGY_DOC`]).
+pub(super) fn check_ontology_len(len: usize) -> Result<()> {
+    ONTOLOGY_DOC.check_len("ontology document", len as u64)
+}
+
 /// Publish the ontology `document` as one immutable
 /// `ontology/<128-bit-hex>.json` object and return its durable name
 /// (ADR-0120 §5, the ADR-0092/ADR-0089 publication rules shared with shard
@@ -20,7 +26,9 @@ pub(super) fn publish_ontology(
     prev: Option<&Manifest>,
     document: &str,
     owned: &mut Vec<String>,
+    anchor: &AnchorState,
 ) -> Result<String> {
+    check_ontology_len(document.len())?;
     if let Some(prev_path) = prev.and_then(|m| m.ontology_path.as_deref()) {
         if object_exists(target, prev_path)?
             && get_object(target, prev_path)? == document.as_bytes()
@@ -28,12 +36,12 @@ pub(super) fn publish_ontology(
             return Ok(prev_path.to_owned());
         }
     }
+    anchor.ensure(target)?;
     reserve_owned_object(
         &*target.vfs,
         ONTOLOGY_DIR,
         || {
             let path = format!("{ONTOLOGY_DIR}/{}.json", crate::vfs::random_hex_16()?);
-            check_bounded_len(&path, document.len() as u64)?;
             prepare_object_dir(target, ONTOLOGY_DIR, "ontology directory")?;
             Ok(path)
         },

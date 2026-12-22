@@ -15,6 +15,10 @@ use crate::skill::{classify_skill_dir, SkillDirState, MARKER_FILE, SKILL_NAME};
 const BUNDLE_FILES: &[(&str, &str)] = &[
     ("SKILL.md", include_str!("skill/bundle/SKILL.md")),
     (
+        "references/import.md",
+        include_str!("skill/bundle/references/import.md"),
+    ),
+    (
         "references/pull.md",
         include_str!("skill/bundle/references/pull.md"),
     ),
@@ -47,6 +51,10 @@ const BUNDLE_FILES: &[(&str, &str)] = &[
         include_str!("skill/bundle/references/client-javascript.md"),
     ),
     (
+        "references/client-dotnet.md",
+        include_str!("skill/bundle/references/client-dotnet.md"),
+    ),
+    (
         "references/client-java.md",
         include_str!("skill/bundle/references/client-java.md"),
     ),
@@ -74,6 +82,10 @@ const BUNDLE_FILES: &[(&str, &str)] = &[
         "references/client-extensions.md",
         include_str!("skill/bundle/references/client-extensions.md"),
     ),
+    (
+        "references/client-cli.md",
+        include_str!("skill/bundle/references/client-cli.md"),
+    ),
 ];
 
 /// The exact binary version injected into the installed SKILL.md frontmatter,
@@ -86,8 +98,8 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// classify itself (ADR-0242).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkillAction {
-    /// A mutating action (install or remove).
-    Mutate(MutateAction),
+    /// A mutating action (install or remove), carrying its `--force` opt-in.
+    Mutate { action: MutateAction, force: bool },
     /// Print each target agent's install state (ADR-0242).
     List,
     /// Verify installed bundles match this binary's bundle (ADR-0242).
@@ -98,8 +110,14 @@ impl SkillAction {
     /// The CLI spelling of the action (also the telemetry event value).
     pub fn as_str(&self) -> &'static str {
         match self {
-            SkillAction::Mutate(MutateAction::Install) => "install",
-            SkillAction::Mutate(MutateAction::Remove) => "remove",
+            SkillAction::Mutate {
+                action: MutateAction::Install,
+                ..
+            } => "install",
+            SkillAction::Mutate {
+                action: MutateAction::Remove,
+                ..
+            } => "remove",
             SkillAction::List => "list",
             SkillAction::Check => "check",
         }
@@ -119,12 +137,10 @@ pub enum MutateAction {
 /// Parsed `skill` command (see [`parse_skill_args`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillArgs {
-    /// Install or remove.
+    /// Install, remove, list, or check.
     pub action: SkillAction,
     /// `--agent NAME`: target one agent (default: all detected).
     pub agent: Option<String>,
-    /// `--force`: clobber an unmarked destination.
-    pub force: bool,
 }
 
 /// Parse the argument tail after the `skill` verb: `install|remove [--agent
@@ -135,15 +151,20 @@ pub fn parse_skill_args(rest: &[String]) -> Result<SkillArgs, ParseError> {
     let Some((action_arg, rest)) = rest.split_first() else {
         return Err("skill requires an action (install, remove, list or check)".into());
     };
-    let action = match action_arg.as_str() {
-        "install" => SkillAction::Mutate(MutateAction::Install),
-        "remove" => SkillAction::Mutate(MutateAction::Remove),
+    let mut action = match action_arg.as_str() {
+        "install" => SkillAction::Mutate {
+            action: MutateAction::Install,
+            force: false,
+        },
+        "remove" => SkillAction::Mutate {
+            action: MutateAction::Remove,
+            force: false,
+        },
         "list" => SkillAction::List,
         "check" => SkillAction::Check,
         other => return Err(ParseError::unexpected("skill", other)),
     };
     let mut agent: Option<String> = None;
-    let mut force = false;
     let mut args = rest.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -157,17 +178,16 @@ pub fn parse_skill_args(rest: &[String]) -> Result<SkillArgs, ParseError> {
                     .clone(),
                 );
             }
-            // --force is the clobber for a refused destination; the
-            // read-only actions have nothing to clobber (ADR-0242).
-            "--force" if matches!(action, SkillAction::Mutate(_)) => force = true,
+            "--force" => match &mut action {
+                SkillAction::Mutate { force, .. } => *force = true,
+                SkillAction::List | SkillAction::Check => {
+                    return Err(ParseError::unexpected("skill", "--force"));
+                }
+            },
             other => return Err(ParseError::unexpected("skill", other)),
         }
     }
-    Ok(SkillArgs {
-        action,
-        agent,
-        force,
-    })
+    Ok(SkillArgs { action, agent })
 }
 
 /// Run the parsed `skill` command and return the process exit code (the
@@ -181,8 +201,8 @@ pub fn run(args: SkillArgs) -> i32 {
     // Every arm yields the success exit code (check maps drift to 1), so the
     // single tail below owns both the error print and the code mapping.
     let result: Result<i32, SkillError> = match args.action {
-        SkillAction::Mutate(mutate) => {
-            run_skill(mutate, args.agent.as_deref(), args.force).map(|()| 0)
+        SkillAction::Mutate { action, force } => {
+            run_skill(action, args.agent.as_deref(), force).map(|()| 0)
         }
         SkillAction::List => run_skill_list(args.agent.as_deref()).map(|()| 0),
         SkillAction::Check => run_skill_check(args.agent.as_deref()).map(|clean| i32::from(!clean)),

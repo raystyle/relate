@@ -21,7 +21,9 @@ _spec = importlib.util.spec_from_file_location("loadtest_env", _ENV)
 _env = importlib.util.module_from_spec(_spec)
 assert _spec.loader is not None
 _spec.loader.exec_module(_env)
+CpuMatch = _env.CpuMatch
 EnvMismatch = _env.EnvMismatch
+compare_cpu_models = _env.compare_cpu_models
 environment_mismatches = _env.environment_mismatches
 
 
@@ -146,6 +148,7 @@ class PairChecks(NamedTuple):
     kind_msg: str | None  # die-line core when workload.kind differs
     env_mismatches: list[EnvMismatch]  # the one structured environment walk
     env_messages: list[str]  # one message per mismatch
+    cpu_match: CpuMatch  # hardware CPU model comparison
 
 
 def pair_checks(base: dict, cur: dict) -> PairChecks:
@@ -165,11 +168,13 @@ def pair_checks(base: dict, cur: dict) -> PairChecks:
     env_mismatches = environment_mismatches(
         base.get("environment"), cur.get("environment")
     )
+    cpu_match = compare_cpu_models(base, cur)
     return PairChecks(
         schema_msg=schema_msg,
         kind_msg=kind_msg,
         env_mismatches=env_mismatches,
         env_messages=[m.message for m in env_mismatches],
+        cpu_match=cpu_match,
     )
 
 
@@ -181,11 +186,13 @@ def pair_checks(base: dict, cur: dict) -> PairChecks:
 
 FAILED = "FAIL"
 INCOMPATIBLE = "INCOMPATIBLE"
+WARNING = "WARNING"
 
 
 class Diag(NamedTuple):
-    """One gate diagnostic, built through one of its two constructors:
-    `Diag.fail(message)` — a FAIL, which carries no skip line — or
+    """One gate diagnostic, built through one of its constructors:
+    `Diag.fail(message)` — a FAIL, which carries no skip line —
+    `Diag.warn(message)` — a non-failing WARNING — or
     `Diag.mismatch(message, note)` — an INCOMPATIBLE, whose `note` (the
     skip line naming the perf bands the mismatch devalues) is required.
     A mismatch diagnostic without a note cannot be constructed."""
@@ -197,6 +204,10 @@ class Diag(NamedTuple):
     @classmethod
     def fail(cls, message: str) -> "Diag":
         return cls(FAILED, message, "")
+
+    @classmethod
+    def warn(cls, message: str) -> "Diag":
+        return cls(WARNING, message, "")
 
     @classmethod
     def mismatch(cls, message: str, note: str) -> "Diag":
@@ -240,7 +251,9 @@ def memory_shape_checks(base: dict, cur: dict, th: Thresholds, diags: list[Diag]
             )
 
 
-def memory_shape_perf(base: dict, cur: dict, th: Thresholds, diags: list[Diag]) -> None:
+def memory_shape_perf(
+    base: dict, cur: dict, th: Thresholds, diags: list[Diag], **_kwargs
+) -> None:
     """Memory-shape perf band: the RSS-ratio walk (ADR-0289). The gate
     never runs it on an environment-class mismatch — a mismatch devalues
     the kind's perf band, exactly as for a generic pair."""
@@ -270,19 +283,36 @@ def generic_correctness(base: dict, cur: dict, th: Thresholds, diags: list[Diag]
         )
 
 
-def generic_perf_checks(base: dict, cur: dict, th: Thresholds, diags: list[Diag]) -> None:
+def generic_perf_checks(
+    base: dict,
+    cur: dict,
+    th: Thresholds,
+    diags: list[Diag],
+    *,
+    warn_on_different_cpu: bool = False,
+    cpu_match: CpuMatch | None = None,
+    **_kwargs,
+) -> None:
     """Throughput and per-use-case p99 checks (environments already matched)."""
     b_tp = (base.get("throughput") or {}).get("ops_per_sec") or 0.0
     c_tp = (cur.get("throughput") or {}).get("ops_per_sec") or 0.0
+    suppress_timing = bool(cpu_match and cpu_match.is_mismatch and warn_on_different_cpu)
+
     if ops_breach(c_tp, b_tp, th):
-        diags.append(
-            Diag.fail(f"ops_per_sec {c_tp:.2f} < {th.min_tp} * baseline {b_tp:.2f}")
-        )
+        msg = f"ops_per_sec {c_tp:.2f} < {th.min_tp} * baseline {b_tp:.2f}"
+        if suppress_timing:
+            diags.append(Diag.warn(f"{msg} (different CPUs; timing regression not failed)"))
+        else:
+            diags.append(Diag.fail(msg))
     for v in usecase_verdicts(base, cur, th):
         if v.status == MISSING:
             diags.append(Diag.fail(f"missing usecase {v.uid}"))
         elif v.status == BREACH:
-            diags.append(Diag.fail(p99_breach_message(v, th)))
+            msg = p99_breach_message(v, th)
+            if suppress_timing:
+                diags.append(Diag.warn(f"{msg} (different CPUs; timing regression not failed)"))
+            else:
+                diags.append(Diag.fail(msg))
 
 
 class PairPolicy(NamedTuple):
@@ -295,8 +325,8 @@ class PairPolicy(NamedTuple):
     explainer. `perf` is never None — every kind has a perf band, even
     when (checkpoint) the walk is vacuous."""
 
-    correctness: Callable[[dict, dict, Thresholds, list[Diag]], None]
-    perf: Callable[[dict, dict, Thresholds, list[Diag]], None]
+    correctness: Callable[..., None]
+    perf: Callable[..., None]
     skip_note: str
     devalued: str
 

@@ -179,22 +179,42 @@ fn enc_int(i: i64, o: &mut Vec<u8>) {
 /// error is a fatal protocol breach (ADR-0315).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DecodeError {
-    /// The message holds more than [`MAX_DECODE_VALUES`] decoded values;
-    /// `at_least` is a lower bound on how many it holds.
-    ValueLimit { at_least: usize },
+    /// The message decodes to more than its [`DecodeLimit`] of values:
+    /// `at_least_bytes` is a lower bound on the size it decodes to and
+    /// `limit` the one it was measured against.
+    BudgetExceeded {
+        at_least_bytes: usize,
+        limit: DecodeLimit,
+    },
     /// Any other malformed PackStream input.
     Malformed(String),
 }
 
+/// The session's answer class for a [`DecodeError`] (ADR-0315, ADR-0577):
+/// the one classification both the RESET pre-scan and the dispatch consume,
+/// so a new variant declares its class once, here.
+pub(crate) enum DecodeClass {
+    /// The error ends the connection: every malformed input.
+    Fatal,
+    /// A recoverable request failure: the decode budget alone.
+    OverBudget {
+        at_least_bytes: usize,
+        limit: DecodeLimit,
+    },
+}
+
 impl DecodeError {
-    /// Whether the error ends the connection (ADR-0315): every malformed
-    /// input does; the value budget alone is a recoverable request
-    /// failure (ADR-0577). The one classification, beside the enum, so a
-    /// new variant declares its class once.
-    pub(crate) fn is_fatal(&self) -> bool {
+    /// The one classification, beside the enum; exhaustive on purpose.
+    pub(crate) fn class(&self) -> DecodeClass {
         match self {
-            DecodeError::ValueLimit { .. } => false,
-            DecodeError::Malformed(_) => true,
+            DecodeError::BudgetExceeded {
+                at_least_bytes,
+                limit,
+            } => DecodeClass::OverBudget {
+                at_least_bytes: *at_least_bytes,
+                limit: *limit,
+            },
+            DecodeError::Malformed(_) => DecodeClass::Fatal,
         }
     }
 }
@@ -202,7 +222,7 @@ impl DecodeError {
 impl std::fmt::Display for DecodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            DecodeError::ValueLimit { .. } => f.write_str("packstream value limit exceeded"),
+            DecodeError::BudgetExceeded { .. } => f.write_str("packstream decode budget exceeded"),
             DecodeError::Malformed(m) => f.write_str(m),
         }
     }
@@ -224,14 +244,14 @@ impl From<&str> for DecodeError {
 
 /// Decode one message, keeping the failure typed. [`decode`] is the
 /// string-error spelling the sibling test and tooling crates use.
-pub(crate) fn decode_message(data: &[u8]) -> Result<Pack, DecodeError> {
+pub(crate) fn decode_message(data: &[u8], limit: DecodeLimit) -> Result<Pack, DecodeError> {
     let mut buf = data;
-    let mut remaining_values = MAX_DECODE_VALUES;
-    dec(&mut buf, 0, &mut remaining_values)
+    let mut budget = DecodeBudget::new(limit);
+    dec(&mut buf, 0, &mut budget)
 }
 
 pub fn decode(data: &[u8]) -> Result<Pack, String> {
-    decode_message(data).map_err(|e| e.to_string())
+    decode_message(data, DecodeLimit::Open).map_err(|e| e.to_string())
 }
 
 /// Whether `marker` opens a PackStream structure (`0xB0..=0xBF`); the
@@ -258,8 +278,97 @@ pub(crate) fn struct_tag(data: &[u8]) -> Option<u8> {
 /// [`child_depth`], the engine-value conversion in `value_codec`.
 pub(crate) const MAX_DEPTH: usize = 128;
 // Wire bytes alone do not bound the heap occupied by millions of one-byte
-// scalar values. Include the root, containers, and both halves of each map.
-pub(crate) const MAX_DECODE_VALUES: usize = 262_144;
+// scalar values: each decodes to a whole `Pack` node. The budget counts what
+// the decoded message occupies — one `Pack` node per value (the root,
+// containers, both halves of each map, which also covers the slot a value
+// takes in its parent) plus string and byte payloads — so a dense message of
+// small rows fits while a hostile message of millions of scalars does not.
+// Lists and maps grow by pushing, so the real allocation can reach twice the
+// charged slots; the worst-case heap is therefore about twice the limit.
+
+/// Which per-message decoded-size limit a message is decoded under
+/// (ADR-0579): a connection that has not authenticated yet holds only a
+/// small one, because an unauthenticated peer can open connections freely
+/// and each could otherwise pin the full open-session limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DecodeLimit {
+    /// Before the session is open: the handshake's HELLO and LOGON are a
+    /// few kilobytes, so 1 MiB costs a legitimate client nothing.
+    PreAuth,
+    /// The open session: the bulk loads the per-message budget exists to
+    /// admit, 64 MiB.
+    Open,
+}
+
+impl DecodeLimit {
+    /// The limit in bytes: the one place either number is spelled.
+    pub(crate) const fn bytes(self) -> usize {
+        match self {
+            DecodeLimit::PreAuth => 1024 * 1024,
+            DecodeLimit::Open => 64 * 1024 * 1024,
+        }
+    }
+}
+
+/// One message's decode budget: the limit it started with and what is
+/// left of it. Owns every charge so `at_least_bytes` is computed in one
+/// place.
+struct DecodeBudget {
+    limit: DecodeLimit,
+    remaining: usize,
+}
+
+impl DecodeBudget {
+    fn new(limit: DecodeLimit) -> Self {
+        Self {
+            limit,
+            remaining: limit.bytes(),
+        }
+    }
+
+    /// The refusal for a message now known to decode to at least `extra`
+    /// bytes beyond what is already charged: a lower bound, since the
+    /// decoder stops here.
+    fn exceeded(&self, extra: usize) -> DecodeError {
+        DecodeError::BudgetExceeded {
+            at_least_bytes: (self.limit.bytes() - self.remaining).saturating_add(extra),
+            limit: self.limit,
+        }
+    }
+
+    /// Refuse `cost` bytes that cannot fit what is left: the one guard every
+    /// charge and pre-check reads, so the refusal is spelled once.
+    fn refuse_over(&self, cost: usize) -> Result<(), DecodeError> {
+        if cost > self.remaining {
+            return Err(self.exceeded(cost));
+        }
+        Ok(())
+    }
+
+    /// Take `cost` bytes from the budget, or report the smallest size the
+    /// message is now known to decode to.
+    fn charge(&mut self, cost: usize) -> Result<(), DecodeError> {
+        self.refuse_over(cost)?;
+        self.remaining -= cost;
+        Ok(())
+    }
+
+    /// Refuse a declared count of bare nodes (a list's elements or a
+    /// struct's fields) that cannot fit the remaining budget, before any
+    /// child is decoded.
+    fn check_nodes(&self, n: usize) -> Result<(), DecodeError> {
+        self.refuse_over(n.saturating_mul(NODE_BYTES))
+    }
+
+    /// [`Self::check_nodes`] for a map's entries: a key node and a value
+    /// node each.
+    fn check_map_entries(&self, n: usize) -> Result<(), DecodeError> {
+        self.refuse_over(n.saturating_mul(2).saturating_mul(NODE_BYTES))
+    }
+}
+
+/// The charge for one decoded value's own node.
+pub(crate) const NODE_BYTES: usize = std::mem::size_of::<Pack>();
 
 /// The one container-depth counting rule, shared by encode and decode so
 /// a message built from a `Value` can always be decoded by the peer;
@@ -308,9 +417,8 @@ fn read_u32(buf: &mut &[u8]) -> Result<usize, String> {
     Ok(u32::from_be_bytes(read_fixed(buf)?) as usize)
 }
 
-fn dec(buf: &mut &[u8], depth: usize, remaining_values: &mut usize) -> Result<Pack, DecodeError> {
-    check_values(1, 1, remaining_values)?;
-    *remaining_values -= 1;
+fn dec(buf: &mut &[u8], depth: usize, budget: &mut DecodeBudget) -> Result<Pack, DecodeError> {
+    budget.charge(NODE_BYTES)?;
     let marker = consume(buf, 1, "eof")?[0];
     match marker {
         0xC0 => Ok(Pack::Null),
@@ -325,58 +433,54 @@ fn dec(buf: &mut &[u8], depth: usize, remaining_values: &mut usize) -> Result<Pa
         0xCB => Ok(Pack::Int(i64::from_be_bytes(read_fixed(buf)?))),
         0xCC => {
             let n = read_u8(buf)? as usize;
-            dec_bytes(buf, n)
+            dec_bytes(buf, n, budget)
         }
         0xCD => {
             let n = read_u16(buf)?;
-            dec_bytes(buf, n)
+            dec_bytes(buf, n, budget)
         }
         0xCE => {
             let n = read_u32(buf)?;
-            dec_bytes(buf, n)
+            dec_bytes(buf, n, budget)
         }
-        n if (0x80..0x90).contains(&n) => dec_str(buf, (n & 0x0F) as usize),
+        n if (0x80..0x90).contains(&n) => dec_str(buf, (n & 0x0F) as usize, budget),
         0xD0 => {
             let n = read_u8(buf)? as usize;
-            dec_str(buf, n)
+            dec_str(buf, n, budget)
         }
         0xD1 => {
             let n = read_u16(buf)?;
-            dec_str(buf, n)
+            dec_str(buf, n, budget)
         }
         0xD2 => {
             let n = read_u32(buf)?;
-            dec_str(buf, n)
+            dec_str(buf, n, budget)
         }
-        n if (0x90..0xA0).contains(&n) => {
-            dec_list(buf, (n & 0x0F) as usize, depth, remaining_values)
-        }
+        n if (0x90..0xA0).contains(&n) => dec_list(buf, (n & 0x0F) as usize, depth, budget),
         0xD4 => {
             let n = read_u8(buf)? as usize;
-            dec_list(buf, n, depth, remaining_values)
+            dec_list(buf, n, depth, budget)
         }
         0xD5 => {
             let n = read_u16(buf)?;
-            dec_list(buf, n, depth, remaining_values)
+            dec_list(buf, n, depth, budget)
         }
         0xD6 => {
             let n = read_u32(buf)?;
-            dec_list(buf, n, depth, remaining_values)
+            dec_list(buf, n, depth, budget)
         }
-        n if (0xA0..0xB0).contains(&n) => {
-            dec_map(buf, (n & 0x0F) as usize, depth, remaining_values)
-        }
+        n if (0xA0..0xB0).contains(&n) => dec_map(buf, (n & 0x0F) as usize, depth, budget),
         0xD8 => {
             let n = read_u8(buf)? as usize;
-            dec_map(buf, n, depth, remaining_values)
+            dec_map(buf, n, depth, budget)
         }
         0xD9 => {
             let n = read_u16(buf)?;
-            dec_map(buf, n, depth, remaining_values)
+            dec_map(buf, n, depth, budget)
         }
         0xDA => {
             let n = read_u32(buf)?;
-            dec_map(buf, n, depth, remaining_values)
+            dec_map(buf, n, depth, budget)
         }
         n if is_struct_marker(n) => {
             let nfields = (n & 0x0F) as usize;
@@ -385,11 +489,11 @@ fn dec(buf: &mut &[u8], depth: usize, remaining_values: &mut usize) -> Result<Pa
             if nfields > buf.len() {
                 return Err("short packstream struct".into());
             }
-            check_values(nfields, 1, remaining_values)?;
+            budget.check_nodes(nfields)?;
             // A field count is wire data: allocate only after a field decodes.
             let mut fields = Vec::new();
             for _ in 0..nfields {
-                fields.push(dec(buf, next_depth, remaining_values)?);
+                fields.push(dec(buf, next_depth, budget)?);
             }
             Ok(Pack::Struct { tag, fields })
         }
@@ -397,8 +501,9 @@ fn dec(buf: &mut &[u8], depth: usize, remaining_values: &mut usize) -> Result<Pa
     }
 }
 
-fn dec_str(buf: &mut &[u8], n: usize) -> Result<Pack, DecodeError> {
+fn dec_str(buf: &mut &[u8], n: usize, budget: &mut DecodeBudget) -> Result<Pack, DecodeError> {
     let s = consume(buf, n, "short string")?;
+    budget.charge(n)?;
     Ok(Pack::String(
         std::str::from_utf8(s)
             .map_err(|e| e.to_string())?
@@ -406,39 +511,27 @@ fn dec_str(buf: &mut &[u8], n: usize) -> Result<Pack, DecodeError> {
     ))
 }
 
-fn dec_bytes(buf: &mut &[u8], n: usize) -> Result<Pack, DecodeError> {
-    Ok(Pack::Bytes(consume(buf, n, "short bytes")?.to_vec()))
-}
-
-fn check_values(
-    n: usize,
-    values_per_element: usize,
-    remaining_values: &usize,
-) -> Result<(), DecodeError> {
-    if n > *remaining_values / values_per_element {
-        return Err(DecodeError::ValueLimit {
-            at_least: (MAX_DECODE_VALUES - *remaining_values)
-                .saturating_add(n.saturating_mul(values_per_element)),
-        });
-    }
-    Ok(())
+fn dec_bytes(buf: &mut &[u8], n: usize, budget: &mut DecodeBudget) -> Result<Pack, DecodeError> {
+    let b = consume(buf, n, "short bytes")?;
+    budget.charge(n)?;
+    Ok(Pack::Bytes(b.to_vec()))
 }
 
 fn dec_list(
     buf: &mut &[u8],
     n: usize,
     depth: usize,
-    remaining_values: &mut usize,
+    budget: &mut DecodeBudget,
 ) -> Result<Pack, DecodeError> {
     let next_depth = child_depth(depth)?;
     if n > buf.len() {
         return Err("short packstream list".into());
     }
-    check_values(n, 1, remaining_values)?;
+    budget.check_nodes(n)?;
     // The declared count can be large even when a nested child later fails.
     let mut xs = Vec::new();
     for _ in 0..n {
-        xs.push(dec(buf, next_depth, remaining_values)?);
+        xs.push(dec(buf, next_depth, budget)?);
     }
     Ok(Pack::List(xs))
 }
@@ -447,17 +540,17 @@ fn dec_map(
     buf: &mut &[u8],
     n: usize,
     depth: usize,
-    remaining_values: &mut usize,
+    budget: &mut DecodeBudget,
 ) -> Result<Pack, DecodeError> {
     let next_depth = child_depth(depth)?;
     if n > buf.len() / 2 {
         return Err("short packstream map".into());
     }
-    check_values(n, 2, remaining_values)?;
+    budget.check_map_entries(n)?;
     let mut m = Vec::new();
     for _ in 0..n {
-        let k = dec(buf, next_depth, remaining_values)?;
-        let v = dec(buf, next_depth, remaining_values)?;
+        let k = dec(buf, next_depth, budget)?;
+        let v = dec(buf, next_depth, budget)?;
         m.push((k, v));
     }
     Ok(Pack::Map(m))

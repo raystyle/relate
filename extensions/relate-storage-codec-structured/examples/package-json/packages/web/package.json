@@ -1,0 +1,13 @@
+{
+  "name": "@acme/web",
+  "version": "1.2.0",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build"
+  },
+  "dependencies": {
+    "@acme/api": "workspace:*",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  }
+}

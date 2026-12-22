@@ -24,6 +24,7 @@
 use arrow_schema::{DataType, Field, Schema};
 use chrono::FixedOffset;
 use indexmap::IndexMap;
+use relate_model::canonical_key::eq_i64_f64;
 use relate_model::{CypherValue, VectorCoordKind};
 use std::sync::Arc;
 
@@ -135,56 +136,7 @@ pub enum ColType {
 /// truncated. DateTimes with a zone name or a non-minute offset also fall back;
 /// [`infer_column_type`] checks for differing fixed offsets across the column.
 pub fn value_kind(v: &CypherValue) -> ColType {
-    match v {
-        CypherValue::Null => ColType::Null,
-        CypherValue::Bool(_) => ColType::Bool,
-        CypherValue::Int(_) => ColType::Int,
-        CypherValue::Float(_) => ColType::Float,
-        CypherValue::Str(_) => ColType::Str,
-        CypherValue::Date(_) => ColType::Date,
-        CypherValue::Time(_, Some(_)) => ColType::TypedJson,
-        CypherValue::Time(_, None) => ColType::Time,
-        CypherValue::DateTime(dt, name) => {
-            if dt.timestamp_nanos_opt().is_some()
-                && dt.offset().local_minus_utc() % 60 == 0
-                && name.is_none()
-            {
-                ColType::DateTime
-            } else {
-                ColType::TypedJson
-            }
-        }
-        CypherValue::LocalDateTime(ndt) => {
-            if ndt.and_utc().timestamp_nanos_opt().is_some() {
-                ColType::LocalDateTime
-            } else {
-                ColType::TypedJson
-            }
-        }
-        CypherValue::Duration(d) => {
-            let months_ok = i32::try_from(d.months).is_ok();
-            let days_ok = i32::try_from(d.days).is_ok();
-            let nanos_ok = d
-                .seconds
-                .checked_mul(1_000_000_000)
-                .and_then(|s| s.checked_add(d.nanoseconds))
-                .is_some();
-            if months_ok && days_ok && nanos_ok {
-                ColType::Duration
-            } else {
-                ColType::TypedJson
-            }
-        }
-        CypherValue::Point(p) if p.z.is_some() => ColType::TypedJson,
-        CypherValue::Point(_) | CypherValue::Geometry(_) => ColType::Spatial,
-        CypherValue::Vector { coord, dim, .. } => ColType::Vector {
-            coord: *coord,
-            dim: *dim,
-        },
-        CypherValue::Node { .. } => ColType::Node,
-        CypherValue::Relationship { .. } => ColType::Relationship,
-        CypherValue::List(_) | CypherValue::Map(_) | CypherValue::Path { .. } => ColType::TypedJson,
-    }
+    InferredColumn::from_value(v).col_type()
 }
 
 /// Merge two column kinds into the narrowest kind that can hold both, without
@@ -240,417 +192,221 @@ pub fn merge(a: ColType, b: ColType) -> ColType {
 /// assert_eq!(infer_column_type("value", &mixed_rows), ColType::TypedJson);
 /// ```
 pub fn infer_column_type(col_name: &str, rows: &[IndexMap<String, CypherValue>]) -> ColType {
-    infer_column(col_name, rows).kind
+    infer_column(col_name, rows).col_type()
 }
 
-/// Writer-only inference metadata. A native DateTime kind always has a shared
-/// offset; other kinds never carry one.
-pub(crate) struct InferredColumn {
-    pub(crate) kind: ColType,
-    pub(crate) datetime_offset: Option<FixedOffset>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpatialSrid {
+    Uniform(i32),
+    Conflicting { first: i32, seen: i32 },
+}
+
+impl SpatialSrid {
+    fn observe(self, srid: i32) -> Self {
+        match self {
+            Self::Uniform(first) if first == srid => self,
+            Self::Uniform(first) => Self::Conflicting { first, seen: srid },
+            conflict @ Self::Conflicting { .. } => conflict,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ColumnKind<S> {
+    Null,
+    Bool,
+    ExactInt,
+    InexactInt,
+    Float,
+    Str,
+    Date,
+    Time,
+    DateTime(FixedOffset),
+    LocalDateTime,
+    Duration,
+    Spatial(S),
+    Vector { coord: VectorCoordKind, dim: usize },
+    Node,
+    Relationship,
+    TypedJson,
+}
+
+pub(crate) type InferredColumn = ColumnKind<SpatialSrid>;
+pub(crate) type PlannedColumn = ColumnKind<i32>;
+
+impl<S> ColumnKind<S> {
+    pub(crate) fn col_type(&self) -> ColType {
+        match self {
+            Self::Null => ColType::Null,
+            Self::Bool => ColType::Bool,
+            Self::ExactInt | Self::InexactInt => ColType::Int,
+            Self::Float => ColType::Float,
+            Self::Str => ColType::Str,
+            Self::Date => ColType::Date,
+            Self::Time => ColType::Time,
+            Self::DateTime(_) => ColType::DateTime,
+            Self::LocalDateTime => ColType::LocalDateTime,
+            Self::Duration => ColType::Duration,
+            Self::Spatial(_) => ColType::Spatial,
+            Self::Vector { coord, dim } => ColType::Vector {
+                coord: *coord,
+                dim: *dim,
+            },
+            Self::Node => ColType::Node,
+            Self::Relationship => ColType::Relationship,
+            Self::TypedJson => ColType::TypedJson,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn map_spatial<T>(self, f: impl FnOnce(S) -> T) -> ColumnKind<T> {
+        match self.try_map_spatial(|s| Ok::<_, std::convert::Infallible>(f(s))) {
+            Ok(mapped) => mapped,
+            Err(never) => match never {},
+        }
+    }
+
+    pub(crate) fn try_map_spatial<T, E>(
+        self,
+        f: impl FnOnce(S) -> Result<T, E>,
+    ) -> Result<ColumnKind<T>, E> {
+        Ok(match self {
+            Self::Null => ColumnKind::Null,
+            Self::Bool => ColumnKind::Bool,
+            Self::ExactInt => ColumnKind::ExactInt,
+            Self::InexactInt => ColumnKind::InexactInt,
+            Self::Float => ColumnKind::Float,
+            Self::Str => ColumnKind::Str,
+            Self::Date => ColumnKind::Date,
+            Self::Time => ColumnKind::Time,
+            Self::DateTime(offset) => ColumnKind::DateTime(offset),
+            Self::LocalDateTime => ColumnKind::LocalDateTime,
+            Self::Duration => ColumnKind::Duration,
+            Self::Spatial(s) => ColumnKind::Spatial(f(s)?),
+            Self::Vector { coord, dim } => ColumnKind::Vector { coord, dim },
+            Self::Node => ColumnKind::Node,
+            Self::Relationship => ColumnKind::Relationship,
+            Self::TypedJson => ColumnKind::TypedJson,
+        })
+    }
+}
+
+impl InferredColumn {
+    pub(crate) fn from_value(v: &CypherValue) -> Self {
+        match v {
+            CypherValue::Null => Self::Null,
+            CypherValue::Bool(_) => Self::Bool,
+            CypherValue::Int(i) => {
+                if eq_i64_f64(*i, *i as f64) {
+                    Self::ExactInt
+                } else {
+                    Self::InexactInt
+                }
+            }
+            CypherValue::Float(_) => Self::Float,
+            CypherValue::Str(_) => Self::Str,
+            CypherValue::Uuid(_) => Self::TypedJson,
+            // A byte array rides the self-describing fallback (`BINARY` tag); a native
+            // Arrow `LargeBinary` column is a later optimization (ADR-0915).
+            CypherValue::Bytes(_) => Self::TypedJson,
+            CypherValue::Date(_) => Self::Date,
+            CypherValue::Time(_, Some(_)) => Self::TypedJson,
+            CypherValue::Time(_, None) => Self::Time,
+            CypherValue::DateTime(dt, name) => {
+                if dt.timestamp_nanos_opt().is_some()
+                    && dt.offset().local_minus_utc() % 60 == 0
+                    && name.is_none()
+                {
+                    Self::DateTime(*dt.offset())
+                } else {
+                    Self::TypedJson
+                }
+            }
+            CypherValue::LocalDateTime(ndt) => {
+                if ndt.and_utc().timestamp_nanos_opt().is_some() {
+                    Self::LocalDateTime
+                } else {
+                    Self::TypedJson
+                }
+            }
+            CypherValue::Duration(d) => {
+                let months_ok = i32::try_from(d.months).is_ok();
+                let days_ok = i32::try_from(d.days).is_ok();
+                let nanos_ok = d
+                    .seconds
+                    .checked_mul(1_000_000_000)
+                    .and_then(|s| s.checked_add(d.nanoseconds))
+                    .is_some();
+                if months_ok && days_ok && nanos_ok {
+                    Self::Duration
+                } else {
+                    Self::TypedJson
+                }
+            }
+            CypherValue::Point(p) if p.z.is_some() => Self::TypedJson,
+            CypherValue::Point(p) => Self::Spatial(SpatialSrid::Uniform(p.srid)),
+            CypherValue::Geometry(g) => Self::Spatial(SpatialSrid::Uniform(g.srid())),
+            CypherValue::Vector { coord, coords } => Self::Vector {
+                coord: *coord,
+                dim: coords.len(),
+            },
+            CypherValue::Node { .. } => Self::Node,
+            CypherValue::Relationship { .. } => Self::Relationship,
+            CypherValue::List(_) | CypherValue::Map(_) | CypherValue::Path { .. } => {
+                Self::TypedJson
+            }
+        }
+    }
+
+    pub(crate) fn merge(self, next: Self) -> Self {
+        match (self, next) {
+            (Self::Null, x) | (x, Self::Null) => x,
+            (Self::ExactInt, Self::ExactInt) => Self::ExactInt,
+            (Self::ExactInt | Self::InexactInt, Self::ExactInt | Self::InexactInt) => {
+                Self::InexactInt
+            }
+            (Self::InexactInt, Self::Float) | (Self::Float, Self::InexactInt) => Self::TypedJson,
+            (Self::DateTime(a), Self::DateTime(b)) => {
+                if a == b {
+                    Self::DateTime(a)
+                } else {
+                    Self::TypedJson
+                }
+            }
+            (Self::Spatial(a), Self::Spatial(SpatialSrid::Uniform(srid))) => {
+                Self::Spatial(a.observe(srid))
+            }
+            (Self::Spatial(a), Self::Spatial(SpatialSrid::Conflicting { first, seen })) => {
+                Self::Spatial(a.observe(first).observe(seen))
+            }
+            (a, b) => match merge(a.col_type(), b.col_type()) {
+                ColType::Float => Self::Float,
+                ColType::TypedJson => Self::TypedJson,
+                same if same == a.col_type() => a,
+                _ => Self::TypedJson,
+            },
+        }
+    }
 }
 
 pub(crate) fn infer_column(
     col_name: &str,
     rows: &[IndexMap<String, CypherValue>],
 ) -> InferredColumn {
-    let mut kind = ColType::Null;
-    let mut datetime_offset = None;
-    let mut has_inexact_int = false;
+    let mut state = InferredColumn::Null;
     for row in rows {
-        let value = row.get(col_name);
-        if let Some(CypherValue::Int(i)) = value {
-            // Compare through i128: f64 -> i64 saturates at the bounds, so
-            // i64::MAX would otherwise look exact even though it rounds up.
-            has_inexact_int |= ((*i as f64) as i128) != (*i as i128);
-        }
-        let vk = match value {
-            Some(v) => value_kind(v),
-            None => ColType::Null,
+        let next = match row.get(col_name) {
+            Some(v) => InferredColumn::from_value(v),
+            None => InferredColumn::Null,
         };
-        kind = merge(kind, vk);
-        if kind == ColType::Float && has_inexact_int {
-            kind = ColType::TypedJson;
-        }
-        if kind == ColType::DateTime {
-            if let Some(CypherValue::DateTime(dt, None)) = value {
-                let offset = *dt.offset();
-                if datetime_offset.is_some_and(|first| first != offset) {
-                    kind = ColType::TypedJson;
-                } else {
-                    datetime_offset = Some(offset);
-                }
-            }
-        }
-        if kind != ColType::DateTime {
-            datetime_offset = None;
-        }
-        if kind == ColType::TypedJson {
-            break; // TypedJson absorbs everything; no need to keep scanning.
+        state = state.merge(next);
+        if state == InferredColumn::TypedJson {
+            break;
         }
     }
-    InferredColumn {
-        kind,
-        datetime_offset,
-    }
+    state
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use relate_model::value::IsoDuration;
-
-    #[test]
-    #[allow(clippy::approx_constant)]
-    fn test_infer_type() {
-        assert_eq!(infer_type(&CypherValue::Bool(true)), DataType::Boolean);
-        assert_eq!(infer_type(&CypherValue::Int(42)), DataType::Int64);
-        assert_eq!(infer_type(&CypherValue::Float(3.14)), DataType::Float64);
-        assert_eq!(
-            infer_type(&CypherValue::Str("hello".into())),
-            DataType::Utf8
-        );
-        assert_eq!(infer_type(&CypherValue::Null), DataType::Utf8);
-    }
-
-    #[test]
-    fn test_infer_schema() {
-        let cols = vec!["name".to_string(), "age".to_string(), "active".to_string()];
-        let sample = vec![
-            CypherValue::Str("Alice".into()),
-            CypherValue::Int(30),
-            CypherValue::Bool(true),
-        ];
-        let schema = infer_schema(&cols, &sample);
-        assert_eq!(schema.fields().len(), 3);
-        assert_eq!(schema.field(0).data_type(), &DataType::Utf8);
-        assert_eq!(schema.field(1).data_type(), &DataType::Int64);
-        assert_eq!(schema.field(2).data_type(), &DataType::Boolean);
-    }
-
-    #[test]
-    fn test_string_schema() {
-        let cols = vec!["a".to_string(), "b".to_string()];
-        let schema = string_schema(&cols);
-        assert_eq!(schema.fields().len(), 2);
-        assert!(schema
-            .fields()
-            .iter()
-            .all(|f| f.data_type() == &DataType::Utf8));
-    }
-
-    fn rows_of(col: &str, vals: Vec<CypherValue>) -> Vec<IndexMap<String, CypherValue>> {
-        vals.into_iter()
-            .map(|v| {
-                let mut m = IndexMap::new();
-                m.insert(col.to_string(), v);
-                m
-            })
-            .collect()
-    }
-
-    #[test]
-    fn null_first_does_not_force_null_column() {
-        // Column: [Null, Int, Int] -> Int (row-0 sampling would have said Utf8).
-        let rows = rows_of(
-            "x",
-            vec![CypherValue::Null, CypherValue::Int(1), CypherValue::Int(2)],
-        );
-        assert_eq!(infer_column_type("x", &rows), ColType::Int);
-    }
-
-    #[test]
-    fn int_then_float_promotes_to_float() {
-        let rows = rows_of(
-            "x",
-            vec![
-                CypherValue::Int(1),
-                CypherValue::Float(2.5),
-                CypherValue::Int(3),
-            ],
-        );
-        assert_eq!(infer_column_type("x", &rows), ColType::Float);
-    }
-
-    #[test]
-    fn inexact_integer_mixes_fall_back_in_both_orders() {
-        for i in [9_007_199_254_740_993, -9_007_199_254_740_993, i64::MAX] {
-            let int = CypherValue::Int(i);
-            let float = CypherValue::Float(2.5);
-            assert_eq!(
-                infer_column_type("x", &rows_of("x", vec![int.clone()])),
-                ColType::Int
-            );
-            for values in [
-                vec![CypherValue::Null, int.clone(), float.clone()],
-                vec![float.clone(), CypherValue::Null, int],
-            ] {
-                assert_eq!(
-                    infer_column_type("x", &rows_of("x", values)),
-                    ColType::TypedJson
-                );
-            }
-        }
-        for i in [i64::MIN, 9_007_199_254_740_994] {
-            assert_eq!(
-                infer_column_type(
-                    "x",
-                    &rows_of("x", vec![CypherValue::Float(2.5), CypherValue::Int(i)])
-                ),
-                ColType::Float
-            );
-        }
-    }
-
-    #[test]
-    fn incompatible_mix_is_typed_json() {
-        let rows = rows_of(
-            "x",
-            vec![CypherValue::Int(1), CypherValue::Str("two".into())],
-        );
-        assert_eq!(infer_column_type("x", &rows), ColType::TypedJson);
-    }
-
-    #[test]
-    fn homogeneous_composites_use_absorbing_typed_json() {
-        let node = CypherValue::Node {
-            id: 1,
-            labels: vec![],
-            properties: IndexMap::new(),
-        };
-        for composite in [
-            CypherValue::List(vec![CypherValue::Int(1)]),
-            CypherValue::Map(IndexMap::from([("x".into(), CypherValue::Int(1))])),
-            CypherValue::Path {
-                nodes: vec![node],
-                relationships: vec![],
-            },
-        ] {
-            assert_eq!(value_kind(&composite), ColType::TypedJson);
-            let rows = rows_of(
-                "x",
-                vec![
-                    CypherValue::Null,
-                    composite.clone(),
-                    composite,
-                    CypherValue::Int(2),
-                ],
-            );
-            assert_eq!(infer_column_type("x", &rows), ColType::TypedJson);
-        }
-        assert_eq!(merge(ColType::Null, ColType::Int), ColType::Int);
-        assert_eq!(merge(ColType::Int, ColType::Null), ColType::Int);
-        assert_eq!(merge(ColType::Int, ColType::Float), ColType::Float);
-        assert_eq!(merge(ColType::Float, ColType::Int), ColType::Float);
-        for kind in [ColType::Null, ColType::Int, ColType::Float, ColType::Node] {
-            assert_eq!(merge(ColType::TypedJson, kind), ColType::TypedJson);
-            assert_eq!(merge(kind, ColType::TypedJson), ColType::TypedJson);
-        }
-        assert_eq!(
-            infer_column_type(
-                "x",
-                &rows_of(
-                    "x",
-                    vec![
-                        CypherValue::Int(1),
-                        CypherValue::Str("two".into()),
-                        CypherValue::Null,
-                        CypherValue::Int(3),
-                    ],
-                ),
-            ),
-            ColType::TypedJson
-        );
-    }
-
-    #[test]
-    fn out_of_native_range_temporals_use_typed_json() {
-        let ancient = chrono::DateTime::parse_from_rfc3339("1500-01-01T12:34:56+02:00").unwrap();
-        let outside = [
-            CypherValue::DateTime(ancient, None),
-            CypherValue::LocalDateTime(ancient.naive_local()),
-            CypherValue::Duration(IsoDuration::new(i32::MAX as i64 + 1, 0, 0, 0)),
-            CypherValue::Duration(IsoDuration::new(0, i32::MIN as i64 - 1, 0, 0)),
-            CypherValue::Duration(IsoDuration::new(0, 0, i64::MAX, 0)),
-        ];
-        for value in outside {
-            assert_eq!(value_kind(&value), ColType::TypedJson);
-            assert_eq!(
-                infer_column_type(
-                    "x",
-                    &rows_of("x", vec![CypherValue::Null, value, CypherValue::Int(1)]),
-                ),
-                ColType::TypedJson
-            );
-        }
-    }
-
-    #[test]
-    fn zoned_time_absorbs_unzoned_time_in_either_order() {
-        let t = chrono::NaiveTime::from_hms_nano_opt(12, 34, 56, 789).unwrap();
-        let plain = CypherValue::Time(t, None);
-        let zoned = CypherValue::Time(t, Some(chrono::FixedOffset::east_opt(9000).unwrap()));
-        assert_eq!(value_kind(&plain), ColType::Time);
-        assert_eq!(value_kind(&zoned), ColType::TypedJson);
-        for values in [
-            vec![plain.clone(), CypherValue::Null, zoned.clone()],
-            vec![zoned.clone(), plain.clone()],
-        ] {
-            assert_eq!(
-                infer_column_type("x", &rows_of("x", values)),
-                ColType::TypedJson
-            );
-        }
-    }
-
-    #[test]
-    fn native_datetime_requires_one_unnamed_minute_aligned_offset_across_all_rows() {
-        let base = chrono::DateTime::parse_from_rfc3339("2024-03-14T12:34:56+02:30").unwrap();
-        let other = chrono::DateTime::parse_from_rfc3339("2024-03-14T12:34:56-05:00").unwrap();
-        let subminute = base.with_timezone(&chrono::FixedOffset::east_opt(1).unwrap());
-        let plain = CypherValue::DateTime(base, None);
-        let differing = CypherValue::DateTime(other, None);
-        let named = CypherValue::DateTime(base, Some("Europe/Stockholm".into()));
-        assert_eq!(value_kind(&plain), ColType::DateTime);
-        assert_eq!(value_kind(&named), ColType::TypedJson);
-        assert_eq!(
-            value_kind(&CypherValue::DateTime(subminute, None)),
-            ColType::TypedJson
-        );
-        assert_eq!(
-            infer_column_type(
-                "x",
-                &rows_of("x", vec![CypherValue::Null, plain.clone(), plain.clone()]),
-            ),
-            ColType::DateTime
-        );
-        for values in [
-            vec![plain.clone(), CypherValue::Null, differing.clone()],
-            vec![differing, plain.clone()],
-            vec![named.clone()],
-            vec![plain.clone(), named],
-            vec![plain, CypherValue::DateTime(subminute, None)],
-        ] {
-            assert_eq!(
-                infer_column_type("x", &rows_of("x", values)),
-                ColType::TypedJson
-            );
-        }
-    }
-
-    #[test]
-    fn inferred_datetime_offset_is_present_only_for_native_columns() {
-        let plus = chrono::DateTime::parse_from_rfc3339("2024-03-14T12:34:56+02:30").unwrap();
-        let minus = chrono::DateTime::parse_from_rfc3339("2024-03-14T12:34:56-05:00").unwrap();
-        let mut native = rows_of(
-            "dt",
-            vec![CypherValue::Null, CypherValue::DateTime(plus, None)],
-        );
-        native.insert(0, IndexMap::new()); // Absent rows do not supply an offset.
-        native.push(IndexMap::from([(
-            "dt".into(),
-            CypherValue::DateTime(plus, None),
-        )]));
-        let inferred = infer_column("dt", &native);
-        assert_eq!(inferred.kind, ColType::DateTime);
-        assert_eq!(inferred.datetime_offset, Some(*plus.offset()));
-        assert_eq!(infer_column_type("dt", &native), inferred.kind);
-
-        for values in [
-            vec![
-                CypherValue::DateTime(plus, None),
-                CypherValue::DateTime(minus, None),
-            ],
-            vec![CypherValue::DateTime(plus, Some("Europe/Stockholm".into()))],
-            vec![CypherValue::DateTime(plus, None), CypherValue::Int(1)],
-            vec![CypherValue::DateTime(
-                plus.with_timezone(&chrono::FixedOffset::east_opt(1).unwrap()),
-                None,
-            )],
-        ] {
-            let inferred = infer_column("dt", &rows_of("dt", values));
-            assert_eq!(inferred.kind, ColType::TypedJson);
-            assert_eq!(inferred.datetime_offset, None);
-        }
-        let inferred = infer_column("dt", &rows_of("dt", vec![CypherValue::Null]));
-        assert_eq!(inferred.kind, ColType::Null);
-        assert_eq!(inferred.datetime_offset, None);
-    }
-
-    #[test]
-    fn vectors_same_shape_merge() {
-        let v = |xs: Vec<f64>| CypherValue::Vector {
-            coord: VectorCoordKind::Float32,
-            dim: xs.len(),
-            values: xs.into_iter().map(CypherValue::Float).collect(),
-        };
-        let rows = rows_of("x", vec![v(vec![1.0, 2.0]), v(vec![3.0, 4.0])]);
-        assert_eq!(
-            infer_column_type("x", &rows),
-            ColType::Vector {
-                coord: VectorCoordKind::Float32,
-                dim: 2
-            }
-        );
-    }
-
-    #[test]
-    fn vectors_different_dim_are_typed_json() {
-        let v = |xs: Vec<f64>| CypherValue::Vector {
-            coord: VectorCoordKind::Float32,
-            dim: xs.len(),
-            values: xs.into_iter().map(CypherValue::Float).collect(),
-        };
-        let rows = rows_of("x", vec![v(vec![1.0, 2.0]), v(vec![3.0, 4.0, 5.0])]);
-        assert_eq!(infer_column_type("x", &rows), ColType::TypedJson);
-    }
-
-    #[test]
-    fn spatial_point_and_geometry_merge() {
-        use relate_model::value::{GeometryValue, PointValue};
-        let rows = rows_of(
-            "g",
-            vec![
-                CypherValue::Point(PointValue::cartesian_2d(1.0, 2.0)),
-                CypherValue::Geometry(GeometryValue::LineString {
-                    coordinates: vec![[0.0, 0.0], [1.0, 1.0]],
-                    srid: 7203,
-                }),
-            ],
-        );
-        assert_eq!(infer_column_type("g", &rows), ColType::Spatial);
-    }
-
-    #[test]
-    fn three_dimensional_point_absorbs_spatial_and_null_rows() {
-        use relate_model::value::{GeometryValue, PointValue};
-        let point_3d = CypherValue::Point(PointValue::cartesian_3d(1.0, 2.0, 3.0));
-        assert_eq!(value_kind(&point_3d), ColType::TypedJson);
-        for values in [
-            vec![point_3d.clone()],
-            vec![
-                CypherValue::Point(PointValue::cartesian_2d(1.0, 2.0)),
-                point_3d.clone(),
-            ],
-            vec![
-                point_3d,
-                CypherValue::Null,
-                CypherValue::Geometry(GeometryValue::LineString {
-                    coordinates: vec![[1.0, 2.0]],
-                    srid: 7203,
-                }),
-            ],
-        ] {
-            assert_eq!(
-                infer_column_type("g", &rows_of("g", values)),
-                ColType::TypedJson
-            );
-        }
-    }
-
-    #[test]
-    fn all_null_column_is_null_kind() {
-        let rows = rows_of("x", vec![CypherValue::Null, CypherValue::Null]);
-        assert_eq!(infer_column_type("x", &rows), ColType::Null);
-    }
-}
+#[path = "schema/tests.rs"]
+mod tests;

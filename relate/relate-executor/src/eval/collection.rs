@@ -7,7 +7,7 @@ use relate_ir::QuantifierKind;
 
 use crate::overlay::ExecGraph;
 
-use super::{fold_extreme, fold_quantifier, membership, Extreme};
+use super::{fold_extreme, fold_quantifier, member_of, Extreme};
 
 pub(crate) fn collection_flatten(graph: &ExecGraph<'_>, vals: &[Value]) -> Result<Value> {
     let Some(value) = vals.first() else {
@@ -57,7 +57,7 @@ pub(crate) fn collection_flatten(graph: &ExecGraph<'_>, vals: &[Value]) -> Resul
     let depth = depth.max(0);
     let mut count = 0usize;
     walk(items, depth, 0, &mut |_| count += 1)?;
-    graph.charge_value_buffer(count)?;
+    graph.charge_exact_value_buffer(count)?;
     let mut out = Vec::with_capacity(count);
     walk(items, depth, 0, &mut |item| out.push(item.clone()))?;
     Value::checked_list(out)
@@ -179,8 +179,11 @@ const ZIP_OP: &str = "coll.zip()";
 
 /// `coll.zip(list1, list2, ...)` (CIP-274): zips two or more lists into a
 /// list of per-index lists, to the length of the longest input, padding
-/// missing positions with null. A null argument propagates null; a non-list
-/// argument is a type error.
+/// missing positions with null. A non-list argument is a type error and a
+/// null argument propagates null — but the type walk covers **every**
+/// argument first: `coll.zip([], null, false)` is the index-2 type error,
+/// never a null result short-circuiting past it (TCK `Zip lists; type
+/// errors compile time` @1.2).
 pub(crate) fn collection_zip(graph: &ExecGraph<'_>, vals: &[Value]) -> Result<Value> {
     if vals.len() < 2 {
         return Err(Error::syntax(format!(
@@ -190,14 +193,19 @@ pub(crate) fn collection_zip(graph: &ExecGraph<'_>, vals: &[Value]) -> Result<Va
         )));
     }
     let mut lists: Vec<Arc<Vec<Value>>> = Vec::with_capacity(vals.len());
+    let mut null_argument = false;
     for v in vals {
-        let Some(items) = list_arg(v.clone(), ZIP_OP)? else {
-            return Ok(Value::Null);
-        };
-        lists.push(items);
+        match list_arg(v.clone(), ZIP_OP)? {
+            Some(items) => lists.push(items),
+            None => null_argument = true,
+        }
     }
-    // The arity check above guarantees at least two list arguments, so the
-    // max is invariant-bound — expect, never a fabricated 0 default.
+    if null_argument {
+        return Ok(Value::Null);
+    }
+    // The arity check above guarantees at least two arguments and the
+    // null early-return kept every pushed entry a list, so the max is
+    // invariant-bound — expect, never a fabricated 0 default.
     let len = lists
         .iter()
         .map(|l| l.len())
@@ -250,8 +258,8 @@ fn list_arg(value: Value, op: &str) -> Result<Option<Arc<Vec<Value>>>> {
 }
 
 /// `coll.hasAnyOf` / `coll.hasAllOf` / `coll.hasNoneOf` (CIP-286): the
-/// [`QuantifierKind`] reduction over the canonical membership predicate
-/// [`membership`], via the one shared three-valued quantifier fold
+/// [`QuantifierKind`] reduction over the one production membership entry
+/// (`eval::member_of`), via the one shared three-valued quantifier fold
 /// (`eval::fold_quantifier`). Each quantifier exits early on
 /// its decided value — `Any` on the first member, `All` on the first
 /// non-member, `None` on the first member — and otherwise returns null
@@ -274,8 +282,10 @@ pub(crate) fn collection_has(kind: QuantifierKind, vals: &[Value]) -> Result<Val
     };
     fold_quantifier(kind, values.iter(), |x| {
         // A null element of `list` could equal `x`: the membership is
-        // unknown, never decided for this quantifier's exit.
-        Ok(membership(x, list.as_slice()).truthy())
+        // unknown, never decided for this quantifier's exit. The one
+        // production membership entry decides index-or-scan, so a long
+        // bound list is as indexed here as it is for `IN`.
+        Ok(member_of(x, &list).truthy())
     })
 }
 

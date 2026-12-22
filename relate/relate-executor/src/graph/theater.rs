@@ -2,6 +2,7 @@
 //! schema snapshot derived from it.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use relate_catalog::Catalog;
@@ -30,6 +31,7 @@ pub use relate_engine_api::{
 #[derive(Debug)]
 pub(crate) struct DatabasesCatalog {
     entries: Mutex<BTreeMap<Namespace, DatabaseEntry>>,
+    version: AtomicU64,
 }
 
 impl DatabasesCatalog {
@@ -58,10 +60,19 @@ impl DatabasesCatalog {
         self.entries.lock().unwrap().clone()
     }
 
+    /// Mutate `entries` and bump `version` in one act so every mutation
+    /// invalidates downstream [`crate::graph::schema_api::SchemaSnapshotCache`]
+    /// entries.
+    fn mutate_entries(&self, f: impl FnOnce(&mut BTreeMap<Namespace, DatabaseEntry>)) {
+        let mut guard = self.entries.lock().unwrap();
+        f(&mut guard);
+        self.version.fetch_add(1, Ordering::Release);
+    }
+
     /// ADR-0116 §8: record a namespace's default language (committed redo
     /// path; see `map_put_database` for the matching rule).
     pub(crate) fn put_database(&self, name: &str, language: u32, composite: bool) {
-        map_put_database(&mut self.entries.lock().unwrap(), name, language, composite);
+        self.mutate_entries(|entries| map_put_database(entries, name, language, composite));
     }
 
     /// ADR-0116 §8: the boundary conversion for a checkpoint image's
@@ -73,14 +84,12 @@ impl DatabasesCatalog {
     pub(crate) fn sanitize(
         map: &BTreeMap<String, DatabaseEntry>,
     ) -> BTreeMap<Namespace, DatabaseEntry> {
-        // One matching rule (`Namespace::parse`, as in `map_put_database`):
-        // fold the image's entries over the seeded defaults, keeping only
-        // the fixed namespaces.
+        // One matching rule — `map_put_database`'s, hidden namespaces
+        // included (ADR-0830): fold the image's entries over the seeded
+        // defaults, keeping only the fixed namespaces.
         let mut out = Self::seeded();
         for (name, entry) in map {
-            if let Some(ns) = Namespace::parse(name) {
-                out.insert(ns, *entry);
-            }
+            map_put_database(&mut out, name, entry.default_language, entry.composite);
         }
         out
     }
@@ -88,7 +97,11 @@ impl DatabasesCatalog {
     /// Install a checkpoint image's (already sanitized) table as the
     /// store-level catalog.
     pub(crate) fn install(&self, map: BTreeMap<Namespace, DatabaseEntry>) {
-        *self.entries.lock().unwrap() = map;
+        self.mutate_entries(|entries| *entries = map);
+    }
+
+    pub(crate) fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
     }
 }
 
@@ -96,6 +109,7 @@ impl Default for DatabasesCatalog {
     fn default() -> Self {
         Self {
             entries: Mutex::new(Self::seeded()),
+            version: AtomicU64::new(1),
         }
     }
 }
@@ -148,13 +162,16 @@ pub(crate) fn apply_show_overlay<'o>(
     Ok(())
 }
 
-/// Install `spec` as the current graph type and re-derive its constraint index.
+/// Install `spec` as the current graph type, deriving its constraint
+/// index — the one entry for the two paths that carry no migration (the
+/// scratch overlay and the persisted-spec restore). The replay path,
+/// which plans against the derivation before writing anything, writes
+/// the theater through [`DerivedMigration::apply_to_theater`] instead.
 pub(crate) fn set_current_graph_type(
     data: &mut TheaterData,
     spec: &crate::graph_type::GraphTypeSpec,
 ) -> Result<()> {
-    let derived = crate::graph_type::derived_constraints_map(&spec.to_body())
-        .map_err(crate::graph_type::persisted_derive_error)?;
+    let derived = crate::graph_type::persisted_derived_map(spec)?;
     data.current_graph_type = spec.clone();
     data.derived_constraints = derived;
     Ok(())
@@ -222,29 +239,55 @@ impl Graph {
             .map(Some)
     }
 
-    /// Restore a Relate GraphData `graph_type` spec after snapshot load.
-    pub fn restore_graph_type_spec(&self, spec: Option<&str>) -> Result<()> {
-        let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
-            return Ok(());
-        };
+    /// The typed graph type a non-blank persisted spec string names, parsed
+    /// without validation: the shared half of the two trusted installs.
+    fn parse_persisted_spec(raw: &str) -> Result<crate::graph_type::GraphTypeSpec> {
+        let raw = raw.trim();
         let inner = raw
             .strip_prefix('{')
             .and_then(|s| s.strip_suffix('}'))
             .unwrap_or(raw);
         let body = relate_parser::parse_graph_type_body(inner)
             .map_err(|e| Error::storage(format!("invalid graph_type spec: {e}")))?;
-        // Install without re-validation, exactly as WAL replay and
+        // Parsed without re-validation, exactly as WAL replay and
         // db.ontology.apply do (ADR-0388): the store's preview set is not
         // resolved yet at load time (configure_preview runs after), so a
         // gated construct a legitimately gated-opened store wrote must
         // restore unchanged. Poisoned bytes still fail typed here: the
-        // derivation below renders every default it stores (the family's
+        // derivation renders every default it stores (the family's
         // persisted message, round 8's rust Medium fix).
-        let spec = crate::graph_type::GraphTypeSpec::from_body(&body)
-            .map_err(crate::graph_type::persisted_validation_error)?;
+        crate::graph_type::GraphTypeSpec::from_body(&body)
+            .map_err(crate::graph_type::persisted_validation_error)
+    }
+
+    /// Restore a Relate GraphData `graph_type` spec after snapshot load.
+    pub fn restore_graph_type_spec(&self, spec: Option<&str>) -> Result<()> {
+        let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        let spec = Self::parse_persisted_spec(raw)?;
         let mut theater = self.theater.lock().unwrap();
         set_current_graph_type(&mut theater, &spec)?;
+        drop(theater);
+        self.invalidate_schema_snapshot();
         Ok(())
+    }
+
+    /// Install `spec` as the current graph type for a graph that is about
+    /// to be written as a checkpoint (ADR-0751): the trusted install of a
+    /// caller that has already made every row conform, such as the bulk
+    /// importer. It parses without validating rows or the preview set, like
+    /// [`Self::restore_graph_type_spec`], and also installs the derived
+    /// constraint rows and their backing indexes into the catalog, which the
+    /// checkpoint's identity checks require of an enforced-label record.
+    /// Meant for a graph holding no data and no conflicting catalog rows.
+    #[doc(hidden)]
+    pub fn install_graph_type(&self, spec: &str) -> Result<()> {
+        if spec.trim().is_empty() {
+            return Err(Error::storage("install_graph_type: the spec is empty"));
+        }
+        let spec = Self::parse_persisted_spec(spec)?;
+        self.apply_current_graph_type(&spec)
     }
 
     /// Produce a validated typed image, preserving exact legacy-unknown
@@ -308,6 +351,7 @@ impl Graph {
         }
         *self.theater.lock().unwrap() = image.data;
         self.refresh_index_charge();
+        self.invalidate_schema_snapshot();
         Ok(())
     }
 

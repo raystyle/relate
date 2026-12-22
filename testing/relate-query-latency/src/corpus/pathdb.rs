@@ -68,7 +68,7 @@ impl PathdbLane {
     ) -> Result<Self> {
         let table = seeds::SeedTable::load(&Workload::Pathdb.dir(), opts.sf)?;
         validate(&table, queries)?;
-        let (mut graph, origin) = GraphHandle::open_graph_benchmark_ldbc(opts)?;
+        let (mut graph, origin) = GraphHandle::open_graph_benchmark_ldbc(opts, Workload::Pathdb)?;
         let line = report::graph_benchmark_ldbc_store_line(origin);
         let mut seed_diffs = Vec::new();
         if seed_policy == SeedPolicy::Median {
@@ -119,7 +119,8 @@ impl CorpusLane for PathdbLane {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{ok_query, pin_query, query, Classification};
+    use super::super::fixtures::{ok_query, pin_query, query};
+    use super::super::Classification;
     use super::*;
     use crate::workload::ScaleFactor;
 

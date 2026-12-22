@@ -6,8 +6,11 @@ use super::*;
 
 #[test]
 fn capacity_display_is_stable() {
-    let e = Error::capacity(100, 64);
-    assert_eq!(e.to_string(), "capacity exceeded: used=100 limit=64");
+    let e = Error::capacity(100, 64, 30);
+    assert_eq!(
+        e.to_string(),
+        "capacity exceeded: used=100 limit=64 requested=30 (raise --logical-graph-size-limit)"
+    );
     assert!(matches!(
         e,
         Error::Capacity {
@@ -63,9 +66,9 @@ fn locked_is_distinct_from_storage_and_io() {
 /// `WalPayload` kind — the memory-limit class on every surface — and its
 /// Display is the communicative capacity line: what hit the limit (a
 /// single WAL commit record), the counted lower bound, and the knob (the
-/// per-record cap), both figures rendered through the one `human_bytes`
-/// policy from the `limit` the check consulted (`WAL_PAYLOAD_CAP_BYTES`
-/// at both refusal sites).
+/// per-record cap), both figures rendered through `human_bytes` from the
+/// `limit` the check consulted (the store's resolved `wal_payload_limit`,
+/// defaulting to `WAL_PAYLOAD_CAP_BYTES`, ADR-0650).
 #[test]
 fn wal_payload_cap_renders_the_capacity_memory_limit_line() {
     let error = Error::capacity_wal_payload(
@@ -75,9 +78,10 @@ fn wal_payload_cap_renders_the_capacity_memory_limit_line() {
     assert_eq!(
         error.to_string(),
         "This statement tried to commit a single WAL record of at least \
-         66 MB. This is a safety limit protecting against memory \
-         exhaustion — the per-record WAL payload cap is 64 MB; commit \
-         the data in smaller transactions."
+         258 MB. This is a safety limit protecting against memory \
+         exhaustion — the per-commit WAL payload cap is 256 MB (ADR-0650); \
+         commit the data in smaller transactions (CALL { … } IN \
+         TRANSACTIONS OF n ROWS, or client-side batches)."
     );
     assert!(matches!(
         &error,
@@ -110,23 +114,34 @@ fn seek_candidates_cap_renders_the_capacity_line() {
 }
 
 #[test]
-fn uniqueness_violation_display_matches_the_legacy_semantic_rendering() {
-    let typed = Error::uniqueness_violation("p_id");
+fn uniqueness_violation_display_names_the_constraint_label_and_properties() {
+    let typed = Error::uniqueness_violation("p_id", "P", ["id"]);
     assert_eq!(
         typed.to_string(),
-        Error::semantic("ConstraintValidationFailed: `p_id` uniqueness").to_string()
+        "semantic error: ConstraintValidationFailed: `p_id` uniqueness (label `P`, properties `id`)"
     );
     assert_eq!(
         typed.to_string(),
-        "semantic error: ConstraintValidationFailed: `p_id` uniqueness"
+        Error::semantic(
+            "ConstraintValidationFailed: `p_id` uniqueness (label `P`, properties `id`)"
+        )
+        .to_string()
     );
     assert!(matches!(
         &typed,
-        Error::UniquenessViolation { name } if name == "p_id"
+        Error::UniquenessViolation { name, label, properties }
+            if name == "p_id" && label == "P" && properties == &["id".to_string()]
     ));
     assert_eq!(
-        uniqueness_violation_detail("p_id"),
-        "ConstraintValidationFailed: `p_id` uniqueness"
+        uniqueness_violation_detail("p_id", "P", &["id".to_string()]),
+        "ConstraintValidationFailed: `p_id` uniqueness (label `P`, properties `id`)"
+    );
+    // A composite key lists every property, in declaration order; no value
+    // is ever rendered.
+    assert_eq!(
+        Error::uniqueness_violation("k", "Person", ["first", "last"]).to_string(),
+        "semantic error: ConstraintValidationFailed: `k` uniqueness \
+         (label `Person`, properties `first`, `last`)"
     );
 }
 
@@ -179,7 +194,7 @@ fn typed_detail_variants_display_matches_the_legacy_renderings() {
     assert!(matches!(
         &typed,
         Error::ArgumentValue {
-            kind: ErrorKind::NumberOutOfRange,
+            fault: ArgumentFault::General(ErrorKind::NumberOutOfRange),
             detail,
         } if detail == "percentile"
     ));
@@ -227,35 +242,6 @@ fn static_requires_boolean_and_into_syntax_keep_the_detail_only() {
             .to_string(),
         "syntax error: InvalidArgumentType: temporal value"
     );
-}
-
-/// One arity contract per shared builtin, by name: the front-end check, the
-/// planner's table and the executor's dispatch read the same count and text.
-#[test]
-fn builtin_arity_contracts_are_shared() {
-    assert_eq!(builtin_arity("char_length"), Some(CHAR_LENGTH_ARITY));
-    assert_eq!(builtin_arity("character_length"), Some(CHAR_LENGTH_ARITY));
-    assert_eq!(builtin_arity("nullif"), Some(NULLIF_ARITY));
-    assert_eq!(builtin_arity("format"), Some(FORMAT_ARITY));
-    assert_eq!(builtin_arity("vector"), Some(VECTOR_ARITY));
-    assert_eq!(
-        NULLIF_ARITY.violation(1),
-        Some(NULLIF_REQUIRES_TWO_ARGUMENTS)
-    );
-    assert_eq!(NULLIF_ARITY.violation(2), None);
-    assert_eq!(
-        FORMAT_ARITY.violation(0),
-        Some(FORMAT_REQUIRES_ONE_OR_TWO_ARGUMENTS)
-    );
-    assert_eq!(FORMAT_ARITY.violation(1), None);
-    assert_eq!(FORMAT_ARITY.violation(2), None);
-    assert!(FORMAT_ARITY.violation(3).is_some());
-    assert!(VECTOR_ARITY.violation(3).is_none() && VECTOR_ARITY.violation(2).is_some());
-    assert_eq!(
-        CHAR_LENGTH_ARITY.violation(0),
-        Some(FUNCTION_REQUIRES_ONE_ARGUMENT)
-    );
-    assert_eq!(builtin_arity("lower"), None);
 }
 
 /// ADR-0307: the three typed variants render exactly as the stringly
@@ -323,10 +309,7 @@ fn arithmetic_failure_display_is_the_bare_payload() {
         Error::arithmetic(ArithmeticFailure::DivisionByZero).to_string(),
         "type error: / by zero"
     );
-    assert_eq!(
-        Error::ty("anything").to_string(),
-        format!("{TYPE_ERROR_PREFIX}: anything")
-    );
+    assert_eq!(Error::ty("anything").to_string(), "type error: anything");
 }
 
 /// ADR-0489: the argument-class variant keeps the semantic detail text
@@ -386,6 +369,18 @@ fn procedure_not_found_display_matches_the_legacy_syntax_rendering() {
 }
 
 #[test]
+fn procedure_call_display_carries_the_class_token() {
+    // The Display text names the class in its prefix — the historical
+    // stringly rendering's shape — while the class itself resolves from
+    // the variant through `error_info`, never by scanning this text.
+    let detail = "Invalid call signature: datetime()";
+    assert_eq!(
+        Error::procedure_call(detail).to_string(),
+        format!("ProcedureError: {detail}")
+    );
+}
+
+#[test]
 fn typed_detail_single_sources_the_class_tokens() {
     fn detail_text(error: &Error) -> Option<(String, String)> {
         error
@@ -425,6 +420,20 @@ fn typed_detail_single_sources_the_class_tokens() {
         typed.typed_detail_text().as_deref(),
         Some("NumberOutOfRange: percentile")
     );
+    // The truncation condition's kind row answers the same way — the
+    // condition-carrying twin of the argument-value answer.
+    let typed = Error::truncation_unit_too_small("Unit too small for truncation: Millis");
+    assert_eq!(
+        detail_text(&typed),
+        Some((
+            "TruncationUnitTooSmall".to_string(),
+            "Unit too small for truncation: Millis".to_string()
+        ))
+    );
+    assert_eq!(
+        typed.typed_detail_text().as_deref(),
+        Some("TruncationUnitTooSmall: Unit too small for truncation: Millis")
+    );
     // The two structured-field variants fit the same (token, detail)
     // shape; the uniqueness detail is the owned `` `<name>` uniqueness ``
     // composition the Display attribute spells inline.
@@ -440,17 +449,17 @@ fn typed_detail_single_sources_the_class_tokens() {
         typed.typed_detail_text().as_deref(),
         Some("ProcedureNotFound: dbms.noSuchProc")
     );
-    let typed = Error::uniqueness_violation("p_id");
+    let typed = Error::uniqueness_violation("p_id", "P", ["id"]);
     assert_eq!(
         detail_text(&typed),
         Some((
             "ConstraintValidationFailed".to_string(),
-            "`p_id` uniqueness".to_string()
+            "`p_id` uniqueness (label `P`, properties `id`)".to_string()
         ))
     );
     assert_eq!(
         typed.typed_detail_text().as_deref(),
-        Some(uniqueness_violation_detail("p_id").as_str())
+        Some(uniqueness_violation_detail("p_id", "P", &["id".to_string()]).as_str())
     );
     assert_eq!(Error::ty("anything").typed_detail(), None);
     assert_eq!(Error::syntax("anything").typed_detail_text(), None);
@@ -473,4 +482,37 @@ fn invalid_argument_type_expected_spells_the_shared_sentence() {
         e,
         Error::invalid_argument_type(expected_type_detail("LIST<ANY>", "INTEGER NOT NULL"))
     );
+}
+
+#[test]
+fn a_located_error_displays_as_its_inner_error() {
+    let inner = Error::semantic("Type mismatch: expected Boolean but was Integer");
+    let located = inner.clone().at(relate_model::Span::new(7, 8));
+    assert_eq!(located.to_string(), inner.to_string());
+    assert_eq!(located.span(), Some(relate_model::Span::new(7, 8)));
+    assert_eq!(located.unlocated(), &inner);
+    assert_eq!(inner.span(), None);
+}
+
+#[test]
+fn the_first_span_raised_wins() {
+    let e = Error::semantic("x")
+        .at(relate_model::Span::new(1, 2))
+        .at(relate_model::Span::new(5, 6));
+    assert_eq!(e.span(), Some(relate_model::Span::new(1, 2)));
+}
+
+#[test]
+fn a_located_error_reads_through_in_the_typed_accessors() {
+    let span = relate_model::Span::new(1, 2);
+    let named = Error::uniqueness_violation("u", "U", ["k"]);
+    assert_eq!(
+        named.clone().at(span).typed_detail_text(),
+        named.typed_detail_text()
+    );
+    assert!(named.typed_detail_text().is_some());
+    // into_syntax re-classes the inner error and keeps the position.
+    let re = Error::semantic("d").at(span).into_syntax();
+    assert_eq!(re.span(), Some(span));
+    assert_eq!(re.unlocated(), &Error::syntax("d"));
 }

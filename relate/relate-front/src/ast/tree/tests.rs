@@ -1,7 +1,7 @@
 use super::*;
 use relate_error::ErrorKind;
 use relate_names::SmallName;
-use relate_parser::Clause;
+use relate_parser::{Clause, ExprKind};
 
 pub(crate) fn return_expr_of(query: &str) -> Expr {
     let stmt = relate_parser::parse(query).unwrap();
@@ -23,7 +23,11 @@ fn walk_expr_visits_every_subexpression() {
     );
     let mut seen = std::collections::HashSet::new();
     walk_expr(&e, &mut |node| {
-        if let Expr::Variable(v) = node {
+        if let Expr {
+            kind: ExprKind::Variable(v),
+            ..
+        } = node
+        {
             seen.insert(v.clone());
         }
         Ok::<(), EngineError>(())
@@ -61,7 +65,11 @@ fn walk_expr_does_not_enter_subquery_statements() {
     let e = return_expr_of("RETURN exists { MATCH (n) WHERE n.p = insideOnly RETURN n }");
     let mut seen = std::collections::HashSet::new();
     walk_expr(&e, &mut |node| {
-        if let Expr::Variable(v) = node {
+        if let Expr {
+            kind: ExprKind::Variable(v),
+            ..
+        } = node
+        {
             seen.insert(v.clone());
         }
         Ok::<(), EngineError>(())
@@ -142,7 +150,11 @@ fn statement_tree_walk_visits_the_disjoint_by_keys() {
     .unwrap();
     let mut seen = std::collections::HashSet::new();
     walk_statement_tree(&stmt, &mut |_| Ok(()), &mut |_| Ok(()), &mut |expr| {
-        if let Expr::Variable(v) = expr {
+        if let Expr {
+            kind: ExprKind::Variable(v),
+            ..
+        } = expr
+        {
             seen.insert(v.clone());
         }
         Ok::<(), EngineError>(())

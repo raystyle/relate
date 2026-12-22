@@ -7,6 +7,9 @@ description = "Local write engine: the durable log, checkpoints, and follow for 
 license.workspace = true
 repository.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 relate-core = { workspace = true }
 relate-engine-api = { workspace = true }

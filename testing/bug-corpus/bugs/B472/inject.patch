@@ -1,0 +1,18 @@
+diff --git a/relate/relate-front/src/ast/collect.rs b/relate/relate-front/src/ast/collect.rs
+index 56bd505a1..83721d2b2 100644
+--- a/relate/relate-front/src/ast/collect.rs
++++ b/relate/relate-front/src/ast/collect.rs
+@@ -204,7 +204,12 @@ pub(crate) fn expr_child_reaches_scope(parent: &Expr, child: &Expr) -> bool {
+             .any(|part| matches!(part, InterpPart::Interp(e) if std::ptr::eq(child, e.as_ref()))),
+         // CIP-272: only a map comprehension's source is in the enclosing
+         // scope; its key, value and WHERE sit under its own binders.
+-        ExprKind::MapComprehension(mc) => std::ptr::eq(child, &mc.source_expr),
++        ExprKind::MapComprehension(mc) => {
++            std::ptr::eq(child, &mc.source_expr)
++                || (relate_core::corpus_trigger!("B472", true)
++                    && relate_core::corpus_on!("B472")
++                    && (std::ptr::eq(child, &mc.key_expr) || std::ptr::eq(child, &mc.value_expr)))
++        }
+         _ => false,
+     }
+ }

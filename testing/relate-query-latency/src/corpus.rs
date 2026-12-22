@@ -1,17 +1,20 @@
 //! The QPP/LDBC corpus lane (ADR-0479, LABS-646): the translated PathDB
 //! RPQ workload, the in-house fraud QPP suite, the translated LDBC SNB BI
-//! analytics workload, the verified UK railway graph workload, and the
-//! in-house agg-stress aggregation workload — the first, third and fifth
-//! executed beside the graph-benchmark-ldbc lane over the same store machinery, the
-//! second over generated and fixture graphs, the fourth over its own
-//! imported graph.
+//! analytics workload, the verified UK railway graph workload, the
+//! in-house agg-stress aggregation workload, the in-house equi-join
+//! workload, and the in-house nested-bodies workload — the first, third,
+//! fifth, sixth and seventh executed beside the
+//! graph-benchmark-ldbc lane over the same store machinery, the second
+//! over generated and fixture graphs, the fourth over its own imported
+//! graph.
 //!
 //! What this module tree owns, in the order a run uses them:
 //!
 //! - [`Workload`] names a directory under `workloads/`, its
 //!   sub-directories ([`Workload::query_dirs`]) and what it runs on (the
-//!   graph-benchmark-ldbc store for `pathdb`, `snb-bi` and `agg-stress`, generated or
-//!   fixture graphs for `fraud-qpp` — whose oracle and checks live in
+//!   graph-benchmark-ldbc store for `pathdb`, `snb-bi`, `agg-stress`, `equi-join` and
+//!   `nested-bodies`,
+//!   generated or fixture graphs for `fraud-qpp` — whose oracle and checks live in
 //!   `fraud` — and the workload's own imported graph for `ukrailway`);
 //! - this root module owns the query-file side of the format:
 //!   [`load_queries`] reads a workload's query files, classifying each
@@ -32,10 +35,17 @@
 //!   onto), `snbbi::SnbBiLane` (the graph-benchmark-ldbc store, its recorded parameter
 //!   table, the run-vs-plan rule over it), `ukrailway::UkrailwayLane`
 //!   (the fetched data set, the import script's `:memory:` graph, the
-//!   verified rows oracle) and `aggstress::AggStressLane` (the graph-benchmark-ldbc
-//!   store, its per-scale-factor verified rows oracle — LABS-733's
-//!   measuring net for the planned chunk-native streaming fold) — so
-//!   the runner's lane match is a one-line delegation per arm;
+//!   verified rows oracle) and `oracle_store::RowsOracleStoreLane` (the
+//!   graph-benchmark-ldbc store, the per-scale-factor verified rows
+//!   oracle — the ONE lane every in-house scale-table rows-oracle
+//!   workload builds (`new` takes the workload and derives its one
+//!   oracle path; ukrailway's one-size data set keeps its own lane and
+//!   its single `oracle.json`):
+//!   agg-stress, LABS-733's measuring net for the planned chunk-native
+//!   streaming fold; equi-join, LABS-1531's measuring net for the
+//!   planned hash-join operator; nested-bodies, REL8-3031's measuring
+//!   net for the nested-body call shapes) — so the runner's lane match is a
+//!   one-line delegation per arm;
 //! - `runner::run_corpus` executes every entry under the watchdog —
 //!   `ok` runs and is answer-checked where an oracle exists, `kept` is
 //!   parse- and EXPLAIN-checked but never executed (frontier-NFA
@@ -68,8 +78,9 @@
 //! `graph`, and the workload-JSON file-format helpers in `files`, so
 //! each lane
 //! depends only on the corpus tree's shared modules: `runner → fraud`,
-//! `runner → pathdb`, `runner → ukrailway` and `runner → aggstress`
-//! are the edges into the lanes, never lane → lane.
+//! `runner → pathdb`, `runner → snbbi`, `runner → ukrailway` and
+//! `runner → oracle_store` (the rows-oracle lanes) are the edges into
+//! the lanes, never lane → lane.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -81,9 +92,15 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 mod aggstress;
+mod equijoin;
 mod files;
+#[cfg(test)]
+mod fixtures;
 mod fraud;
 mod graph;
+mod nested_bodies;
+mod oracle_store;
+mod outcome;
 mod pathdb;
 mod report;
 mod runner;
@@ -91,6 +108,9 @@ mod snbbi;
 mod ukrailway;
 
 pub use fraud::{fraud_oracle, FraudCheck};
+pub use outcome::{
+    CorpusEntry, EntryFacts, EntryOutcome, ExecutedVerdict, PinOutcome, PlanOutcome, RepeatStats,
+};
 pub use report::CorpusReport;
 pub use runner::run_corpus;
 
@@ -98,14 +118,15 @@ use crate::suite::GraphOptions;
 use crate::workload::ScaleFactor;
 use crate::{read, split_header, Result};
 
-/// The ukrailway lane's own default per-entry timeout: its r02 entry is
-/// minutes-scale over the imported graph (the workload README records the
-/// measured time), so the lane carries its own bound — the workload runs
-/// at the data set's one size, so there is no scale factor to scale the
-/// per-entry default with, and the 10 s default would fail the ratchet on
-/// day one. A timeout is still a ratchet failure for an `ok` entry: the
-/// bound is generous, not absent.
-const UKRAILWAY_TIMEOUT: Duration = Duration::from_secs(600);
+/// The ukrailway lane's own default per-entry timeout: its r02 entry runs
+/// in well under a second over the imported graph since the GPM walk
+/// refactor (the workload README records the measured times, and the
+/// minutes-scale figure it replaced). The workload runs at the data set's
+/// one size, so there is no scale factor to scale the per-entry default
+/// with; a flat 30 s is tens of times the measured time, so a slow runner
+/// passes while a regression to minutes still fails. A timeout is still a ratchet failure for an
+/// `ok` entry: the bound is generous, not absent.
+const UKRAILWAY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The fraud lane's flat per-entry default: the fraud graphs are
 /// generator-sized — the lane runs no scale factor, so there is nothing
@@ -126,6 +147,24 @@ const FRAUD_TIMEOUT: Duration = Duration::from_secs(10);
 /// recorded scale. A timeout is still a ratchet failure for an `ok`
 /// entry: the bound is generous, not absent.
 const AGG_STRESS_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The equi-join lane's own flat per-entry default (LABS-1531): its
+/// slowest entry — e03, the cross-product headline — measures 7.2 s over
+/// the graph-benchmark-ldbc SF0.1 store on a loaded machine, inside the
+/// graph-benchmark-ldbc-store lanes' 10 s SF0.1 default but
+/// product-dominated and therefore machine-sensitive — the workload
+/// README's measured ladder has the same shape's next bound at 59.6 s
+/// (the unbounded form 102 s), and a 2-vCPU-capped runner moves a
+/// product entry several-fold. The lane carries its own generous bound
+/// at ~4x the slowest recorded entry, because a corpus lane reports
+/// timings and never gates on them; the bound only has to catch an
+/// unbounded product, not a join rewrite's regression. Flat, not
+/// scale-factor-scaled, because the workload is recorded at SF0.1 only —
+/// an SF1 run fails loudly at its oracle load (no `oracle-sf1.json`
+/// exists), so the bound serves exactly the one recorded scale. A
+/// timeout is still a ratchet failure for an `ok` entry: the bound is
+/// generous, not absent.
+const EQUI_JOIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The workload vocabulary, spelled ONCE: the enum, its `ALL` list and
 /// its directory names are all emitted from this table, so adding a
@@ -173,6 +212,14 @@ macro_rules! spell_workloads {
     };
 }
 
+/// The nested-bodies lane's own flat per-entry default: its five shapes
+/// each drive the same one real stream (the workload README records the
+/// sizes and timings); the slowest, a query-bodied local function, spends
+/// two nested passes per row. The bound only has to catch a runaway
+/// nested evaluation, never a regression, because a corpus lane reports
+/// timings and never gates on them.
+const NESTED_BODIES_TIMEOUT: Duration = Duration::from_secs(60);
+
 spell_workloads! {
     Pathdb(
         "The 142 translated PathDB RPQs plus the 65-restrictor matrix,"
@@ -197,6 +244,18 @@ spell_workloads! {
         " fold, the measuring net for the planned chunk-native streaming"
         " fold)."
     ) = "agg-stress";
+    EquiJoin(
+        "The three in-house equi-join queries over the graph-benchmark-ldbc store"
+        " (LABS-1531: two patterns sharing no anchor joined by a WHERE"
+        " equality, the measuring net for the planned hash-join"
+        " operator)."
+    ) = "equi-join";
+    NestedBodies(
+        "The five in-house nested-body queries over the graph-benchmark-ldbc store"
+        " (an inline expression, an expression-bodied local function, a plain"
+        " CALL subquery, a query-bodied local function and a local procedure,"
+        " all answering the same sum over one real stream)."
+    ) = "nested-bodies";
 }
 
 impl Workload {
@@ -204,6 +263,45 @@ impl Workload {
     /// [`crate::workloads_dir`] root, the one derivation of it.
     pub(crate) fn dir(self) -> PathBuf {
         crate::workloads_dir().join(self.as_str())
+    }
+
+    /// This workload's rows-oracle file, or `None` when it has none —
+    /// the ONE derivation every site consults (each rows-oracle lane's
+    /// loader, its build-time validation, its route's miss text and the
+    /// tests), so no call site re-spells the convention and no workload
+    /// is told a file that does not exist. Both conventions are stated
+    /// here: the one-size data sets (ukrailway, fraud-qpp) keep a single
+    /// `workloads/<name>/oracle.json`, while the three scale-table
+    /// workloads resolve `workloads/<name>/oracle-sf<SF>.json`. pathdb
+    /// and snb-bi answer against recorded params and seeds rather than a
+    /// rows table, so they have no oracle at all.
+    pub(crate) fn oracle_path(self, sf: ScaleFactor) -> Option<PathBuf> {
+        match self {
+            Self::Ukrailway | Self::FraudQpp => Some(self.dir().join("oracle.json")),
+            Self::AggStress | Self::EquiJoin | Self::NestedBodies => {
+                Some(self.scale_table("oracle", sf))
+            }
+            Self::Pathdb | Self::SnbBi => None,
+        }
+    }
+
+    /// The preview features this workload's statements need: the typed
+    /// opt-in the lane opens its store with, empty for every workload
+    /// whose syntax is not gated. The nested-bodies queries define local
+    /// callables, a preview syntax (ADR-0382); the pathdb restrictors and
+    /// the fraud rings write the `SIMPLE` path mode (ADR-0857).
+    pub fn preview(self) -> relate::PreviewFeatures {
+        match self {
+            Self::NestedBodies => {
+                relate::PreviewFeatures::none().with_feature(relate::PreviewFeature::LocalCallables)
+            }
+            Self::Pathdb | Self::FraudQpp => {
+                relate::PreviewFeatures::none().with_feature(relate::PreviewFeature::SimplePathMode)
+            }
+            Self::SnbBi | Self::Ukrailway | Self::AggStress | Self::EquiJoin => {
+                relate::PreviewFeatures::none()
+            }
+        }
     }
 
     /// A workload's per-scale-factor side-table path —
@@ -222,7 +320,12 @@ impl Workload {
     pub(crate) fn query_dirs(self) -> &'static [&'static str] {
         match self {
             Self::Pathdb => &["queries", "restrictors"],
-            Self::FraudQpp | Self::SnbBi | Self::Ukrailway | Self::AggStress => &["queries"],
+            Self::FraudQpp
+            | Self::SnbBi
+            | Self::Ukrailway
+            | Self::AggStress
+            | Self::EquiJoin
+            | Self::NestedBodies => &["queries"],
         }
     }
 }
@@ -319,64 +422,6 @@ pub struct CorpusQuery {
     pub text: String,
     /// sha256 of `text`, so a report names exactly what ran.
     pub sha256: String,
-}
-
-/// A fixture [`CorpusQuery`] for the corpus tree's tests — the one
-/// constructor home: no file behind it, so no sha256.
-#[cfg(test)]
-fn query(id: &str, classification: Classification, text: &str) -> CorpusQuery {
-    CorpusQuery {
-        id: id.into(),
-        classification,
-        text: text.into(),
-        sha256: String::new(),
-    }
-}
-
-/// A fixture `ok` entry.
-#[cfg(test)]
-fn ok_query(id: &str, text: &str) -> CorpusQuery {
-    query(id, Classification::Ok, text)
-}
-
-/// The lane-routing contract every rows-oracle lane's committed-entry
-/// test asserts — the one spelling, beside the other shared test
-/// fixtures: each `ok` entry of the workload RUNS answer-checked (the
-/// constant-inline lanes bind no parameters, so the target's map is
-/// empty) and a kept entry PLANS, never runs.
-#[cfg(test)]
-fn assert_routes_every_committed_entry(lane: &mut dyn graph::CorpusLane, queries: &[CorpusQuery]) {
-    for q in queries
-        .iter()
-        .filter(|q| q.classification == Classification::Ok)
-    {
-        let graph::Routed::Run(target) = lane.route(q).unwrap() else {
-            panic!("{}: an ok entry runs", q.id);
-        };
-        assert!(target.params.is_empty(), "{}: no parameters", q.id);
-        assert!(target.check.is_some(), "{}: answer-checked", q.id);
-    }
-    // A kept entry plans, never runs — a synthetic probe: a Kept
-    // classification resolves through the shared non-executing table,
-    // which never reads the id or text.
-    assert!(matches!(
-        lane.route(&query("a-kept-probe", Classification::Kept, "RETURN 1"))
-            .unwrap(),
-        graph::Routed::Plan(_)
-    ));
-}
-
-/// A fixture `error-pin` entry pinning the one authored error the
-/// corpus's pins carry.
-#[cfg(test)]
-fn pin_query(id: &str, text: &str) -> CorpusQuery {
-    query(
-        id,
-        Classification::ErrorPin {
-            error: "UnsafeRepeatableElements".into(),
-        },
-        text,
-    )
 }
 
 /// Read every `*.cypher` file of `dir/<sub>/` as a corpus query, in file
@@ -490,18 +535,40 @@ impl SeedPolicy {
     }
 }
 
+/// The workloads that run over the graph-benchmark-ldbc store with one
+/// shared lane payload ([`Lane::GraphStore`]): a subset of
+/// [`Workload`], typed so a lane can never name a workload that has no
+/// store lane. [`StoreWorkload::workload`] is the one mapping back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreWorkload {
+    /// The LDBC SNB BI analytics queries.
+    SnbBi,
+    /// The in-house aggregation-stress queries (LABS-733).
+    AggStress,
+    /// The in-house equi-join queries (LABS-1531).
+    EquiJoin,
+    /// The in-house nested-body queries (local callables, `CALL`).
+    NestedBodies,
+}
+
+impl StoreWorkload {
+    /// The corpus workload this store workload runs.
+    pub(crate) fn workload(self) -> Workload {
+        match self {
+            Self::SnbBi => Workload::SnbBi,
+            Self::AggStress => Workload::AggStress,
+            Self::EquiJoin => Workload::EquiJoin,
+            Self::NestedBodies => Workload::NestedBodies,
+        }
+    }
+}
+
 /// The lane-specific setup of a run: exactly the knobs its workload
 /// uses, so a run matches its workload once and every knob has one
-/// home — the scale factor and the seed policy are the pathdb lane's
-/// own knobs (carried by its graph options and here), the fraud lane
-/// carries the generator's, the snb-bi lane carries only the graph-benchmark-ldbc
-/// graph options (its parameters are the workload's recorded table,
-/// not a run knob), the ukrailway lane carries its data cache and
-/// download knobs (its queries carry their constants inline — no
-/// parameters, no seeds), and the agg-stress lane only the graph-benchmark-ldbc graph
-/// options (its queries carry their constants inline too, and its
-/// oracle is the workload's recorded table, not a run knob) — never
-/// shared config a lane would record without running.
+/// home — each variant's own doc carries its payload's why (which
+/// knobs are the lane's own and which are the workload's recorded
+/// tables), never shared config a lane would record without running;
+/// the variants are the list, no prose re-counts them.
 #[derive(Debug, Clone)]
 pub enum Lane {
     /// The PathDB RPQs over the graph-benchmark-ldbc store.
@@ -518,10 +585,15 @@ pub enum Lane {
         /// The fraud generator's knobs.
         fraud: FraudConfig,
     },
-    /// The LDBC SNB BI analytics queries over the graph-benchmark-ldbc store.
-    SnbBi {
-        /// The graph-benchmark-ldbc graph options — the same store machinery as the
-        /// `run` lane, carrying the run's scale factor.
+    /// The graph-benchmark-ldbc-store workloads that share one lane
+    /// payload: the workload names which of them runs.
+    GraphStore {
+        /// Which store workload runs.
+        workload: StoreWorkload,
+        /// The graph-benchmark-ldbc graph options — the same store
+        /// machinery as the `run` lane, carrying the run's scale factor
+        /// (the one home of that fact; the in-house workloads are
+        /// recorded at SF0.1 only).
         graph: GraphOptions,
     },
     /// The UK railway graph queries over the workload's own imported
@@ -532,14 +604,6 @@ pub enum Lane {
         /// Whether a missing or mismatched CSV may be downloaded.
         download: bool,
     },
-    /// The in-house aggregation-stress queries over the graph-benchmark-ldbc store
-    /// (LABS-733).
-    AggStress {
-        /// The graph-benchmark-ldbc graph options — the same store machinery as the
-        /// `run` lane, carrying the run's scale factor (the one home
-        /// of that fact; the workload is recorded at SF0.1 only).
-        graph: GraphOptions,
-    },
 }
 
 impl Lane {
@@ -548,9 +612,8 @@ impl Lane {
         match self {
             Self::Pathdb { .. } => Workload::Pathdb,
             Self::Fraud { .. } => Workload::FraudQpp,
-            Self::SnbBi { .. } => Workload::SnbBi,
+            Self::GraphStore { workload, .. } => workload.workload(),
             Self::Ukrailway { .. } => Workload::Ukrailway,
-            Self::AggStress { .. } => Workload::AggStress,
         }
     }
 
@@ -564,7 +627,7 @@ impl Lane {
     fn report_facts(&self) -> (Option<ScaleFactor>, Option<SeedPolicy>) {
         match self {
             Self::Pathdb { graph, seed_policy } => (Some(graph.sf), Some(*seed_policy)),
-            Self::SnbBi { graph } | Self::AggStress { graph } => (Some(graph.sf), None),
+            Self::GraphStore { graph, .. } => (Some(graph.sf), None),
             Self::Fraud { .. } | Self::Ukrailway { .. } => (None, None),
         }
     }
@@ -575,22 +638,33 @@ impl Lane {
     /// off their own graph scale factor (10 s at SF0.1, 20 s at SF1,
     /// the one home of that fact being the lane's graph options). Every
     /// other lane carries its own flat bound, each const's doc holding
-    /// its why: the fraud lane [`FRAUD_TIMEOUT`] (generator-sized, no
-    /// scale factor), the ukrailway lane [`UKRAILWAY_TIMEOUT`] (its r02
-    /// entry is minutes-scale over the imported graph) and the
-    /// agg-stress lane [`AGG_STRESS_TIMEOUT`] (recorded at SF0.1 only —
-    /// an SF1 run fails loudly at its oracle load, so there is exactly
-    /// one scale to bound). A timeout is a recorded outcome for a `kept` entry's
+    /// its why (the arms below are the list, no prose re-counts them).
+    /// A timeout is a recorded outcome for a `kept` entry's
     /// history, and a failure for an `ok` one — the ratchet.
     pub fn default_timeout(&self) -> Duration {
         match self {
-            Self::Pathdb { graph, .. } | Self::SnbBi { graph, .. } => match graph.sf {
+            Self::Pathdb { graph, .. }
+            | Self::GraphStore {
+                workload: StoreWorkload::SnbBi,
+                graph,
+            } => match graph.sf {
                 ScaleFactor::Sf0_1 => Duration::from_secs(10),
                 ScaleFactor::Sf1 => Duration::from_secs(20),
             },
             Self::Fraud { .. } => FRAUD_TIMEOUT,
             Self::Ukrailway { .. } => UKRAILWAY_TIMEOUT,
-            Self::AggStress { .. } => AGG_STRESS_TIMEOUT,
+            Self::GraphStore {
+                workload: StoreWorkload::AggStress,
+                ..
+            } => AGG_STRESS_TIMEOUT,
+            Self::GraphStore {
+                workload: StoreWorkload::EquiJoin,
+                ..
+            } => EQUI_JOIN_TIMEOUT,
+            Self::GraphStore {
+                workload: StoreWorkload::NestedBodies,
+                ..
+            } => NESTED_BODIES_TIMEOUT,
         }
     }
 

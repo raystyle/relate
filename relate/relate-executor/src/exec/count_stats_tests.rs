@@ -3,8 +3,10 @@
 //! answer, and the shapes it declines (the scan stays).
 
 use super::count_stats::count_only_stats_result;
+use super::stats_short_circuit::stats_view_serves;
 use super::test_support::{
-    commit_scratch, exec_autocommit, exec_cypher, exec_cypher_on, exec_write, write_scratch,
+    clauses_of, commit_scratch, exec_autocommit, exec_cypher, exec_cypher_on, exec_write,
+    write_scratch,
 };
 use crate::graph::Graph;
 use crate::overlay::ExecGraph;
@@ -12,13 +14,6 @@ use crate::row::Row;
 use relate_core::Value;
 use relate_ir::Clause;
 use std::collections::BTreeMap;
-
-/// Parse a statement into the flat clause list the recognizer takes,
-/// against the statement's opening stage (one unbound seed row).
-fn clauses_of(cypher: &str) -> Vec<Clause> {
-    let q = relate_front::parse_and_lower(cypher).unwrap();
-    q.parts.into_iter().flat_map(|p| p.clauses).collect()
-}
 
 /// Pin the decline itself, not a coincidentally-equal accept: parse each
 /// declined statement and assert the recognizer returns `Ok(None)` (the
@@ -28,7 +23,7 @@ fn declines_the_shortcircuit(g: &Graph, cypher: &str) {
     let clauses = clauses_of(cypher);
     let view = ExecGraph::read(g);
     assert!(
-        count_only_stats_result(&view, &clauses, &[Row::new()]).is_none(),
+        count_only_stats_result(&view, &clauses).unwrap().is_none(),
         "must decline to the scan: {cypher}"
     );
 }
@@ -274,7 +269,7 @@ fn count_only_stats_follow_deletes_and_label_mutations() {
 /// LABS-370 round 3 (F-1-3): the short-circuit answers a
 /// whole-population count — one unbound seed row, the statement's
 /// opening stage. `run_clauses_mode` runs per part with the previous
-/// stage's rows (walk_plan_stages → next_seeds → result_seed_rows), so a
+/// stage's rows (walk_statement → next_seeds → result_seed_rows), so a
 /// NEXT/WHEN/ELSE body seeded with N rows must answer N × population
 /// (0 when N = 0) — the recognizer declines on anything but the one
 /// unbound row, and the normal pipeline answers through the scan.
@@ -288,21 +283,27 @@ fn count_only_declines_seeded_rows_beyond_one_unbound_seed() {
     // included), never a hand-stripped shape no pipeline stage produces.
     let q = relate_front::parse_and_lower("MATCH (a:A) RETURN count(*) AS n").unwrap();
     let planned = relate_planner::plan(q, &mut |_| false).unwrap();
-    let clauses: Vec<Clause> = planned.parts.iter().flatten().cloned().collect();
+    let clauses: Vec<Clause> = planned
+        .parts
+        .iter()
+        .flat_map(|part| part.clauses.iter())
+        .cloned()
+        .collect();
     let view = ExecGraph::read(&g);
     // The statement's opening stage: exactly one row, no bindings — the
     // one shape the short-circuit answers.
-    assert!(count_only_stats_result(&view, &clauses, &[Row::new()]).is_some());
+    assert!(stats_view_serves(&view, &[Row::new()]));
+    assert!(count_only_stats_result(&view, &clauses).unwrap().is_some());
     // N = 0: a seeded stage with no rows must answer 0, not the
     // population — decline.
-    assert!(count_only_stats_result(&view, &clauses, &[]).is_none());
+    assert!(!stats_view_serves(&view, &[]));
     // N = 2: the answer would be 2 × population — decline.
     let two = vec![Row::new(), Row::new()];
-    assert!(count_only_stats_result(&view, &clauses, &two).is_none());
+    assert!(!stats_view_serves(&view, &two));
     // One row that already carries bindings: the count is not
     // whole-population over an unbound scan — decline.
     let bound = vec![Row::from([("x".to_string(), Value::Int(1))])];
-    assert!(count_only_stats_result(&view, &clauses, &bound).is_none());
+    assert!(!stats_view_serves(&view, &bound));
 }
 
 /// LABS-370 round 3 (F-1-3): inline pattern predicates the counts never

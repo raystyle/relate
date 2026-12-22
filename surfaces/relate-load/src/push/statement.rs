@@ -1,17 +1,12 @@
-//! The statement text and the row-parameter contract (ADR-0401 §2):
-//! the `UNWIND $rows AS row …` statements per entity kind, and the
-//! parameter row body each statement reads — one home for the pair, so
-//! the fields a row carries and the statement that reads them cannot
-//! drift.
+//! The statement text (ADR-0401 §2): the `UNWIND $rows AS row …`
+//! statements per entity kind. The row wire each statement reads — the
+//! field names, the typed envelopes, the request dialect — lives in
+//! [`super::wire`] beside the row body builder, and this module consults
+//! its one spelling of every `row.<field>` name.
 
-use std::collections::BTreeMap;
-
-use relate::Value;
-
-use super::plan::{EntityKind, EntityRow, PlannedEntity};
-use super::policy::{RelMode, UpdatePolicy};
-use super::wire::{encode_props, quote_ident};
-use serde_json::Value as Json;
+use super::plan::{IdentityField, IdentityLayout, KeyedEndpoint, KeyedTarget};
+use super::policy::UpdatePolicy;
+use super::wire::{quote_ident, wire_field, ROWS_PARAM};
 
 use crate::LoadError;
 
@@ -30,10 +25,10 @@ pub(crate) fn key_map(field: &str, key: &[String]) -> Result<String, LoadError> 
 /// The labels of a node group as pattern text: `` `A`:`B` `` — every
 /// label the group's nodes carry, so secondary labels survive the push
 /// (LABS-907). An empty set is the labelless spelling.
-fn quoted_labels(labels: &[String]) -> Result<String, LoadError> {
+fn quoted_labels<S: AsRef<str>>(labels: &[S]) -> Result<String, LoadError> {
     let quoted = labels
         .iter()
-        .map(|label| quote_ident(label))
+        .map(|label| quote_ident(label.as_ref()))
         .collect::<Result<Vec<_>, LoadError>>()?;
     Ok(quoted.join(":"))
 }
@@ -42,7 +37,7 @@ fn quoted_labels(labels: &[String]) -> Result<String, LoadError> {
 /// map: `(n)`, `(n:`A`:`B`)`, `(n {…})`, `(n:`A`:`B` {…})` — the ONE
 /// place the labelless spelling (an empty set omits the `:`) is
 /// decided, shared by the pre-read, the CREATE and the MERGE shapes.
-fn node_pattern(labels: &[String], key_map: Option<&str>) -> Result<String, LoadError> {
+fn node_pattern<S: AsRef<str>>(labels: &[S], key_map: Option<&str>) -> Result<String, LoadError> {
     let labels = quoted_labels(labels)?;
     let body = match key_map {
         Some(map) => format!(" {{{map}}}"),
@@ -55,10 +50,53 @@ fn node_pattern(labels: &[String], key_map: Option<&str>) -> Result<String, Load
     }
 }
 
-/// The node pattern for a label set: `(n:`A`:`B`)`, or the labelless
-/// `(n)`.
-pub(crate) fn label_pattern(labels: &[String]) -> Result<String, LoadError> {
-    node_pattern(labels, None)
+fn rel_pattern(rel_type: &str, start_label: &str, end_label: &str) -> Result<String, LoadError> {
+    Ok(format!(
+        "(a:{})-[r:{}]->(b:{})",
+        quote_ident(start_label)?,
+        quote_ident(rel_type)?,
+        quote_ident(end_label)?
+    ))
+}
+
+/// Build the pre-read `MATCH ... RETURN ...` SELECT for a keyed entity.
+pub(crate) fn pre_read_statement(
+    target: &KeyedTarget<'_>,
+    layout: &IdentityLayout<'_>,
+    candidates: &[String],
+) -> Result<String, LoadError> {
+    let (pattern, candidate_var) = match target {
+        KeyedTarget::Node(keyed_label) => (node_pattern(&[*keyed_label], None)?, "n"),
+        KeyedTarget::Rel {
+            rel_type,
+            start_label,
+            end_label,
+        } => (rel_pattern(rel_type, start_label, end_label)?, "r"),
+    };
+    let column = |var: &str, alias: &str, prop: &str, index: usize| -> Result<String, LoadError> {
+        Ok(format!("{var}.{} AS {alias}{index}", quote_ident(prop)?))
+    };
+    let mut items = Vec::new();
+    for run in &layout.runs {
+        let (var, alias) = match (target, run.field) {
+            (KeyedTarget::Node(_), IdentityField::Key) => ("n", "k"),
+            (KeyedTarget::Rel { .. }, IdentityField::Start) => ("a", "k"),
+            (KeyedTarget::Rel { .. }, IdentityField::End) => ("b", "e"),
+            (KeyedTarget::Rel { .. }, IdentityField::Key) => ("r", "r"),
+            (KeyedTarget::Node(_), field @ (IdentityField::Start | IdentityField::End)) => {
+                return Err(LoadError::Push(format!(
+                    "node pre-read layout carries unexpected {field:?} run"
+                )));
+            }
+        };
+        for (index, prop) in run.props.iter().enumerate() {
+            items.push(column(var, alias, prop, index)?);
+        }
+    }
+    for (index, name) in candidates.iter().enumerate() {
+        items.push(column(candidate_var, "c", name, index)?);
+    }
+    Ok(format!("MATCH {pattern} RETURN {}", items.join(", ")))
 }
 
 /// The whole SET clause from its comma-joined items — statement.rs
@@ -104,7 +142,7 @@ pub(crate) fn node_merge_statement(
         .filter(|candidate| candidate.as_str() != keyed_label)
         .cloned()
         .collect();
-    let map = key_map("key", key)?;
+    let map = key_map(wire_field(IdentityField::Key), key)?;
     // One SET, assembled here — the statement module's grammar: the
     // secondary labels as a label item (`n:`A`:`B``, an empty set
     // omits the item) ahead of the policy's own item.
@@ -114,8 +152,8 @@ pub(crate) fn node_merge_statement(
     }
     items.push(policy.set_item("n"));
     Ok(format!(
-        "UNWIND $rows AS row MERGE {} {}",
-        node_pattern(&[keyed_label.to_owned()], Some(&map))?,
+        "UNWIND ${ROWS_PARAM} AS row MERGE {} {}",
+        node_pattern(&[keyed_label], Some(&map))?,
         set_clause(&items.join(", "))
     ))
 }
@@ -127,106 +165,71 @@ pub(crate) fn node_create_statement(
     policy: UpdatePolicy,
 ) -> Result<String, LoadError> {
     Ok(format!(
-        "UNWIND $rows AS row CREATE {} {}",
-        label_pattern(labels)?,
+        "UNWIND ${ROWS_PARAM} AS row CREATE {} {}",
+        node_pattern(labels, None)?,
         set_clause(&policy.set_item("n"))
     ))
 }
 
+/// How a rel group is written (ADR-0401 §2/§5), the mode and the
+/// resolved key collapsed into the three shapes the statement spells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RelWrite<'a> {
+    /// `CREATE` — the non-idempotent escape hatch.
+    Create,
+    /// `MERGE` on the type's key properties (keyed mode, a key resolved:
+    /// override or constraint).
+    MergeOnKey(&'a [String]),
+    /// `MERGE` on the endpoint pair alone (structural mode, or keyed with
+    /// no resolved key — the structural fallback, ADR-0401 §5).
+    MergeOnPair,
+}
+
+impl<'a> RelWrite<'a> {
+    /// The key properties the write merges on, when it has any.
+    pub(crate) fn key(self) -> Option<&'a [String]> {
+        match self {
+            RelWrite::MergeOnKey(key) => Some(key),
+            RelWrite::Create | RelWrite::MergeOnPair => None,
+        }
+    }
+}
+
 /// The rel statement (ADR-0401 §2/§5): endpoints matched by their locally
-/// resolved keys, then merged structurally, on the type's key properties
-/// (keyed with a resolved key), or created.
-#[allow(clippy::too_many_arguments)]
+/// resolved keys, then merged structurally, on the type's key properties,
+/// or created.
 pub(crate) fn rel_statement(
     rel_type: &str,
-    start: (&str, &[String]),
-    end: (&str, &[String]),
-    rel_key: Option<&[String]>,
-    mode: RelMode,
+    start: &KeyedEndpoint,
+    end: &KeyedEndpoint,
+    write: RelWrite<'_>,
     policy: UpdatePolicy,
 ) -> Result<String, LoadError> {
     // The endpoint MATCH binds `a`/`b` but reads the row's `start`/`end`
     // key maps — the write rows carry the endpoints under those names.
     let match_endpoint =
-        |var: &str, field: &str, (label, key): (&str, &[String])| -> Result<String, LoadError> {
+        |var: &str, field: &str, endpoint: &KeyedEndpoint| -> Result<String, LoadError> {
             Ok(format!(
                 "MATCH ({var}:{} {{{}}})",
-                quote_ident(label)?,
-                key_map(field, key)?
+                quote_ident(&endpoint.label)?,
+                key_map(field, &endpoint.merge_key)?
             ))
         };
-    // The mode decides two independent facts — the verb (`CREATE` for
-    // the non-idempotent escape hatch, `MERGE` otherwise) and whether
-    // the property-key map is spelled (keyed mode with a resolved key:
-    // override or constraint; keyed with none is the structural
-    // fallback, ADR-0401 §5) — so the pattern is spelled once.
-    let verb = match mode {
-        RelMode::Create => "CREATE",
-        RelMode::Structural | RelMode::Keyed => "MERGE",
-    };
-    let key = match (mode, rel_key) {
-        (RelMode::Keyed, Some(key)) => format!(" {{{}}}", key_map("key", key)?),
-        _ => String::new(),
+    let (verb, key) = match write {
+        RelWrite::Create => ("CREATE", String::new()),
+        RelWrite::MergeOnPair => ("MERGE", String::new()),
+        RelWrite::MergeOnKey(key) => (
+            "MERGE",
+            format!(" {{{}}}", key_map(wire_field(IdentityField::Key), key)?),
+        ),
     };
     let merge = format!("{verb} (a)-[r:{}{key}]->(b)", quote_ident(rel_type)?);
     Ok(format!(
-        "UNWIND $rows AS row {} {} {merge} {}",
-        match_endpoint("a", "start", start)?,
-        match_endpoint("b", "end", end)?,
+        "UNWIND ${ROWS_PARAM} AS row {} {} {merge} {}",
+        match_endpoint("a", wire_field(IdentityField::Start), start)?,
+        match_endpoint("b", wire_field(IdentityField::End), end)?,
         set_clause(&policy.set_item("r"))
     ))
-}
-
-/// The parameter row one applying planned row becomes (ADR-0401 §2): every
-/// value a typed parameter envelope; keys, endpoints, and the payload in
-/// the maps the statement reads.
-pub(crate) fn write_row(entity: &PlannedEntity, row: &EntityRow) -> Result<Json, LoadError> {
-    let name = entity.kind.display_name();
-    // Every container in a typed request body is itself an envelope: the
-    // row's inner maps (key, props, start, end) travel as `Map` envelopes,
-    // their values as typed envelopes (verified on Aura — a plain JSON
-    // object nested in the typed structure reads as a typed value whose
-    // `$type` is null: "Type null is not supported").
-    let enc = |props: &BTreeMap<String, Value>| {
-        encode_props(props).map_err(|e| e.with_context(&format!("entity {name}: ")))
-    };
-    let props = enc(row.props())?;
-    Ok(match (&entity.kind, row) {
-        (EntityKind::NodeLabel { .. }, EntityRow::Node { key, .. }) => serde_json::json!({
-            "key": enc(key)?,
-            "props": props,
-        }),
-        (EntityKind::NodeCreate { .. }, EntityRow::Node { .. }) => {
-            serde_json::json!({ "props": props })
-        }
-        (
-            EntityKind::Rel { .. },
-            EntityRow::Rel {
-                start, end, key, ..
-            },
-        ) => {
-            let mut body = serde_json::Map::new();
-            body.insert("start".into(), enc(start)?);
-            body.insert("end".into(), enc(end)?);
-            // The keyed mode resolved a key — the only statement shape
-            // reading row.key.
-            body.insert("key".into(), enc(key)?);
-            body.insert("props".into(), props);
-            Json::Object(body)
-        }
-        (EntityKind::Rel { .. }, EntityRow::RelUnkeyed { start, end, .. }) => {
-            let mut body = serde_json::Map::new();
-            body.insert("start".into(), enc(start)?);
-            body.insert("end".into(), enc(end)?);
-            body.insert("props".into(), props);
-            Json::Object(body)
-        }
-        _ => {
-            return Err(LoadError::Push(format!(
-                "entity {name}: a row shape its kind does not take"
-            )))
-        }
-    })
 }
 
 #[cfg(test)]
@@ -328,33 +331,106 @@ mod tests {
     /// CREATE as the escape hatch.
     #[test]
     fn rel_statement_shapes_follow_the_mode() {
-        let start = ("Person", &["name".to_string()][..]);
-        let end = ("Event", &["tenant".to_string(), "code".to_string()][..]);
+        let start = KeyedEndpoint {
+            label: "Person".into(),
+            merge_key: vec!["name".into()],
+        };
+        let end = KeyedEndpoint {
+            label: "Event".into(),
+            merge_key: vec!["tenant".into(), "code".into()],
+        };
         let rel_key = &["slot".to_string()][..];
         let compound = &["tenant".to_string(), "slot".to_string()][..];
         // Keyed (the default) with a resolved key: property-keyed MERGE.
         assert_eq!(
-            rel_statement("SPOKE_AT", start, end, Some(rel_key), RelMode::Keyed, UpdatePolicy::Add).unwrap(),
+            rel_statement(
+                "SPOKE_AT",
+                &start,
+                &end,
+                RelWrite::MergeOnKey(rel_key),
+                UpdatePolicy::Add,
+            )
+            .unwrap(),
             "UNWIND $rows AS row MATCH (a:`Person` {`name`: row.start.`name`}) MATCH (b:`Event` {`tenant`: row.end.`tenant`, `code`: row.end.`code`}) MERGE (a)-[r:`SPOKE_AT` {`slot`: row.key.`slot`}]->(b) SET r += row.props"
         );
         // Keyed with a compound key: every key property in the MERGE map.
         assert_eq!(
-            rel_statement("SPOKE_AT", start, end, Some(compound), RelMode::Keyed, UpdatePolicy::Add).unwrap(),
+            rel_statement(
+                "SPOKE_AT",
+                &start,
+                &end,
+                RelWrite::MergeOnKey(compound),
+                UpdatePolicy::Add,
+            )
+            .unwrap(),
             "UNWIND $rows AS row MATCH (a:`Person` {`name`: row.start.`name`}) MATCH (b:`Event` {`tenant`: row.end.`tenant`, `code`: row.end.`code`}) MERGE (a)-[r:`SPOKE_AT` {`tenant`: row.key.`tenant`, `slot`: row.key.`slot`}]->(b) SET r += row.props"
         );
         // Keyed with no resolved key: the structural fallback (no error).
         assert_eq!(
-            rel_statement("SPOKE_AT", start, end, None, RelMode::Keyed, UpdatePolicy::Add).unwrap(),
+            rel_statement(
+                "SPOKE_AT",
+                &start,
+                &end,
+                RelWrite::MergeOnPair,
+                UpdatePolicy::Add,
+            )
+            .unwrap(),
             "UNWIND $rows AS row MATCH (a:`Person` {`name`: row.start.`name`}) MATCH (b:`Event` {`tenant`: row.end.`tenant`, `code`: row.end.`code`}) MERGE (a)-[r:`SPOKE_AT`]->(b) SET r += row.props"
         );
-        // Structural forces the pair even when a key exists.
         assert_eq!(
-            rel_statement("SPOKE_AT", start, end, Some(rel_key), RelMode::Structural, UpdatePolicy::Add).unwrap(),
-            "UNWIND $rows AS row MATCH (a:`Person` {`name`: row.start.`name`}) MATCH (b:`Event` {`tenant`: row.end.`tenant`, `code`: row.end.`code`}) MERGE (a)-[r:`SPOKE_AT`]->(b) SET r += row.props"
-        );
-        assert_eq!(
-            rel_statement("SPOKE_AT", start, end, Some(rel_key), RelMode::Create, UpdatePolicy::Replace).unwrap(),
+            rel_statement(
+                "SPOKE_AT",
+                &start,
+                &end,
+                RelWrite::Create,
+                UpdatePolicy::Replace,
+            )
+            .unwrap(),
             "UNWIND $rows AS row MATCH (a:`Person` {`name`: row.start.`name`}) MATCH (b:`Event` {`tenant`: row.end.`tenant`, `code`: row.end.`code`}) CREATE (a)-[r:`SPOKE_AT`]->(b) SET r = row.props"
         );
     }
+
+    #[test]
+    fn pre_read_statement_quotes_node_and_rel_patterns_with_candidates() {
+        use super::super::plan::PlannedEntity;
+
+        let node = PlannedEntity::NodeLabel {
+            labels: vec!["Person".into()],
+            keyed_label: "Person".into(),
+            merge_key: vec!["name".into()],
+            policy: UpdatePolicy::Add,
+            statement: String::new(),
+            rows: Vec::new(),
+        };
+        let node_keyed = node.keyed().unwrap();
+        assert_eq!(
+            pre_read_statement(
+                &node_keyed.target,
+                &node_keyed.layout,
+                &["updatedAt".to_string()],
+            )
+            .unwrap(),
+            "MATCH (n:`Person`) RETURN n.`name` AS k0, n.`updatedAt` AS c0"
+        );
+
+        let rel = PlannedEntity::Rel {
+            rel_type: "SPOKE_AT".into(),
+            start_label: "Person".into(),
+            start_key: vec!["name".into()],
+            end_label: "Event".into(),
+            end_key: vec!["tenant".into(), "code".into()],
+            merge_key: Some(vec!["slot".into()]),
+            policy: UpdatePolicy::Add,
+            statement: String::new(),
+            rows: Vec::new(),
+        };
+        let rel_keyed = rel.keyed().unwrap();
+        assert_eq!(
+            pre_read_statement(&rel_keyed.target, &rel_keyed.layout, &[]).unwrap(),
+            "MATCH (a:`Person`)-[r:`SPOKE_AT`]->(b:`Event`) RETURN a.`name` AS k0, b.`tenant` AS e0, b.`code` AS e1, r.`slot` AS r0"
+        );
+    }
 }
+
+#[cfg(test)]
+mod round_trip;

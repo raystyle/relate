@@ -6,7 +6,7 @@
 //! (`extensions::host::action_help`), reached through the verb's
 //! pre-scan.
 
-use crate::extensions::registry::ActionRegistry;
+use crate::extensions::registry::PackageRegistry;
 use crate::extensions::run::{installed_actions, load_registry_or_exit};
 use relate_formatter::sanitize_error_text;
 
@@ -28,7 +28,7 @@ pub(super) fn run_help() -> String {
 /// [`run_help`] over a given registry — the fixture-test twin (the
 /// `load`/`load_with` pattern): the installed-actions section reads
 /// the registry's visible extension rows, in the walk's sorted order.
-pub(super) fn run_help_with(registry: &ActionRegistry) -> String {
+pub(super) fn run_help_with(registry: &PackageRegistry) -> String {
     let mut page = format!("{RUN_USAGE}\n\n");
     page.push_str("Run an installed command-kind extension: the child walks its\n");
     page.push_str("source and emits rows over the wire; the host alone owns the store, the\n");
@@ -42,11 +42,11 @@ pub(super) fn run_help_with(registry: &ActionRegistry) -> String {
     if installed.is_empty() {
         page.push_str("  none (relate extension install <name> adds one)\n");
     } else {
-        for entry in installed {
-            let name = sanitize_error_text(entry.mount_name());
+        for manifest in installed {
+            let name = sanitize_error_text(&manifest.name);
             page.push_str(&format!(
                 "  {name:<21} v{} — run 'relate run {name} --help' for its flags\n",
-                sanitize_error_text(&entry.command().version)
+                sanitize_error_text(&manifest.version)
             ));
         }
     }
@@ -65,22 +65,11 @@ pub(super) fn run_help_with(registry: &ActionRegistry) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::extensions::testkit::{install_package, manifest_for};
-
-    /// The fixture registry the page tests render over — an installed
-    /// `greet` under a tempdir XDG (the testkit's own pattern).
-    fn fixture_registry() -> (ActionRegistry, tempfile::TempDir) {
-        let tmp = tempfile::tempdir().unwrap();
-        install_package(&tmp, "greet-pkg", &manifest_for("greet", "", ""));
-        let xdg = tmp.path().to_string_lossy().into_owned();
-        let pairs = [("XDG_CONFIG_HOME", xdg.as_str())];
-        let registry = ActionRegistry::load_with(&crate::telemetry::env_of(&pairs)).unwrap();
-        (registry, tmp)
-    }
+    use crate::extensions::testkit::{empty_registry, registry_with};
 
     #[test]
     fn the_page_opens_with_the_synopsis_and_lists_the_installed_actions() {
-        let (registry, _tmp) = fixture_registry();
+        let (registry, _tmp) = registry_with("greet", "", "");
         let page = run_help_with(&registry);
         crate::help::assert_single_usage(&page, RUN_USAGE);
         assert!(
@@ -108,7 +97,7 @@ mod tests {
 
     #[test]
     fn the_ship_with_zero_state_lists_none_and_names_the_install_path() {
-        let registry = ActionRegistry::load_with(&crate::telemetry::env_of(&[])).unwrap();
+        let registry = empty_registry();
         let page = run_help_with(&registry);
         assert!(
             page.contains(
@@ -123,15 +112,7 @@ mod tests {
     /// the missing-name error does.
     #[test]
     fn a_hidden_extension_is_not_listed() {
-        let tmp = tempfile::tempdir().unwrap();
-        install_package(
-            &tmp,
-            "shy-pkg",
-            &manifest_for("shy", "", r#","hidden": true"#),
-        );
-        let xdg = tmp.path().to_string_lossy().into_owned();
-        let pairs = [("XDG_CONFIG_HOME", xdg.as_str())];
-        let registry = ActionRegistry::load_with(&crate::telemetry::env_of(&pairs)).unwrap();
+        let (registry, _tmp) = registry_with("shy", "", r#","hidden": true"#);
         let page = run_help_with(&registry);
         assert!(
             !page.contains("shy"),

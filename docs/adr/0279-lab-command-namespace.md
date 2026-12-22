@@ -1,19 +1,34 @@
+---
+type: adr
+area: cli
+date: 2026-10-01
+deciders: CypherLite maintainers
+name: 0279-lab-command-namespace
+status: accepted
+tags:
+  - commands
+title: The `lab` command namespace
+REFERENCES:
+  - "[[adr/0069-cli-lifecycle-commands]]"
+  - "[[adr/0104-cargo-feature-bundles]]"
+  - "[[adr/0157-fs-to-graph-import]]"
+  - "[[adr/0431-cli-extension-distribution]]"
+  - "[[adr/0434-first-party-extension-crate-group]]"
+---
+
 # 0279. The `lab` command namespace
 
-- **Status**: Accepted
 - **Renumbered**: from 0156 (shared-number cleanup)
-- **Date**: 2026-10-01
-- **Deciders**: CypherLite maintainers
-- Later references: ADR-0431 §11–§12 retires the namespace outright — the
+- Later references: [ADR-0431](./0431-cli-extension-distribution.md) §11–§12 retires the namespace outright — the
   importers became first-party extension crates under the `extensions/`
-  group (ADR-0434), the hidden `neo` egg is deleted entirely, and the
+ group ([ADR-0434](./0434-first-party-extension-crate-group.md)), the hidden `neo` egg is deleted entirely, and the
   `lab` command word is gone with no stub, superseded by `run`.
 
 ## Context
 
-The `cypherlite` CLI parses argv by hand and, per ADR-0069, intercepts
+The `cypherlite` CLI parses argv by hand and, per [ADR-0069](./0069-cli-lifecycle-commands.md), intercepts
 exit-after **lifecycle verbs** only as the first argument (`skill`,
-`upgrade`/`update`, `telemetry`, `pull`). ADR-0104 adds compile-time
+`upgrade`/`update`, `telemetry`, `pull`). [ADR-0104](./0104-cargo-feature-bundles.md) adds compile-time
 capability as Cargo feature bundles: a command word whose feature is compiled
 out is still recognized as a command and prints
 `Error: the '<command>' command is not included in this build of
@@ -34,17 +49,17 @@ Two kinds of command do not fit the existing surface:
 Both needs point at the same shape: a single command word that names a
 **namespace** of actions, separate from the lifecycle verbs. `lab` is that
 namespace. Its first visible action is `fs-to-graph` (its contract is
-ADR-0157); its first hidden action is `neo`.
+[ADR-0157](./0157-fs-to-graph-import.md)); its first hidden action is `neo`.
 
 ## Decision
 
 1. **`lab` is a new first-positional command word** in the hand-rolled
-   `cypherlite` parser, alongside the ADR-0069 lifecycle verbs. Its shape is
+ `cypherlite` parser, alongside the [ADR-0069](./0069-cli-lifecycle-commands.md) lifecycle verbs. Its shape is
    `cypherlite lab <action> [--flags]`. A database path literally named `lab`
-   stays reachable via a `./` prefix or after `--`, exactly as ADR-0069
+ stays reachable via a `./` prefix or after `--`, exactly as [ADR-0069](./0069-cli-lifecycle-commands.md)
    provides for `skill`, `upgrade`, and `update`.
 2. **`lab` is reserved in every build, including builds where its feature is
-   compiled out** (ADR-0104 rule 4). A build without the `lab` feature
+ compiled out** ([ADR-0104](./0104-cargo-feature-bundles.md)). A build without the `lab` feature
    recognizes `cypherlite lab …` as a command and prints the shared
    not-included error with exit 2; it never falls through to opening a
    database named `lab`. The escape hatch (`./lab` or `-- lab`) is identical
@@ -56,16 +71,16 @@ ADR-0157); its first hidden action is `neo`.
      or in any spec table. It is an easter egg: not part of the documented
      surface, and not owed compatibility or a changelog entry. Hidden actions
      still get tests, because no behavior ships without tests (AGENTS.md §4).
-   - The first visible action is `fs-to-graph` (ADR-0157). The first hidden
+ - The first visible action is `fs-to-graph` ([ADR-0157](./0157-fs-to-graph-import.md)). The first hidden
      action is `neo`.
 4. **The `lab` Cargo feature ships in the `full` bundle only.** It is not in
    `agent` or `minimal`, so sandbox and query-only builds carry neither the
    experimental commands nor their dependencies. The feature table and bundle
-   table in `docs/api/cli/spec.md` record this, per ADR-0104.
+ table in `docs/api/cli/spec.md` record this, per [ADR-0104](./0104-cargo-feature-bundles.md).
 5. **`--help` lists only visible actions that are compiled in.** A build with
    the `lab` feature lists `lab fs-to-graph` and never `lab neo`; a build
    without the feature lists `lab` only as a recognized, not-included
-   command (or omits it, matching how ADR-0104 handles other gated commands).
+ command (or omits it, matching how [ADR-0104](./0104-cargo-feature-bundles.md) handles other gated commands).
 
 ## Alternatives considered
 
@@ -77,7 +92,7 @@ ADR-0157); its first hidden action is `neo`.
   make the verb's meaning depend on its action and mislead readers of the
   grammar.
 - **A `--lab` flag** (for example `cypherlite --lab fs-to-graph`). Rejected:
-  ADR-0069 settled that flags **configure a query-engine run** and never
+ [ADR-0069](./0069-cli-lifecycle-commands.md) settled that flags **configure a query-engine run** and never
   encode a lifecycle action; `--skill install` was the mistake that rule
   exists to prevent. A `--lab` flag would reintroduce exactly that
   command-as-flag shape and put a command word in the flag namespace where
@@ -89,14 +104,14 @@ ADR-0157); its first hidden action is `neo`.
   discovered rather than documented.
 - **A separate `cypherlite-fun` binary.** Rejected: a second binary means a
   second `[[bin]]`, separate help text, separate docs, and a second name
-  scripts and skills must know; ADR-0104 already rejected per-bundle binaries
+ scripts and skills must know; [ADR-0104](./0104-cargo-feature-bundles.md) already rejected per-bundle binaries
   for the same reason. The namespace achieves the separation inside the one
   `cypherlite` name and one parser, and the `lab` feature keeps it out of
   builds that do not want it.
 
 ## Consequences
 
-- The ADR-0069 positional-command grammar gains `lab`. `main.rs` must
+- The [ADR-0069](./0069-cli-lifecycle-commands.md) positional-command grammar gains `lab`. `main.rs` must
   recognize `lab` in every build; only the dispatch target changes (the real
   dispatcher, or the shared not-included error with exit 2).
 - `docs/api/cli/spec.md` gains a `lab` command entry, a `lab` feature row,

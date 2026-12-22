@@ -15,7 +15,8 @@ use crate::load::{load, LoadReport};
 use crate::report::{
     build_kind, git_state, started_unix, ConfigReport, Report, StoreOrigin, SCHEMA,
 };
-use crate::run::{run_query, RunConfig, Watchdog};
+use crate::run::{run_query, RunConfig};
+use crate::watchdog::Watchdog;
 use crate::workload::{expected, query, IndexProfile, ScaleFactor};
 use crate::{remove_if_present, Result};
 
@@ -32,6 +33,33 @@ pub struct GraphOptions {
     pub data_root: PathBuf,
     /// Download the data set when it is not cached.
     pub download: bool,
+    /// An experimental property-store attach hook (ADR-0665), run once after
+    /// the graph is loaded. `None` runs the default store; the Vortex A/B
+    /// driver in `testing/relate-vortex-lab` passes its own attach.
+    pub attach: Option<crate::AttachHook>,
+    /// Preview features the store opens with: a workload whose queries
+    /// need a preview-gated syntax (the nested-bodies lane's local
+    /// callables) opts in here, typed at the open and never through the
+    /// process environment. Empty for every other run.
+    pub preview: relate::PreviewFeatures,
+}
+
+impl Default for GraphOptions {
+    /// The suite's ordinary graph: SF0.1, upstream indexes, the in-memory
+    /// store and the default data cache, downloading when uncached, with no
+    /// attach hook — so a caller overrides only what its run changes and
+    /// never restates the hook.
+    fn default() -> Self {
+        Self {
+            sf: ScaleFactor::Sf0_1,
+            profile: IndexProfile::Upstream,
+            store: None,
+            data_root: crate::fetch::data_root(),
+            download: true,
+            attach: None,
+            preview: relate::PreviewFeatures::none(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +127,7 @@ pub fn run_suite(opts: &SuiteOptions) -> Result<Report> {
         },
         graph,
         peak_rss_bytes: process_peak_rss_bytes(),
+        cpu_model: crate::report::detect_cpu_model(),
         queries: outcomes,
     })
 }
@@ -108,19 +137,31 @@ pub fn run_suite(opts: &SuiteOptions) -> Result<Report> {
 /// into a new store at the path, which is checkpointed and marked complete
 /// for the next run.
 pub fn open_graph(opts: &GraphOptions) -> Result<(Database, StoreOrigin)> {
-    if let Some(path) = opts.store.as_ref().filter(|p| p.exists()) {
-        return reuse_store(path, opts);
-    }
-    let dataset = ensure_dataset(&opts.data_root, opts.sf, opts.download)?;
-    match &opts.store {
-        Some(path) => build_store(path, &dataset, opts),
-        None => {
-            let db = Database::open(":memory:").map_err(|e| e.to_string())?;
-            let load = load_into(&db, &dataset, opts)?;
-            let store = ":memory:".to_string();
-            Ok((db, StoreOrigin::Loaded { store, load }))
+    let opened = if let Some(path) = opts.store.as_ref().filter(|p| p.exists()) {
+        reuse_store(path, opts)?
+    } else {
+        let dataset = ensure_dataset(&opts.data_root, opts.sf, opts.download)?;
+        match &opts.store {
+            Some(path) => build_store(path, &dataset, opts)?,
+            None => {
+                let db = Database::open_with(
+                    ":memory:",
+                    OpenOptions {
+                        preview: opts.preview,
+                        ..OpenOptions::default()
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+                let load = load_into(&db, &dataset, opts)?;
+                let store = ":memory:".to_string();
+                (db, StoreOrigin::Loaded { store, load })
+            }
         }
+    };
+    if let Some(attach) = opts.attach {
+        attach(&opened.0)?;
     }
+    Ok(opened)
 }
 
 /// Connect `db` for statements — the one home of the connect step and
@@ -179,6 +220,7 @@ fn reuse_store(path: &Path, opts: &GraphOptions) -> Result<(Database, StoreOrigi
         utf8(path)?,
         OpenOptions {
             mode: OpenMode::ReadOnly,
+            preview: opts.preview,
             ..OpenOptions::default()
         },
     )
@@ -210,6 +252,7 @@ fn build_store(
         OpenOptions {
             durability_mode: Some(DurabilityMode::Snapshot),
             checkpoint_interval: Some(Duration::ZERO),
+            preview: opts.preview,
             ..OpenOptions::default()
         },
     )
@@ -299,6 +342,7 @@ mod tests {
             store: Some(store),
             data_root: root.to_path_buf(),
             download: false,
+            ..GraphOptions::default()
         }
     }
 

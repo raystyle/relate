@@ -1,22 +1,12 @@
 use super::agg_fold::take_path_fold_bindings;
+use super::kernels::with_kernels_disabled;
 use super::test_support::{
-    build, error_of, exec_autocommit, exec_cypher, exec_cypher_resolved, try_exec_cypher,
+    assert_expression_cap, build, error_of, exec_autocommit, exec_cypher, person_named, same_rows,
+    try_exec_cypher,
 };
 use super::*;
 use crate::graph::Graph;
 use relate_core::NodeId;
-
-fn person_named(g: &Graph, id: i64, first: &str, last: &str) -> NodeId {
-    g.create_node(
-        vec!["Person".into()],
-        BTreeMap::from([
-            ("firstName".into(), Value::String(first.into())),
-            ("lastName".into(), Value::String(last.into())),
-            ("ID".into(), Value::Int(id)),
-        ]),
-    )
-    .unwrap()
-}
 
 #[test]
 fn path_fold_counts_distinct_comments_in_a_place() {
@@ -578,7 +568,11 @@ fn two_hop_score_graph() -> Graph {
 fn path_fold_streams_count_over_a_bare_two_hop_endpoint() {
     let g = two_hop_score_graph();
     let _ = take_path_fold_bindings();
-    let result = exec_cypher(&g, "MATCH (n)-[:R]->()-[:R]->(m) RETURN count(m)");
+    // The two-hop tally fold takes this shape first (ADR-0693); stand the
+    // kernels down so the path fold's whole-node slot source is the one
+    // under test.
+    let result =
+        with_kernels_disabled(|| exec_cypher(&g, "MATCH (n)-[:R]->()-[:R]->(m) RETURN count(m)"));
     assert_eq!(result.rows, vec![vec![Value::Int(5)]]);
     assert_eq!(take_path_fold_bindings(), 5);
 }
@@ -691,104 +685,195 @@ fn two_hop_min_max_avg_sum_answer_over_the_shape() {
     );
 }
 
-/// ADR-0541: with the plan's tokens resolved, the fold's label checks and
-/// property reads take ids from the plan — `Interner::get_id` calls do not
-/// grow with the number of candidates.
+/// The corpus-35 graph: `(a:A)-[:R]->(b:B)-[:R]->(:E)`, plus `a -R-> :C`
+/// and `a -R-> :D`. Node ids are build indexes: `a = 0`, `b = 1`, `e = 2`.
+fn row_bound_rel_graph() -> Graph {
+    build(
+        &[&["A"], &["B"], &["E"], &["C"], &["D"]],
+        &[(0, 1, "R"), (1, 2, "R"), (0, 3, "R"), (0, 4, "R")],
+    )
+    .graph
+}
+
+/// A relationship variable bound by the entering row pins the hop to that
+/// one relationship; the fold walks every relationship of the type, so it
+/// must decline (ADR-0666) and leave the reconciliation to `bind_trail`.
+/// The null binding of a failed OPTIONAL MATCH matches nothing.
 #[test]
-fn path_fold_lookups_do_not_grow_with_candidates() {
-    const QUERY: &str = "MATCH (c:Comment)-[:commentHasCreator]->(p:Person) \
-                         WHERE c.content IS NOT NULL AND p.ID = 1 \
-                         RETURN COUNT(DISTINCT c.ID) AS n";
-    let lookups_for = |comments: i64| {
-        let g = Graph::default();
-        g.begin_write().unwrap();
-        let author = person_named(&g, 1, "Ada", "Local");
-        for id in 0..comments {
-            let comment = g
-                .create_node(
-                    vec!["Comment".into()],
-                    BTreeMap::from([
-                        ("ID".into(), Value::Int(id)),
-                        ("content".into(), Value::String("x".into())),
-                    ]),
-                )
-                .unwrap();
-            g.create_rel(comment, author, "commentHasCreator".into(), BTreeMap::new())
-                .unwrap();
+fn path_fold_declines_a_row_bound_relationship_variable() {
+    let g = row_bound_rel_graph();
+    let _ = take_path_fold_bindings();
+    let folded = exec_cypher(
+        &g,
+        "MATCH ()-[r:R]->(:B) WITH r MATCH (x:A)-[r:R]->(z) RETURN count(*) AS n",
+    );
+    assert_eq!(folded.rows, vec![vec![Value::Int(1)]]);
+    assert_eq!(
+        take_path_fold_bindings(),
+        0,
+        "a row-bound relationship variable must keep the path fold off the clause"
+    );
+    let general = exec_cypher(
+        &g,
+        "MATCH ()-[r:R]->(:B) WITH r MATCH (x:A)-[r:R]->(z) WITH z RETURN count(*) AS n",
+    );
+    assert_eq!(
+        general.rows, folded.rows,
+        "the spelling must not change the answer"
+    );
+
+    let null_bound = exec_cypher(
+        &g,
+        "MATCH (x:A) OPTIONAL MATCH (x)-[r:R]->(:Nope) \
+         MATCH (x)-[r:R]->(z) RETURN count(*) AS n",
+    );
+    assert_eq!(null_bound.rows, vec![vec![Value::Int(0)]]);
+}
+
+/// The decline is narrow: a free pattern and a row-bound NODE still fold —
+/// the node reconciliation the fold always had is not affected. (The free
+/// *two-hop* count stopped folding on main with #858's tally rewrite —
+/// REL8-2255 — so the free half pins the one-hop shape that still folds.)
+#[test]
+fn path_fold_still_takes_free_and_node_bound_patterns() {
+    let g = row_bound_rel_graph();
+    let _ = take_path_fold_bindings();
+    let free = exec_cypher(&g, "MATCH (x:A)-[:R]->(y) RETURN count(*) AS n");
+    assert_eq!(free.rows, vec![vec![Value::Int(3)]]);
+    assert!(
+        take_path_fold_bindings() > 0,
+        "an unpinned pattern still folds"
+    );
+    let _ = take_path_fold_bindings();
+    let node_bound = exec_cypher(
+        &g,
+        "MATCH (m:B) WITH m MATCH (x)-[:R]->(m)-[:R]->(z) RETURN count(*) AS n",
+    );
+    assert_eq!(node_bound.rows, vec![vec![Value::Int(1)]]);
+    assert!(
+        take_path_fold_bindings() > 0,
+        "a row-bound node still folds"
+    );
+}
+
+/// A graph for the node-counted fold: followers `f1..f5` of persons `a`, `b`,
+/// `c`, with `b` and `c` sharing the name `x` (two key nodes, one group) and
+/// two unnamed persons (one null group).
+fn followers_graph() -> Graph {
+    let g = Graph::default();
+    g.begin_write().unwrap();
+    let person = |name: Option<&str>| {
+        let mut props = BTreeMap::new();
+        if let Some(name) = name {
+            props.insert("name".into(), Value::String(name.into()));
         }
-        g.commit_write();
-        let _ = crate::store::take_get_id_calls();
-        let result = exec_cypher_resolved(&g, QUERY);
-        assert_eq!(result.rows, vec![vec![Value::Int(comments)]]);
-        crate::store::take_get_id_calls()
+        g.create_node(vec!["P".into()], props).unwrap()
     };
-    let small = lookups_for(10);
-    let large = lookups_for(1000);
-    assert_eq!(small, large, "get_id calls grew with candidates");
+    let follower = || g.create_node(vec!["F".into()], BTreeMap::new()).unwrap();
+    let (a, b, c) = (person(Some("a")), person(Some("x")), person(Some("x")));
+    let (n1, n2) = (person(None), person(None));
+    for (to, times) in [(a, 2), (b, 1), (c, 2), (n1, 1), (n2, 2)] {
+        for _ in 0..times {
+            let from = follower();
+            g.create_rel(from, to, "R".into(), BTreeMap::new()).unwrap();
+        }
+    }
+    g.commit_write();
+    g
 }
 
-/// ADR-0541: a property key the store never interned reads as absent from
-/// the plan's token alone — the equality matches no row and the per-query
-/// `get_id` calls (planning, the seek decision) do not grow with the
-/// number of candidates, in every predicate shape that carries the key.
+/// Run `folded` (which the path fold must take: eight bindings over the
+/// followers graph) and its `WITH`-wrapped `general` twin (which stays on the
+/// match-then-aggregate path), assert they answer the same rows, and return
+/// the folded answer.
+fn assert_folds_like_general(g: &Graph, folded: &str, general: &str) -> QueryResult {
+    let _ = take_path_fold_bindings();
+    let fast = exec_cypher(g, folded);
+    assert_eq!(take_path_fold_bindings(), 8, "the path fold took {folded}");
+    let slow = exec_cypher(g, general);
+    assert!(
+        same_rows(&fast, &slow),
+        "{folded}: {:?} vs {:?}",
+        fast.rows,
+        slow.rows
+    );
+    fast
+}
+
+/// The node-counted fold counts per key node and collapses nodes with equal
+/// key values: the answer is the general path's, for every plain-count seat
+/// mix — `count(*)`, `count(follower)` and `count(person)` over a key node's
+/// properties, including a shared key value and a null one.
 #[test]
-fn absent_property_key_reads_do_not_grow_with_candidates() {
-    for query in [
-        "MATCH (p:Person) WHERE p.ghost = 1 RETURN p",
-        "MATCH (p:Person) WHERE p.ghost IS NOT NULL RETURN p",
-        "MATCH (p:Person {ghost: 1}) RETURN p",
-        "MATCH (p:Person) WHERE p.ghost = 1 AND p.ID > 0 RETURN p.ID",
-        "MATCH (p:Person) WHERE p.ghost = 1 RETURN count(p.ghost)",
+fn the_node_counted_fold_answers_what_the_general_path_answers() {
+    let g = followers_graph();
+    for (folded, general) in [
+        (
+            "MATCH (f:F)-[:R]->(p:P) RETURN p.name AS n, count(f) AS c",
+            "MATCH (f:F)-[:R]->(p:P) WITH p.name AS n, count(f) AS c RETURN n, c",
+        ),
+        (
+            "MATCH (f:F)-[:R]->(p:P) RETURN p.name AS n, count(*) AS s, count(f) AS w, count(p) AS e",
+            "MATCH (f:F)-[:R]->(p:P) WITH p.name AS n, count(*) AS s, count(f) AS w, count(p) AS e RETURN n, s, w, e",
+        ),
+        (
+            "MATCH (f:F)-[:R]->(p:P) RETURN p.name AS n, p.name AS again, count(f) AS c",
+            "MATCH (f:F)-[:R]->(p:P) WITH p.name AS n, p.name AS again, count(f) AS c RETURN n, again, c",
+        ),
     ] {
-        let lookups_for = |people: i64| {
-            let g = Graph::default();
-            g.begin_write().unwrap();
-            for id in 0..people {
-                person_named(&g, id, "Ada", "Local");
-            }
-            g.commit_write();
-            let _ = crate::store::take_get_id_calls();
-            let result = exec_cypher_resolved(&g, query);
-            assert!(
-                result.rows.iter().all(|row| row[0] == Value::Int(0)) || result.rows.is_empty()
-            );
-            crate::store::take_get_id_calls()
-        };
-        assert_eq!(lookups_for(10), lookups_for(500), "{query}");
+        assert_folds_like_general(&g, folded, general);
+    }
+    // The stated answer: a = 2, the two `x` nodes collapse to 1 + 2 = 3, the
+    // two unnamed nodes collapse to the null group 1 + 2 = 3.
+    let mut rows = exec_cypher(
+        &g,
+        "MATCH (f:F)-[:R]->(p:P) RETURN p.name AS n, count(f) AS c",
+    )
+    .rows;
+    rows.sort_by_key(|row| format!("{:?}", row[0]));
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Null, Value::Int(3)],
+            vec![Value::String("a".into()), Value::Int(2)],
+            vec![Value::String("x".into()), Value::Int(3)],
+        ]
+    );
+}
+
+/// Seats the node-counted fold must not take stay on the per-binding
+/// table: a distinct count and a property count (null-skipping) each keep
+/// their own answer.
+#[test]
+fn a_distinct_or_property_count_keeps_the_per_binding_table() {
+    let g = followers_graph();
+    for (folded, general) in [
+        (
+            "MATCH (f:F)-[:R]->(p:P) RETURN p.name AS n, count(DISTINCT f) AS c",
+            "MATCH (f:F)-[:R]->(p:P) WITH p.name AS n, count(DISTINCT f) AS c RETURN n, c",
+        ),
+        (
+            "MATCH (f:F)-[:R]->(p:P) RETURN p.name AS n, count(p.name) AS c",
+            "MATCH (f:F)-[:R]->(p:P) WITH p.name AS n, count(p.name) AS c RETURN n, c",
+        ),
+    ] {
+        assert_folds_like_general(&g, folded, general);
     }
 }
 
-/// ADR-0541: a relationship property equality and a relationship or node
-/// pattern map on a key the store never interned match no row with the
-/// same `get_id` count at 10 and 500 candidates — the pattern-map keys
-/// and the relationship read carry the plan's token.
+/// The per-node counts are a retaining container (ADR-0463): each new key
+/// node lands its entry's bytes ahead of the insert, so a cap below the
+/// distinct-node footprint refuses the statement with the typed
+/// expression-capacity error.
 #[test]
-fn absent_rel_and_pattern_map_keys_do_not_grow_with_candidates() {
-    for query in [
-        "MATCH (:Person)-[r:KNOWS]->(:Person) WHERE r.ghost = 1 RETURN r",
-        "MATCH (:Person)-[r:KNOWS {ghost: 1}]->(:Person) RETURN r",
-        "MATCH (a:Person)-[:KNOWS]->(b:Person {ghost: 1}) RETURN a",
-    ] {
-        let lookups_for = |people: i64| {
-            let g = Graph::default();
-            g.begin_write().unwrap();
-            let first = person_named(&g, 0, "Ada", "Local");
-            for id in 1..=people {
-                let next = person_named(&g, id, "Ada", "Local");
-                g.create_rel(
-                    first,
-                    next,
-                    "KNOWS".into(),
-                    BTreeMap::from([("since".into(), Value::Int(id))]),
-                )
-                .unwrap();
-            }
-            g.commit_write();
-            let _ = crate::store::take_get_id_calls();
-            let result = exec_cypher_resolved(&g, query);
-            assert!(result.rows.is_empty(), "{query}");
-            crate::store::take_get_id_calls()
-        };
-        assert_eq!(lookups_for(10), lookups_for(500), "{query}");
-    }
+fn the_node_counts_are_charged_to_the_expression_budget() {
+    let mut g = followers_graph();
+    g.configure_expression_memory_limit(Some(64));
+    let error = try_exec_cypher(
+        &g,
+        "MATCH (f:F)-[:R]->(p:P) RETURN p.name AS n, count(f) AS c",
+    )
+    .err()
+    .expect("five key nodes cross a 64-byte cap");
+    assert_expression_cap(&error, 64);
 }

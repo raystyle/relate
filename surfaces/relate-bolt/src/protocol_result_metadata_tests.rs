@@ -12,10 +12,9 @@ use std::net::TcpStream;
 use crate::packstream::Pack;
 use crate::requests::Message;
 use crate::testutil::{
-    connected_client_with, drain_all, field, read_msg, send_run, send_run_at, success_map,
+    connected_client_with, drain_all, field, read_msg, send_run, send_run_legacy, success_map,
     two_label_db, TWO_LABEL_CARTESIAN,
 };
-use crate::version::BoltVersion;
 
 /// Send `cypher` as a RUN and return its SUCCESS map.
 fn run_success(client: &mut TcpStream, cypher: &str) -> Pack {
@@ -31,6 +30,23 @@ fn drain_success(client: &mut TcpStream, message: Message) -> Pack {
     drain_all(client, message).1
 }
 
+/// A plan node's `children` list — the one unpack the plan tests read, so
+/// a node without a list names itself in the failure.
+fn plan_children<'a>(node: &'a Pack, what: &str) -> &'a [Pack] {
+    match node.get("children") {
+        None => &[],
+        Some(Pack::List(children)) => children,
+        Some(other) => panic!("{what} children, when present, is a list: {other:?}"),
+    }
+}
+
+/// A required key off a plan map, named loudly when absent — the fused-child
+/// pin's spelling of it.
+fn required<'a>(pack: &'a Pack, key: &str, what: &str) -> &'a Pack {
+    pack.get(key)
+        .unwrap_or_else(|| panic!("{what} carries `{key}`: {pack:?}"))
+}
+
 /// The per-case wire contract of a drained plan tree (ADR-0344/0345,
 /// ADR-0357): the Neo4j dict shape — operatorType / args / identifiers /
 /// children, the root operator named and numbered first — with the PROFILE
@@ -42,11 +58,7 @@ fn assert_plan_summary_contract(plan: &Pack, cypher: &str, root: &str, profiled:
         Some(root),
         "{cypher}"
     );
-    // The args map — bound once, the file's one loud spelling of a
-    // required key off the plan map.
-    let args = plan
-        .get("args")
-        .unwrap_or_else(|| panic!("{cypher} carries an args map: {plan:?}"));
+    let args = required(plan, "args", cypher);
     assert_eq!(
         args.get("Id").and_then(Pack::as_int),
         Some(0),
@@ -62,10 +74,7 @@ fn assert_plan_summary_contract(plan: &Pack, cypher: &str, root: &str, profiled:
         matches!(plan.get("identifiers"), Some(Pack::List(_))),
         "{cypher} carries an identifiers list: {plan:?}"
     );
-    assert!(
-        matches!(plan.get("children"), None | Some(Pack::List(_))),
-        "{cypher} children, when present, is a list: {plan:?}"
-    );
+    plan_children(plan, cypher);
     // The Neo4j-facing root args (ADR-0357): the rendered plan text
     // (header included — tooling parses the Cypher/Planner/Runtime
     // lines from it) and the planner/runtime identity, named honestly.
@@ -74,12 +83,12 @@ fn assert_plan_summary_contract(plan: &Pack, cypher: &str, root: &str, profiled:
         .and_then(Pack::as_str)
         .unwrap_or_else(|| panic!("{cypher} root carries string-representation"));
     assert!(
-        representation.starts_with("Cypher 5\n\nPlanner relate\n\nRuntime relate\n"),
+        representation.starts_with("Cypher 25\n\nPlanner relate\n\nRuntime relate\n"),
         "the representation carries Neo4j's header block: {representation:?}"
     );
     assert!(representation.contains(root), "{representation:?}");
     for (arg, expected) in [
-        ("version", "5"),
+        ("version", "25"),
         ("planner", "relate"),
         ("planner-impl", "relate"),
         ("runtime", "relate"),
@@ -152,9 +161,7 @@ fn pull_success_carries_the_structured_plan() {
             .unwrap_or_else(|| panic!("{cypher} must carry {key} on the drained result"));
         assert_plan_summary_contract(plan, cypher, root, profiled);
         if let Some(operator) = child {
-            let Some(Pack::List(children)) = plan.get("children") else {
-                panic!("{cypher} must carry a children list: {plan:?}")
-            };
+            let children = plan_children(plan, cypher);
             assert_eq!(
                 children[0].get("operatorType").and_then(Pack::as_str),
                 Some(operator),
@@ -194,10 +201,9 @@ fn pull_success_carries_the_traversal_rung() {
         if let Some(value) = node.get("args").and_then(|args| args.get(key)) {
             return Some(value);
         }
-        match node.get("children") {
-            Some(Pack::List(children)) => children.iter().find_map(|child| arg(child, key)),
-            _ => None,
-        }
+        plan_children(node, "the PROFILE plan")
+            .iter()
+            .find_map(|child| arg(child, key))
     }
 
     assert_eq!(
@@ -215,6 +221,92 @@ fn pull_success_carries_the_traversal_rung() {
         Some("auto"),
         "the static pattern-engine mode rides the MATCH operator: {plan:?}"
     );
+}
+
+/// ADR-0654: the drained PROFILE summary's root args carry the memo group
+/// (integers) and `MemoKinds` (a list of names) when a memo was used.
+#[test]
+fn pull_success_carries_the_memo_group_when_a_memo_was_used() {
+    let mut client = crate::testutil::connected_client();
+    run_success(
+        &mut client,
+        "PROFILE UNWIND range(0, 1999) AS i \
+         WITH ['2024-05-05T10:00:00Z', '2023-01-01T09:00:00Z'][i % 2] AS s \
+         RETURN count(datetime(s)) AS n",
+    );
+    let pull = drain_success(&mut client, Message::Pull);
+    let plan = pull
+        .get("profile")
+        .unwrap_or_else(|| panic!("the drained PROFILE carries the plan: {pull:?}"));
+    let args = plan.get("args").expect("the root's args");
+    assert!(
+        args.get("MemoProbes").and_then(Pack::as_int) > Some(0),
+        "{plan:?}"
+    );
+    assert!(
+        args.get("MemoHits").and_then(Pack::as_int) > Some(0),
+        "{plan:?}"
+    );
+    for key in [
+        "MemoInserts",
+        "MemoRefused",
+        "MemoBytes",
+        "MemoDisabledCount",
+    ] {
+        assert!(
+            args.get(key).and_then(Pack::as_int).is_some(),
+            "{key}: {plan:?}"
+        );
+    }
+    let kinds = args
+        .get("MemoKinds")
+        .expect("the root names the memo kinds");
+    assert_eq!(
+        format!("{kinds:?}").matches("datetime").count(),
+        1,
+        "{kinds:?}"
+    );
+}
+
+/// Virtual plan operators: an index-seek-started MATCH's plan value lists
+/// the fused children, each carrying `FusedInto` in its args.
+#[test]
+fn pull_success_carries_the_fused_children() {
+    let mut client = crate::testutil::connected_client();
+    for statement in relate_test_support::fused_seek::FUSED_SEEK_SEED {
+        run_success(&mut client, statement);
+        drain_success(&mut client, Message::Pull);
+    }
+    run_success(
+        &mut client,
+        &format!(
+            "EXPLAIN {}",
+            relate_test_support::fused_seek::FUSED_SEEK_MATCH
+        ),
+    );
+    let pull = drain_success(&mut client, Message::Pull);
+    let plan = pull
+        .get("plan")
+        .unwrap_or_else(|| panic!("the drained EXPLAIN carries the plan: {pull:?}"));
+    let parent = &plan_children(plan, "the plan")[0];
+    let parent_args = required(parent, "args", "the fused parent");
+    assert!(
+        parent_args.get("FusedInto").is_none(),
+        "the parent is a real operator: {parent:?}"
+    );
+    let parent_id = required(parent_args, "Id", "the fused parent")
+        .as_int()
+        .expect("the parent id is an integer");
+    let fused = plan_children(parent, "the fused parent");
+    assert_eq!(fused.len(), 2, "the seek step plus one hop: {plan:?}");
+    for child in fused {
+        let args = required(child, "args", "the fused child");
+        assert_eq!(
+            args.get("FusedInto").and_then(Pack::as_int),
+            Some(parent_id),
+            "every fused child names the parent's id: {child:?}"
+        );
+    }
 }
 
 /// A DISCARD ending carries the same pair (ADR-0357): the plan rides the
@@ -244,12 +336,14 @@ fn an_index_backed_start_narrates_the_seek_on_the_bolt_wire() {
     let (db, mut client) = crate::testutil::connected_client_with_db();
     {
         let mut conn = db.connect().unwrap();
-        conn.query("CREATE RANGE INDEX user_age FOR (u:User) ON (u.age)")
-            .unwrap();
-        conn.query("UNWIND range(1, 10) AS i CREATE (:User {age: i})")
-            .unwrap();
+        for statement in relate_test_support::range_index::RANGE_INDEX_SEED {
+            conn.query(statement).unwrap();
+        }
     }
-    let cypher = "EXPLAIN MATCH (n:User) WHERE n.age > 5 RETURN n";
+    let cypher = &format!(
+        "EXPLAIN {}",
+        relate_test_support::range_index::RANGE_INDEX_MATCH
+    );
     let run = run_success(&mut client, cypher);
     assert!(
         run.get("plan").is_none(),
@@ -260,26 +354,23 @@ fn an_index_backed_start_narrates_the_seek_on_the_bolt_wire() {
         .get("plan")
         .unwrap_or_else(|| panic!("{cypher} must carry the plan on the drained result"));
     assert_plan_summary_contract(plan, cypher, "ProduceResults", false);
-    let Some(Pack::List(children)) = plan.get("children") else {
-        panic!("{cypher} must carry a children list: {plan:?}")
-    };
-    let seek = &children[0];
+    let seek = plan_children(plan, cypher)
+        .first()
+        .unwrap_or_else(|| panic!("{cypher} must carry a seek step: {plan:?}"));
     assert_eq!(
         seek.get("operatorType").and_then(Pack::as_str),
         Some("NodeIndexSeekByRange"),
         "{cypher}"
     );
-    let args = seek
-        .get("args")
-        .unwrap_or_else(|| panic!("the seek node carries an args map: {seek:?}"));
+    let args = required(seek, "args", "the seek node");
     assert_eq!(
         args.get("Details").and_then(Pack::as_str),
-        Some("RANGE INDEX n:User(age) WHERE age > 5, WHERE filter"),
+        Some(relate_test_support::range_index::RANGE_INDEX_DETAILS),
         "{cypher}"
     );
     assert_eq!(
         args.get("EstimatedRows").and_then(Pack::as_int),
-        Some(5),
+        Some(relate_test_support::range_index::RANGE_INDEX_ESTIMATED_ROWS),
         "the posting window rides the engine's integer form (the root's \
          Neo4j-facing float is the decoration's): {:?}",
         args.get("EstimatedRows")
@@ -487,7 +578,7 @@ fn run_success_carries_the_engine_column_types() {
         let expected: Vec<String> = conn.query(cypher).unwrap().header.column_types.clone();
         drop(conn);
 
-        send_run_at(&mut client, BoltVersion::V4_4, cypher, None);
+        send_run_legacy(&mut client, cypher);
         let run = Pack::Map(success_map(read_msg(&mut client)));
         let column_types = column_types_strings(&run);
         assert_eq!(column_types, expected, "{cypher}");

@@ -1,13 +1,28 @@
+---
+type: adr
+area: engine
+claim: 9e072ad4a56b1918616b8915300e11c1a13ed0c9
+name: 0406-markdown-vault-snapshot-codec
+status: proposed
+tags:
+  - checkpoint
+title: Markdown vault snapshot codec — the database runs on a folder of markdown files
+REFERENCES:
+  - "[[adr/0050-snapshot-codecs]]"
+  - "[[adr/0116-fixed-namespaces-community-edition-semantics]]"
+  - "[[adr/0120-ontology-document-persistence]]"
+  - "[[adr/0226-ontology-mappings]]"
+  - "[[adr/0227-ontology-document-format]]"
+  - "[[adr/0623-engine-sidecar-dir-rename]]"
+  - "[[adr/0947-incremental-folder-checkpoints-session-cache-and-drift-diagnostics]]"
+---
+
 # ADR-0406: Markdown vault snapshot codec — the database runs on a folder of markdown files
-
-Status: Proposed
-
-Claim: 9e072ad4a56b1918616b8915300e11c1a13ed0c9
 
 ## Context
 
 CypherLite's durable form is a fsync'd WAL plus a snapshot written by a
-snapshot codec. Two codecs exist (ADR-0050): Parquet (sharded) and JSON
+snapshot codec. Two codecs exist ([ADR-0050](./0050-snapshot-codecs.md)): Parquet (sharded) and JSON
 (`graph.json` full rewrite), selected by `SnapshotCodecKind` and dispatched
 at exactly two sites (`checkpoint_at` in `cypherlite-storage/src/lib.rs`,
 `load_with_checkpoint_lsn` in `src/open.rs`). The VFS below them is a
@@ -44,18 +59,18 @@ Constraints found in the codebase that shape the decision:
   that has a home in a markdown file.
 - The canonical property-value encoding already exists:
   `props_to_cypher_json` / `props_from_cypher_json` (tagged values,
-  ADR-0120-era `value_encoding`) — shared by the JSON codec and
+ [ADR-0120](./0120-ontology-document-persistence.md)-era `value_encoding`) — shared by the JSON codec and
   validated fail-closed for non-persistable values. A third encoding for
   YAML frontmatter would be parallel state.
 - The graph-type machinery (element types, property types, key
-  constraints; ADR-0226/0227) already enforces non-null/unique per
+ constraints; [ADR-0226](./0226-ontology-mappings.md)/[ADR-0227](./0227-ontology-document-format.md)) already enforces non-null/unique per
   property — the vault can lean on it instead of inventing filename
   fallbacks.
 - The catalog (labels, relationship types, property keys) is
   serialized store state — it can classify frontmatter keys by type,
   not by shape.
 - `saphyr` / `saphyr-parser` (YAML 1.2, pure Rust) are already workspace
-  dependencies (ADR-0227); no markdown parser is, and none is needed:
+ dependencies ([ADR-0227](./0227-ontology-document-format.md)); no markdown parser is, and none is needed:
   the body is opaque text between the frontmatter fence and EOF.
 - Public Obsidian vaults exist for validation at real scale, e.g.
   `obsidianmd/obsidian-help` (official docs vault), `community-archive/
@@ -80,7 +95,7 @@ sanitization, wikilink parse/render, the node-file render and parse
 rules, and the YAML↔tagged-JSON value bridge. It depends only on
 `cypherlite-core` and `cypherlite-model` (R1-clean) and on the existing
 `saphyr-parser` workspace dependency — no new external dependency
-(ADR-0227's parser, reused). `cypherlite-storage` depends on it and adds
+([ADR-0227](./0227-ontology-document-format.md)'s parser, reused). `cypherlite-storage` depends on it and adds
 the codec arms; the engine and surfaces see only `SnapshotCodecKind`.
 
 ### 2. Vault layout (OKF v0.2)
@@ -230,7 +245,7 @@ the codec arms; the engine and surfaces see only `SnapshotCodecKind`.
   but hidden clutter appears at vault root.
 - **Namespaces: one vault is one database** — the vault files are the
   user database (`neo4j`); the `system` and `system_ontologies`
-  namespaces (ADR-0116) are engine state and live entirely in the
+ namespaces ([ADR-0116](./0116-fixed-namespaces-community-edition-semantics.md)) are engine state and live entirely in the
   sidecar, never as markdown files. A process opens one vault per
   `Database`; serving several vaults as differently-named databases is
   a future surface, not part of this codec.
@@ -548,3 +563,69 @@ those numbers.
   every build; the dispatch sites, `resolve_codec`, the docs
   (`docs/api/rust/spec.md`, `docs/api/cli/spec.md`) and AGENTS.md's
   crate table change in the same commit.
+
+## Later references
+
+- [ADR-0647](./0647-vault-identity-fold-composes-to-nfc.md) composes the
+  identity fold this ADR defined to NFC: a spelling that differs only
+  in Unicode normalization is the same name (the same fold a case-only
+  difference takes), the codec derives the composed canonical spelling,
+  and sanitization emits it — so a vault copied through a normalizing
+  tool (macOS `tar` writes decomposed filenames) opens and heals to the
+  composed form at its next publishing checkpoint.
+- [ADR-0648](./0648-markdown-sidecar-own-bound.md) gives this ADR's
+  sidecar its own metadata bound — 256 MiB on native targets, the
+  ADR-0086 ceiling on wasm — because the sidecar is the one metadata
+  object whose size scales with the vault (per-file stats and ids),
+  which the shared 16 MiB class ceiling capped at roughly 45k files.
+- [ADR-0649](./0649-vault-committed-ontology-file.md) adds a reserved,
+  committed ontology document at the vault root whose declarations —
+  the relationship-type vocabulary, the per-label key properties —
+  seed the load and travel with version control, closing this ADR's
+  bootstrap-ambiguity edge for vaults shared between machines.
+- [ADR-0623](./0623-engine-sidecar-dir-rename.md) renames the sidecar directory this ADR placed at
+  `.cypherlite/` to `.relate/`, adopting existing stores by one
+  directory rename at their first writable open.
+- [ADR-0746](./0746-vault-open-refuses-unparseable-frontmatter.md) replaces §6's raw-file tolerance: a present-but-unparseable
+  frontmatter block now fails the open naming the file and the parse
+  error with its line, the same fail-closed shape as the key-mismatch
+  refusal — the tolerance's body-only load silently dropped every
+  property and outgoing edge of the file (the per-file warning §6
+  promised never shipped). The `raw_files` sidecar record and the
+  checkpoint's raw-passthrough machinery are gone; the env-gated
+  public-vault corpus only opens vaults whose frontmatter parses.
+- [ADR-0806](./0806-vault-label-keys.md) extends §2's identity rule to
+  every label a file carries: a `labels:` entry that folds to a walked
+  label directory — or to a label a wikilink stub carries, which the
+  stub's checkpoint turns into a walked directory — claims that
+  label's key like a directory file does — the key property mirrors
+  the claiming file's name segment (a missing one takes it), the
+  identity is unique across every carrier, and a full-form wikilink
+  onto a claimed identity refuses instead of stubbing a second
+  carrier. The checkpoint plan enforces the same shapes over the
+  graph.
+- [ADR-0807](./0807-read-only-unbootstrapped-markdown-vault-load.md) amends §5's
+  opt-in and bootstrap-load rules for read-only and ephemeral opens: a
+  never-bootstrapped vault without engine or classic markers auto-detects from
+  `.md` or committed-ontology evidence (or explicit `--snapshot-format markdown`)
+  and loads directly into memory with zero disk mutations by deferring
+  bootstrap sidecar publication to writable opens and attaching an in-memory
+  empty read-only WAL. Bootstrapped vaults keep this ADR's path unchanged.
+- [ADR-0877](./0877-markdown-is-the-built-in-folder-codec.md) serves
+  this codec through the one folder host as the built-in `FolderCodec`:
+  the vault's `relate.yaml` and committed ontology become guarded files,
+  older sidecars' relationship identities are read once and rewritten,
+  refusals read `folder codec 'markdown': …`, and two parallel identical
+  relationships refuse the checkpoint instead of collapsing to one link.
+- [ADR-0875](./0875-markdown-vault-inference-and-label-guards.md) revises
+  §2's key inference and §6's label-less refusal: key inference skips a
+  label's resolved body properties (and both codec sides refuse a body
+  property resolved as key), produced file stems and folder paths are
+  bounded before the apply, and the markdown codec switches to
+  `RefusalPoint::Commit` so label-less writes are refused at commit before
+  reaching the WAL.
+- [ADR-0947](./0947-incremental-folder-checkpoints-session-cache-and-drift-diagnostics.md)
+  replaces per-file serial barriers with batched durability barriers,
+  introduces stat-first single-pass census and incremental markdown
+  encoding over dirty and rekey-affected nodes, and adds bounded drifted
+  file paths and WAL-aware recovery guidance to §5's external-edit guards.

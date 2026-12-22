@@ -15,7 +15,7 @@
 // the codec; library loading (path resolution) stays in index.js.
 
 const koffi = require("koffi");
-const { decodedEntity } = require("./graph");
+const { decodedEntity } = require("./entity");
 const { abiViolation } = require("./errors");
 
 // int64 range and the Number safe-integer window, as BigInts for exact
@@ -179,6 +179,31 @@ function isPlainParamsObject(v) {
   return proto === Object.prototype || proto === null;
 }
 
+/// The one gate for every JS string crossing to the engine, typed first:
+/// the argument must be a string (koffi aborts the process marshalling a
+/// non-string through `str` — never a catchable error) and well-formed
+/// UTF-16 — a lone surrogate (an unpaired high or low unit, or a
+/// reversed pair) has no Unicode scalar value, and the crossings
+/// (Buffer.from's utf8 encode for a string value, koffi's str for a
+/// parameter name, a map key, the statement text, a URI, a namespace, a
+/// zone or a dtype) would silently substitute U+FFFD. One predicate
+/// rather than isWellFormed plus a Node 18 fallback (engines allow 18);
+/// the alternatives are disjoint on their first unit, so the scan stays
+/// linear. The one documented coercion is namespaceName's String().
+const WELL_FORMED_UTF16 = /^(?:[^\uD800-\uDFFF]|[\uD800-\uDBFF][\uDC00-\uDFFF])*$/;
+
+/// Refuse a non-string or not-well-formed string through the builder's
+/// TypeError convention, `what` naming what it is (a parameter path, a
+/// name, the query text).
+function requireWellFormed(s, what) {
+  if (typeof s !== "string") {
+    throw new TypeError(`${what} must be a string, got ${typeof s}`);
+  }
+  if (!WELL_FORMED_UTF16.test(s)) {
+    throw new TypeError(`${what} is not well-formed UTF-16: a lone surrogate cannot cross to the engine`);
+  }
+}
+
 module.exports = function createValueCodec(lib) {
   // --- The value walker ---------------------------------------------------
 
@@ -191,6 +216,7 @@ module.exports = function createValueCodec(lib) {
   const value_int = lib.func("int relate_value_int(void *v, void *out)");
   const value_float = lib.func("int relate_value_float(void *v, _Out_ double *out)");
   const value_string = lib.func("void *relate_value_string(void *v, _Out_ size_t *len)");
+  const value_bytes = lib.func("int relate_value_bytes(void *v, _Out_ void **data, _Out_ size_t *len)");
   const value_element_id = lib.func("str relate_value_element_id(void *v)");
   const value_start_element_id = lib.func("str relate_value_start_element_id(void *v)");
   const value_end_element_id = lib.func("str relate_value_end_element_id(void *v)");
@@ -235,6 +261,7 @@ module.exports = function createValueCodec(lib) {
   const params_put_int = lib.func("int relate_params_put_int(void *p, str name, int64_t v, _Out_ void **err)");
   const params_put_float = lib.func("int relate_params_put_float(void *p, str name, double v, _Out_ void **err)");
   const params_put_string = lib.func("int relate_params_put_string(void *p, str name, void *v, size_t len, _Out_ void **err)");
+  const params_put_bytes = lib.func("int relate_params_put_bytes(void *p, str name, void *v, size_t len, _Out_ void **err)");
   const params_put_date = lib.func(
     "int relate_params_put_date(void *p, str name, int64_t year, int64_t month, int64_t day, _Out_ void **err)"
   );
@@ -271,7 +298,7 @@ module.exports = function createValueCodec(lib) {
   const V = {
     NULL: 0, BOOL: 1, INT: 2, FLOAT: 3, STRING: 4, NODE: 5, RELATIONSHIP: 6,
     PATH: 7, LIST: 8, MAP: 9, POINT: 10, DATE: 11, TIME: 12, LOCAL_TIME: 13,
-    DATETIME: 14, LOCAL_DATETIME: 15, DURATION: 16, VECTOR: 17,
+    DATETIME: 14, LOCAL_DATETIME: 15, DURATION: 16, VECTOR: 17, UUID: 18, BYTES: 19,
   };
 
   /// The decoder calls accessors only after the switch proved the kind, but
@@ -400,7 +427,7 @@ module.exports = function createValueCodec(lib) {
       case V.STRING:
         return readString(v);
       case V.NODE:
-        // decodedEntity (graph.js) stamps the structural entity marker —
+        // decodedEntity (entity.js) stamps the structural entity marker —
         // the kind argument is the walker's enumerator, never a key read
         // back from the object.
         return decodedEntity("node", {
@@ -470,6 +497,19 @@ module.exports = function createValueCodec(lib) {
       }
       case V.VECTOR:
         return decodeVector(v);
+      case V.UUID:
+        // ADR-0747: the string accessor serves the canonical hyphenated
+        // text. JavaScript has no stdlib UUID type, so the text is the
+        // value — the kind discriminates it from a STRING.
+        return readString(v);
+      case V.BYTES: {
+        // ADR-0915: a byte array is a Uint8Array, copied out of the
+        // result-owned buffer (the empty array reads as a zero-length one).
+        const data = [null];
+        const len = [0];
+        if (value_bytes(v, data, len) !== 0) refused("bytes");
+        return new Uint8Array(decodeBytes(data[0], Number(len[0])));
+      }
       default:
         // A later, additive ABI: defined and reportable, never a crash or a
         // silent null.
@@ -535,15 +575,26 @@ module.exports = function createValueCodec(lib) {
       [v.year, v.month, v.day, v.hour, v.minute, v.second, v.nanosecond],
     ]],
     // zone null: offset-only; a zone id keeps the zone and re-resolves the
-    // offset at that wall clock.
-    [CypherDateTime, (v) => [
-      params_put_datetime,
-      [v.year, v.month, v.day, v.hour, v.minute, v.second, v.nanosecond, v.offsetSeconds, v.zone],
-    ]],
+    // offset at that wall clock. A zone id crosses as a str: gate it.
+    [CypherDateTime, (v, label) => {
+      if (v.zone !== null) requireWellFormed(v.zone, `the zone of ${label}`);
+      return [
+        params_put_datetime,
+        [v.year, v.month, v.day, v.hour, v.minute, v.second, v.nanosecond, v.offsetSeconds, v.zone],
+      ];
+    }],
+    // A Uint8Array (a Buffer is one) binds the byte array (ADR-0915); the
+    // view is passed as-is, never copied.
+    [Uint8Array, (v) => {
+      const view = Buffer.from(v.buffer, v.byteOffset, v.byteLength);
+      return [params_put_bytes, [view, view.byteLength]];
+    }],
     [CypherDuration, (v) => [params_put_duration, [v.months, v.days, v.seconds, v.nanos]]],
     // z is a pointer to the third coordinate (3D) or NULL (2D).
     [CypherPoint, (v) => [params_put_point, [v.srid, v.x, v.y, v.z === undefined ? null : pointZBuffer(v.z)]]],
     [CypherVector, (v, label) => {
+      // A dtype crosses as a str: gate it (the engine validates the name).
+      requireWellFormed(v.dtype, `the dtype of ${label}`);
       const { buf, dim, int } = vectorValuesBuffer(v, label);
       return [int ? params_put_vector_int : params_put_vector_float, [v.dtype, buf, dim]];
     }],
@@ -580,6 +631,7 @@ module.exports = function createValueCodec(lib) {
       case "string": {
         // Buffer, not str marshalling: the byte length crosses with it, so
         // an interior NUL survives.
+        requireWellFormed(v, label);
         const b = Buffer.from(v, "utf8");
         return runPut(onRefusal, params_put_string, p, name, b, b.byteLength);
       }
@@ -619,6 +671,8 @@ module.exports = function createValueCodec(lib) {
     runPut(onRefusal, params_put_map, p, name, child);
     return walkContainer(v, label, seen, () => {
       for (const key of Object.keys(v)) {
+        // A key crosses as a name: gate it before the path label embeds it.
+        requireWellFormed(key, `the map key ${JSON.stringify(key)} of ${label}`);
         putValue(child[0], key, v[key], `${label}.${key}`, onRefusal, seen);
       }
     });
@@ -647,6 +701,8 @@ module.exports = function createValueCodec(lib) {
     try {
       const seen = new Set();
       for (const key of keys) {
+        // A name crosses as a koffi str: gate it before the label embeds it.
+        requireWellFormed(key, `the parameter name ${JSON.stringify(key)}`);
         putValue(root, key, params[key], `query params: "${key}"`, onRefusal, seen);
       }
     } catch (e) {
@@ -669,6 +725,7 @@ module.exports = function createValueCodec(lib) {
     buildParams,
     paramsFree,
     isPlainParamsObject,
+    requireWellFormed,
     CypherFloat,
     CypherDate,
     CypherTime,

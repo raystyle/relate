@@ -25,7 +25,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
 
     let file = dir.path().join("graph.json");
     let mut graph: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;
-    assert_eq!(graph["value_encoding"], 2);
+    assert_eq!(graph["value_encoding"], 4);
     // Seed a v2 snapshot fixture: Cypher queries do not permit Map properties.
     graph["nodes"][0]["properties"]["meta"] =
         serde_json::json!({"__type":"map", "value":{"__type":"point", "x":1}});
@@ -57,7 +57,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
             .query("MATCH (n:Snapshot) RETURN n.p AS p, n.v AS v, n.meta AS meta")?;
         assert!(matches!(&result.rows[0][0], Value::Point(p) if p.x == 1.5 && p.y == 2.5));
         assert!(
-            matches!(&result.rows[0][1], Value::Vector { values, .. } if **values == vec![Value::Int(1), Value::Int(2)])
+            matches!(&result.rows[0][1], Value::Vector { coords, .. } if *coords == relate_model::VectorCoords::from_int(vec![1, 2]))
         );
         if !legacy {
             assert!(matches!(result.rows[0][2], Value::Map(_)));
@@ -125,7 +125,7 @@ fn temporal_checkpoint_example() -> Result<(), Box<dyn StdError>> {
         .all(|v| matches!(v, Value::Temporal(_))));
     assert!(matches!(&expected[0][4], Value::Point(p) if p.x == 1.5 && p.y == -2.25));
     assert!(
-        matches!(&expected[0][5], Value::Vector { values, .. } if **values == vec![Value::Int(1), Value::Int(2)])
+        matches!(&expected[0][5], Value::Vector { coords, .. } if *coords == relate_model::VectorCoords::from_int(vec![1, 2]))
     );
     db.checkpoint()?;
     drop(conn);
@@ -143,17 +143,23 @@ fn temporal_checkpoint_example() -> Result<(), Box<dyn StdError>> {
         .as_i64()
         .expect("checkpoint node ID");
 
-    let Value::Temporal(Temporal::Time { time, .. }) = &expected[0][1] else {
+    let Value::Temporal(t) = &expected[0][1] else {
         unreachable!("the Time query produced a temporal value")
     };
-    let Value::Temporal(Temporal::DateTime { utc, zone, .. }) = &expected[0][2] else {
+    let Temporal::Time { time, .. } = &**t else {
+        unreachable!("the Time query produced a time value")
+    };
+    let Value::Temporal(t) = &expected[0][2] else {
         unreachable!("the DateTime query produced a temporal value")
+    };
+    let Temporal::DateTime { utc, zone, .. } = &**t else {
+        unreachable!("the DateTime query produced a zoned datetime value")
     };
     // Pass core values directly: parsing an ISO string cannot construct these
     // unrepresentable variants/offsets, but Rust clients can supply them.
     let invalid = [
         (
-            Value::Temporal(Temporal::CivilDate {
+            Value::temporal(Temporal::CivilDate {
                 year: i64::MAX,
                 month: 1,
                 day: 1,
@@ -163,7 +169,7 @@ fn temporal_checkpoint_example() -> Result<(), Box<dyn StdError>> {
         ),
         (
             Value::List(
-                vec![Value::Temporal(Temporal::CivilDateTime {
+                vec![Value::temporal(Temporal::CivilDateTime {
                     year: 2024,
                     month: 2,
                     day: 29,
@@ -175,7 +181,7 @@ fn temporal_checkpoint_example() -> Result<(), Box<dyn StdError>> {
             "unsupported CivilDateTime",
         ),
         (
-            Value::Temporal(Temporal::Duration {
+            Value::temporal(Temporal::Duration {
                 months: 0,
                 days: 0,
                 nanos: (i64::MAX as i128 + 1) * 1_000_000_000,
@@ -184,7 +190,7 @@ fn temporal_checkpoint_example() -> Result<(), Box<dyn StdError>> {
             "Duration seconds out of range",
         ),
         (
-            Value::Temporal(Temporal::Duration {
+            Value::temporal(Temporal::Duration {
                 months: 0,
                 days: 0,
                 nanos: (i64::MIN as i128 - 1) * 1_000_000_000,
@@ -194,7 +200,7 @@ fn temporal_checkpoint_example() -> Result<(), Box<dyn StdError>> {
         ),
         (
             Value::List(
-                vec![Value::Temporal(Temporal::Time {
+                vec![Value::temporal(Temporal::Time {
                     time: *time,
                     offset: 1,
                 })]
@@ -204,7 +210,7 @@ fn temporal_checkpoint_example() -> Result<(), Box<dyn StdError>> {
             "invalid temporal offset",
         ),
         (
-            Value::Temporal(Temporal::Time {
+            Value::temporal(Temporal::Time {
                 time: *time,
                 offset: 86_400,
             }),
@@ -213,7 +219,7 @@ fn temporal_checkpoint_example() -> Result<(), Box<dyn StdError>> {
         ),
         (
             Value::List(
-                vec![Value::Temporal(Temporal::DateTime {
+                vec![Value::temporal(Temporal::DateTime {
                     utc: *utc,
                     offset: -1,
                     zone: zone.clone(),
@@ -224,7 +230,7 @@ fn temporal_checkpoint_example() -> Result<(), Box<dyn StdError>> {
             "invalid temporal offset",
         ),
         (
-            Value::Temporal(Temporal::DateTime {
+            Value::temporal(Temporal::DateTime {
                 utc: *utc,
                 offset: -86_400,
                 zone: zone.clone(),
@@ -234,10 +240,17 @@ fn temporal_checkpoint_example() -> Result<(), Box<dyn StdError>> {
         ),
     ];
     for (value, path, reason) in invalid {
-        conn.query_with_params(
+        let write = conn.query_with_params(
             "MATCH (n:TemporalSnapshot) SET n.bad = $bad",
             BTreeMap::from([("bad".into(), value)]),
-        )?;
+        );
+        // A value the stored record cannot read back identical is refused at
+        // the write (ADR-0909); a value the record keeps but the snapshot
+        // cannot encode is committed and refused by the checkpoint.
+        if write.is_err() {
+            assert_eq!(conn.query(read)?.rows, expected);
+            continue;
+        }
         let err = db.checkpoint().expect_err("lossy temporal checkpoint");
         assert!(matches!(err, Error::Storage(_)), "{err}");
         assert!(

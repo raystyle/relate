@@ -11,6 +11,8 @@
 //! [`serve`](relate_wire::mcp::serve) owns the bootstrap — the
 //! envelope read, the handshake, the failure report, the exit.
 
+#![forbid(unsafe_code)]
+
 use relate_dungeon::run;
 use relate_wire::mcp::{serve, StdioChild};
 use serde::Deserialize;

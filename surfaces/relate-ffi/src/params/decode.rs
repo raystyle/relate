@@ -5,16 +5,14 @@
 //! entries, the budget) and the eighteen putter entry points stay in
 //! `params` — the decode policy is a separate stratum of the file.
 
-#![allow(non_camel_case_types)]
-
 use std::os::raw::c_char;
 
 use chrono::{FixedOffset, NaiveDate, NaiveDateTime, NaiveTime};
-use relate_core::temporal::{zone_region, ZoneError, MAX_OFFSET_SECONDS};
+use relate_core::temporal::{canonical_zone_id, ZoneError, MAX_OFFSET_SECONDS};
 use relate_model::value::VectorCoordKind;
 
 use super::MAX_PARAM_NAME_BYTES;
-use crate::abi::read_cstr_bounded;
+use crate::abi::{read_bytes, read_cstr_bounded};
 
 /// A calendar date from components; out of range refuses.
 pub(super) fn calendar_date(year: i64, month: i64, day: i64) -> Result<NaiveDate, String> {
@@ -63,8 +61,10 @@ pub(super) fn fixed_offset(offset_seconds: i64) -> Result<FixedOffset, String> {
 }
 
 /// The zone argument of a zoned putter: NULL selects the offset; otherwise
-/// an IANA region id (`Europe/Stockholm`) — the zones a DATETIME keeps and
-/// the walker reports back. Offset-only spellings pass as the offset.
+/// a named-zone id — an IANA region (`Europe/Stockholm`) or a
+/// `UTC`/`GMT`-prefixed fixed-offset zone (`UTC`, `GMT+03:00`) — the zones
+/// a DATETIME keeps and the walker reports back. Offset-only spellings
+/// pass as the offset.
 ///
 /// # Safety
 /// `zone` must be null or a NUL-terminated string.
@@ -75,9 +75,12 @@ pub(super) unsafe fn zone_arg(zone: *const c_char) -> Result<Option<String>, Str
     // SAFETY: `zone` is non-null and NUL-terminated per the contract;
     // the bounded read refuses an over-cap zone before copying it.
     let zone = unsafe { read_cstr_bounded(zone, MAX_PARAM_NAME_BYTES, "zone name") }?;
-    if zone_region(Some(&zone)).is_none() {
+    // A spelling that names no zone is the unknown-zone refusal; a valid
+    // offset-only one is not a zone id (ADR-0856).
+    let named = canonical_zone_id(&zone).map_err(|e| zone_refusal(&zone, e))?;
+    if named.is_none() {
         return Err(format!(
-            "zone '{zone}' is not an IANA region id; pass an offset-only zone as offset_seconds"
+            "zone '{zone}' is not a named zone id; pass an offset-only zone as offset_seconds"
         ));
     }
     Ok(Some(zone))
@@ -106,23 +109,17 @@ pub(super) unsafe fn vector_dtype(dtype: *const c_char) -> Result<VectorCoordKin
 }
 
 /// A vector's coordinates, copied out of the caller's buffer; NULL is
-/// allowed only for dimension 0. The copy happens inside the call, so no
-/// borrow of caller memory outlives it.
+/// allowed only for dimension 0 (the one buffer decode's rule). The
+/// copy happens inside the call, so no borrow of caller memory
+/// outlives it.
 ///
 /// # Safety
 /// `values` must be null or point to `dim` readable elements for the
 /// duration of this call.
 pub(super) unsafe fn coordinates<T: Copy>(values: *const T, dim: usize) -> Result<Vec<T>, String> {
-    if dim == 0 {
-        return Ok(Vec::new());
-    }
-    if values.is_null() {
-        return Err("null vector coordinates".to_string());
-    }
-    // SAFETY: `values` is non-null and points to `dim` elements readable
-    // for this call per the contract; the slice dies at the end of this
-    // statement, after `to_vec` copies it.
-    Ok(unsafe { std::slice::from_raw_parts(values, dim) }.to_vec())
+    // SAFETY: `values` is null or points to `dim` readable elements per
+    // the contract; the copy below ends the borrow inside this call.
+    Ok(unsafe { read_bytes(values, dim, "vector coordinates")?.to_vec() })
 }
 
 /// The local date-time a DATETIME / LOCAL_DATETIME putter names.

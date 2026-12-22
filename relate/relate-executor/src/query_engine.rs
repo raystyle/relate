@@ -6,7 +6,10 @@ use std::cell::RefCell;
 use std::ops::{Deref, DerefMut};
 
 use relate_core::Result;
-use relate_engine_api::{GraphExport, GraphImport, QueryEngine, ReadRequest, WriteRequest};
+use relate_engine_api::{
+    CheckpointDirty, CheckpointDirtyMarks, GraphExport, GraphImport, QueryEngine, ReadRequest,
+    StatementContext, WritableQueryEngine, WriteRequest,
+};
 use relate_planner::PatternStats;
 
 use crate::exec::{execute, execute_read_at, ExecRequest, QueryResult, ReadAdmission};
@@ -57,9 +60,49 @@ impl DerefMut for InMemoryQueryEngine {
     }
 }
 
+/// The executor's request for a statement the facade handed over. The
+/// trait requests carry no PROFILE or batch-commit sink, so both stay off.
+fn exec_request<'a>(statement: &StatementContext<'a>) -> ExecRequest<'a> {
+    ExecRequest {
+        plan: statement.plan,
+        params: statement.params,
+        query_text: statement.query_text,
+        principal: statement.principal,
+        batch_commit: None,
+        plan_metrics: None,
+        physical: None,
+        tx_registry: statement.tx_registry,
+        query_progress: statement.query_progress,
+    }
+}
+
 impl QueryEngine for InMemoryQueryEngine {
-    type Scratch = RefCell<WriteScratch>;
     type Output = QueryResult;
+
+    fn pattern_stats<'a>(
+        &'a self,
+        params: &'a std::collections::BTreeMap<String, relate_core::Value>,
+    ) -> Box<dyn PatternStats + 'a> {
+        Box::new(crate::exec::graph_stats::GraphStats::new(
+            &self.graph,
+            params,
+        ))
+    }
+
+    fn execute_read(&self, request: ReadRequest<'_>) -> Result<QueryResult> {
+        execute_read_at(&ReadAdmission {
+            graph: &self.graph,
+            snapshot_ts: request.snapshot_ts,
+            schema: request.schema,
+            request: exec_request(&request.statement),
+            cancel: request.statement.cancel,
+            ontology_document: request.statement.ontology_document,
+        })
+    }
+}
+
+impl WritableQueryEngine for InMemoryQueryEngine {
+    type Scratch = RefCell<WriteScratch>;
 
     fn gc_versions(&self) {
         self.graph.gc_versions();
@@ -78,47 +121,10 @@ impl QueryEngine for InMemoryQueryEngine {
             .validate_redo_group_applicability(records.iter().copied())
     }
 
-    fn pattern_stats<'a>(
-        &'a self,
-        params: &'a std::collections::BTreeMap<String, relate_core::Value>,
-    ) -> Box<dyn PatternStats + 'a> {
-        Box::new(crate::exec::graph_stats::GraphStats::new(
-            &self.graph,
-            params,
-        ))
-    }
-
-    fn execute_read(&self, request: ReadRequest<'_>) -> Result<QueryResult> {
-        execute_read_at(&ReadAdmission {
-            graph: &self.graph,
-            snapshot_ts: request.snapshot_ts,
-            schema: request.schema,
-            request: ExecRequest {
-                plan: request.plan,
-                params: request.params,
-                query_text: request.query_text,
-                principal: request.principal,
-                batch_commit: None,
-                plan_metrics: None,
-            },
-            cancel: request.cancel,
-            ontology_document: request.ontology_document,
-        })
-    }
-
     fn execute_write(&self, request: WriteRequest<'_, Self::Scratch>) -> Result<QueryResult> {
-        let view = ExecGraph::write(&self.graph, request.scratch);
-        self.execute(
-            &view,
-            &ExecRequest {
-                plan: request.plan,
-                params: request.params,
-                query_text: request.query_text,
-                principal: request.principal,
-                batch_commit: None,
-                plan_metrics: None,
-            },
-        )
+        let view = ExecGraph::write(&self.graph, request.scratch)
+            .with_tx_registry(request.statement.tx_registry);
+        self.execute(&view, &exec_request(&request.statement))
     }
 
     fn take_redo(&self, scratch: &mut Self::Scratch) -> Vec<RedoOp> {
@@ -139,11 +145,11 @@ impl GraphExport for InMemoryQueryEngine {
     fn live_node_count(&self) -> usize {
         Graph::live_node_count(&self.graph)
     }
-    fn dirty_node_ids(&self) -> std::collections::HashSet<relate_core::NodeId> {
-        Graph::dirty_node_ids(&self.graph)
-    }
-    fn dirty_rel_ids(&self) -> std::collections::HashSet<relate_core::RelId> {
-        Graph::dirty_rel_ids(&self.graph)
+    fn checkpoint_dirty(&self) -> CheckpointDirty {
+        CheckpointDirty {
+            nodes: Graph::dirty_node_ids(&self.graph),
+            rels: Graph::dirty_rel_ids(&self.graph),
+        }
     }
     fn all_node_ids_at(&self, ts: u64) -> Vec<relate_core::NodeId> {
         Graph::all_node_ids_at(&self.graph, ts)
@@ -156,6 +162,12 @@ impl GraphExport for InMemoryQueryEngine {
     }
     fn rel_at(&self, id: relate_core::RelId, ts: u64) -> Option<relate_core::Relationship> {
         Graph::rel_at(&self.graph, id, ts)
+    }
+    fn global_property_counts(
+        &self,
+        kind: relate_model::EntityKind,
+    ) -> Option<relate_engine_api::GlobalCounts> {
+        Some(Graph::property_counts(&self.graph, kind))
     }
     fn node_checkpoint_bytes(&self, id: relate_core::NodeId, ts: u64) -> Result<Option<u64>> {
         Graph::node_checkpoint_bytes(&self.graph, id, ts)
@@ -175,20 +187,26 @@ impl GraphExport for InMemoryQueryEngine {
     fn graph_type_spec(&self) -> Result<Option<String>> {
         Graph::graph_type_spec(&self.graph)
     }
-    fn clear_checkpoint_dirty(&self) {
-        Graph::clear_checkpoint_dirty(&self.graph)
-    }
     fn catalog_ddl(&self) -> Vec<String> {
         crate::catalog_create_statements(&self.graph)
     }
 }
 
-impl GraphImport for InMemoryQueryEngine {
-    fn set_next_node_id(&self, id: i64) {
-        Graph::set_next_node_id(&self.graph, id)
+impl CheckpointDirtyMarks for InMemoryQueryEngine {
+    fn take_checkpoint_dirty(&self) -> CheckpointDirty {
+        Graph::take_checkpoint_dirty(&self.graph)
     }
-    fn set_next_rel_id(&self, id: i64) {
-        Graph::set_next_rel_id(&self.graph, id)
+    fn merge_checkpoint_dirty(&self, dirty: &CheckpointDirty) {
+        Graph::merge_checkpoint_dirty(&self.graph, dirty)
+    }
+}
+
+impl GraphImport for InMemoryQueryEngine {
+    fn bump_next_node_id(&self, id: i64) {
+        Graph::bump_next_node_id(&self.graph, id)
+    }
+    fn bump_next_rel_id(&self, id: i64) {
+        Graph::bump_next_rel_id(&self.graph, id)
     }
     fn set_commit_ts(&self, ts: u64) {
         Graph::set_commit_ts(&self.graph, ts)
@@ -211,11 +229,11 @@ impl GraphImport for InMemoryQueryEngine {
     fn finish_restore(&self) {
         Graph::finish_restore(&self.graph)
     }
-    fn load_checkpoint_node(&self, node: relate_core::Node) -> Result<()> {
-        Graph::load_checkpoint_node(&self.graph, node)
+    fn load_checkpoint_nodes(&self, nodes: &[relate_core::Node]) -> Result<()> {
+        Graph::load_checkpoint_nodes(&self.graph, nodes)
     }
-    fn load_checkpoint_rel(&self, rel: relate_core::Relationship) -> Result<()> {
-        Graph::load_checkpoint_rel(&self.graph, rel)
+    fn load_checkpoint_rels(&self, rels: &[relate_core::Relationship]) -> Result<()> {
+        Graph::load_checkpoint_rels(&self.graph, rels)
     }
     fn apply_replayed_redo(&self, ops: Vec<RedoOp>, commit_ts: u64) -> Result<()> {
         Graph::apply_replayed_redo(&self.graph, ops, commit_ts)
@@ -231,5 +249,22 @@ impl GraphImport for InMemoryQueryEngine {
         constraints: Vec<relate_model::Constraint>,
     ) -> Result<()> {
         Graph::restore_legacy_enforced_constraints(&self.graph, constraints)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use relate_engine_api::{QueryEngine, WritableQueryEngine};
+
+    use super::InMemoryQueryEngine;
+
+    /// The in-memory engine is both halves: the read-only base and the
+    /// writable extension.
+    #[test]
+    fn the_in_memory_engine_implements_the_base_and_the_extension() {
+        fn base<E: QueryEngine>() {}
+        fn writable<E: WritableQueryEngine>() {}
+        base::<InMemoryQueryEngine>();
+        writable::<InMemoryQueryEngine>();
     }
 }

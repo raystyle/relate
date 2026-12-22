@@ -13,10 +13,21 @@ license.workspace = true
 # and `extensions::mcp`), which consumes this crate's reads and states its
 # caps from these constants.
 #
-# No `Database` here and no engine dependency: a child links this crate to
-# speak the wire, so the kit stays pure std + serde_json (ADR-0447 §4 — the
-# child never touches a store).
+# It also carries the folder codec wire (ADR-0834): the `relate-codec/1`
+# JSON-RPC records and the codec child's `serve` loop.
+#
+# No `Database` here and no engine dependency beyond the leaf
+# `relate-model` (the folder codec exchange types, ADR-0834): a child links
+# this crate to speak the wire, and the child never touches a store
+# (ADR-0447 §4).
+
+[lints]
+workspace = true
 
 [dependencies]
+relate-model = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+# `raw_value`: the codec child reads a request's `params` typed straight
+# from the line, never through a whole-message JSON tree.
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2 = { workspace = true }

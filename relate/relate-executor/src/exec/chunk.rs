@@ -11,22 +11,19 @@
 //!
 //! Scope of this layer: the types, the conversion, and the batch-size
 //! constant, plus the operator-serving constructions ([`Column::from_values`],
-//! [`Chunk::from_columns`]) and selections ([`Chunk::retain_rows`],
-//! [`Chunk::select_columns`]) the scan/filter/project chain
-//! (`exec/batch.rs`, ADR-0468's scan-filter-batch-operators node) reads —
-//! and, since LABS-645 (ADR-0468 layer 2), each column's derived zone
-//! metadata ([`ColumnZone`]): null-presence and the typed kinds'
-//! min/max, folded at construction by the one [`zone_of`] spelling.
+//! [`Chunk::from_columns`]) the scan/filter chain (`exec/batch.rs`, ADR-0468's
+//! scan-filter-batch-operators node) reads — and, since LABS-645 (ADR-0468
+//! layer 2), each column's derived zone metadata ([`ColumnZone`]): null-presence
+//! and the typed kinds' min/max, folded at construction by the one [`zone_of`]
+//! spelling.
 //!
-//! Three facts of the layer still sit ahead of their first engine
-//! consumer, each marked where it is declared: [`ColumnData::Id`] (a
-//! scan-side id buffer — the contracted traversal kernels fill it),
-//! [`Column::data`] and the `Row`-side conversions [`Chunk::from_rows`] /
-//! [`Chunk::batches`] (an operator that *receives* boundary rows reads
-//! them — this node's chain starts from the store and decodes at the
-//! breaker). Their round-trip suites are the exercise until then, the
-//! storage crate's `lease.rs` pattern, item-scoped — never a blanket
-//! allow over the module the batch chain already consumes.
+//! Two facts of the layer sit ahead of their first engine consumer, each
+//! marked where it is declared: [`Column::data`] and the `Row`-side
+//! conversion [`Chunk::from_rows`] (an operator that *receives* boundary
+//! rows reads it — the batch chain starts from the store and decodes at
+//! the breaker). Their round-trip suites are the exercise until then,
+//! item-scoped — never a blanket allow over the module the batch chain
+//! already consumes.
 
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -35,9 +32,9 @@ use relate_core::Value;
 
 use crate::row::{Row, RowNames};
 
-/// Rows per chunk (ADR-0468): the one batch-size knob, mid way in the
-/// ADR's 256–1024 band. Operators chunk to it via [`Chunk::batches`]; the
-/// conversion entry points accept any length, because the batch a
+/// Rows per chunk (ADR-0468): the one batch-size knob, bounded by
+/// [`crate::eval::bytecode::BATCH_ROWS`] (1024) within ADR-0468's 256–1024 band.
+/// The conversion entry points accept any length, because the batch a
 /// pipeline breaker hands over is whatever the clause produced.
 pub(crate) const CHUNK_ROWS: usize = 512;
 
@@ -127,21 +124,10 @@ impl ColumnZone {
     }
 }
 
-/// One column's buffer. The first five are ADR-0468's typed buffers;
+/// One column's buffer. The first four are ADR-0468's typed buffers;
 /// [`ColumnData::Value`] is the explicit degradation target.
 #[derive(Clone, Debug)]
 pub(crate) enum ColumnData {
-    /// Interned-id and node/rel-id slots. No `Value` variant encodes into
-    /// this buffer, so [`Chunk::from_rows`] never yields one — only
-    /// operator construction writes it (a scan filling id slots straight
-    /// from the store). Decoding materializes `Value::Int`, the
-    /// value-space image of an id slot; resolving ids back to entities or
-    /// interned keys is the operator layer's job, not the type layer's.
-    ///
-    /// Still ahead of its first engine consumer (the module doc's set):
-    /// the contracted traversal kernels fill it.
-    #[cfg_attr(not(test), allow(dead_code))]
-    Id(Vec<u32>),
     /// `Value::Int` slots.
     Int(Vec<i64>),
     /// `Value::Float` slots.
@@ -156,6 +142,19 @@ pub(crate) enum ColumnData {
     /// temporal, points, uuids, vectors, bytes, paths, node/relationship
     /// entities) and any column with no non-null value to claim a type.
     Value(Vec<Value>),
+}
+
+impl ColumnData {
+    /// The buffer's slot count, whichever typed buffer holds them.
+    fn len(&self) -> usize {
+        match self {
+            ColumnData::Int(ints) => ints.len(),
+            ColumnData::Float(floats) => floats.len(),
+            ColumnData::Utf8(strings) => strings.len(),
+            ColumnData::Bool(bools) => bools.len(),
+            ColumnData::Value(values) => values.len(),
+        }
+    }
 }
 
 /// One column of a chunk: its buffer, its null bitmap, and its derived
@@ -179,16 +178,9 @@ impl Column {
     /// column's contract, not something a caller may fabricate around.
     /// `pub(super)` for the sibling test module's operator-shaped columns.
     pub(super) fn from_parts(nulls: NullBitmap, data: ColumnData) -> Column {
-        assert_eq!(
+        relate_core::invariant_eq!(
             nulls.len(),
-            match &data {
-                ColumnData::Id(ids) => ids.len(),
-                ColumnData::Int(ints) => ints.len(),
-                ColumnData::Float(floats) => floats.len(),
-                ColumnData::Utf8(strings) => strings.len(),
-                ColumnData::Bool(bools) => bools.len(),
-                ColumnData::Value(values) => values.len(),
-            },
+            data.len(),
             "a column's bitmap and buffer agree in length"
         );
         let zone = zone_of(&nulls, &data);
@@ -209,7 +201,6 @@ impl Column {
             return Value::Null;
         }
         match &self.data {
-            ColumnData::Id(ids) => Value::Int(i64::from(ids[row])),
             ColumnData::Int(ints) => Value::Int(ints[row]),
             ColumnData::Float(floats) => Value::Float(floats[row]),
             ColumnData::Utf8(strings) => Value::String(Arc::clone(&strings[row])),
@@ -250,10 +241,10 @@ impl Column {
     /// compaction half): each buffer keeps `keep`'s entries in its order,
     /// and the null bitmap moves with them. The zone is re-derived over
     /// the kept rows by the same construction every column takes.
+    #[cfg(test)]
     pub(crate) fn retain_rows(&self, keep: &[usize]) -> Column {
         let mut nulls = NullBitmap::new(keep.len());
         let data = match &self.data {
-            ColumnData::Id(ids) => ColumnData::Id(keep.iter().map(|&row| ids[row]).collect()),
             ColumnData::Int(ints) => ColumnData::Int(keep.iter().map(|&row| ints[row]).collect()),
             ColumnData::Float(floats) => {
                 ColumnData::Float(keep.iter().map(|&row| floats[row]).collect())
@@ -484,8 +475,6 @@ fn zone_of(nulls: &NullBitmap, data: &ColumnData) -> ColumnZone {
     // slot — one words walk, never a per-row probe.
     let null_present = nulls.words.iter().any(|&word| word != 0);
     let min_max = match data {
-        ColumnData::Id(ids) => fold_bounds(slots(nulls, ids))
-            .map(|(min, max)| (Value::Int(i64::from(min)), Value::Int(i64::from(max)))),
         ColumnData::Int(ints) => {
             fold_bounds(slots(nulls, ints)).map(|(min, max)| (Value::Int(min), Value::Int(max)))
         }
@@ -519,7 +508,7 @@ pub(crate) fn encode_column(values: &[&Value]) -> Column {
                 let slot = match typed_slot(value) {
                     Some(slot) => slot,
                     None => {
-                        assert!(
+                        relate_core::invariant!(
                             value.is_null(),
                             "internal: classify() proved every untyped value is null"
                         );
@@ -613,19 +602,8 @@ impl Chunk {
             .collect()
     }
 
-    /// Slice `rows` into [`CHUNK_ROWS`]-sized chunks, encoding each: the
-    /// pull-based streaming shape operators use inside a clause
-    /// (ADR-0468). The last chunk of a batch is short — a boundary batch
-    /// is whatever length the clause produced.
-    ///
-    /// Still ahead of its first engine consumer (the module doc's set):
-    /// an operator that receives boundary rows reads it.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn batches(rows: &[Row]) -> impl Iterator<Item = Chunk> + '_ {
-        rows.chunks(CHUNK_ROWS).map(Self::from_rows)
-    }
-
     /// Rows in the chunk.
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.rows
     }
@@ -649,53 +627,26 @@ impl Chunk {
     /// the buffer-length invariant is the chunk's contract, not something
     /// a caller may fabricate around.
     pub(crate) fn from_columns(names: &[String], columns: Vec<Column>) -> Self {
-        assert!(
-            names.len() == columns.len()
-                && columns
-                    .iter()
-                    .all(|c| c.len() == columns.first().map_or(0, Column::len)),
+        let rows = columns.first().map_or(0, Column::len);
+        relate_core::invariant!(
+            names.len() == columns.len() && columns.iter().all(|c| c.len() == rows),
             "a chunk's names and columns agree in count and every column in length"
         );
         Self {
             names: RowNames::new(names),
-            rows: columns.first().map_or(0, Column::len),
+            rows,
             columns,
         }
     }
 
     /// The chunk restricted to the kept rows (the filter operator's
     /// compaction): every column keeps `keep`'s entries, in its order.
+    #[cfg(test)]
     pub(crate) fn retain_rows(&self, keep: &[usize]) -> Self {
         Self {
             names: self.names.clone(),
             columns: self.columns.iter().map(|c| c.retain_rows(keep)).collect(),
             rows: keep.len(),
-        }
-    }
-
-    /// The chunk restricted to the named-by-position columns, consumed —
-    /// the projection at the pipeline breaker: the scratch columns a
-    /// filter read stay behind, and no buffer is copied to drop them.
-    /// Panics if a slot is out of range: a chunk has exactly one column
-    /// per name.
-    pub(crate) fn select_columns(self, slots: &[usize]) -> Self {
-        let names: Vec<String> = slots
-            .iter()
-            .map(|&slot| self.names.names()[slot].clone())
-            .collect();
-        let mut by_slot: Vec<Option<Column>> = self.columns.into_iter().map(Some).collect();
-        let columns = slots
-            .iter()
-            .map(|&slot| {
-                by_slot[slot]
-                    .take()
-                    .expect("select_columns slots are in range")
-            })
-            .collect();
-        Self {
-            names: RowNames::new(&names),
-            columns,
-            rows: self.rows,
         }
     }
 }

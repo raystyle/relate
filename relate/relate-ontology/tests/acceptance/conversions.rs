@@ -1,7 +1,13 @@
-//! JSON/YAML equivalence and the `db.ontology.get` format conversions with
-//! key order preserved (ADR-0227 §3, ADR-0364 §2).
+//! JSON/YAML equivalence and the `db.ontology.get` format conversions
+//! (ADR-0227 §3, ADR-0364 §2) — on the published engine's canonical
+//! form (ADR-0744 §4): the canonical JSON is the library's compact
+//! encode, and both `get` directions render the stored bytes through
+//! Relate's own serializers.
 
-use relate_ontology::{detect_format, parse_ontology_document, DocumentFormat, Value};
+use relate_ontology::{
+    canonicalize_ontology_document, detect_format, parse_ontology_document,
+    render_ontology_document, DocumentFormat,
+};
 
 // ---------------------------------------------------------------------------
 // JSON / YAML equivalence
@@ -47,7 +53,7 @@ fn json_and_yaml_forms_validate_to_the_same_model() {
     let from_json = parse_ontology_document(TWIN_JSON.as_bytes()).unwrap();
     let from_yaml = parse_ontology_document(TWIN_YAML.as_bytes()).unwrap();
     assert_eq!(from_json, from_yaml);
-    assert_eq!(from_yaml.version(), "1");
+    assert_eq!(from_yaml.version, "1");
 }
 
 #[test]
@@ -63,7 +69,7 @@ fn stored_format_sniff() {
 // ---------------------------------------------------------------------------
 
 /// A spec-shape document exercising floats, nested payloads, empty
-/// containers and strings that need quoting, in compact canonical JSON.
+/// containers and strings that need quoting.
 const ROUNDTRIP_JSON: &str = concat!(
     "{\"schema\":\"https://neo4j.com/docs/ontology-graph-spec/1.1.0/schema.json\",",
     "\"id\":\"roundtrip\",\"version\":\"2.10\",\"name\":\"Round Trip\",",
@@ -76,81 +82,113 @@ const ROUNDTRIP_JSON: &str = concat!(
 );
 
 #[test]
-fn json_round_trip_is_byte_identical_for_canonical_input() {
-    let doc = parse_ontology_document(ROUNDTRIP_JSON.as_bytes()).unwrap();
-    assert_eq!(doc.to_json().unwrap(), ROUNDTRIP_JSON);
+fn the_canonical_form_is_a_fixed_point() {
+    let canonical = canonicalize_ontology_document(ROUNDTRIP_JSON.as_bytes())
+        .expect("the round-trip document canonicalizes");
+    // The canonical form re-canonicalizes to itself: the library's own
+    // encode property, pinned here on the exact bytes.
+    assert_eq!(
+        canonicalize_ontology_document(canonical.as_bytes()).unwrap(),
+        canonical
+    );
     // And the emitted JSON re-parses to the same model.
-    let again = parse_ontology_document(doc.to_json().unwrap().as_bytes()).unwrap();
-    assert_eq!(doc, again);
+    let doc = parse_ontology_document(ROUNDTRIP_JSON.as_bytes()).unwrap();
+    assert_eq!(parse_ontology_document(canonical.as_bytes()).unwrap(), doc);
 }
 
 #[test]
 fn yaml_round_trip_is_a_fixpoint() {
-    let doc = parse_ontology_document(TWIN_YAML.as_bytes()).unwrap();
-    let yaml = doc.to_yaml().unwrap();
+    let canonical = canonicalize_ontology_document(TWIN_YAML.as_bytes()).unwrap();
+    let yaml = render_ontology_document(canonical.as_bytes(), DocumentFormat::Yaml).unwrap();
     let reparsed = parse_ontology_document(yaml.as_bytes()).unwrap();
-    assert_eq!(doc, reparsed);
-    assert_eq!(reparsed.to_yaml().unwrap(), yaml);
+    assert_eq!(
+        parse_ontology_document(canonical.as_bytes()).unwrap(),
+        reparsed
+    );
+    assert_eq!(
+        render_ontology_document(yaml.as_bytes(), DocumentFormat::Yaml).unwrap(),
+        yaml
+    );
 }
 
-fn root_keys(doc: &relate_ontology::OntologyDocument) -> Vec<String> {
-    match doc.root() {
-        Value::Object(map) => map.keys().cloned().collect(),
-        _ => panic!("root is an object"),
-    }
+/// The canonical JSON's root keys, in order.
+fn root_keys(text: &str) -> Vec<String> {
+    let value: serde_json::Value = serde_json::from_str(text).expect("canonical JSON parses");
+    value
+        .as_object()
+        .expect("the canonical root is an object")
+        .keys()
+        .cloned()
+        .collect()
 }
 
 #[test]
 fn json_to_yaml_conversion_preserves_the_model_and_key_order() {
-    let doc = parse_ontology_document(ROUNDTRIP_JSON.as_bytes()).unwrap();
-    let yaml = doc.to_yaml().unwrap();
-    let reparsed = parse_ontology_document(yaml.as_bytes()).unwrap();
-    assert_eq!(doc, reparsed);
-    // Root key order is preserved: source order, not sorted order.
+    let canonical = canonicalize_ontology_document(ROUNDTRIP_JSON.as_bytes()).unwrap();
+    let yaml = render_ontology_document(canonical.as_bytes(), DocumentFormat::Yaml).unwrap();
+    // The canonical member order is the schema's — the library's struct
+    // order, the same for every document — and the YAML render carries
+    // it through (its top-level keys read back in the same order).
     assert_eq!(
-        root_keys(&reparsed),
+        root_keys(&canonical),
         [
             "schema",
-            "id",
             "version",
+            "id",
             "name",
             "description",
             "nodes",
             "relationships"
         ]
     );
-    // Both `get` directions reproduce the canonical JSON byte-for-byte, so
-    // a JSON → YAML → JSON conversion is lossless (key order included).
-    assert_eq!(reparsed.to_json().unwrap(), ROUNDTRIP_JSON);
+    let body = yaml.strip_prefix("---\n").unwrap_or(&yaml);
+    let yaml_keys: Vec<String> = body
+        .lines()
+        .filter(|line| !line.starts_with(' ') && !line.is_empty())
+        .filter_map(|line| line.split_once(':').map(|(key, _)| key.trim().to_owned()))
+        .collect();
+    assert_eq!(
+        yaml_keys,
+        [
+            "schema",
+            "version",
+            "id",
+            "name",
+            "description",
+            "nodes",
+            "relationships"
+        ]
+    );
+    // Both `get` directions reproduce the canonical JSON byte-for-byte,
+    // so a JSON → YAML → JSON conversion is lossless (key order
+    // included).
+    assert_eq!(
+        render_ontology_document(yaml.as_bytes(), DocumentFormat::Json).unwrap(),
+        canonical
+    );
 }
 
 #[test]
 fn yaml_to_json_conversion_preserves_the_model_and_key_order() {
-    let doc = parse_ontology_document(TWIN_YAML.as_bytes()).unwrap();
-    let json = doc.to_json().unwrap();
-    let reparsed = parse_ontology_document(json.as_bytes()).unwrap();
-    assert_eq!(doc, reparsed);
+    let canonical = canonicalize_ontology_document(TWIN_YAML.as_bytes()).unwrap();
+    let yaml = render_ontology_document(canonical.as_bytes(), DocumentFormat::Yaml).unwrap();
     assert_eq!(
-        root_keys(&reparsed),
-        ["schema", "id", "version", "name", "nodes", "relationships"]
+        root_keys(&canonical),
+        ["schema", "version", "id", "name", "nodes", "relationships"]
     );
-    // And the YAML written back from the JSON form is a fixpoint.
-    let yaml = reparsed.to_yaml().unwrap();
+    // And the YAML written back from the canonical form is a fixpoint.
     assert_eq!(
-        parse_ontology_document(yaml.as_bytes())
-            .unwrap()
-            .to_yaml()
-            .unwrap(),
+        render_ontology_document(yaml.as_bytes(), DocumentFormat::Yaml).unwrap(),
         yaml
     );
 }
 
 #[test]
 fn sorted_canonical_json_for_payloads() {
-    let value = Value::Object(
+    let value = relate_ontology::Value::Object(
         [
-            ("b".to_owned(), Value::Integer(1)),
-            ("a".to_owned(), Value::Boolean(true)),
+            ("b".to_owned(), relate_ontology::Value::Integer(1)),
+            ("a".to_owned(), relate_ontology::Value::Boolean(true)),
         ]
         .into_iter()
         .collect(),

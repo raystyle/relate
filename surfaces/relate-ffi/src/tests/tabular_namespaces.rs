@@ -1,7 +1,8 @@
-use super::tabular_tests::{open_memory, open_memory_db, run};
-use super::value_walker_tests::{cell, str_of};
 use crate::abi::relate_status;
 use crate::result::*;
+use crate::support::{
+    assert_database_not_found, cell, open_memory_db, run, str_of, take_error_json, Session,
+};
 use crate::tabular::*;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
@@ -9,73 +10,49 @@ use std::ptr;
 
 /// `relate_connect_namespace` opens a connection in the named fixed
 /// namespace (ADR-0117 §3); an unknown name fails with CE's
-/// `DatabaseNotFound` classification on the error channel. A
-/// `system_ontologies` connection is listed but not queryable
-/// (ADR-0229 §1/§2): selecting it succeeds, a data query on it fails with
-/// the 42N17 text, and the ADR-0116 §2 administration commands still run
-/// from there.
+/// `DatabaseNotFound` classification on the error channel. A hidden
+/// namespace (ADR-0830) fails exactly like an unknown name — under the
+/// `ontology` opt-in too, which never makes it visible.
 #[test]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
 fn ffi_connect_namespace_selects_fixed_namespace() {
-    let sys = CString::new("system_ontologies").unwrap();
-    let unknown = CString::new("movies").unwrap();
-    let mut conn: *mut relate_connection = ptr::null_mut();
+    relate_test_support::preview::preview_ontology();
+    let sys = CString::new("system").unwrap();
     // SAFETY: test drives the FFI with handles, strings and out-params it
     // owns.
     unsafe {
         let db = open_memory_db();
 
+        let mut conn: *mut relate_connection = ptr::null_mut();
         assert!(matches!(
             relate_connect_namespace(db, sys.as_ptr(), &mut conn, ptr::null_mut()),
             relate_status::RELATE_OK
         ));
         assert!(!conn.is_null());
-        // The one statement kind that still runs there (ADR-0116 §2): the
-        // SHOW DATABASES rows, and the third row is system_ontologies.
+        // The administration set runs there (ADR-0116 §2): SHOW DATABASES
+        // lists exactly the two listed namespaces.
         let result = run(conn, "SHOW DATABASES");
-        assert_eq!(str_of(cell(result, 2, 0)), "system_ontologies");
-        relate_destroy_result(result);
-        // A data query routed there fails with ADR-0229 §2's 42N17 text —
-        // a statement failure, so it rides the result (ADR-0502 §2).
-        let q = CString::new("MATCH (n) RETURN count(n) AS n").unwrap();
-        let mut failed: *mut relate_query_result = ptr::null_mut();
-        assert!(matches!(
-            relate_query_params(conn, q.as_ptr(), ptr::null(), &mut failed, ptr::null_mut()),
-            relate_status::RELATE_OK
-        ));
-        assert!(!failed.is_null());
-        assert_eq!(relate_result_is_error(failed), 1);
-        let shape = CStr::from_ptr(relate_result_error_json(failed))
+        assert_eq!(relate_row_count(result), 2);
+        assert_eq!(str_of(cell(result, 0, 0)), "neo4j");
+        assert_eq!(str_of(cell(result, 1, 0)), "system");
+        let ns = CStr::from_ptr(relate_result_namespace(result))
             .to_str()
             .unwrap();
-        let shape: serde_json::Value = serde_json::from_str(shape).unwrap();
-        assert!(
-            shape["message"]
-                .as_str()
-                .is_some_and(|m| m.ends_with(
-                    "This database is not queryable. Use the db.ontology.* procedures on the user database 'neo4j' instead."
-                )),
-            "error shape: {shape}"
-        );
-        relate_destroy_result(failed);
+        assert_eq!(ns, "system");
+        relate_destroy_result(result);
         relate_disconnect(conn);
 
-        // Unknown namespace: RELATE_ERROR, NULL out-param, the CE
+        // Unknown and hidden names: RELATE_ERROR, NULL out-param, the CE
         // classification on the error channel.
-        conn = ptr::null_mut();
-        let mut error_json: *mut c_char = ptr::null_mut();
-        let status = relate_connect_namespace(db, unknown.as_ptr(), &mut conn, &mut error_json);
-        assert!(matches!(status, relate_status::RELATE_ERROR));
-        assert!(conn.is_null(), "out-param must be NULL after an error");
-        let shape = CStr::from_ptr(error_json).to_str().unwrap();
-        let shape: serde_json::Value = serde_json::from_str(shape).unwrap();
-        crate::relate_free_string(error_json);
-        assert!(
-            shape["message"]
-                .as_str()
-                .is_some_and(|m| m.ends_with("Graph not found: movies")),
-            "error shape: {shape}"
-        );
-        assert_eq!(shape["code"], "Neo.ClientError.Database.DatabaseNotFound");
+        for name in ["movies", "system_ontologies", "SYSTEM_ONTOLOGIES"] {
+            let c_name = CString::new(name).unwrap();
+            let mut conn: *mut relate_connection = ptr::null_mut();
+            let mut error_json: *mut c_char = ptr::null_mut();
+            let status = relate_connect_namespace(db, c_name.as_ptr(), &mut conn, &mut error_json);
+            assert!(matches!(status, relate_status::RELATE_ERROR), "{name}");
+            assert!(conn.is_null(), "out-param must be NULL after an error");
+            assert_database_not_found(&take_error_json(error_json), name);
+        }
 
         relate_database_close(db);
     }
@@ -83,6 +60,7 @@ fn ffi_connect_namespace_selects_fixed_namespace() {
 
 /// Namespace names match case-insensitively (ADR-0117 §3).
 #[test]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
 fn ffi_connect_namespace_is_case_insensitive() {
     let upper = CString::new("SYSTEM").unwrap();
     let mut conn: *mut relate_connection = ptr::null_mut();
@@ -102,6 +80,7 @@ fn ffi_connect_namespace_is_case_insensitive() {
 /// A NULL name selects the default `neo4j` namespace (ADR-0220):
 /// `relate_connect_namespace` is the one connect entry point.
 #[test]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
 fn ffi_connect_namespace_null_name_selects_default() {
     // SAFETY: test drives the FFI with handles it owns; the NULL name is
     // the contract under test.
@@ -130,14 +109,17 @@ fn ffi_connect_namespace_null_name_selects_default() {
 /// transactions; while an explicit transaction is open it fails with the
 /// stable CE text (ADR-0117 §2/§3) on the call's error channel.
 #[test]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
 fn ffi_conn_set_namespace_between_transactions() {
     let neo4j = CString::new("neo4j").unwrap();
     let sys = CString::new("system").unwrap();
     let unknown = CString::new("movies").unwrap();
+    let hidden = CString::new("system_ontologies").unwrap();
     // SAFETY: test drives the FFI with handles, strings and out-params it
     // owns.
     unsafe {
-        let (db, conn) = open_memory();
+        let session = Session::open();
+        let (_, conn) = session.handles();
 
         // Between transactions: succeeds.
         assert!(matches!(
@@ -171,26 +153,17 @@ fn ffi_conn_set_namespace_between_transactions() {
             relate_status::RELATE_OK
         ));
 
-        // Unknown name: CE DatabaseNotFound classification.
-        let mut error_json: *mut c_char = ptr::null_mut();
-        let status = relate_conn_set_namespace(conn, unknown.as_ptr(), &mut error_json);
-        assert!(matches!(status, relate_status::RELATE_ERROR));
-        let shape = CStr::from_ptr(error_json).to_str().unwrap();
-        let shape: serde_json::Value = serde_json::from_str(shape).unwrap();
-        crate::relate_free_string(error_json);
-        assert!(
-            shape["message"]
-                .as_str()
-                .is_some_and(|m| m.ends_with("Graph not found: movies")),
-            "error shape: {shape}"
-        );
-        assert_eq!(shape["code"], "Neo.ClientError.Database.DatabaseNotFound");
+        // Unknown and hidden (ADR-0830) names: CE DatabaseNotFound
+        // classification.
+        for name in [unknown.as_c_str(), hidden.as_c_str()] {
+            let mut error_json: *mut c_char = ptr::null_mut();
+            let status = relate_conn_set_namespace(conn, name.as_ptr(), &mut error_json);
+            assert!(matches!(status, relate_status::RELATE_ERROR));
+            assert_database_not_found(&take_error_json(error_json), name.to_str().unwrap());
+        }
 
         // A NULL name fails without being dereferenced.
         let status = relate_conn_set_namespace(conn, ptr::null(), ptr::null_mut());
         assert!(matches!(status, relate_status::RELATE_ERROR));
-
-        relate_disconnect(conn);
-        relate_database_close(db);
     }
 }

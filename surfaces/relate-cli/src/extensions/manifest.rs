@@ -7,13 +7,15 @@
 //! parser decodes the mount's JSON-RPC messages, ADR-0442), so the manifest
 //! adds none (AGENTS.md R6).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use relate_codec_host::manifest::{CodecManifest, PackagePayload};
+use relate_codec_host::protocol::ProtocolMismatch;
 use relate_wire::mcp::CommitFacts;
 use serde::Deserialize;
 
 /// The manifest, tagged by `kind` — the closed stratum vocabulary
-/// (ADR-0429 §3). The only stratum is `command`; the later ones
+/// (ADR-0429 §3): `command` and `codec` (ADR-0834); the later ones
 /// (`callables`, `starter`, `engine-plugin`) arrive as new variants of
 /// this enum. A manifest naming any
 /// other value fails the decode with serde's unknown-variant error —
@@ -26,6 +28,81 @@ pub(crate) enum Manifest {
     /// A command-kind extension: mounts as `relate run <name>` and
     /// speaks the MCP stdio mount's wire (ADR-0447).
     Command(CommandManifest),
+    /// A folder codec (ADR-0834): `--snapshot-format FORMAT` opens a
+    /// folder of its files as a store through it, over `relate-codec/1`.
+    Codec(CodecManifest),
+}
+
+impl Manifest {
+    /// Every protocol this host speaks across its closed kind vocabulary
+    /// (`command`: [`CommandManifest::SERVED_PROTOCOL`], ADR-0447;
+    /// `codec`: [`CodecManifest::SERVED_PROTOCOL`], ADR-0834 §5).
+    ///
+    /// The channel index carries `protocol` without `kind`, so
+    /// [`crate::extensions::channel::resolve_row`] checks membership here
+    /// before downloading; post-unpack, [`Self::check_protocol`] pins the
+    /// exact protocol for the decoded manifest's kind.
+    #[cfg(feature = "extension-install")]
+    pub(crate) const SERVED_PROTOCOLS: [&str; 2] = [
+        CommandManifest::SERVED_PROTOCOL,
+        CodecManifest::SERVED_PROTOCOL,
+    ];
+
+    /// The kind's payload, as the fields every kind shares — the one
+    /// match over the kinds for them.
+    pub(crate) fn payload(&self) -> &dyn PackagePayload {
+        match self {
+            Self::Command(command) => command,
+            Self::Codec(codec) => codec,
+        }
+    }
+
+    /// The package's name: the `run` mount name of a command, the
+    /// identity a codec answers `initialize` with.
+    pub(crate) fn name(&self) -> &str {
+        self.payload().name()
+    }
+
+    pub(crate) fn version(&self) -> &str {
+        self.payload().version()
+    }
+
+    pub(crate) fn executable(&self) -> &Path {
+        self.payload().executable()
+    }
+
+    /// [`PackagePayload::check_protocol`] for whichever kind this is.
+    pub(crate) fn check_protocol(&self) -> Result<(), ProtocolMismatch> {
+        self.payload().check_protocol()
+    }
+
+    /// The command-stratum payload; `None` for every other kind.
+    pub(crate) fn as_command(&self) -> Option<&CommandManifest> {
+        match self {
+            Self::Command(command) => Some(command),
+            Self::Codec(_) => None,
+        }
+    }
+
+    /// The codec-stratum payload; `None` for every other kind.
+    pub(crate) fn as_codec(&self) -> Option<&CodecManifest> {
+        match self {
+            Self::Codec(codec) => Some(codec),
+            Self::Command(_) => None,
+        }
+    }
+
+    /// The `--snapshot-format` value a codec declares; `None` for every
+    /// other kind.
+    pub(crate) fn codec_format(&self) -> Option<&str> {
+        self.as_codec().map(|codec| codec.format.as_str())
+    }
+
+    /// The command payload of a manifest a test built as one.
+    #[cfg(test)]
+    pub(crate) fn expect_command(&self) -> &CommandManifest {
+        self.as_command().expect("a command manifest")
+    }
 }
 
 /// The command-stratum payload (ADR-0429 §2): everything the `run`
@@ -79,6 +156,34 @@ pub(crate) struct CommandManifest {
     pub(crate) executable: PathBuf,
 }
 
+impl CommandManifest {
+    /// The MCP revision the `run` mount serves (ADR-0447).
+    pub(crate) const SERVED_PROTOCOL: &'static str = relate_wire::mcp::MCP_PROTOCOL_VERSION;
+}
+
+impl PackagePayload for CommandManifest {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn version(&self) -> &str {
+        &self.version
+    }
+
+    fn protocol(&self) -> &str {
+        &self.protocol
+    }
+
+    fn executable(&self) -> &Path {
+        &self.executable
+    }
+
+    /// The MCP revision the `run` mount serves (ADR-0447).
+    fn served_protocol(&self) -> &'static str {
+        Self::SERVED_PROTOCOL
+    }
+}
+
 /// One flag-table entry, tagged by `kind` — the closed flag-kind
 /// vocabulary (ADR-0429 §2): `string`, `integer`, `boolean`,
 /// `repeatable`. The default is the variant's own field, so a default
@@ -112,46 +217,28 @@ impl FlagSpec {
     }
 }
 
-/// A string flag's entry: its name and default.
+/// One flag's entry: its name and the typed default the host resolves when
+/// the flag is absent. The four kinds differ only in the default's type
+/// (see the aliases below); the kind spelling rides [`FlagSpec`]'s tag.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct StringFlag {
+pub(crate) struct Flag<T> {
     /// The flag's name; the host renders `--{name}`.
     pub(crate) name: String,
-    /// The value the host resolves when the flag is absent.
-    pub(crate) default: String,
+    /// The value the host resolves when the flag is absent (a repeatable
+    /// flag's default is its list of values; each occurrence appends one
+    /// more).
+    pub(crate) default: T,
 }
 
-/// An integer flag's entry: its name and default.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct IntegerFlag {
-    /// The flag's name; the host renders `--{name}`.
-    pub(crate) name: String,
-    /// The value the host resolves when the flag is absent.
-    pub(crate) default: i64,
-}
-
-/// A boolean flag's entry: its name and default.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct BooleanFlag {
-    /// The flag's name; the host renders `--{name}`.
-    pub(crate) name: String,
-    /// The value the host resolves when the flag is absent.
-    pub(crate) default: bool,
-}
-
-/// A repeatable string flag's entry: its name and default values.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct RepeatableFlag {
-    /// The flag's name; the host renders `--{name}`.
-    pub(crate) name: String,
-    /// The values the host resolves when the flag is absent; each
-    /// occurrence appends one more.
-    pub(crate) default: Vec<String>,
-}
+/// A string flag's entry.
+pub(crate) type StringFlag = Flag<String>;
+/// An integer flag's entry.
+pub(crate) type IntegerFlag = Flag<i64>;
+/// A boolean flag's entry.
+pub(crate) type BooleanFlag = Flag<bool>;
+/// A repeatable string flag's entry.
+pub(crate) type RepeatableFlag = Flag<Vec<String>>;
 
 /// The optional positional (ADR-0429 §2): the one positional argument
 /// the action takes, like the importers' DIR.
@@ -188,10 +275,13 @@ mod tests {
         "protocol": "2025-06-18"
     }"#;
 
+    /// A well-formed codec manifest, paired beside [`WELL_FORMED`].
+    const CODEC_WELL_FORMED: &str = r#"{"kind":"codec","name":"lines-codec","version":"0.1.0","protocol":"relate-codec/1","format":"lines","executable":"lines-codec"}"#;
+
     #[test]
     fn decodes_a_well_formed_command_manifest() {
         let manifest: Manifest = serde_json::from_str(WELL_FORMED).unwrap();
-        let Manifest::Command(command) = &manifest;
+        let command = manifest.expect_command();
         assert_eq!(command.name, "greet");
         assert_eq!(command.version, "1.2.3");
         assert_eq!(command.protocol, "2025-06-18");
@@ -231,6 +321,36 @@ mod tests {
             assert!(
                 err.contains("command"),
                 "the error must name the vocabulary it expected: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn decodes_a_codec_manifest_and_refuses_an_unknown_field() {
+        let manifest: Manifest = serde_json::from_str(CODEC_WELL_FORMED).unwrap();
+        assert_eq!(manifest.codec_format(), Some("lines"));
+        assert_eq!(manifest.name(), "lines-codec");
+        assert_eq!(manifest.executable(), Path::new("lines-codec"));
+
+        let text = CODEC_WELL_FORMED.replacen("\"format\"", "\"flags\":[],\"format\"", 1);
+        let err = serde_json::from_str::<Manifest>(&text)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("unknown field") && err.contains("flags"),
+            "{err}"
+        );
+    }
+
+    #[cfg(feature = "extension-install")]
+    #[test]
+    fn served_protocols_admits_every_well_formed_fixture_protocol() {
+        for text in [WELL_FORMED, CODEC_WELL_FORMED] {
+            let manifest: Manifest = serde_json::from_str(text).unwrap();
+            assert!(
+                Manifest::SERVED_PROTOCOLS.contains(&manifest.payload().protocol()),
+                "served protocols must admit {}",
+                manifest.payload().protocol()
             );
         }
     }
@@ -359,7 +479,7 @@ mod tests {
             .replacen("\"requires-fresh-store\": true,", "", 1)
             .replacen("\"hidden\": false,", "", 1);
         let manifest: Manifest = serde_json::from_str(&text).unwrap();
-        let Manifest::Command(command) = &manifest;
+        let command = manifest.expect_command();
         assert_eq!(command.positional, None);
         assert!(!command.requires_fresh_store);
         assert!(!command.hidden);
@@ -397,7 +517,7 @@ mod tests {
         ] {
             let text = WELL_FORMED.replacen("\"whole-import\"", &format!("\"{policy}\""), 1);
             let manifest: Manifest = serde_json::from_str(&text).unwrap();
-            let Manifest::Command(command) = &manifest;
+            let command = manifest.expect_command();
             assert_eq!(command.commit, expected);
         }
         let text = WELL_FORMED.replacen("\"whole-import\"", "\"partial\"", 1);

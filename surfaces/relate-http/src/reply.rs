@@ -14,10 +14,10 @@ use relate::{
 use relate_error::{GQLSTATUS_GENERAL, GQLSTATUS_SYNTAX};
 use relate_model::wire::{self, WireStatsSnapshot};
 
-use crate::http::{is_versioned_query_family, APPLICATION_JSON, VND_NEO4J_QUERY};
+use crate::http::{is_query_family, APPLICATION_JSON, VND_NEO4J_QUERY};
 use crate::typed_params::{request_params, RequestDialect};
-use crate::v2_envelope::ReplyBody;
-use crate::v2_json::v2_value_json;
+use crate::v2_envelope::{DataBlock, Member, ReplyBody};
+use crate::v2_json::{refuse_entities_without_element_ids, Form};
 use crate::v2_plan;
 
 /// The outcome of dispatching one request: an HTTP status and the JSON body.
@@ -43,9 +43,10 @@ impl Reply {
         Self::json_as(status, body, ResponseMediaType::Json)
     }
 
-    /// A whole JSON object as a reply. `serde_json::Map` iterates in sorted
-    /// key order: the workspace builds serde_json without `preserve_order`.
-    /// Used by an embedding host's extension routes (ADR-0428).
+    /// A whole JSON object as a reply. `serde_json::Map` iterates in
+    /// construction order (ADR-0634), so the body's member order is the
+    /// caller's insertion order. Used by an embedding host's extension
+    /// routes (ADR-0428).
     pub fn from_json(status: u16, value: Json) -> Self {
         let body = match value {
             Json::Object(map) => ReplyBody::new(map),
@@ -67,9 +68,168 @@ impl Reply {
     }
 }
 
+/// A dispatched request's answer (ADR-0682): a reply whose body is built,
+/// or an auto-commit statement the server runs while it writes the reply,
+/// streaming its rows as the engine's batches arrive (`crate::streamed`).
+pub(crate) enum Answer {
+    /// The reply, body and all.
+    Ready(Reply),
+    /// The statement not yet run, with the extra response headers its reply
+    /// will carry (the CORS echo the dispatcher adds).
+    Pending {
+        statement: Box<PendingStatement>,
+        extra_headers: Vec<(String, String)>,
+    },
+}
+
+impl Answer {
+    /// An answer whose statement runs when the reply is written.
+    pub(crate) fn pending(statement: PendingStatement) -> Self {
+        Self::Pending {
+            statement: Box::new(statement),
+            extra_headers: Vec::new(),
+        }
+    }
+
+    /// The extra response headers the reply will carry, either state.
+    pub(crate) fn extra_headers_mut(&mut self) -> &mut Vec<(String, String)> {
+        match self {
+            Self::Ready(reply) => &mut reply.extra_headers,
+            Self::Pending { extra_headers, .. } => extra_headers,
+        }
+    }
+
+    /// The answer as a whole reply: a pending statement runs to completion
+    /// and its collected reply is returned. The seam the in-process callers
+    /// use — tests that read [`Reply::body`], and a reply outside the
+    /// negotiated seam — while the server streams instead.
+    pub(crate) fn materialize(self) -> Reply {
+        match self {
+            Self::Ready(reply) => reply,
+            Self::Pending {
+                statement,
+                mut extra_headers,
+            } => {
+                let mut collected = statement.collect();
+                collected.extra_headers.append(&mut extra_headers);
+                collected
+            }
+        }
+    }
+}
+
+impl From<Reply> for Answer {
+    fn from(reply: Reply) -> Self {
+        Self::Ready(reply)
+    }
+}
+
+/// An auto-commit statement the route admitted and the writer will run
+/// (ADR-0682): the connection, the folded request, and the negotiated
+/// form of its answer.
+pub(crate) struct PendingStatement {
+    pub(crate) conn: relate::Connection,
+    pub(crate) statement: String,
+    pub(crate) params: std::collections::BTreeMap<String, relate::Value>,
+    pub(crate) include_counters: bool,
+    pub(crate) media_type: ResponseMediaType,
+    /// The statement's resolved budget (ADR-0692).
+    pub(crate) limit: Option<relate::StatementLimit>,
+}
+
+impl PendingStatement {
+    /// The collecting run: the whole answer materialized, then framed like
+    /// any other reply.
+    pub(crate) fn collect(self) -> Reply {
+        let Self {
+            mut conn,
+            statement,
+            params,
+            include_counters,
+            media_type,
+            limit,
+        } = self;
+        conn.set_statement_limit(limit);
+        match conn.query_with_params(&statement, params) {
+            Ok(result) => collected(result, include_counters, media_type),
+            Err(e) => run_error(&e),
+        }
+    }
+}
+
+/// A finished statement's collected reply: the success envelope, or the
+/// error reply its refusal became.
+pub(crate) fn collected(
+    result: QueryResult,
+    include_counters: bool,
+    media_type: ResponseMediaType,
+) -> Reply {
+    success_envelope(result, include_counters, media_type, 200).unwrap_or_else(|reply| reply)
+}
+
+/// A finished statement's collected reply whose `data.values` rows were
+/// already serialized into valid raw JSON during the streaming threshold check.
+pub(crate) fn collected_raw(
+    result: QueryResult,
+    include_counters: bool,
+    media_type: ResponseMediaType,
+    raw_values: Box<serde_json::value::RawValue>,
+) -> Reply {
+    let mut members = match success_tail(&result, include_counters, media_type) {
+        Ok(members) => members,
+        Err(e) => return run_error(&e),
+    };
+    members.insert(
+        0,
+        (
+            "data".to_string(),
+            Member::Data(DataBlock::pre_encoded(result.header.columns, raw_values)),
+        ),
+    );
+    Reply::json_as(200, ReplyBody::new(members), media_type)
+}
+
 /// The GQLSTATUS code for an unauthenticated request (Neo4j's unauthorized
 /// code).
-pub(crate) const UNAUTHORIZED_CODE: &str = "42NFF";
+const UNAUTHORIZED_CODE: &str = "42NFF";
+
+/// An authentication failure: the canonical HTTP recipe from `relate_auth`
+/// plus the GQLSTATUS code (unauthorized for a rejected credential, general
+/// when the backend is unavailable). The one value the admission gate's
+/// rejection and the Query API's auth reply both unpack.
+pub(crate) struct AuthFailure {
+    pub(crate) failure: relate_auth::HttpAuthFailure,
+    pub(crate) code: &'static str,
+}
+
+impl AuthFailure {
+    pub(crate) fn new(auth: &relate_auth::AuthConfig, err: relate_auth::AuthError) -> Self {
+        let code = match err {
+            relate_auth::AuthError::Rejected => UNAUTHORIZED_CODE,
+            relate_auth::AuthError::Unavailable => GQLSTATUS_GENERAL,
+        };
+        Self {
+            failure: auth.http_failure(err),
+            code,
+        }
+    }
+
+    /// The failure in the Query API error envelope, challenge header included.
+    pub(crate) fn into_reply(self) -> Reply {
+        let mut reply = error_envelope(self.failure.status, self.code, self.failure.message);
+        reply.extra_headers.extend(self.failure.challenge);
+        reply
+    }
+}
+
+impl crate::admission::RejectionWire {
+    /// The answer in the Query API error envelope, extra headers included.
+    pub(crate) fn into_reply(self) -> Reply {
+        let mut reply = error_envelope(self.status, self.code, &self.message);
+        reply.extra_headers = self.extra_headers;
+        reply
+    }
+}
 
 /// The 400 envelope for a body that does not parse: one mapping both
 /// routers (the auto-commit route and the tx routes) consult.
@@ -77,36 +237,42 @@ pub(crate) fn invalid_request_body(e: serde_json::Error) -> Reply {
     error_envelope(400, GQLSTATUS_SYNTAX, &format!("invalid request body: {e}"))
 }
 
-/// The GQLSTATUS code an authentication failure answers with: the
-/// unauthorized code for a rejected credential, the general code when the
-/// auth backend is unavailable. The one mapping the admission gate and the
-/// Query API's auth reply both consult.
-pub(crate) fn auth_error_code(error: relate_auth::AuthError) -> &'static str {
-    match error {
-        relate_auth::AuthError::Rejected => UNAUTHORIZED_CODE,
-        relate_auth::AuthError::Unavailable => GQLSTATUS_GENERAL,
-    }
-}
-
 /// The error envelope `{"errors":[{"code","message"}]}` (ADR-0232 §3),
 /// mirroring the Bolt trust-boundary sanitization of ADR-0260: internal-class
 /// errors are genericized, everything else passes its message through.
 /// `metrics` is the optional receipt member on the error object.
 pub(crate) fn error_envelope(status: u16, code: &str, message: &str) -> Reply {
-    error_envelope_with(status, code, message, None)
+    errors_reply(status, error_json(code, message, None, None))
 }
 
-fn error_envelope_with(
-    status: u16,
+fn errors_reply(status: u16, error: Json) -> Reply {
+    Reply::json(status, ReplyBody::new([errors_member(error)]))
+}
+
+/// The `errors` member carrying one entry: the whole error reply's one
+/// member, and the in-band tail a streamed body ends with when its
+/// statement fails after the head (`crate::streamed`).
+pub(crate) fn errors_member(error: Json) -> (String, Member) {
+    ("errors".to_string(), Member::Json(json!([error])))
+}
+
+/// One `errors[]` entry: the code and message, the optional `metrics`
+/// receipt member, and the optional `position` of a located error
+/// (ADR-0824) — absent, never null, when the error is unlocated.
+fn error_json(
     code: &str,
     message: &str,
-    metrics: Option<serde_json::Value>,
-) -> Reply {
+    metrics: Option<Json>,
+    position: Option<&relate::Position>,
+) -> Json {
     let mut error = json!({"code": code, "message": message});
     if let Some(metrics) = metrics {
         error["metrics"] = metrics;
     }
-    Reply::json(status, ReplyBody::new([("errors", json!([error]))]))
+    if let Some(p) = position {
+        error["position"] = json!({"line": p.line, "column": p.column, "offset": p.offset});
+    }
+    error
 }
 
 /// The request-side 400 envelope (the general code): the one constructor
@@ -136,10 +302,10 @@ pub(crate) fn namespace_connect_failure(e: &Error) -> Reply {
     // namespace is the client's own doing); an internal-class failure
     // during connect is the server's own, and files exactly as
     // `run_error` files it (500, genericized) — one engine-error policy.
-    match error_info(e).stage {
+    let info = error_info(e);
+    match info.stage {
         ErrorStage::Internal => run_error(e),
         ErrorStage::Compile | ErrorStage::Runtime => {
-            let info = error_info(e);
             error_envelope(404, info.gql_status, &client_message(e))
         }
     }
@@ -174,12 +340,7 @@ pub(crate) fn run_on(
         // `values`, the order both reply writers emit (ADR-0386 §3), and
         // the one negotiated media type drives the value encoding and the
         // content type the reply advertises.
-        Ok(result) => Ok(success_envelope(
-            &result,
-            include_counters,
-            media_type,
-            success_status,
-        )),
+        Ok(result) => success_envelope(result, include_counters, media_type, success_status),
         Err(e) => Err(run_error(&e)),
     }
 }
@@ -194,9 +355,20 @@ pub(crate) fn run_on(
 /// internal class (engine-internal, IO, storage, locked) as the server's
 /// own failure (500).
 pub(crate) fn run_error(e: &Error) -> Reply {
+    let (status, error) = engine_error(e);
+    errors_reply(status, error)
+}
+
+/// An engine error as its HTTP status and its `errors[]` entry: the one
+/// mapping both the error reply and the in-band tail of a streamed body
+/// (`crate::streamed`) write.
+pub(crate) fn engine_error(e: &Error) -> (u16, Json) {
     let info = error_info(e);
-    let status = match e {
+    // A located error maps as the error it wraps (ADR-0800).
+    let status = match e.unlocated() {
         Error::Capacity { .. } => 507,
+        // The statement deadline (ADR-0692): the request timed out.
+        Error::TimedOut { .. } => 408,
         Error::ResourceLimit {
             name: Error::CONCURRENT_LOGICAL_WORKSPACE_LIMIT,
             ..
@@ -224,7 +396,10 @@ pub(crate) fn run_error(e: &Error) -> Reply {
         metrics["retryable"] = json!(info.retryable);
         metrics
     });
-    error_envelope_with(status, info.gql_status, &message, metrics)
+    (
+        status,
+        error_json(info.gql_status, &message, metrics, e.position()),
+    )
 }
 
 /// One parsed `Accept` entry: which servable family it names, if any.
@@ -251,7 +426,7 @@ impl AcceptEntry {
         // content-type") and then decodes with its typed (`{"$type":…}`)
         // codec, so the body carries the typed encoding under this type
         // (LABS-376).
-        if media_type == VND_NEO4J_QUERY || is_versioned_query_family(&media_type) {
+        if is_query_family(&media_type) {
             return Self::Neo4jQuery;
         }
         match media_type.as_str() {
@@ -303,33 +478,9 @@ pub(crate) fn not_acceptable() -> Reply {
     )
 }
 
-/// The response media type negotiated from the request's `Accept` header:
-/// the plain `application/json` rendering, or the Neo4j Query API v2 media
-/// type's typed (`{"$type","_value"}`) encoding. The one place the wire
-/// content type and the value encoding are decided together, so a reply can
-/// never advertise one encoding and serialize the other.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ResponseMediaType {
-    /// `application/json`: plain JSON values.
-    Json,
-    /// `application/vnd.neo4j.query`: the typed value encoding (LABS-376).
-    Neo4jQuery,
-}
-
-impl ResponseMediaType {
-    /// The `content-type` header value this media type advertises.
-    fn content_type(self) -> &'static str {
-        match self {
-            Self::Json => APPLICATION_JSON,
-            Self::Neo4jQuery => VND_NEO4J_QUERY,
-        }
-    }
-
-    /// Whether values take the typed (`{"$type","_value"}`) encoding.
-    fn typed(self) -> bool {
-        matches!(self, Self::Neo4jQuery)
-    }
-}
+// The media type lives beside the value encoding it selects (v2_json),
+// re-exported here so the reply's own public path is unchanged.
+pub use crate::v2_json::ResponseMediaType;
 
 /// The success envelope: the one constructor of a success reply
 /// (ADR-0386 §3). `data` comes first — `data.fields` and the materialized
@@ -339,66 +490,91 @@ impl ResponseMediaType {
 /// `bookmarks`, with the tx routes' `transaction` block appended last by
 /// [`ReplyBody::insert_member`].
 ///
-/// The row array is moved in, never rebuilt, so no writer re-reads the JSON
-/// tree. The negotiated media type decides the value encoding here, beside the
-/// content type the reply advertises.
+/// The rows are moved in as the engine's own values and encoded one at a
+/// time by the writer (ADR-0675), so no body-sized JSON tree is ever built.
+/// The negotiated media type decides the value encoding here, beside the
+/// content type the reply advertises. Fails on the plan-wire budget refusal
+/// (ADR-0628) or on a row value the wire cannot carry (an entity whose
+/// namespace has no element-id segment, refused before the writer starts) —
+/// an error Reply through the one engine-error policy either way, the
+/// statement itself having executed.
 fn success_envelope(
-    result: &QueryResult,
+    result: QueryResult,
     include_counters: bool,
     media_type: ResponseMediaType,
     success_status: u16,
-) -> Reply {
-    let typed = media_type.typed();
-    let fields = Json::Array(
-        result
-            .header
-            .columns
-            .iter()
-            .map(|c| Json::String(c.clone()))
-            .collect(),
+) -> Result<Reply, Reply> {
+    let form = Form {
+        media_type,
+        namespace: Some(result.header.namespace),
+    };
+    refuse_entities_without_element_ids(result.header.namespace, &result.rows)
+        .map_err(|e| run_error(&e))?;
+    let mut members =
+        success_tail(&result, include_counters, media_type).map_err(|e| run_error(&e))?;
+    // Rows stay the engine's values and are encoded one at a time by the
+    // writer (ADR-0675). The tail only borrowed the result, so the
+    // columns and rows move out once, here, and `data` leads the body:
+    // `fields` then `values`, the order the block's own `Serialize` fixes
+    // (ADR-0386 §3, pinned by the stream tests' `{"data":{"fields"` prefix).
+    let QueryResult { header, rows, .. } = result;
+    members.insert(
+        0,
+        (
+            "data".to_string(),
+            Member::Data(DataBlock::new(header.columns, rows, form)),
+        ),
     );
-    // Rows as arrays aligned with `fields`, values in the Neo4j Query API v2
-    // encoding (see [`v2_value_json`]). The envelope owns the materialized
-    // rows (ADR-0386 §6: the engine has no cursor); the writer walks them one
-    // at a time and never rebuilds the array.
-    let rows = result
-        .rows
-        .iter()
-        .map(|row| {
-            Json::Array(
-                row.iter()
-                    .map(|v| v2_value_json(&relate::value_to_cypher(v), typed))
-                    .collect(),
-            )
-        })
-        .collect();
-    // The `data` member opens every success envelope with `fields` then the
-    // materialized `values` rows. That order is an invariant, not a
-    // coincidence: serde_json's `Map` is a `BTreeMap` here (the
-    // `preserve_order` feature is off workspace-wide — the workspace
-    // Cargo.toml enables no features on serde_json), so object members
-    // serialize in key order and "fields" sorts before "values" on every
-    // build; the stream tests pin the exact `{"data":{"fields"` prefix at
-    // both thresholds, so a third key ever joining `data` is caught. The
-    // top-level order below is the body's member list, not a map's.
-    let mut data = Map::new();
-    data.insert("fields".to_string(), fields);
-    data.insert("values".to_string(), Json::Array(rows));
-    let mut members = vec![("data".to_string(), Json::Object(data))];
+    Ok(Reply::json_as(
+        success_status,
+        ReplyBody::new(members),
+        media_type,
+    ))
+}
+
+/// The success envelope's members after `data`, in wire order (ADR-0386
+/// §3): the plan, `counters`, `notifications`, `bookmarks` and the timing
+/// block. Shared by the collected reply and the streamed body's tail
+/// (`crate::streamed`), so both carry the same bytes. Fails on the
+/// plan-wire budget refusal (ADR-0628).
+#[expect(
+    clippy::redundant_type_annotations,
+    reason = "annotation kept for readers"
+)]
+pub(crate) fn success_tail(
+    result: &QueryResult,
+    include_counters: bool,
+    media_type: ResponseMediaType,
+) -> Result<Vec<(String, Member)>, Error> {
+    let mut members: Vec<(String, Member)> = Vec::with_capacity(8);
     // The structured plan of an EXPLAIN/PROFILE statement (ADR-0344/0345,
     // ADR-0357) rides the envelope in the Neo4j Query API v2 field shape —
     // `queryPlan` for EXPLAIN, `profiledQueryPlan` for PROFILE — through
     // the engine's one decoration (`PlanNode::to_neo4j_value`, root-shaped
-    // and adding the Neo4j-facing root args) and the same `v2_value_json`
-    // encoding the row values use. Absent on plain runs. The whole v2
+    // and adding the Neo4j-facing root args) and the same value encoding
+    // the row values use. Absent on plain runs. The whole v2
     // translation lives in [`crate::v2_plan`], beside the value encoding.
     if let Some(tree) = result.plan_root() {
-        let (key, node) = v2_plan::plan_field(tree, typed);
-        members.push((key.to_string(), node));
+        // ADR-0628's plan-wire budget: a plan past it files through the one
+        // engine-error policy (the typed Capacity refusal, a 507) — the
+        // statement already executed; the error text states only its plan
+        // document is refused.
+        // Plan arguments carry no entities: the walk gets an entity-free
+        // form, so an entity there is refused rather than borrowing the
+        // statement's namespace.
+        let plan_form = Form {
+            media_type,
+            namespace: None,
+        };
+        let (key, node) = v2_plan::plan_field(tree, plan_form)?;
+        members.push((key.to_string(), node.into()));
     }
     let stats: WireStatsSnapshot = query_stats_to_wire(&result.stats);
     if include_counters || stats_updated_graph(&stats) {
-        members.push(("counters".to_string(), wire::stats_to_wire_json(&stats)));
+        members.push((
+            wire::COUNTERS_KEY.to_string(),
+            wire::stats_to_wire_json(&stats).into(),
+        ));
     }
     // ADR-0363 decision 12: the EXPLAIN/PROFILE notifications in the
     // Neo4j shape, through the engine serializer — the remedy folds into
@@ -414,10 +590,11 @@ fn success_envelope(
                     .iter()
                     .map(wire::notification_to_neo4j_json)
                     .collect(),
-            ),
+            )
+            .into(),
         ));
     }
-    members.push(("bookmarks".to_string(), Json::Array(Vec::new())));
+    members.push(("bookmarks".to_string(), Json::Array(Vec::new()).into()));
     // LABS-1120: the statement's timing block rides the reply after the
     // Neo4j Query API v2 members — one keyed `timings` object (the model's
     // one builder, the same nested form the CLI machine modes carry) with
@@ -427,12 +604,12 @@ fn success_envelope(
     // keys), and the alternative — no phase visibility on this surface —
     // is what LABS-1120 set out to fix.
     let timings = relate::timing_stamp_ms(result);
-    members.push(("timings".to_string(), timings.to_timings_json()));
+    members.push(("timings".to_string(), timings.to_timings_json().into()));
     members.push((
         "planCache".to_string(),
-        Json::String(timings.plan_cache.into()),
+        Json::String(timings.plan_cache.into()).into(),
     ));
-    Reply::json_as(success_status, ReplyBody::new(members), media_type)
+    Ok(members)
 }
 
 /// Whether any mutation counter is nonzero (the statement updated the graph).

@@ -21,7 +21,7 @@ requests without an `Origin` header — such as Node's — are allowed; browsers
 send an `Origin`, which `serve --ws-allow-origin` widens (default:
 loopback-only with `--auth none`; with auth on, loopback plus the hosted
 Neo4j Browser `https://browser.neo4j.io` and Neo4j Console
-`https://console.neo4j.io` — any other Origin needs the flag; ADR-0459).
+`https://console.neo4j.io` — any other Origin needs the flag; ADR-0459). An allowed Origin only admits the page: the hosted pages are https-only and `serve` has no TLS, so they reach it only through a TLS-terminating proxy.
 
 In another terminal, install the pinned driver and run the
 [example](websocket/index.mjs):

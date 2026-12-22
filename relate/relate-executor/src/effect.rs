@@ -81,6 +81,16 @@ impl StatementEffect {
         Self::from_facts(true, applied)
     }
 
+    /// The state's wire spelling — `none`, `attempted` or `applied` — the
+    /// one name a machine surface renders it by.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Attempted => "attempted",
+            Self::Applied => "applied",
+        }
+    }
+
     /// Whether the statement's plan holds a mutation operator.
     pub fn attempted(self) -> bool {
         self != Self::None
@@ -124,6 +134,13 @@ impl StatementEffect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_state_has_its_wire_spelling() {
+        assert_eq!(StatementEffect::None.as_str(), "none");
+        assert_eq!(StatementEffect::Attempted.as_str(), "attempted");
+        assert_eq!(StatementEffect::Applied.as_str(), "applied");
+    }
 
     /// The ADR-0402 criterion's truth table, exactly one row per state.
     #[test]

@@ -1,0 +1,34 @@
+[package]
+name = "relate-codec-fixture"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Test-only folder codec child (ADR-0834): plain-text lines as a graph — never a shipped extension"
+publish = false
+license.workspace = true
+
+# The `lines` folder codec: the test fixture the CLI's folder codec e2e
+# builds, installs with `extension install --from` and spawns, so the
+# codec seam keeps end-to-end coverage without a shipped codec. A `kind:
+# codec` child serving `relate-codec/1` over stdio through the wire kit's
+# `serve`. Not a product artifact: no release workflow or channel lists it.
+#
+# `package/extension.json` is the manifest the e2e installs beside the
+# built child.
+
+[lints]
+workspace = true
+
+[dependencies]
+indexmap = { workspace = true }
+relate-model = { workspace = true }
+relate-wire = { workspace = true }
+
+[dev-dependencies]
+# The built-in markdown codec, served through the in-process loopback.
+relate-codec-markdown = { workspace = true }
+serde_json = { workspace = true }
+
+[[bin]]
+name = "lines-codec"
+path = "src/main.rs"

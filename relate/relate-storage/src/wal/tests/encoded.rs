@@ -20,7 +20,7 @@ struct WalRecordRef<'a> {
 
 /// Encode with no workspace charge.
 fn encode(ops: &[RedoOp]) -> Result<EncodedOps> {
-    EncodedOps::encode_unmetered(ops)
+    EncodedOps::encode_unmetered(ops, Error::WAL_PAYLOAD_CAP_BYTES)
 }
 
 fn reference_payload(lsn: u64, commit_ts: u64, ops: &[RedoOp]) -> Vec<u8> {
@@ -162,10 +162,9 @@ const HEADERS: [(u64, u64); 5] = [
 fn stamped_payload_is_byte_identical_to_the_single_pass_record() {
     for (name, ops) in op_mixes() {
         for (lsn, ts) in HEADERS {
-            let mut encoded = encode(&ops).unwrap();
-            encoded.stamp(lsn, ts);
+            let stamped = encode(&ops).unwrap().stamp(lsn, ts);
             assert_eq!(
-                encoded.payload(),
+                stamped.payload(),
                 reference_payload(lsn, ts, &ops).as_slice(),
                 "{name} lsn {lsn} ts {ts}"
             );
@@ -176,13 +175,24 @@ fn stamped_payload_is_byte_identical_to_the_single_pass_record() {
 #[test]
 fn reservation_is_the_buffer_and_covers_the_maximum_width_record() {
     for (name, ops) in op_mixes() {
-        let mut encoded = encode(&ops).unwrap();
+        let encoded = encode(&ops).unwrap();
         let max_record = reference_payload(u64::MAX, u64::MAX, &ops).len() as u64;
-        // Small records are trimmed to their length: the figure a record
-        // with maximum-width fields encodes to, exactly.
         assert_eq!(encoded.reservation_bytes(), max_record, "{name}");
-        encoded.stamp(u64::MAX, u64::MAX);
-        assert_eq!(encoded.payload().len() as u64, max_record, "{name}");
+        let stamped = encoded.stamp(u64::MAX, u64::MAX);
+        assert_eq!(stamped.payload().len() as u64, max_record, "{name}");
+    }
+}
+
+#[test]
+fn payload_tally_matches_the_encoder() {
+    for (name, ops) in op_mixes() {
+        let stamped = encode(&ops).unwrap().stamp(u64::MAX, u64::MAX);
+        let frame = stamped.payload().len() as u64;
+        let mut tally = PayloadTally::default();
+        let mid = ops.len() / 2;
+        tally.add(&ops[..mid]).unwrap();
+        tally.add(&ops[mid..]).unwrap();
+        assert_eq!(tally.bytes(), frame, "{name}");
     }
 }
 
@@ -278,7 +288,7 @@ fn encoding_carries_validation_and_the_ontology_fact() {
     let err = encode(&[create_node(-1)]).unwrap_err();
     assert!(matches!(err, Error::Storage(_)), "{err}");
     // The ontology fact travels with the encoding: the append rotates to an
-    // MDBWAL02 segment without being handed the ops.
+    // MDBWAL04 (ontology-magic) segment without being handed the ops.
     let vfs = Arc::new(MemoryVfs::new());
     let mut wal = Wal::open(Arc::clone(&vfs) as Arc<dyn Vfs>, "wal", 0).unwrap();
     let ops = [RedoOp::OntologyDrop {
@@ -286,7 +296,7 @@ fn encoding_carries_validation_and_the_ontology_fact() {
     }];
     let proof = wal.preflight_encoded(1, 1, encode(&ops).unwrap()).unwrap();
     wal.append_preflighted(proof).unwrap();
-    assert_eq!(wal.active_magic, *ONTOLOGY_MAGIC);
+    assert_eq!(wal.active_magic(), Some(SegmentMagic::Ontology));
 }
 
 use relate_test_support::peak_pool::FixedPool;
@@ -294,11 +304,15 @@ use relate_test_support::peak_pool::FixedPool;
 #[test]
 fn the_charge_follows_the_buffer_and_is_released_with_it() {
     let pool = Arc::new(FixedPool::new(64 * 1024 * 1024));
-    let mut ledger = relate_core::tokens::TokenLedger::new(pool.capacity, 0, pool.clone());
+    let mut ledger = relate_core::tokens::TokenLedger::new(
+        pool.capacity,
+        0,
+        std::sync::Arc::<relate_test_support::peak_pool::FixedPool>::clone(&pool),
+    );
     let _installed = relate_core::tokens::LedgerGuard::install(&mut ledger);
     let ops = [big_string_op(300_000)];
     let mut charge = WorkspaceCharge::empty();
-    let encoded = EncodedOps::encode(&ops, &mut charge).unwrap();
+    let encoded = EncodedOps::encode(&ops, &mut charge, Error::WAL_PAYLOAD_CAP_BYTES).unwrap();
     // Doubling from 64 KiB: 512 KiB holds the 300 kB record.
     assert_eq!(encoded.reservation_bytes(), 512 * 1024);
     assert_eq!(charge.bytes(), encoded.reservation_bytes());
@@ -310,10 +324,19 @@ fn the_charge_follows_the_buffer_and_is_released_with_it() {
 #[test]
 fn a_refused_charge_aborts_the_encoding_and_releases_what_it_held() {
     let pool = Arc::new(FixedPool::new(256 * 1024));
-    let mut ledger = relate_core::tokens::TokenLedger::new(pool.capacity, 0, pool.clone());
+    let mut ledger = relate_core::tokens::TokenLedger::new(
+        pool.capacity,
+        0,
+        std::sync::Arc::<relate_test_support::peak_pool::FixedPool>::clone(&pool),
+    );
     let _installed = relate_core::tokens::LedgerGuard::install(&mut ledger);
     let mut charge = WorkspaceCharge::empty();
-    let err = EncodedOps::encode(&[big_string_op(1 << 20)], &mut charge).unwrap_err();
+    let err = EncodedOps::encode(
+        &[big_string_op(1 << 20)],
+        &mut charge,
+        Error::WAL_PAYLOAD_CAP_BYTES,
+    )
+    .unwrap_err();
     assert!(
         matches!(
             err,
@@ -333,13 +356,17 @@ fn the_payload_cap_refuses_before_any_charge_for_the_crossing_growth() {
     // refusal and figures, not a workspace refusal.
     let cap = Error::WAL_PAYLOAD_CAP_BYTES;
     let pool = Arc::new(FixedPool::new(4 * cap));
-    let mut ledger = relate_core::tokens::TokenLedger::new(pool.capacity, 0, pool.clone());
+    let mut ledger = relate_core::tokens::TokenLedger::new(
+        pool.capacity,
+        0,
+        std::sync::Arc::<relate_test_support::peak_pool::FixedPool>::clone(&pool),
+    );
     let _installed = relate_core::tokens::LedgerGuard::install(&mut ledger);
     let base = reference_count(u64::MAX, u64::MAX, &[big_string_op(0)], u64::MAX).unwrap();
     let ops = [big_string_op((cap - base) as usize + 1)];
     let crossed = reference_count(u64::MAX, u64::MAX, &ops, cap).unwrap_err();
     let mut charge = WorkspaceCharge::empty();
-    let err = EncodedOps::encode(&ops, &mut charge).unwrap_err();
+    let err = EncodedOps::encode(&ops, &mut charge, Error::WAL_PAYLOAD_CAP_BYTES).unwrap_err();
     assert_eq!(
         err,
         Error::Capacity {

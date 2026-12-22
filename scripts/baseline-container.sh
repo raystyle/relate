@@ -18,11 +18,10 @@
 # flag is re-appended with that absolute path. A bind mount keeps the path off
 # the /tmp tmpfs, whose size counts against the cgroup memory limit.
 #
-# Env: BASELINE_CPUS (2), BASELINE_MEMORY (the container memory cap; no lane
-# overrides the 2g default today — re-add a cap knob with the first lane
-# that needs one),
+# Env: BASELINE_CPUS (2), BASELINE_MEMORY (the container memory cap, 2g),
 # BASELINE_CPU_PERIOD_US (10000), BASELINE_CPU_QUOTA_US (period x cpus),
-# BASELINE_BUILD_IMAGE / BASELINE_RUN_IMAGE (the Dockerfile's defaults),
+# BASELINE_BUILD_IMAGE / BASELINE_RUN_IMAGE (pin defaults:
+# scripts/baseline-env.sh, the one home, read via its --print-image mode),
 # PYTHON (python3).
 set -euo pipefail
 
@@ -36,7 +35,6 @@ entrypoint=""
 image=""
 container=""
 host_out=""
-memory="2g"
 tmpfs="1g"
 paths=()
 while [ "$#" -gt 0 ]; do
@@ -132,11 +130,26 @@ if ! command -v docker >/dev/null 2>&1; then
 fi
 
 BASELINE_CPUS="${BASELINE_CPUS:-2}"
-BASELINE_MEMORY="${BASELINE_MEMORY:-${memory}}"
+BASELINE_MEMORY="${BASELINE_MEMORY:-2g}"
 BASELINE_CPU_PERIOD_US="${BASELINE_CPU_PERIOD_US:-10000}"
 BASELINE_CPU_QUOTA_US="${BASELINE_CPU_QUOTA_US:-$((BASELINE_CPU_PERIOD_US * BASELINE_CPUS))}"
-BASELINE_BUILD_IMAGE="${BASELINE_BUILD_IMAGE:-rust:1.88-bookworm}"
-BASELINE_RUN_IMAGE="${BASELINE_RUN_IMAGE:-debian:bookworm-slim}"
+# The comparability policy has one home (scripts/lib/baseline-cpus.sh). It
+# needs no docker, so an incomparable host is refused before the pin pull and
+# the image build, and a failing probe refuses by name rather than skipping.
+. "${ROOT}/scripts/lib/baseline-cpus.sh"
+check_host_cpus "${label}" "${BASELINE_CPUS}" || exit 1
+# The images' digest pins come from their one home, baseline-env.sh
+# (REL8-2081): a floating default here re-resolved the tag on every pull,
+# which is how the memory lanes drifted off the pinned class while the
+# make-driven lanes stayed on it. Read the home only when the caller has
+# not supplied the pair; a home that cannot be read is fatal, not a
+# fallback.
+if [ -z "${BASELINE_BUILD_IMAGE:-}" ]; then
+  BASELINE_BUILD_IMAGE=$(bash "${ROOT}/scripts/baseline-env.sh" --print-image build)
+fi
+if [ -z "${BASELINE_RUN_IMAGE:-}" ]; then
+  BASELINE_RUN_IMAGE=$(bash "${ROOT}/scripts/baseline-env.sh" --print-image run)
+fi
 export BASELINE_CPUS BASELINE_MEMORY BASELINE_CPU_PERIOD_US BASELINE_CPU_QUOTA_US
 export BASELINE_BUILD_IMAGE BASELINE_RUN_IMAGE
 
@@ -149,11 +162,26 @@ if ! docker image inspect "${BASELINE_BUILD_IMAGE}" >/dev/null 2>&1 \
   bash "${ROOT}/scripts/baseline-env.sh" pull
 fi
 
-echo "${label}  image ${image}  container ${BASELINE_MEMORY}"
+echo "${label}  image ${image}  memory ${BASELINE_MEMORY}"
+# The target-cache suffix follows the resolved build image's toolchain (the
+# one place it is derived; Dockerfile.baseline has no default), so an env
+# override pinning a different Rust moves the cache with it. A
+# non-`rust:<version>-...` image keys the cache on its whole reference.
+cache_toolchain() { # $1 = the build image reference
+  case "$1" in
+    rust:[0-9]*-*)
+      local v="${1#rust:}"
+      printf '%s\n' "${v%%-*}"
+      ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
 # The image knobs ride the exported BASELINE_BUILD_IMAGE /
-# BASELINE_RUN_IMAGE (ADR-0070's env contract; defaults in the Dockerfile);
+# BASELINE_RUN_IMAGE (ADR-0070's env contract; the run image's default is
+# in the Dockerfile, the build image has none — this is its one builder);
 # the lane knobs are the three parameters Dockerfile.baseline is built for.
 DOCKER_BUILDKIT=1 docker build \
+    --build-arg BASELINE_TOOLCHAIN="$(cache_toolchain "${BASELINE_BUILD_IMAGE}")" \
     --build-arg BASELINE_BUILD_IMAGE="$BASELINE_BUILD_IMAGE" \
     --build-arg BASELINE_RUN_IMAGE="$BASELINE_RUN_IMAGE" \
     --build-arg LANE_BINS="$bins" \
@@ -162,12 +190,6 @@ DOCKER_BUILDKIT=1 docker build \
   -f "${ROOT}/Dockerfile.baseline" \
   -t "${image}" \
   "${ROOT}"
-
-host_cpus="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 0)"
-if [ "${host_cpus}" -gt 0 ] && [ "${host_cpus}" -lt "${BASELINE_CPUS}" ]; then
-  echo "${label}: host has ${host_cpus} CPUs, fewer than BASELINE_CPUS=${BASELINE_CPUS}; results are not comparable" >&2
-  exit 1
-fi
 
 # `docker run` attaches to the container's streams and drops the tail when
 # the process exits. Start detached and follow the log driver instead.

@@ -7,6 +7,9 @@ description = "WAL plus pluggable snapshot codecs (Relate JSON, Parquet behind t
 license.workspace = true
 repository.workspace = true
 
+[lints]
+workspace = true
+
 [features]
 default = ["parquet"]
 # Parquet snapshot codec (ADR-0105). Without it, new stores use the JSON codec
@@ -18,8 +21,14 @@ parquet = ["dep:arrow", "dep:parquet", "dep:bytes"]
 # needs no unchecked access; `unaligned` lets the archive sit in a plain
 # byte buffer (ADR-0537).
 rkyv-codec = ["dep:rkyv", "dep:lz4_flex", "dep:indexmap"]
+# EXPERIMENTAL, default off (ADR-0703): the Vortex snapshot codec's shard
+# byte serialization (ADR-0665/0677) — the encode/decode pair installed
+# into the shard-codec registry, with the Vortex dependency it needs.
+vortex-store = ["dep:vortex"]
 [dependencies]
 relate-catalog = { workspace = true }
+# The built-in markdown vault codec (ADR-0877), linked as the folder host serves it.
+relate-codec-markdown = { workspace = true }
 relate-core = { workspace = true }
 relate-engine-api = { workspace = true }
 relate-markdown = { workspace = true }
@@ -37,20 +46,25 @@ web-time = { workspace = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # No arrow features: the former `json` feature was dead config (nothing uses
 # arrow-json; the dylib is byte-identical without it).
-arrow = { version = "54", default-features = false, optional = true }
-parquet = { version = "54", default-features = false, features = ["arrow", "snap"], optional = true }
+arrow = { workspace = true, optional = true }
+parquet = { workspace = true, optional = true }
 # Experimental codec (default off). rkyv 0.8 is the archive library.
 # `bytecheck` validates the archive on load and `unaligned` lets it sit
 # in a plain byte buffer — both are what let the codec avoid unchecked
 # access (the flat value table keeps the archived type non-recursive, which
 # is what `bytecheck` needs; ADR-0537).
 rkyv = { version = "0.8", default-features = false, features = ["std", "alloc", "bytecheck", "unaligned"], optional = true }
+# The Vortex array machinery the experimental snapshot codec's shard
+# encode/decode (ADR-0665) serializes through: `files` for the vortex file
+# format reader/writer; zstd (default) stays off — no native C++ build
+# rides the feature. Optional: the vortex-store feature alone turns it on.
+vortex = { version = "0.95", default-features = false, features = ["files"], optional = true }
 # The rkyv codec's name dictionary: one insertion-ordered set serves both
 # the id→name and name→id directions, so a name is stored once.
 indexmap = { workspace = true, optional = true }
 # Pure-Rust lz4 (no C build) — the shard-level compression that makes the
 # rkyv comparison fair against snappy-parquet.
-lz4_flex = { version = "0.11", optional = true }
+lz4_flex = { version = "0.14", optional = true }
 getrandom = "0.2"
 fs4 = { workspace = true }
 
@@ -81,9 +95,10 @@ tempfile = { workspace = true }
 # `graph-type.cypher` must parse through the parser's own
 # `parse_graph_type_body` entry point. Dev-only, R2-legal engine dep.
 relate-parser = { workspace = true }
-# The one recursive VFS walk the markdown-vault integration suites
-# share with the golden-store suite (`vfs_walk` feature; test-only).
-relate-test-support = { workspace = true, features = ["vfs_walk", "graph"] }
+# The one recursive VFS walk the markdown-vault integration suites share
+# with the golden-store suite (`vfs_walk`) and the one read log the store
+# suites name shard reads through (`read_log`); test-only.
+relate-test-support = { workspace = true, features = ["vfs_walk", "graph", "read_log", "crash_vfs"] }
 # Property-testing harness for WAL/checkpoint invariants (ADR-0268).
 # Dev-only: never compiled into the library or the released artifact. This was
 # the first crate to adopt proptest; `relate-executor` also does now, for
@@ -92,3 +107,4 @@ relate-test-support = { workspace = true, features = ["vfs_walk", "graph"] }
 # requirement unifies with the workspace's rand 0.9 (ADR-0268).
 proptest = { workspace = true }
 proptest-state-machine = "0.8"
+kla = { workspace = true }

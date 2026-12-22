@@ -46,22 +46,22 @@ fn failed_checkpoint_keeps_old_parts(
     }
     let restored = load_with_wal::<relate_executor::Graph>(&target, &wal).unwrap();
     assert_eq!(
-        restored.node(0).unwrap().properties["x"],
+        restored.node(0).unwrap().properties()["x"],
         relate_core::Value::Int(7)
     );
     assert_eq!(
-        restored.node(300_000).unwrap().properties["x"],
+        restored.node(300_000).unwrap().properties()["x"],
         relate_core::Value::Int(8)
     );
     drop((target, wal));
     let reopened = reopen();
     let (restored, wal) = open_store::<relate_executor::Graph>(&reopened).unwrap();
     assert_eq!(
-        restored.node(0).unwrap().properties["x"],
+        restored.node(0).unwrap().properties()["x"],
         relate_core::Value::Int(7)
     );
     assert_eq!(
-        restored.node(300_000).unwrap().properties["x"],
+        restored.node(300_000).unwrap().properties()["x"],
         relate_core::Value::Int(8)
     );
     assert!(wal.lsn > old.checkpoint_lsn);
@@ -116,13 +116,13 @@ fn manifest_sync_ambiguity_retains_visible_parts_and_wal_for(
     assert_eq!(graph_state(&load(&store).unwrap()), new_state);
     assert_eq!(graph_state(&restored), new_state);
     assert_eq!(
-        restored.node(0).unwrap().properties["x"],
+        restored.node(0).unwrap().properties()["x"],
         relate_core::Value::Int(7)
     );
     put_manifest(&store, &old);
     let old_graph = load(&store).unwrap();
     assert_eq!(graph_state(&old_graph), old_state);
-    assert!(!old_graph.node(0).unwrap().properties.contains_key("x"));
+    assert!(!old_graph.node(0).unwrap().properties().contains_key("x"));
     assert_eq!(
         graph_state(&load_with_wal::<relate_executor::Graph>(&store, &wal).unwrap()),
         new_state
@@ -267,7 +267,7 @@ fn crash_orphans_swept_only_after_validated_reopen_on_all_vfs() {
         let (restored, _) = open_store::<relate_executor::Graph>(&reopened).unwrap();
         assert_eq!(restored.live_node_count(), 2);
         assert!(object_exists(&reopened, &live).unwrap());
-        if !deferred_retire(&reopened) {
+        if !keeps_superseded(&reopened) {
             assert!(!object_exists(&reopened, orphan).unwrap());
         }
     }
@@ -293,4 +293,32 @@ fn crash_orphans_swept_only_after_validated_reopen_on_all_vfs() {
         2
     );
     assert!(!object_exists(&memory, orphan).unwrap());
+}
+
+#[test]
+fn first_checkpoint_failure_on_second_shard_cleans_up_and_replays_from_lsn_zero() {
+    let mut target = memory_store();
+    let (vfs, prefix) = target.wal_vfs();
+    let mut wal = Wal::open(vfs, prefix, 0).unwrap();
+    let graph = Graph::default();
+    commit_two_nodes(&graph, &mut wal);
+    (target, _) = inject_vfs(&target, |fake| fake.fail_part = Some(2));
+    let err = checkpoint_at(&target, &graph, wal.lsn, graph.commit_ts(), 1).unwrap_err();
+    assert!(err.to_string().contains("injected second part"), "{err}");
+    // Anchor manifest is intact at checkpoint_lsn = 0:
+    let m = manifest(&target);
+    assert_eq!(m.checkpoint_lsn, 0);
+    assert!(m.node_parts.is_empty());
+    assert!(m.rel_parts.is_empty());
+    // Cleanup removed the unreferenced first part:
+    for dir in ["nodes", "relationships"] {
+        if target.vfs.exists(dir).unwrap() {
+            assert!(target.vfs.list_dir(dir).unwrap().is_empty());
+        }
+    }
+    // Store reopens cleanly at checkpoint_lsn = 0 and replays WAL from LSN 1:
+    let (restored, reopened_wal) = open_store::<Graph>(&target).unwrap();
+    assert_eq!(restored.live_node_count(), 2);
+    assert_eq!(reopened_wal.lsn, wal.lsn);
+    assert_eq!(manifest(&target).checkpoint_lsn, 0);
 }

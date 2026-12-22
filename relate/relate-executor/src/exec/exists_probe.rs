@@ -12,7 +12,8 @@ use std::collections::BTreeMap;
 
 use relate_core::{Result, Value};
 use relate_ir::{
-    classify_aggregate, AggregateKind, BinaryOp, Clause, Expr, MatchMode, PathPattern, Projection,
+    classify_aggregate, AggregateKind, BinaryOp, BindingKinds, Clause, Expr, MatchMode, OrderItem,
+    PathPattern, PlainMatch, Projection,
 };
 
 use crate::ctx::ExecCtx;
@@ -21,6 +22,8 @@ use crate::overlay::ExecGraph;
 use crate::pattern_walk::resolved_endpoints_exist;
 use crate::row::Row;
 
+use super::agg_fold::FoldedResult;
+use super::match_folds::FoldCtx;
 use super::one_path::{match_one_path, PathFilters};
 use super::pattern_policies::MatchTail;
 use super::pushdown::{flatten_and_owned, match_scope, FoldedReturn, Residual};
@@ -46,13 +49,10 @@ impl ExistencePred<'_> {
         graph: &ExecGraph<'_>,
         row: &Row,
         params: &BTreeMap<String, Value>,
-        cypher_version: Option<u32>,
     ) -> Result<bool> {
         match self {
             ExistencePred::Any => Ok(true),
-            ExistencePred::Counted(expr) => {
-                Ok(!eval(graph, row, expr, params, cypher_version)?.is_null())
-            }
+            ExistencePred::Counted(expr) => Ok(!eval(graph, row, expr, params)?.is_null()),
         }
     }
 }
@@ -73,6 +73,12 @@ pub(crate) fn patterns_exist(
     if patterns.is_empty() || patterns.iter().any(|path| path.is_shortest_path_function) {
         return Ok(None);
     }
+    // A clause-bound null on any pattern variable reconciles against nothing.
+    // Check ahead of the GPM walk just as `match_clause` does (`gpm/bind.rs::prebound`
+    // treats null as an engine-internal placeholder, not a failed OPTIONAL MATCH binding).
+    if super::pattern_policies::binds_a_null_in_any(patterns, &row) {
+        return Ok(Some(false));
+    }
     // ADR-0473: a contracted kernel takes the existence walk when the
     // plan matches a family and the cost gate pays — the hub-driven
     // per-hub combination with its early exit (q30's shape), or the
@@ -83,13 +89,16 @@ pub(crate) fn patterns_exist(
         ExistencePred::Counted(expr) => Some(*expr),
         ExistencePred::Any => None,
     };
-    if let Some(hit) = super::kernels::try_exists_kernel(
-        ctx,
+    if let Some(hit) = super::ladder_facts::declining_to_walker(
         patterns,
-        wheres,
-        &row,
-        MatchMode::DifferentRelationships,
-        counted,
+        super::kernels::try_exists_kernel(
+            ctx,
+            patterns,
+            wheres,
+            &row,
+            MatchMode::DifferentRelationships,
+            counted,
+        ),
     )? {
         // The kernel arm serves the same full-pattern walk the seek below
         // is — the clause-engine pass it replaces — so it ticks the
@@ -106,11 +115,8 @@ pub(crate) fn patterns_exist(
         return Ok(Some(hit));
     }
     let conjuncts: Vec<Expr> = wheres.iter().flat_map(flatten_and_owned).collect();
-    let scope = match_scope(&row, patterns);
-    let residual = Residual {
-        conjuncts: &conjuncts,
-        scope: &scope,
-    };
+    let scope = match_scope(ctx.graph, &row, patterns);
+    let residual = Residual::complete(&conjuncts, &scope);
     // Unlike the bounded LABS-193 anchored probe (which answers without
     // ticking, ADR-0395), this depth-first probe is a full pattern walk —
     // the clause-engine pass it replaces — so it ticks the
@@ -140,15 +146,23 @@ fn seek(
 ) -> Result<bool> {
     if idx >= patterns.len() {
         let graph = ctx.graph;
-        return pred.satisfied(graph, &row, ctx.params, ctx.cypher_version);
+        // Every pattern in the EXISTS clause is now bound: decide any
+        // inline element predicates and clause WHERE conjuncts that an
+        // earlier pattern or partial bind deferred (both classic and GPM
+        // probe sinks land here).
+        if !crate::eval::inline_predicates_ok(graph, patterns, &row, ctx.params)?
+            || !super::pushdown::residual_ok(graph, &row, ctx.params, residual)?
+        {
+            return Ok(false);
+        }
+        return pred.satisfied(graph, &row, ctx.params);
     }
     let halt = Cell::new(false);
     let graph = ctx.graph;
     let params = ctx.params;
-    let cypher_version = ctx.cypher_version;
     let accept = |row2: Row, used2: UsedSet| -> Result<bool> {
         seek(
-            ExecCtx::new(graph, params, cypher_version),
+            ExecCtx::new(graph, params),
             patterns,
             idx + 1,
             row2,
@@ -180,6 +194,7 @@ fn seek(
     // (LABS-801), beside the probe's own construction.
     let filters =
         PathFilters::resolve(ctx.graph, &patterns[idx], MatchMode::DifferentRelationships);
+    let pattern_residual = residual.for_pattern(idx + 1 == patterns.len());
     match_one_path(
         ctx,
         &patterns[idx],
@@ -187,109 +202,129 @@ fn seek(
         row,
         used,
         MatchMode::DifferentRelationships,
-        residual,
+        &pattern_residual,
         rider.as_mut(),
         MatchTail::Carry,
     )?;
     Ok(halt.get())
 }
 
-struct PlainMatch<'a> {
-    patterns: &'a [PathPattern],
-    where_clause: Option<&'a Expr>,
+/// The clause-list shape the `EXISTS` probe decodes: exactly one plain
+/// `MATCH` clause ([`Clause::plain_match_with_where`]), optionally closed by a
+/// trailing `RETURN` that is existence-neutral ([`existence_neutral_return`])
+/// — one output row per matched row whose projection cannot raise, so the body
+/// is non-empty exactly when the `MATCH` is. Relationship uniqueness is scoped
+/// to one clause, so the patterns of two clauses cannot be probed as one
+/// `DIFFERENT RELATIONSHIPS` list — the general engine answers multi-clause
+/// bodies.
+fn single_plain_match<'c>(
+    clauses: &'c [Clause],
+    params: &BTreeMap<String, Value>,
+) -> Option<PlainMatch<'c>> {
+    match clauses {
+        [clause] => clause.plain_match_with_where(),
+        [match_clause, ret] => {
+            let plain = match_clause.plain_match_with_where()?;
+            existence_neutral_return(ret, plain.patterns, params).then_some(plain)
+        }
+        _ => None,
+    }
 }
 
-/// A non-optional, non-search `MATCH` in `DIFFERENT RELATIONSHIPS` mode.
-/// The one decoder of the plain-MATCH vocabulary (optional, search, walk
-/// mode): every eligibility in this module — the boolean-count span, the
-/// probe ladder's endpoint rung, the depth-first walk — reads it, never a
-/// second spelling of the discrimination.
-fn plain_match(clause: &Clause) -> Option<PlainMatch<'_>> {
-    let Clause::Match {
-        optional,
-        match_mode,
-        patterns,
-        where_clause,
-        search,
-        using_index: _,
-        using_join: _,
+/// Whether a decoded `RETURN` carries a window: a grouping, `ORDER BY`
+/// keys, or a `SKIP`/`LIMIT` page — the one spelling of the window
+/// fact both `RETURN` decoders in this module consult
+/// ([`existence_neutral_return`] and [`boolean_count_span`]), so the
+/// two cannot drift on which fields re-shape or page the clause's rows.
+fn return_has_window(
+    group_by: &Option<Vec<Expr>>,
+    order: &[OrderItem],
+    skip: &Option<Expr>,
+    limit: &Option<Expr>,
+) -> bool {
+    group_by.is_some() || !order.is_empty() || skip.is_some() || limit.is_some()
+}
+
+/// Whether a trailing `RETURN` decides nothing about the body's
+/// non-emptiness the `MATCH` itself has not: one row per matched row — no
+/// aggregation (an aggregate over an empty input yields its identity row),
+/// no window ([`return_has_window`]: no grouping, no `ORDER BY` keys, no
+/// `SKIP`/`LIMIT` page — the keys' evaluation is the engine's, and the
+/// probe answers without projecting) — and every projection item an
+/// evaluation that cannot raise
+/// ([`BindingKinds::projection_cannot_raise`], over the body's live element
+/// bindings and `params`, the CLI spelling `RETURN 1` as an
+/// auto-parameter): the probe skips the projection whole, so it may consume
+/// only items whose skipped evaluation cannot hide an error the engine would
+/// raise. `DISTINCT` collapses rows but never empties a non-empty set, so it
+/// stays neutral.
+fn existence_neutral_return(
+    clause: &Clause,
+    patterns: &[PathPattern],
+    params: &BTreeMap<String, Value>,
+) -> bool {
+    let Clause::Return {
+        distinct: _,
+        group_by,
+        items,
+        order,
+        skip,
+        limit,
     } = clause
     else {
-        return None;
+        return false;
     };
-    if *optional || search.is_some() || *match_mode != MatchMode::DifferentRelationships {
-        return None;
+    if return_has_window(group_by, order, skip, limit) {
+        return false;
     }
-    Some(PlainMatch {
-        patterns,
-        where_clause: where_clause.as_ref(),
-    })
+    BindingKinds::from_patterns(patterns).projection_cannot_raise(items, params)
 }
 
 struct BoolCount<'a> {
-    patterns: Vec<PathPattern>,
-    wheres: Vec<Expr>,
-    /// MATCH clauses after the one currently being dispatched.
-    extra_matches: usize,
+    /// The one decoded clause (issue 84) — its patterns and WHERE are
+    /// the fold's span, held decoded, not re-spread field by field.
+    plain: PlainMatch<'a>,
     output: String,
     counted: &'a Expr,
 }
 
-/// One or more plain `MATCH` clauses followed by an ungrouped
+/// One plain `MATCH` clause followed by an ungrouped
 /// `RETURN count(DISTINCT expr) > 0` or `>= 1` — the threshold literal or
-/// a parameter resolving to it (see [`counted_existence`]).
+/// a parameter resolving to it (see [`counted_existence`]). The `MATCH`
+/// decodes through [`plain_match`], the module's one plain-MATCH
+/// decoder: relationship uniqueness is scoped to a clause, so two
+/// clauses' patterns cannot be probed as one list (issue 84). The
+/// empty-patterns decline is [`patterns_exist`]'s own gate, not spelled
+/// again here.
 fn boolean_count_span<'a>(
     clauses: &'a [Clause],
     params: &BTreeMap<String, Value>,
 ) -> Option<BoolCount<'a>> {
-    let mut patterns = Vec::new();
-    let mut wheres = Vec::new();
-    let mut matches = 0usize;
-    for clause in clauses {
-        match clause {
-            Clause::Match { .. } => {
-                let plain = plain_match(clause)?;
-                if plain.patterns.is_empty() {
-                    return None;
-                }
-                patterns.extend(plain.patterns.iter().cloned());
-                if let Some(where_clause) = plain.where_clause {
-                    wheres.push(where_clause.clone());
-                }
-                matches += 1;
-            }
-            Clause::Return {
-                distinct,
-                group_by,
-                items,
-                order,
-                skip,
-                limit,
-            } => {
-                if matches == 0
-                    || *distinct
-                    || group_by.is_some()
-                    || !order.is_empty()
-                    || skip.is_some()
-                    || limit.is_some()
-                    || items.len() != 1
-                {
-                    return None;
-                }
-                let Projection { expr, .. } = &items[0];
-                let counted = counted_existence(expr, params)?;
-                return Some(BoolCount {
-                    patterns,
-                    wheres,
-                    extra_matches: matches - 1,
-                    output: items[0].output_name(0),
-                    counted,
-                });
-            }
-            _ => return None,
-        }
+    let [match_clause, ret] = clauses else {
+        return None;
+    };
+    let plain = match_clause.plain_match_with_where()?;
+    let Clause::Return {
+        distinct,
+        group_by,
+        items,
+        order,
+        skip,
+        limit,
+    } = ret
+    else {
+        return None;
+    };
+    if *distinct || return_has_window(group_by, order, skip, limit) || items.len() != 1 {
+        return None;
     }
-    None
+    let Projection { expr, .. } = &items[0];
+    let counted = counted_existence(expr, params)?;
+    Some(BoolCount {
+        plain,
+        output: items[0].output_name(0),
+        counted,
+    })
 }
 
 /// `count(DISTINCT expr) > 0` or `count(DISTINCT expr) >= 1` — the
@@ -331,15 +366,18 @@ fn counted_existence<'a>(expr: &'a Expr, params: &BTreeMap<String, Value>) -> Op
     Some(&args[0])
 }
 
+/// Whether `clauses` starts with a plain `MATCH` immediately followed by a
+/// short-circuiting boolean-count existence `RETURN` (`count(DISTINCT x) > 0`
+/// or `>= 1`). Used by fused multi-`MATCH` arms to stand down so the
+/// existence probe can stop at the first qualifying binding in `O(1)`.
+pub(crate) fn is_boolean_count_span(clauses: &[Clause], params: &BTreeMap<String, Value>) -> bool {
+    boolean_count_span(clauses, params).is_some()
+}
+
 /// `Ok(None)` keeps the full-match path. The returned fold already includes
 /// the consumed `RETURN`.
-pub(crate) fn try_fold_boolean_count(
-    graph: &ExecGraph<'_>,
-    rows: &[Row],
-    clauses: &[Clause],
-    params: &BTreeMap<String, Value>,
-    cypher_version: Option<u32>,
-) -> Result<Option<FoldedReturn>> {
+pub(crate) fn try_fold_boolean_count(ctx: &FoldCtx<'_>) -> Result<Option<FoldedReturn>> {
+    let (graph, rows, clauses, params) = (&ctx.graph, ctx.rows, ctx.clauses, ctx.params);
     let Some(span) = boolean_count_span(clauses, params) else {
         return Ok(None);
     };
@@ -347,12 +385,13 @@ pub(crate) fn try_fold_boolean_count(
     // decides whether the counted expression is non-null.
     let pred = ExistencePred::Counted(span.counted);
     let mut hit = false;
+    let wheres = span.plain.where_slice();
     for row in rows {
         graph.cancel_tick()?;
         match patterns_exist(
-            ExecCtx::new(graph, params, cypher_version),
-            &span.patterns,
-            &span.wheres,
+            ExecCtx::new(graph, params),
+            span.plain.patterns,
+            wheres,
             row.clone(),
             pred,
         )? {
@@ -367,59 +406,73 @@ pub(crate) fn try_fold_boolean_count(
     let mut out = Row::new();
     out.insert(span.output.clone(), Value::Bool(hit));
     Ok(Some(FoldedReturn {
-        result: super::QueryResult::intermediate(
+        result: FoldedResult::Returned(super::QueryResult::intermediate(
             vec![span.output],
             vec![vec![Value::Bool(hit)]],
             graph.stats(),
-        ),
+        )),
         rows: vec![out],
-        // Remaining MATCH clauses plus the RETURN this fold consumed.
-        consumed_after: span.extra_matches + 1,
+        // The RETURN this fold consumed — the span's one MATCH clause
+        // is the clause being dispatched.
+        consumed_after: 1,
+        // The probe stops at the first match: the matched rows are unknown.
+        matched_rows: None,
+        operator: None,
     }))
 }
 
-/// `EXISTS { MATCH ... }` bodies of plain (non-optional, non-search,
-/// WHERE-less, DIFFERENT RELATIONSHIPS) MATCH clauses, one pattern or
-/// many — the one clause-level probe ladder. The clauses decode through
-/// [`plain_match`] exactly once here; a decoded list holding exactly one
-/// pattern answers on the LABS-193 endpoint probe first, and a declined
-/// shape (multi-hop, var-length, GPM) and every other eligible body walk
-/// the depth-first probe, which stops at the first hit. `Ok(None)` keeps
-/// the subquery engine; the empty-patterns decline is
-/// [`patterns_exist`]'s own gate, not spelled again here.
+/// The LABS-193 endpoint rung, a WHERE-less sole pattern only: the
+/// anchored probe's own shape. GPM eligibility is decided where it is
+/// owned: needs_gpm in resolved_endpoints_exist (the path-level gates),
+/// the walk mode in the plain-MATCH vocabulary plain_match owns.
+/// `Ok(None)` keeps the ladder's next rung — the depth-first walk.
+fn endpoint_rung(
+    graph: &ExecGraph<'_>,
+    row: &Row,
+    plain: &PlainMatch<'_>,
+    params: &BTreeMap<String, Value>,
+) -> Result<Option<bool>> {
+    if plain.where_clause.is_some() {
+        return Ok(None);
+    }
+    let [pattern] = plain.patterns else {
+        return Ok(None);
+    };
+    resolved_endpoints_exist(graph, row, pattern, params)
+}
+
+/// `EXISTS { MATCH ... }` bodies of one plain (non-optional, non-search,
+/// DIFFERENT RELATIONSHIPS) MATCH clause, one pattern or many — the one
+/// clause-level probe ladder, with or without a `WHERE` and closed or not
+/// by an existence-neutral trailing `RETURN` ([`single_plain_match`]).
+/// The clause decodes through [`single_plain_match`] exactly once here;
+/// a decoded list holding exactly one pattern answers on the LABS-193
+/// endpoint probe first (a `WHERE`-less body — the rung's shape), and
+/// every decoded body then walks [`patterns_exist`], which tries the
+/// contracted kernels (the frontier family's EXISTS arm among them) and
+/// on their decline runs the depth-first seek: the walk with the
+/// early-exit rider, a streaming first-row consumer that never
+/// materializes the body's rows (ADR-0555) — the fail-through a run the
+/// frontier served until a run-time decline (the table ceiling) lands in
+/// too, never the engine's materializing fold. `Ok(None)` keeps the
+/// subquery engine; the empty-patterns decline is [`patterns_exist`]'s
+/// own gate, not spelled again here.
 pub(crate) fn probe_multi_pattern_exists(
     graph: &ExecGraph<'_>,
     row: &Row,
     clauses: &[Clause],
     params: &BTreeMap<String, Value>,
-    cypher_version: Option<u32>,
 ) -> Result<Option<bool>> {
-    let mut patterns = Vec::new();
-    for clause in clauses {
-        let Some(plain) = plain_match(clause) else {
-            return Ok(None);
-        };
-        if plain.where_clause.is_some() {
-            return Ok(None);
-        }
-        patterns.extend(plain.patterns.iter().cloned());
-    }
-    // The LABS-193 endpoint rung. GPM eligibility is decided where it is
-    // owned: needs_gpm in resolved_endpoints_exist (the path-level
-    // gates), the walk mode in the plain-MATCH vocabulary plain_match
-    // owns. A decline falls through to the depth-first walk below —
-    // through the GPM engine with the early-exit rider for GPM shapes
-    // (ADR-0471's lost early exit restored), through the classic
-    // ProbeSink otherwise.
-    if let [pattern] = &patterns[..] {
-        if let Some(hit) = resolved_endpoints_exist(graph, row, pattern, params, cypher_version)? {
-            return Ok(Some(hit));
-        }
+    let Some(plain) = single_plain_match(clauses, params) else {
+        return Ok(None);
+    };
+    if let Some(hit) = endpoint_rung(graph, row, &plain, params)? {
+        return Ok(Some(hit));
     }
     patterns_exist(
-        ExecCtx::new(graph, params, cypher_version),
-        &patterns,
-        &[],
+        ExecCtx::new(graph, params),
+        plain.patterns,
+        plain.where_slice(),
         row.clone(),
         ExistencePred::Any,
     )
@@ -481,5 +534,93 @@ mod threshold_tests {
         assert!(counted_existence(&gt_param, &params("other", Value::Int(0))).is_none());
         assert!(counted_existence(&gt_param, &params("zero", Value::String("0".into()))).is_none());
         assert!(counted_existence(&gt_param, &no_params()).is_none());
+    }
+}
+
+/// REL8-2951: the existence span's decode — one plain `MATCH` clause,
+/// closed or not by an existence-neutral trailing `RETURN` (one row per
+/// matched row whose skipped projection cannot raise). Every other
+/// clause list keeps the subquery engine.
+#[cfg(test)]
+mod span_tests {
+    use std::collections::BTreeMap;
+
+    use relate_core::Value;
+    use relate_front::parse_and_lower;
+
+    use super::single_plain_match;
+
+    fn decodes(cypher: &str) -> bool {
+        let query = parse_and_lower(cypher).unwrap();
+        single_plain_match(&query.parts[0].clauses, &BTreeMap::new()).is_some()
+    }
+
+    /// The neutral closings keep the span: a bare literal, the
+    /// front-folded temporal constant (`date('1990-01-01')` lowers to
+    /// an `Expr::RuntimeValue` item — a literal leaf whose evaluation
+    /// is a plain value clone), variables, `DISTINCT`, and property
+    /// reads of the body's own names — with or without a `WHERE`.
+    #[test]
+    fn neutral_trailing_returns_keep_the_span() {
+        assert!(decodes("MATCH (a)-[:R*]->(b) WHERE b.id = 1 RETURN 1"));
+        assert!(decodes("MATCH (a)-[:R*]->(b) RETURN 1"));
+        assert!(decodes("MATCH (a)-[:R*]->(b) RETURN date('1990-01-01')"));
+        assert!(decodes("MATCH (a)-[:R*]->(b) RETURN b"));
+        assert!(decodes("MATCH (a)-[:R*]->(b) RETURN DISTINCT b"));
+        assert!(decodes("MATCH (a)-[:R*]->(b) RETURN b.id"));
+        assert!(decodes("MATCH (a)-[:R*]->(b) RETURN a, b.id"));
+    }
+
+    /// Every other trailing shape declines: an aggregation (its identity
+    /// row over an empty input is a different existence answer), a
+    /// paging window, order keys, an arithmetic or function projection
+    /// (its evaluation is the engine's, and skipping it could hide an
+    /// error), a property chain whose root is not a bound name (the
+    /// root being a seek constant proves constancy, not map-likeness —
+    /// the engine raises on `b.id.name` over the store's integer), and
+    /// every clause list that is not one plain `MATCH` — the engine
+    /// answers those.
+    #[test]
+    fn every_other_trailing_shape_declines() {
+        assert!(!decodes("MATCH (a)-[:R*]->(b) RETURN count(*)"));
+        assert!(!decodes(
+            "MATCH (a)-[:R*]->(b) RETURN count(DISTINCT b) > 0"
+        ));
+        assert!(!decodes("MATCH (a)-[:R*]->(b) RETURN b, count(*)"));
+        assert!(!decodes("MATCH (a)-[:R*]->(b) RETURN b.id + 1"));
+        assert!(!decodes("MATCH (a)-[:R*]->(b) RETURN size(b.tags)"));
+        assert!(!decodes("MATCH (a)-[:R*]->(b) RETURN b.id.name"));
+        assert!(!decodes("MATCH (a)-[:R*]->(b) RETURN 1 LIMIT 1"));
+        assert!(!decodes("MATCH (a)-[:R*]->(b) RETURN 1 SKIP 1"));
+        assert!(!decodes("MATCH (a)-[:R*]->(b) RETURN b ORDER BY b.id"));
+        assert!(!decodes("MATCH (a)-[:R*]->(b) WITH b RETURN b"));
+    }
+
+    /// A chain rooted at a *bound* parameter declines too: the
+    /// parameter resolves, but its value is a scalar, so the engine
+    /// keeps the projection and raises on `$p.id` there — the round-3
+    /// grammar fix's own spelling, with the parameter bound.
+    #[test]
+    fn a_property_chain_rooted_at_a_bound_parameter_declines() {
+        let query = parse_and_lower("MATCH (a)-[:R*]->(b) RETURN $p.id").unwrap();
+        let params = BTreeMap::from([("p".to_string(), Value::Int(1))]);
+        assert!(single_plain_match(&query.parts[0].clauses, &params).is_none());
+    }
+
+    /// The list-bound names decline (REL8-2951's round-6 rust-review
+    /// Medium): a var-length relationship's name (`-[r:R*]->` binds
+    /// `List<Relationship>`) and a quantified group's inner element
+    /// names bind lists, so a property read of them raises in the
+    /// engine — the exempt set carries only the map-like bindings (a
+    /// top-level node, a single-hop plain relationship), and those keep
+    /// the span.
+    #[test]
+    fn list_bound_names_decline_the_neutral_return() {
+        assert!(!decodes("MATCH (a)-[r:R*1..2]->(b) RETURN r.id"));
+        assert!(!decodes("MATCH (a)-[r:R*]->(b) RETURN r.id"));
+        assert!(!decodes("MATCH ((x)-[:R]->(y)){1,} RETURN x.id"));
+        assert!(!decodes("MATCH (a)((x)-[:R]->(y)){1,}(b) RETURN x.id"));
+        assert!(decodes("MATCH (a)-[r:R]->(b) RETURN r.id"));
+        assert!(decodes("MATCH (a)((x)-[:R]->(y)){1,}(b) RETURN a.id"));
     }
 }

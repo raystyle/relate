@@ -1,0 +1,12 @@
+id = "B216"
+prs = [851]
+fix_sha = "e9da916a812bea5940190c5be406f9781567e6c7"
+class = "WRONG-RESULT"
+components = ["relate-executor"]
+kind = "switch"
+base_sha = "ddaa520f288d26e4fe572915eb19dcd09c34c678"
+port_tier = 1
+witness = ["relate-executor::add_labels_to_a_missing_node_counts_no_label"]
+fix_tests = ["add_labels_to_a_missing_node_counts_no_label"]
+predicate_kind = "guard"
+status = "verified"

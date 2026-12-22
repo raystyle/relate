@@ -1,0 +1,129 @@
+name: Release dry-run
+
+# Tier 1 of the release dry-run (ADR-0967): the release-pipeline steps that
+# otherwise run only when a release is cut, exercised on every pull request
+# that can affect them, without publishing anything. This lane compiles
+# nothing; the crates-closure job uses cargo, so it takes the shared Rust
+# preamble (./.github/actions/setup-rust-ci). The legs that compile (wheel,
+# extracted-crate builds) join as their own jobs and use it too.
+#
+# Budget: 15 minutes (the job's timeout is the budget; a run that hits it is a
+# finding, not a cost to wait out). The installer leg's first CI run is timed
+# in the pull request that introduced it.
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - '.github/workflows/release.yml'
+      - '.github/workflows/publish-registries.yml'
+      - '.github/workflows/release-dryrun.yml'
+      - 'distribution/**'
+      - 'scripts/release_dryrun_installer.py'
+      - 'scripts/check-package.sh'
+      - 'scripts/release_dryrun_packages.py'
+      - 'scripts/tests/test_release_dryrun_packages.py'
+      - 'surfaces/relate-python/pyproject.toml'
+      - 'surfaces/relate-python/python/**'
+      - 'clients/javascript/**'
+      - 'surfaces/relate-python/README.md'
+      - 'LICENSE'
+      - 'scripts/crates_publish_order.py'
+      - '**/Cargo.toml'
+      - 'Cargo.lock'
+      - 'scripts/tests/test_release_dryrun_installer.py'
+      - 'scripts/tests/test_check_package_verify.sh'
+      - 'scripts/tests/fixtures/check-package/**'
+      - 'scripts/tests/test_install_sh.sh'
+      - 'scripts/tests/lib/install_sh_*.sh'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-dryrun-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DO_NOT_TRACK: "1"
+
+jobs:
+  installer:
+    name: Dry-run installer (T1)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # B050, B071: the installer resolves the release list and downloads
+      # assets through its https seams with no GitHub API request; B117,
+      # B200: digest handling; B208, B269, B539: the Linux floor refusals run
+      # on the real host. Covers install.sh only; install.ps1 keeps its
+      # fixture suite.
+      - name: Installer against a locally served, signed release
+        run: make test-release-dryrun
+      - name: Stub-curl installer harness (the same paths trigger it)
+        run: make test-install-sh
+
+  # Publish-stage bugs: a manifest cargo cannot package (unversioned or
+  # path-only dependency, missing file, publish-set drift) fails here, not at
+  # the cut. Budget 10 minutes; packaging only, nothing compiles.
+  crates-closure:
+    name: Dry-run crates closure (T1)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust-ci
+      # Network class: every registry byte the packaging below needs is
+      # fetched here, with cargo's own bounded retry, so a registry failure
+      # is red on this step and nowhere else. The packaging step runs offline:
+      # a red there is a manifest or archive defect, never the network.
+      - name: Fetch the locked registry dependencies (network)
+        env:
+          CARGO_NET_RETRY: "5"
+        run: cargo fetch --locked
+      # The gate must fail when it should: a seeded unversioned path
+      # dependency and a seeded archive-only build failure (tiny
+      # zero-dependency fixture crates, offline).
+      - name: Seeded failures for the closure gate
+        run: sh scripts/tests/test_check_package_verify.sh
+        env:
+          RELATE_REQUIRE_TOOLS: "1"
+      - name: Package the publish closure
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: scripts/check-package.sh
+
+  # Packaging stage: the PyPI sdist and the npm packages the release would
+  # upload, assembled and inspected (ADR-0970). No engine compile; cargo is
+  # needed for `cargo metadata`, so the shared Rust preamble applies. Budget
+  # 10 minutes.
+  packages:
+    name: Dry-run sdist and npm packages (T1)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust-ci
+      # Network class, as in crates-closure: the repo-root lock's registry
+      # dependencies are fetched with cargo's bounded retry. This leg stays
+      # online afterwards: `cargo metadata` over the unpacked sdist workspace
+      # re-resolves there and needs registry index entries a fetch of the
+      # repo-root lock does not cache (offline mode fails it, tried).
+      - name: Fetch the locked registry dependencies (network)
+        env:
+          CARGO_NET_RETRY: "5"
+        run: cargo fetch --locked
+      - name: Install the packaging tools (network)
+        run: python3 -m pip install --quiet maturin twine
+      - name: Check the check functions (canaries)
+        run: python3 scripts/tests/test_release_dryrun_packages.py
+      - name: Assemble and inspect the sdist and the npm packages
+        run: python3 scripts/release_dryrun_packages.py all

@@ -1,3 +1,4 @@
+#[cfg(test)]
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::ControlFlow;
@@ -5,42 +6,32 @@ use std::sync::Arc;
 
 pub use relate_model::value::PointValue;
 pub use relate_model::VectorCoordKind;
+pub use relate_model::{Coord, VectorCoords};
 
 use relate_model::identifier::quote_identifier_shaped;
 
 use crate::temporal::Temporal;
-use crate::{Error, NodeId, RelId};
+use crate::NodeId;
 
 mod depth;
+mod entity;
 mod json;
+pub(crate) mod map;
 mod ordering;
+mod point;
+mod pretty;
 mod props;
+pub use depth::{
+    crosses_bytes, crosses_uuid, next_depth, shared_payload_key, value_depth_exceeded,
+    SharedDepthScope, MAX_VALUE_DEPTH,
+};
 pub(crate) use depth::{descends, DEPTH_LIMIT_MARKER};
-pub use depth::{next_depth, value_depth_exceeded, MAX_VALUE_DEPTH};
-pub use json::{tagged_str, TaggedStr};
+pub use entity::{Node, Path, Relationship};
+pub use json::{pack_decoded_values, tagged_str, TaggedStr};
+pub use map::ValueMap;
+use point::point_display;
+pub use point::{point_component, point_to_string_text};
 pub use props::PropertyMap;
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Node {
-    pub id: NodeId,
-    pub labels: Arc<Vec<String>>,
-    pub properties: Arc<PropertyMap>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Relationship {
-    pub id: RelId,
-    pub start: NodeId,
-    pub end: NodeId,
-    pub rel_type: String,
-    pub properties: Arc<PropertyMap>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Path {
-    pub nodes: Vec<Node>,
-    pub rels: Vec<Relationship>,
-}
 
 /// OpenCypher runtime value.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -52,19 +43,36 @@ pub enum Value {
     Float(f64),
     String(Arc<str>),
     List(Arc<Vec<Value>>),
-    Map(Arc<BTreeMap<String, Value>>),
+    Map(Arc<ValueMap>),
     Node(Arc<Node>),
     Relationship(Arc<Relationship>),
     Path(Arc<Path>),
-    Temporal(Temporal),
-    Point(PointValue),
+    /// Boxed so `Value` does not pay `Temporal`'s 48-byte footprint in
+    /// every property slot, row slot and relationship payload (ADR-0904;
+    /// the `CivilZoned` boxing inside `Temporal` is the ADR-0683
+    /// precedent). Temporal values are a small share of stored
+    /// properties, so the one allocation and indirection are cheaper than
+    /// the 8 bytes every slot would otherwise reserve.
+    Temporal(Box<Temporal>),
+    /// Boxed like `Temporal` (ADR-0904): `PointValue`'s 40 bytes would
+    /// otherwise pin `Value` at 40; boxed, `Vector` (32) is the pinning
+    /// variant and `Value` is 32 bytes.
+    Point(Box<PointValue>),
     /// CIP-246 UUID: 128-bit value, rendered as the canonical lowercase
     /// hyphenated string (`to_display_string`/`iso`-style bare form) and
     /// constructible from a string or two 64-bit halves.
     Uuid(u128),
+    /// CIP-200 VECTOR runtime value, its coordinates packed per family
+    /// (ADR-0706): one `Arc`-ed slice — `f32` for the reduced float kinds,
+    /// `f64` for FLOAT, `i64` for the integer kinds — 4/8/8 bytes per
+    /// coordinate where `Arc<Vec<Value>>` paid 48. Homogeneous and
+    /// kind-exact by construction: the canonical [`Value::vector`]
+    /// constructor is the only way to produce one. A rewrite swaps the
+    /// `Arc`; the MVCC version chain is the invalidation, so nothing
+    /// scan-side copies or tracks vector coordinates.
     Vector {
         coord: VectorCoordKind,
-        values: Arc<Vec<Value>>,
+        coords: VectorCoords,
     },
     /// A byte array (ADR-0327). Statement-scoped: it enters only as a query
     /// parameter (Bolt PackStream Bytes) and flows through expressions,
@@ -95,12 +103,98 @@ pub fn logical_bytes_within<'a>(
     values: impl IntoIterator<Item = &'a Value>,
     limit: u64,
 ) -> Option<u64> {
+    logical_bytes_within_memo(values, limit, &mut ExpansionMemo::off())
+}
+
+/// [`logical_bytes_within`] with the container payloads it measures
+/// remembered in `memo` (ADR-0691): a payload met again, under another row
+/// or wrapped by a fresh container, costs one lookup instead of a re-walk,
+/// so the work is linear in the *distinct* payloads. The sizes are keyed by
+/// allocation address: every value passed must stay alive while `memo`
+/// does (a freed allocation's address may be reused), so a caller scopes
+/// one memo to values it holds for the call.
+pub fn logical_bytes_within_memo<'a>(
+    values: impl IntoIterator<Item = &'a Value>,
+    limit: u64,
+    memo: &mut ExpansionMemo,
+) -> Option<u64> {
     let mut total = 0;
     let over = values
         .into_iter()
-        .try_for_each(|v| v.add_logical_bytes(&mut total, limit, 0))
+        .try_for_each(|v| v.add_logical_bytes(&mut total, limit, 0, memo))
         .is_break();
     (!over).then_some(total)
+}
+
+/// The logical size of each container payload a [`logical_bytes_within_memo`]
+/// walk finished measuring, keyed by [`depth::payload_key`] (the identity
+/// ADR-0462's depth memo uses). A payload's size is its own contents',
+/// independent of where it sits, so a hit adds the stored size; the depth
+/// guard is unreachable behind the checked constructors, so the memo
+/// ignores the level a payload was first met at. `Default` is the
+/// remembering memo, like [`ExpansionMemo::new`]; the memo-free form is
+/// private.
+pub struct ExpansionMemo {
+    /// `None` is the memo-free walk [`logical_bytes_within`] runs.
+    sizes: Option<std::collections::HashMap<depth::PayloadKey, u64>>,
+}
+
+impl Default for ExpansionMemo {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ExpansionMemo {
+    /// A memo that remembers.
+    pub fn new() -> Self {
+        Self {
+            sizes: Some(Default::default()),
+        }
+    }
+
+    /// The memo [`logical_bytes_within`] walks with: remembers nothing.
+    fn off() -> Self {
+        Self { sizes: None }
+    }
+
+    /// Number of distinct payloads currently remembered by this memo.
+    #[cfg(test)]
+    pub(super) fn remembered(&self) -> usize {
+        self.sizes
+            .as_ref()
+            .map_or(0, std::collections::HashMap::len)
+    }
+
+    /// Open the container `payload` met `enclosing` levels deep — the one
+    /// place the ADR-0462 depth guard and the memo wrap meet — and add what
+    /// it holds to `acc`: its remembered size when known, otherwise what
+    /// `body` adds at the next level (remembered once `body` completes; a
+    /// walk that broke at the budget measured nothing complete).
+    fn open<T>(
+        &mut self,
+        enclosing: u32,
+        payload: &Arc<T>,
+        acc: &mut u64,
+        budget: u64,
+        body: impl FnOnce(&mut Self, &mut u64, u32) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        let Some(next) = next_depth(enclosing) else {
+            return ControlFlow::Break(());
+        };
+        let Some((sizes, key)) = self.sizes.as_mut().zip(depth::shared_payload_key(payload)) else {
+            return body(self, acc, next);
+        };
+        if let Some(size) = sizes.get(&key) {
+            return add_bytes(acc, *size, budget);
+        }
+        let before = *acc;
+        body(self, acc, next)?;
+        if let Some(sizes) = self.sizes.as_mut() {
+            sizes.insert(key, *acc - before);
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 /// Adds `bytes` to `acc` (saturating) and breaks once `acc` exceeds `budget`.
@@ -131,23 +225,36 @@ fn add_property_bytes<'a>(
     acc: &mut u64,
     budget: u64,
     depth: u32,
+    memo: &mut ExpansionMemo,
 ) -> ControlFlow<()> {
     props.into_iter().try_for_each(|(k, v)| {
         add_str_bytes(k, acc, budget)?;
-        v.add_logical_bytes(acc, budget, depth)
+        v.add_logical_bytes(acc, budget, depth, memo)
     })
 }
 
-fn add_node_bytes(n: &Node, acc: &mut u64, budget: u64, depth: u32) -> ControlFlow<()> {
+fn add_node_bytes(
+    n: &Node,
+    acc: &mut u64,
+    budget: u64,
+    depth: u32,
+    memo: &mut ExpansionMemo,
+) -> ControlFlow<()> {
     n.labels
         .iter()
         .try_for_each(|l| add_str_bytes(l, acc, budget))?;
-    add_property_bytes(n.properties.iter(), acc, budget, depth)
+    add_property_bytes(n.properties.iter(), acc, budget, depth, memo)
 }
 
-fn add_rel_bytes(r: &Relationship, acc: &mut u64, budget: u64, depth: u32) -> ControlFlow<()> {
+fn add_rel_bytes(
+    r: &Relationship,
+    acc: &mut u64,
+    budget: u64,
+    depth: u32,
+    memo: &mut ExpansionMemo,
+) -> ControlFlow<()> {
     add_str_bytes(&r.rel_type, acc, budget)?;
-    add_property_bytes(r.properties.iter(), acc, budget, depth)
+    add_property_bytes(r.properties.iter(), acc, budget, depth, memo)
 }
 
 /// A string's documented logical size (ADR-0042): the 16-byte header
@@ -156,7 +263,7 @@ fn add_rel_bytes(r: &Relationship, acc: &mut u64, budget: u64, depth: u32) -> Co
 /// [`Value::logical_bytes`].
 #[inline]
 pub fn str_logical_bytes(s: &str) -> u64 {
-    16 + s.len() as u64
+    payload_logical_bytes(s.len() as u64)
 }
 
 /// A byte payload's documented logical size (ADR-0042): the 16-byte header
@@ -164,37 +271,54 @@ pub fn str_logical_bytes(s: &str) -> u64 {
 /// [`str_logical_bytes`] and [`Value::logical_bytes`].
 #[inline]
 pub fn bytes_logical_bytes(payload: &[u8]) -> u64 {
-    16 + payload.len() as u64
+    payload_logical_bytes(payload.len() as u64)
 }
 
-/// The one float rendering policy: `NaN`, `±Infinity`, otherwise Rust's
-/// shortest round-tripping decimal form with a `.0` appended when `Display`
-/// emits no fractional part (so `1.0` never reads as the integer `1`).
-///
-/// Never scientific: the decimal form parses back to the same `f64`, and a
-/// second exponent policy for vector coordinates (the historical `1e16`
-/// threshold) made a value's literal and display forms disagree. Both
-/// [`Value::to_cypher_literal_at`] (its scalar and vector-coordinate arms)
-/// and [`Value::to_display_string_at`] call this, so scalar and vector
-/// coordinates share one spelling.
-fn float_literal(f: f64) -> String {
-    if f.is_nan() {
-        return "NaN".into();
-    }
-    if f == f64::INFINITY {
-        return "Infinity".into();
-    }
-    if f == f64::NEG_INFINITY {
-        return "-Infinity".into();
-    }
-    let mut rendered = format!("{f}");
-    if !rendered.contains('.') {
-        rendered.push_str(".0");
-    }
-    rendered
+/// A length-prefixed payload's documented logical size (ADR-0042): the
+/// 16-byte header plus `len` bytes — the one place the header lives, read
+/// by strings, byte payloads and a vector's packed buffer.
+#[inline]
+pub(crate) fn payload_logical_bytes(len: u64) -> u64 {
+    16 + len
 }
 
 impl Value {
+    /// The one constructor for a map value: wraps `entries` (a
+    /// [`ValueMap`] or a `BTreeMap`) in its shared, fitted payload.
+    pub fn map(entries: impl Into<ValueMap>) -> Value {
+        Value::Map(Arc::new(entries.into()))
+    }
+
+    /// The one constructor for a temporal value: boxes the payload
+    /// (ADR-0904), so the allocation layout stays inside `Value` and no
+    /// call site spells the `Box`.
+    pub fn temporal(t: Temporal) -> Value {
+        Value::Temporal(Box::new(t))
+    }
+
+    /// The one constructor for a point value: boxes the payload
+    /// (ADR-0904), like [`Value::temporal`].
+    pub fn point(p: PointValue) -> Value {
+        Value::Point(Box::new(p))
+    }
+
+    /// Construct a `Value::Vector`, checking the family/kind pairing and
+    /// per-coordinate invariant once. Returns `Err` for untrusted inputs
+    /// (such as durable storage decode) rather than panicking.
+    pub fn try_vector(
+        coord: VectorCoordKind,
+        coords: VectorCoords,
+    ) -> std::result::Result<Self, String> {
+        coords.invariant_violation(coord)?;
+        Ok(Value::Vector { coord, coords })
+    }
+
+    /// The one way a `Vector` is built (ADR-0706) — the core twin of
+    /// `CypherValue::vector`. No site constructs the variant by hand.
+    pub fn vector(coord: VectorCoordKind, coords: VectorCoords) -> Self {
+        Self::try_vector(coord, coords).unwrap_or_else(|message| panic!("{message}"))
+    }
+
     /// Share one node across every row that clones this value.
     pub fn from_node(node: Node) -> Self {
         Value::Node(Arc::new(node))
@@ -215,7 +339,7 @@ impl Value {
     /// strings.
     pub fn logical_bytes(&self) -> u64 {
         let mut total = 0;
-        let flow = self.add_logical_bytes(&mut total, u64::MAX, 0);
+        let flow = self.add_logical_bytes(&mut total, u64::MAX, 0, &mut ExpansionMemo::off());
         // The byte budget is `u64::MAX`, so the only reachable `Break` is
         // the ADR-0462 depth guard: were it to fire (unreachable behind the
         // checked constructors) the result would be the partial sum counted
@@ -237,50 +361,51 @@ impl Value {
     /// added; past [`MAX_VALUE_DEPTH`] the walk breaks (ADR-0462). The
     /// guard is unreachable behind the checked constructors and only keeps
     /// an over-deep value from recursing without a byte budget to stop it.
-    fn add_logical_bytes(&self, acc: &mut u64, budget: u64, depth: u32) -> ControlFlow<()> {
+    fn add_logical_bytes(
+        &self,
+        acc: &mut u64,
+        budget: u64,
+        depth: u32,
+        memo: &mut ExpansionMemo,
+    ) -> ControlFlow<()> {
         match self {
             Value::Null | Value::Bool(_) => add_bytes(acc, 1, budget),
             Value::Int(_) | Value::Float(_) => add_bytes(acc, 8, budget),
             Value::String(s) => add_str_bytes(s, acc, budget),
             Value::Bytes(b) => add_payload_bytes(b, acc, budget),
-            Value::List(xs) | Value::Vector { values: xs, .. } => {
-                let Some(next) = next_depth(depth) else {
-                    return ControlFlow::Break(());
-                };
+            Value::List(xs) => memo.open(depth, xs, acc, budget, |memo, acc, next| {
                 add_bytes(acc, 16, budget)?;
                 xs.iter()
-                    .try_for_each(|x| x.add_logical_bytes(acc, budget, next))
+                    .try_for_each(|x| x.add_logical_bytes(acc, budget, next, memo))
+            }),
+            // The packed coordinates are not child Values (ADR-0706):
+            // nothing descends and the charge is a pure function of the
+            // buffer's length, so it goes straight to `add_bytes` — a memo
+            // entry could not change it. The figure is the buffer's real
+            // footprint (`byte_len`, the one width table), so a FLOAT32
+            // vector charges 4 bytes per coordinate, not the 8 the
+            // `Vec<Value>` walk charged.
+            Value::Vector { coords, .. } => {
+                add_bytes(acc, payload_logical_bytes(coords.byte_len()), budget)
             }
-            Value::Map(m) => {
-                let Some(next) = next_depth(depth) else {
-                    return ControlFlow::Break(());
-                };
+            Value::Map(m) => memo.open(depth, m, acc, budget, |memo, acc, next| {
                 add_bytes(acc, 16, budget)?;
-                add_property_bytes(m.iter(), acc, budget, next)
-            }
-            Value::Node(n) => {
-                let Some(next) = next_depth(depth) else {
-                    return ControlFlow::Break(());
-                };
-                add_node_bytes(n, acc, budget, next)
-            }
-            Value::Relationship(r) => {
-                let Some(next) = next_depth(depth) else {
-                    return ControlFlow::Break(());
-                };
-                add_rel_bytes(r, acc, budget, next)
-            }
-            Value::Path(p) => {
-                let Some(next) = next_depth(depth) else {
-                    return ControlFlow::Break(());
-                };
+                add_property_bytes(m.iter(), acc, budget, next, memo)
+            }),
+            Value::Node(n) => memo.open(depth, n, acc, budget, |memo, acc, next| {
+                add_node_bytes(n, acc, budget, next, memo)
+            }),
+            Value::Relationship(r) => memo.open(depth, r, acc, budget, |memo, acc, next| {
+                add_rel_bytes(r, acc, budget, next, memo)
+            }),
+            Value::Path(p) => memo.open(depth, p, acc, budget, |memo, acc, next| {
                 p.nodes
                     .iter()
-                    .try_for_each(|n| add_node_bytes(n, acc, budget, next))?;
+                    .try_for_each(|n| add_node_bytes(n, acc, budget, next, memo))?;
                 p.rels
                     .iter()
-                    .try_for_each(|r| add_rel_bytes(r, acc, budget, next))
-            }
+                    .try_for_each(|r| add_rel_bytes(r, acc, budget, next, memo))
+            }),
             Value::Temporal(_) => add_bytes(acc, 24, budget),
             Value::Point(_) => add_bytes(acc, 32, budget),
             Value::Uuid(_) => add_bytes(acc, 16, budget),
@@ -355,22 +480,19 @@ impl Value {
             Value::Bool(true) => "true".into(),
             Value::Bool(false) => "false".into(),
             Value::Int(i) => i.to_string(),
-            Value::Float(f) => float_literal(*f),
+            Value::Float(f) => relate_model::value::float_text(*f),
             Value::String(s) => format!("'{}'", escape_cypher_string(s)),
             Value::Bytes(b) => bytes_as_int_list(b),
-            Value::List(xs) => {
-                let Some(next) = next_depth(depth) else {
-                    return DEPTH_LIMIT_MARKER.into();
-                };
-                let inner: Vec<_> = xs.iter().map(|v| v.to_cypher_literal_at(next)).collect();
-                format!("[{}]", inner.join(", "))
-            }
-            Value::Map(m) => {
-                let Some(next) = next_depth(depth) else {
-                    return DEPTH_LIMIT_MARKER.into();
-                };
-                map_to_cypher_literal(m.iter(), next)
-            }
+            Value::List(xs) => guarded_container(
+                depth,
+                |joined| format!("[{joined}]"),
+                |d| xs.iter().map(|v| v.to_cypher_literal_at(d)).collect(),
+            ),
+            Value::Map(m) => guarded_container(
+                depth,
+                |joined| format!("{{{joined}}}"),
+                |d| map_to_cypher_literal(m.iter(), d),
+            ),
             Value::Node(n) => n.to_cypher_literal_at(depth),
             Value::Relationship(r) => r.to_cypher_literal_at(depth),
             Value::Path(p) => p.to_cypher_literal_at(depth),
@@ -378,15 +500,11 @@ impl Value {
             // Round-trippable form like VECTOR: uuid('...') (CIP-246).
             Value::Uuid(u) => format!("uuid('{}')", uuid_hyphenated(*u)),
             Value::Point(p) => p.to_string(),
-            Value::Vector { coord, values } => {
-                let Some(next) = next_depth(depth) else {
-                    return DEPTH_LIMIT_MARKER.into();
-                };
-                let inner = values
-                    .iter()
-                    .map(|value| value.to_cypher_literal_at(next))
-                    .collect::<Vec<_>>();
-                vector_text(&inner, *coord)
+            Value::Vector { coord, coords } => {
+                // Packed coordinates render through the one vector
+                // rendering (ADR-0706) — identical output, no child walk,
+                // so no depth guard to thread.
+                coords.value_text(*coord)
             }
         }
     }
@@ -408,38 +526,35 @@ impl Value {
             Value::Null => "null".into(),
             Value::Bool(b) => b.to_string(),
             Value::Int(i) => i.to_string(),
-            Value::Float(f) => float_literal(*f),
+            Value::Float(f) => relate_model::value::float_text(*f),
             // Unquoted: Neo4j 2026.09.0 renders toString({a:'x y'}) as
             // "{a: x y}".
             Value::String(s) => String::from(&**s),
             Value::Bytes(b) => bytes_as_int_list(b),
-            Value::List(xs) => {
-                let Some(next) = next_depth(depth) else {
-                    return DEPTH_LIMIT_MARKER.into();
-                };
-                let inner: Vec<_> = xs.iter().map(|v| v.to_display_string_at(next)).collect();
-                format!("[{}]", inner.join(", "))
-            }
+            Value::List(xs) => guarded_container(
+                depth,
+                |joined| format!("[{joined}]"),
+                |d| xs.iter().map(|v| v.to_display_string_at(d)).collect(),
+            ),
             // A key outside the plain identifier shape is backticked
             // (CIP-271: `{`123`: digit key, `a.b`: dot, `first name`:
             // Alice}`); the map's own iteration order is already the
             // sorted one.
-            Value::Map(m) => {
-                let Some(next) = next_depth(depth) else {
-                    return DEPTH_LIMIT_MARKER.into();
-                };
-                let inner: Vec<_> = m
-                    .iter()
-                    .map(|(k, v)| {
-                        format!(
-                            "{}: {}",
-                            quote_identifier_shaped(k),
-                            v.to_display_string_at(next)
-                        )
-                    })
-                    .collect();
-                format!("{{{}}}", inner.join(", "))
-            }
+            Value::Map(m) => guarded_container(
+                depth,
+                |joined| format!("{{{joined}}}"),
+                |d| {
+                    m.iter()
+                        .map(|(k, v)| {
+                            format!(
+                                "{}: {}",
+                                quote_identifier_shaped(k),
+                                v.to_display_string_at(d)
+                            )
+                        })
+                        .collect()
+                },
+            ),
             Value::Node(n) => node_display(n),
             Value::Relationship(r) => relationship_display(r),
             // No depth: the display walk renders no properties, so it never
@@ -449,214 +564,31 @@ impl Value {
             // Bare hyphenated string (verified on 2026.09.0).
             Value::Uuid(u) => uuid_hyphenated(*u),
             Value::Point(pt) => point_display(pt),
-            Value::Vector { coord, values } => {
-                let Some(next) = next_depth(depth) else {
-                    return DEPTH_LIMIT_MARKER.into();
-                };
-                let inner: Vec<_> = values
-                    .iter()
-                    .map(|v| v.to_display_string_at(next))
-                    .collect();
-                vector_text(&inner, *coord)
+            Value::Vector { coord, coords } => {
+                // No depth: like the Path arm above, a packed vector has
+                // no child Values to render — nothing recurses.
+                coords.value_text(*coord)
             }
         }
     }
 }
 
-/// One component accessor of a point (`p.x`, `p.longitude`, `p.crs`, …) —
-/// the one point-accessor vocabulary, the data-model sibling of the
-/// temporal accessor ([`crate::temporal::Temporal::component`]): a key no
-/// component names is the same typed rejection the temporal reader answers,
-/// never a silently null read. The coordinate aliases (`x` is `longitude`)
-/// are the shared axis vocabulary beside [`PointValue`].
-///
-/// Which axis spellings a point exposes is live Neo4j 2026.10.1's rule
-/// (probed 2026-11-11): a cartesian point has only the cartesian
-/// spellings (`x`/`y`/`z`), a geographic point accepts both (`x` and
-/// `longitude`, …), and the third axis exists only on a 3D point. An
-/// unavailable spelling is `ArgumentError` "Field: <key> is not
-/// available", not a null read.
-pub fn point_component(p: &PointValue, key: &str) -> Result<Value, Error> {
-    let name = key.to_ascii_lowercase();
-    Ok(match name.as_str() {
-        "srid" => Value::Int(i64::from(p.srid)),
-        // The canonical CRS spelling; a decoder-supplied srid/dimensionality
-        // pair outside the four canonical codes keeps the srid table's
-        // spelling rather than claiming no CRS.
-        "crs" => Value::String(
-            p.crs_name()
-                .unwrap_or_else(|| relate_model::wire::crs_name(p.srid))
-                .into(),
-        ),
-        _ => {
-            let Some(axis) = relate_model::point::point_axis(&name) else {
-                // 22G03 invalid argument, not a runtime TypeError.
-                return Err(Error::argument_error(format!(
-                    "no such component '{key}' on a point value"
-                )));
-            };
-            // A cartesian point has no geographic spelling; any point has
-            // the third axis only when it is 3D (`p.z` is its presence).
-            let cartesian = !relate_model::point::is_geographic(p.srid);
-            let unavailable =
-                (cartesian && axis.key(true) == name) || (axis.index == 2 && p.z.is_none());
-            if unavailable {
-                return Err(Error::argument_error(format!(
-                    "Field: {key} is not available on a point value"
-                )));
-            }
-            match axis.index {
-                0 => Value::Float(p.x),
-                1 => Value::Float(p.y),
-                _ => Value::Float(p.z.expect("the 3D check admitted only a present z")),
-            }
-        }
-    })
-}
-
-/// The Neo4j text form of a point (the CIP-271 display policy `toString()`
-/// and string concatenation use): `point({x: 1.0, y: 2.0, crs:
-/// 'cartesian'})`. Coordinates render through the float-literal policy (so
-/// an integral coordinate keeps its `.0`), a 3D point adds `z`, and the CRS
-/// name comes from [`PointValue::crs_name`]. A srid/dimensionality pair
-/// outside the four `point()` codes — only reachable from a decoder, never
-/// from `point()` — renders the srid spelling rather than claiming a CRS
-/// the value does not have.
-fn point_display(p: &PointValue) -> String {
-    let coord = |value: f64| Value::Float(value).to_cypher_literal();
-    match (p.crs_name(), p.z) {
-        (Some(crs), Some(z)) => format!(
-            "point({{x: {}, y: {}, z: {}, crs: '{crs}'}})",
-            coord(p.x),
-            coord(p.y),
-            coord(z)
-        ),
-        (Some(crs), None) => format!(
-            "point({{x: {}, y: {}, crs: '{crs}'}})",
-            coord(p.x),
-            coord(p.y)
-        ),
-        (None, Some(z)) => format!(
-            "point({{srid: {}, x: {}, y: {}, z: {}}})",
-            p.srid,
-            coord(p.x),
-            coord(p.y),
-            coord(z)
-        ),
-        (None, None) => format!(
-            "point({{srid: {}, x: {}, y: {}}})",
-            p.srid,
-            coord(p.x),
-            coord(p.y)
-        ),
+/// The arrows around a traversed relationship — the one bit of the chain
+/// that is always defined: which endpoint is the current node (`rels[i]`
+/// connects `nodes[i]` and `nodes[i+1]`; a self-loop is outgoing). The
+/// literal and display walks' direction policy.
+fn direction_arrows(r: &Relationship, current: NodeId) -> (&'static str, &'static str) {
+    if r.start == current {
+        ("-", "->")
+    } else {
+        ("<-", "-")
     }
 }
 
-/// The `vector([…], N, COORD)` text shape shared by the literal and
-/// display renderers; `elements` are the already-rendered coordinates.
-/// The round-trippable value-constructor form (CIP-271): a vector VALUE
-/// renders as `vector([1, 2], 2, INTEGER8)` — the coordinate type is the
-/// third argument, not a `NOT NULL`-suffixed type expression (that is the
-/// TYPE rendering's own path, e.g. `valueType()`).
-fn vector_text(elements: &[String], coord: VectorCoordKind) -> String {
-    format!(
-        "vector([{}], {}, {})",
-        elements.join(", "),
-        elements.len(),
-        coord.canonical_name()
-    )
-}
-
-impl Node {
-    pub fn to_cypher_literal(&self) -> String {
-        self.to_cypher_literal_at(0)
-    }
-
-    /// [`Node::to_cypher_literal`] with the ADR-0462 `depth` (the number of
-    /// containers enclosing this node).
-    fn to_cypher_literal_at(&self, depth: u32) -> String {
-        let Some(next) = next_depth(depth) else {
-            return DEPTH_LIMIT_MARKER.into();
-        };
-        let labels: String = self.labels.iter().map(|l| format!(":{l}")).collect();
-        let props = props_suffix(&self.properties, next);
-        format!("({labels}{props})")
-    }
-}
-
-impl Relationship {
-    pub fn to_cypher_literal(&self) -> String {
-        self.to_cypher_literal_at(0)
-    }
-
-    /// [`Relationship::to_cypher_literal`] with the ADR-0462 `depth`.
-    fn to_cypher_literal_at(&self, depth: u32) -> String {
-        let Some(next) = next_depth(depth) else {
-            return DEPTH_LIMIT_MARKER.into();
-        };
-        let props = props_suffix(&self.properties, next);
-        format!("[:{}{}]", self.rel_type, props)
-    }
-}
-
-impl Path {
-    pub fn to_cypher_literal(&self) -> String {
-        self.to_cypher_literal_at(0)
-    }
-
-    /// [`Path::to_cypher_literal`] with the ADR-0462 `depth`.
-    fn to_cypher_literal_at(&self, depth: u32) -> String {
-        // The path itself is the container (`depth + 1`); its embedded
-        // entities are not an extra level, so they get `depth`.
-        if next_depth(depth).is_none() {
-            return DEPTH_LIMIT_MARKER.into();
-        }
-        format!(
-            "<{}>",
-            self.walk(
-                |n| n.to_cypher_literal_at(depth),
-                |r| r.to_cypher_literal_at(depth)
-            )
-        )
-    }
-
-    /// The CIP-271 `toString()` form of a path: no enclosing `<…>` and no
-    /// properties — the same label-only / type-only element rendering a
-    /// standalone node or relationship gets (Neo4j 2026.10.1 renders
-    /// `toString(path)` as `(:A)-[:FIRST]->(:B)<-[:SECOND]-(:C)`). The
-    /// display walk renders no properties, so nothing recurses and no
-    /// depth budget applies — the literal twin's guard bounds its own
-    /// property-rendering recursion, not this walk.
-    fn display_string(&self) -> String {
-        self.walk(node_display, relationship_display)
-    }
-
-    /// The path's element chain — one node then, if the path continues past
-    /// it, the relationship traversed from it, with the arrows of the
-    /// direction actually stored. `node`/`rel` render one element, so the
-    /// literal and display walks share the direction policy.
-    fn walk(
-        &self,
-        node: impl Fn(&Node) -> String,
-        rel: impl Fn(&Relationship) -> String,
-    ) -> String {
-        let mut s = String::new();
-        for (i, n) in self.nodes.iter().enumerate() {
-            s.push_str(&node(n));
-            if let Some(r) = self.rels.get(i) {
-                // `rels[i]` connects `nodes[i]` and `nodes[i+1]`, so the
-                // arrow is the one bit that is always defined: which
-                // endpoint is the current node. A self-loop is outgoing.
-                let (left, right) = if r.start == n.id {
-                    ("-", "->")
-                } else {
-                    ("<-", "-")
-                };
-                s.push_str(&format!("{left}{}{right}", rel(r)));
-            }
-        }
-        s
-    }
+/// Glue a relationship's rendering between its direction arrows — the
+/// composition the literal and display walks pass as `walk`'s `rel` seam.
+fn directed((left, right): (&'static str, &'static str), rendered: String) -> String {
+    format!("{left}{rendered}{right}")
 }
 
 /// Labels only, no properties, alphabetically (CIP-271): Neo4j 2026.09.0
@@ -688,8 +620,15 @@ impl fmt::Display for Value {
 /// of its byte values 0-255 (`[0, 1, 255]`), the same shape it crosses the
 /// `value_to_cypher` bridge in (ADR-0327).
 fn bytes_as_int_list(bytes: &[u8]) -> String {
+    format!("[{}]", bytes_int_list(bytes))
+}
+
+/// The comma-joined decimal byte list — `120, 121` — the one owner of the
+/// byte-list rendering; the display (`[…]`) and pretty (`ByteArray[…]`)
+/// brackets are its two thin wrappers.
+fn bytes_int_list(bytes: &[u8]) -> String {
     let inner: Vec<_> = bytes.iter().map(u8::to_string).collect();
-    format!("[{}]", inner.join(", "))
+    inner.join(", ")
 }
 
 fn escape_cypher_string(s: &str) -> String {
@@ -704,64 +643,68 @@ fn props_suffix(props: &PropertyMap, depth: u32) -> String {
     if props.is_empty() {
         String::new()
     } else {
-        format!(" {}", map_to_cypher_literal(props.iter(), depth))
+        // The entity arms already guarded this depth once for labels and
+        // properties together, so the pairs are joined directly — the one
+        // pre-guarded join, beside the leading space of the props wrap.
+        format!(
+            " {{{}}}",
+            map_to_cypher_literal(props.iter(), depth).join(", ")
+        )
     }
 }
 
+/// The literal walk's map pairs — `k: v` with the literal-rendered value.
+/// The Map arm collects them inside [`guarded_container`]'s guard;
+/// `props_suffix` joins them under its caller's already-guarded depth.
 fn map_to_cypher_literal<'a>(
     m: impl IntoIterator<Item = (&'a String, &'a Value)>,
     depth: u32,
-) -> String {
-    let inner: Vec<_> = m
-        .into_iter()
+) -> Vec<String> {
+    m.into_iter()
         .map(|(k, v)| format!("{}: {}", k, v.to_cypher_literal_at(depth)))
-        .collect();
-    format!("{{{}}}", inner.join(", "))
+        .collect()
+}
+
+/// The one guarded-container shape every render walk (the literal,
+/// display and pretty walks' List/Map/Vector arms) routes through: the
+/// ADR-0462 depth guard, the `, `-joined elements, and the walk's own
+/// `wrap`. The item rendering is each walk's own — the thunk receives
+/// the guarded depth; the guard and join are never re-spelled per walk.
+fn guarded_container(
+    depth: u32,
+    wrap: impl FnOnce(String) -> String,
+    items: impl FnOnce(u32) -> Vec<String>,
+) -> String {
+    let Some(next) = next_depth(depth) else {
+        return DEPTH_LIMIT_MARKER.into();
+    };
+    wrap(items(next).join(", "))
 }
 
 /// Render a 128-bit UUID value as the canonical lowercase hyphenated
-/// string (8-4-4-4-12, CIP-246 / RFC 4122).
-pub fn uuid_hyphenated(u: u128) -> String {
-    let hex = format!("{u:032x}");
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[0..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..32]
-    )
-}
+/// string. Moved to the model crate (ADR-0747) so the `CypherValue` arm,
+/// the persistence codec and every surface share the one spelling; the
+/// engine crate re-exports it to keep its public path
+/// (`relate::uuid_hyphenated`) stable.
+pub use relate_model::uuid::uuid_hyphenated;
 
-/// Parse an RFC-4122-shaped UUID string (case-insensitive, hyphens
+/// Parse an RFC-9562-shaped UUID string (case-insensitive, hyphens
 /// required, 8-4-4-4-12 groups) into its 128-bit value. `None` on any
-/// non-conforming input, mirroring Java's `UUID.fromString` strictness
-/// (CIP-246).
-pub fn uuid_parse(s: &str) -> Option<u128> {
-    // Allocation-free single pass over the original string: `to_digit(16)`
-    // accepts both hex cases, so no lowercasing or concatenation is needed.
-    // Strictness is unchanged -- exactly five groups of 8-4-4-4-12 hex digits
-    // separated by four hyphens, with nothing before or after.
-    const GROUP_LEN: [usize; 5] = [8, 4, 4, 4, 12];
-    let mut chars = s.chars();
-    let mut u: u128 = 0;
-    for (i, &len) in GROUP_LEN.iter().enumerate() {
-        if i > 0 && chars.next()? != '-' {
-            return None;
-        }
-        for _ in 0..len {
-            u = (u << 4) | chars.next()?.to_digit(16)? as u128;
-        }
-    }
-    if chars.next().is_some() {
-        return None;
-    }
-    Some(u)
-}
+/// non-conforming input, mirroring Java's `UUID.fromString` strictness.
+/// Lives in the model crate (ADR-0747); re-exported for path stability.
+pub use relate_model::uuid::uuid_parse;
 
 #[cfg(test)]
 mod depth_tests;
 #[cfg(test)]
+mod expansion_tests;
+#[cfg(test)]
+mod json_tests;
+#[cfg(test)]
 mod point_tests;
 #[cfg(test)]
+mod pretty_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod vector_tests;

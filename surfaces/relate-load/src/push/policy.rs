@@ -7,11 +7,15 @@ use std::collections::BTreeMap;
 
 use relate::Value;
 
+use super::wire::PROPS_FIELD;
+
 /// One entity's update policy (ADR-0401 §3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UpdatePolicy {
     /// `SET +=` — local properties land, remote-only properties survive
-    /// (the default).
+    /// (the default, ADR-0401 §3: one carrier for both of its homes — a
+    /// push with no flag and a policy list with no bare global word).
+    #[default]
     Add,
     /// `SET =` — local truth overwrites the property map; remote-only
     /// properties on that entity are removed.
@@ -46,15 +50,18 @@ impl UpdatePolicy {
     /// The policy's own SET item for variable `v`, without the keyword —
     /// the policy's whole say in the clause: which assignment it picks.
     /// Statement text (the `SET` keyword, the joining, any other items)
-    /// is assembled where it belongs, in statement.rs.
+    /// is assembled where it belongs, in statement.rs. The `row.props`
+    /// read is the row contract's one field-name spelling
+    /// ([`PROPS_FIELD`](super::plan::PROPS_FIELD)), shared with the row
+    /// body builder.
     pub(crate) fn set_item(self, v: &str) -> String {
         match self {
-            UpdatePolicy::Add => format!("{v} += row.props"),
+            UpdatePolicy::Add => format!("{v} += row.{PROPS_FIELD}"),
             // `=` for both: `replace` overwrites the property map, and
             // `skip` only ever carries to-create rows, where `=` on an
             // empty node states outright that nothing existing is
             // touched.
-            UpdatePolicy::Replace | UpdatePolicy::Skip => format!("{v} = row.props"),
+            UpdatePolicy::Replace | UpdatePolicy::Skip => format!("{v} = row.{PROPS_FIELD}"),
         }
     }
 }
@@ -73,7 +80,7 @@ impl PolicySpec {
     /// The all-`add` default (ADR-0401 §3).
     pub fn default_spec() -> Self {
         Self {
-            global: UpdatePolicy::Add,
+            global: UpdatePolicy::default(),
             per_entity: BTreeMap::new(),
         }
     }
@@ -93,10 +100,10 @@ impl PolicySpec {
             match item.split_once('=') {
                 None => {
                     let policy = UpdatePolicy::parse_word(item)?;
-                    if global.is_some() {
+                    if let Some(existing) = global.as_ref() {
                         return Err(format!(
                             "policy list has two global policies ({:?} twice)",
-                            global.expect("checked").as_str()
+                            existing.as_str()
                         ));
                     }
                     global = Some(policy);
@@ -117,7 +124,7 @@ impl PolicySpec {
         }
         Ok(Self {
             // The ADR's default when no bare global was named.
-            global: global.unwrap_or(UpdatePolicy::Add),
+            global: global.unwrap_or_default(),
             per_entity,
         })
     }
@@ -421,7 +428,7 @@ mod tests {
     #[test]
     fn updated_at_temporals_and_incomparables() {
         fn date(s: &str) -> Value {
-            Value::Temporal(
+            Value::temporal(
                 relate_core::temporal::parse_iso("date", s)
                     .unwrap_or_else(|e| panic!("{s:?}: {e}")),
             )

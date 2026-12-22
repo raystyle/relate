@@ -1,0 +1,17 @@
+schema: https://neo4j.com/docs/ontology-graph-spec/2.0.0/schema.json
+version: "1"
+id: lending
+nodes:
+  member:
+    labels: {identifier: Member}
+    properties:
+      email: {type: STRING}
+  loan:
+    labels: {identifier: Loan}
+    properties:
+      due: {type: DATE}
+relationships:
+  borrowed:
+    type: BORROWED
+    from: {node: member}
+    to: {node: loan}

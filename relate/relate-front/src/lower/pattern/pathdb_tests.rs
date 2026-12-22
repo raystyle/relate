@@ -164,6 +164,7 @@ fn describe(elements: &[mdb::PatternElement]) -> String {
             ),
             mdb::PatternElement::Relationship(rel) => {
                 let (open, close) = arrows(rel.direction);
+                let (min_hops, max_hops) = rel.quantification.bounds().unwrap_or((1, Some(1)));
                 format!(
                     "{open}{}[{} {}]{close}",
                     rel.variable
@@ -174,7 +175,7 @@ fn describe(elements: &[mdb::PatternElement]) -> String {
                         .map(|t| t.to_string())
                         .collect::<Vec<_>>()
                         .join("|"),
-                    bounds(rel.min_hops, rel.max_hops),
+                    bounds(min_hops, max_hops),
                 )
             }
             mdb::PatternElement::Quantified(q) => {
@@ -245,10 +246,7 @@ fn compilable_element(element: &mdb::PatternElement) -> bool {
     match element {
         mdb::PatternElement::Node(node) => node.where_clause.is_none(),
         mdb::PatternElement::Relationship(rel) => {
-            !rel.var_length
-                && rel.where_clause.is_none()
-                && !rel.types.is_empty()
-                && rel.max_hops == Some(1)
+            rel.is_single_fixed_hop() && rel.where_clause.is_none() && !rel.types.is_empty()
         }
         mdb::PatternElement::Quantified(q) => {
             q.subpath_variable.is_none()

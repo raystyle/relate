@@ -6,27 +6,44 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 
-#[cfg(feature = "telemetry")]
 mod mock_mixpanel;
+mod poll;
+mod telemetry;
 
-#[cfg(feature = "telemetry")]
 #[allow(unused_imports)] // Each test binary uses a subset of the mock harness.
 pub use mock_mixpanel::{FollowupRun, MockMixpanel, DELIVERY_WAIT, QUIET_GRACE};
+#[allow(unused_imports)] // Each test binary uses a subset of the support helpers.
+pub use poll::poll_until;
+#[allow(unused_imports)] // Each test binary uses a subset of the fixtures.
+pub use telemetry::{
+    pending_telemetry_contents_in, pending_telemetry_files_in, seed_spool, spool_files_in,
+    CLAIM_FILE_PREFIX, DELIVERY_WORK_QUERY, SPOOL_FILE_PREFIX,
+};
 
 /// The `serve` e2e harness (spawn/wait/SIGINT on one spawned server, plus
-/// the pinned credential pair): shared by `e2e_serve.rs` and
-/// `e2e_serve_read_only.rs`, so the spawn/port/SIGINT policy has one copy.
-/// Compiled only when both served surfaces are in the build — the same
-/// gate as the suites that use it.
+/// the pinned credential pair): shared by `e2e_serve.rs`,
+/// `e2e_serve_bolt.rs`, `e2e_serve_read_only.rs`,
+/// `e2e_serve_durability.rs`, and `e2e_commit_cap.rs`, so the
+/// spawn/port/SIGINT policy has one copy. Compiled only when both served
+/// surfaces are in the build — the same gate as the suites that use it.
 #[cfg(all(feature = "http", feature = "mcp"))]
 #[allow(dead_code)] // Each test binary compiles this module and uses a subset.
 pub mod serve;
 
+/// The `upgrade` e2e harness (the releases.json loopback and the
+/// newer-release document): shared by `e2e_upgrade.rs` and
+/// `e2e_upgrade_route.rs`, so the fixture has one copy. Compiled only when
+/// self-upgrade is in the build — the same gate as the suites that use it.
+#[cfg(feature = "upgrade")]
+#[allow(dead_code)] // Each test binary compiles this module and uses a subset.
+pub mod releases;
+
 /// The client-side Bolt exchange helpers (handshake, struct send/read, the
 /// SUCCESS/FAILURE metadata unpack, connect-and-HELLO): shared by
-/// `e2e_serve.rs` and `e2e_serve_read_only.rs`, so the client-side Bolt
-/// test policy has one copy. Compiled only when the Bolt surface is in the
-/// build — the same gate as the tests that use it.
+/// `e2e_serve_bolt.rs`, `e2e_serve_read_only.rs`, and
+/// `e2e_commit_cap.rs`, so the client-side Bolt test policy has one copy.
+/// Compiled only when the Bolt surface is in the build — the same gate as
+/// the tests that use it.
 #[cfg(feature = "bolt")]
 #[allow(dead_code)] // Each test binary compiles this module and uses a subset.
 pub mod bolt;
@@ -42,6 +59,26 @@ pub mod bolt;
 #[cfg(feature = "extensions")]
 #[allow(dead_code)] // Each test binary compiles this module and uses a subset.
 pub mod extensions;
+
+/// The workspace-build primitive (`cargo_bin`): one crate's bin built and
+/// its executable read back from the build's messages — shared by the
+/// folder codec and importer kits, the children they install as packages.
+/// Compiled only when the extension mount is in the build — the same gate
+/// as the kits that use it.
+#[cfg(feature = "extensions")]
+#[allow(dead_code)] // Each test binary compiles this module and uses a subset.
+pub mod build;
+
+/// The folder codec e2e kit (ADR-0834, ADR-0837, ADR-0863): the `lines`
+/// fixture codec and the `structured` codec installed once, the `relate`
+/// run against a folder store, and the structured codec's example folders
+/// — shared by `e2e_folder_codecs.rs`, `e2e_folder_codec_gate.rs`,
+/// `e2e_structured.rs` and `e2e_serve_folder_codec.rs`. Compiled only when
+/// the extension mount is in the build — the same gate as the suites
+/// that use it.
+#[cfg(feature = "extensions")]
+#[allow(dead_code)] // Each test binary compiles this module and uses a subset.
+pub mod codecs;
 
 /// The first-party importer e2e kit (ADR-0431 §11): the `fs-to-graph` and
 /// `git-to-graph` children built and installed as the packages they ship
@@ -100,13 +137,15 @@ use ambient_scrub::scrub_ambient;
 /// [`run_cli`] removes them through [`CliRunOptions::default`];
 /// [`pty_command`] removes them from the driver process whose environment the
 /// PTY child inherits. One list, so the two spawn paths cannot disagree.
-const TELEMETRY_AXES: [&str; 6] = [
+const TELEMETRY_AXES: [&str; 8] = [
     "XDG_CONFIG_HOME",
     "APPDATA",
     "USERPROFILE",
     "DO_NOT_TRACK",
     "RELATE_TELEMETRY",
     "RELATE_MIXPANEL_ENDPOINT",
+    "RELATE_FEEDBACK_ENDPOINT",
+    "RELATE_FEEDBACK_TOKEN",
 ];
 
 /// A `Command` for the relate binary with every agent-harness variable,
@@ -143,7 +182,14 @@ const TELEMETRY_AXES: [&str; 6] = [
 /// still spawns a drain — the forced-off default keeps every other
 /// test's fake `$HOME` free of both and the drain offline.
 pub fn cli_command() -> Command {
-    let mut cmd = Command::new(binary_path());
+    scrubbed_command(binary_path())
+}
+
+/// A `Command` for the binary at `bin` with [`cli_command`]'s scrub and
+/// forced-off telemetry: the one place that policy is applied, whichever
+/// copy of the binary is spawned.
+fn scrubbed_command(bin: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(bin);
     scrub_ambient(&mut cmd);
     cmd.env("RELATE_TELEMETRY", "off");
     cmd
@@ -155,7 +201,7 @@ pub fn cli_command() -> Command {
 /// copies the driver process's `os.environ` into the child. The ambient scrub
 /// therefore has to run on this command, before that copy: [`scrub_ambient`]
 /// removes the agent markers, the row cap and the preview opt-in, and
-/// [`TELEMETRY_AXES`] the six config-dir and telemetry axes. [`assert_pty_driver_ok`]
+/// [`TELEMETRY_AXES`] the config-dir, telemetry and feedback axes. [`assert_pty_driver_ok`]
 /// documents the PTY-only setup (scratch `HOME`, forced terminal, sinkholed
 /// endpoint) the driver applies to the child, which no `cli_command` child
 /// needs.
@@ -321,6 +367,15 @@ impl<'a> CliRunOptions<'a> {
         self.with_default_telemetry()
     }
 
+    /// Point the feedback endpoint at a loopback sink (ADR-0588) and leave
+    /// `RELATE_TELEMETRY` unset: a report is only sent when telemetry is
+    /// enabled, and the feedback suite's mock sink is the destination.
+    pub fn with_feedback_endpoint(mut self, endpoint: &'a str) -> Self {
+        self.env.retain(|(k, _)| *k != "RELATE_FEEDBACK_ENDPOINT");
+        self.env.push(("RELATE_FEEDBACK_ENDPOINT", endpoint));
+        self.with_default_telemetry()
+    }
+
     /// Leave `RELATE_TELEMETRY` unset so the product layers (default
     /// on, config file, first-run notice, endpoint rejection) decide.
     /// Tests that assert a disabled end state may still opt in — the name
@@ -366,6 +421,30 @@ impl<'a> CliRunOptions<'a> {
 // a subset of it; allow the rest.
 #[allow(dead_code)]
 pub fn run_cli(options: CliRunOptions<'_>) -> (ExitStatus, String, String) {
+    run_command(cli_command(), options)
+}
+
+/// Run `script` on stdin as `relate query --jsonl` plus `extra` args and
+/// return (exit code, stdout, stderr): the one script-on-stdin runner for the
+/// suites that drive a whole shell session.
+#[allow(dead_code)] // Only the shell-command suites use it.
+pub fn run_script(script: &str, extra: &[&str]) -> (Option<i32>, String, String) {
+    let mut args = vec!["query", "--jsonl"];
+    args.extend_from_slice(extra);
+    let (status, stdout, stderr) = run_cli(CliRunOptions::new(&args).with_stdin(script.as_bytes()));
+    (status.code(), stdout, stderr)
+}
+
+/// [`run_cli`] against an explicit binary path, with the same scrub, env
+/// policy and capture: the upgrade suite stages a copy of the binary in a
+/// scratch directory (a package-managed fixture needs the marker beside the
+/// running file) and runs that copy.
+#[allow(dead_code)] // Only the upgrade suite stages its own binary.
+pub fn run_cli_bin(bin: &Path, options: CliRunOptions<'_>) -> (ExitStatus, String, String) {
+    run_command(scrubbed_command(bin), options)
+}
+
+fn run_command(mut cmd: Command, options: CliRunOptions<'_>) -> (ExitStatus, String, String) {
     let CliRunOptions {
         args,
         home,
@@ -374,7 +453,6 @@ pub fn run_cli(options: CliRunOptions<'_>) -> (ExitStatus, String, String) {
         unset_env,
         stdin,
     } = options;
-    let mut cmd = cli_command();
     cmd.args(args);
     // One ordered env policy: ambient values go first, then the ordered
     // `env` map (defaults pre-populated, builders' entries later) is
@@ -433,66 +511,13 @@ pub fn tempdir() -> tempfile::TempDir {
     tempfile::tempdir().expect("tempdir")
 }
 
-/// The telemetry spool's file-name prefix, pinned for the e2e suites —
-/// the e2e twin of the CLI's own fact (`SPOOL_PREFIX` in
-/// `src/telemetry/spool.rs`; e2e binaries cannot reach the bin's private
-/// items). Every e2e spelling of a spool file name — scans and seeds —
-/// derives from this one constant, like the other pinned strings here.
-#[allow(dead_code)]
-pub const SPOOL_FILE_PREFIX: &str = "telemetry-spool-";
-
-/// The claim file-name prefix, the e2e twin of `CLAIM_PREFIX` — a
-/// sweep's in-flight rename target. The pending-file scan below counts
-/// both, so a drain that has claimed (renamed) files mid-test can never
-/// make the spool look falsely empty.
-#[allow(dead_code)]
-pub const CLAIM_FILE_PREFIX: &str = "telemetry-claim-";
-
-/// The delivery follow-ups' work query (ADR-0545 §2): a follow-up's
-/// whole job is to stay alive long enough for its drain thread to POST,
-/// and engine work buys that window even on a saturated runner where a
-/// `RETURN 1` run may live only milliseconds. The one spelling of the
-/// query, shared by every suite's follow-up closure — the env wiring
-/// around it stays per-suite.
-#[allow(dead_code)]
-pub const DELIVERY_WORK_QUERY: &str = "UNWIND range(1, 100000) AS i RETURN count(i) AS c";
-
-/// The `telemetry-spool-*.jsonl` files currently under `dir` — the one
-/// spool-scan helper for the e2e suites, so the scan shape cannot drift
-/// between them.
-#[allow(dead_code)]
-pub fn spool_files_in(dir: &Path) -> Vec<std::path::PathBuf> {
-    std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.starts_with(SPOOL_FILE_PREFIX))
-        })
-        .map(|entry| entry.path())
-        .collect()
-}
-
-/// The pending telemetry files currently under `dir` — spool files and
-/// claims alike, the sweep's whole vocabulary: a drain renames spool
-/// files to claim names while it delivers, so a scan that counts only
-/// one prefix can race the drain and report a falsely empty spool.
-#[allow(dead_code)]
-pub fn pending_telemetry_files_in(dir: &Path) -> Vec<std::path::PathBuf> {
-    std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|entry| {
-            entry.file_name().to_str().is_some_and(|name| {
-                name.starts_with(SPOOL_FILE_PREFIX) || name.starts_with(CLAIM_FILE_PREFIX)
-            })
-        })
-        .map(|entry| entry.path())
-        .collect()
+/// Parse the one JSON object a machine mode printed — the shared spelling
+/// for the suites that read single-object output (e2e_classify,
+/// e2e_notifications so far; the older per-suite inline parses can fold in
+/// as they are touched).
+#[allow(dead_code)] // Each test binary uses a subset of the helpers.
+pub fn json_of(stdout: &str) -> serde_json::Value {
+    serde_json::from_str(stdout.trim()).unwrap_or_else(|e| panic!("not JSON ({e}): {stdout}"))
 }
 
 /// How many nodes the store at `db` holds, read through the CLI's JSONL
@@ -566,8 +591,9 @@ pub fn staged_path(stderr: &str) -> std::path::PathBuf {
 }
 
 /// LABS-1120: the per-statement timing terminal line of a `--jsonl`
-/// stream is metadata, never a data row — the one typed discriminator
-/// every JSONL-reading helper and e2e comparison uses: the terminal line
+/// stream (the `--timings` opt-in, ADR-0581) is metadata, never a data
+/// row — the one typed discriminator every JSONL-reading helper and e2e
+/// comparison uses: the terminal line
 /// is an object carrying exactly the timing rider's two keys (`timings`
 /// and `planCache`, the formatter's one rider builder), so a data row
 /// that happens to carry a `timings` column stays a row.
@@ -581,12 +607,37 @@ pub fn timing_terminal_line(line: &str) -> bool {
     }
 }
 
+/// The 250-row fixture the agent-mode and row-cap suites stream — the
+/// shape the row cap cuts to 100 under a detected harness.
+// Only those two suites use it; allow in the other test binaries.
+#[allow(dead_code)]
+pub const ROW_CAP_QUERY: &str = "UNWIND range(1, 250) AS i RETURN i";
+
+/// The one suite runner the agent-mode and row-cap suites share: a
+/// `--jsonl` invocation over [`ROW_CAP_QUERY`] on the pure-row default
+/// (ADR-0581) — those suites count data rows and the rowCap record, never
+/// the terminal timing line; the opt-in stream is pinned in `e2e_jsonl`.
+/// One copy, so a prelude change lands once.
+// Only those two suites run the row-cap stream; allow in the other test binaries.
+#[allow(dead_code)]
+pub fn run_row_cap(
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> (std::process::ExitStatus, String, String) {
+    let mut all = vec!["--jsonl"];
+    all.extend_from_slice(args);
+    all.push(ROW_CAP_QUERY);
+    run_cli(CliRunOptions::new(&all).with_envs(envs))
+}
+
 /// Run one follow-up query against a persisted database with `--jsonl` and
 /// return every row, parsed. `params` are the `--param name=value` arguments
 /// the query takes; pass `&[]` for a query without parameters.
 ///
 /// The one JSONL query reader: the importer e2e suites never parse the
-/// output themselves.
+/// output themselves. The args never carry `--timings`, so under ADR-0581's
+/// default-off the stream is pure rows by construction — every line is a
+/// data row.
 // Only the importer e2e suites query a persisted database; allow in the others.
 #[allow(dead_code)]
 pub fn query_rows(
@@ -607,9 +658,6 @@ pub fn query_rows(
     stdout
         .lines()
         .filter(|line| !line.trim().is_empty())
-        // LABS-1120: the stream's timing terminal line is metadata, not a
-        // data row — the helper's contract is the rows.
-        .filter(|line| !timing_terminal_line(line))
         .map(|line| {
             serde_json::from_str(line).unwrap_or_else(|error| panic!("bad JSON {line:?}: {error}"))
         })
@@ -711,16 +759,18 @@ fn parse_manifest_codec(bytes: &[u8]) -> String {
 /// the feature ↔ command mapping as data, the one table suites share.
 // Only the help and bundle E2E suites list them; allow until more do.
 #[allow(dead_code)]
-pub fn command_gates() -> [(bool, &'static str); 12] {
+pub fn command_gates() -> [(bool, &'static str); 14] {
     [
         (true, "query"),
         (true, "clone"),
         (cfg!(feature = "info"), "info"),
         (cfg!(feature = "pull"), "pull"),
+        (cfg!(feature = "import"), "import"),
         (cfg!(feature = "push"), "push"),
         (cfg!(feature = "skill"), "skill"),
         (cfg!(feature = "upgrade"), "upgrade"),
         (cfg!(feature = "telemetry"), "telemetry"),
+        (true, "feedback"),
         (cfg!(feature = "extensions"), "run"),
         (cfg!(feature = "serve"), "serve"),
         (cfg!(feature = "agent-context"), "agent-context"),
@@ -751,6 +801,71 @@ pub fn compiled_codecs() -> String {
         .map(|codec| codec.as_str())
         .collect::<Vec<_>>()
         .join("|")
+}
+
+/// The rows of one help-delta fixture: its non-empty, non-comment lines
+/// — the one fixture grammar every help golden reads. Two build-derived
+/// conventions live here, nowhere else: `{codecs}` splices the build's
+/// compiled snapshot codecs ([`compiled_codecs`]), and a `#[feature NAME]`
+/// .. `#[end]` block keeps its rows only when the cargo feature `NAME` is
+/// on in this build (the help gates those rows with the same feature), so
+/// one fixture states the golden for every feature combination. Any other
+/// line opening with `#[` is a malformed directive and fails loudly.
+// Only the help-golden E2E suites read fixtures; allow until more do.
+#[allow(dead_code)]
+pub fn help_fixture_rows(text: &str) -> Vec<String> {
+    /// Where the reader is relative to a `#[feature]` block.
+    enum Block {
+        Outside,
+        On,
+        Off,
+    }
+    let mut rows = Vec::new();
+    let mut block = Block::Outside;
+    for line in text.lines() {
+        if line.trim_start().starts_with("#[") {
+            if let Some(name) = line
+                .strip_prefix("#[feature ")
+                .and_then(|rest| rest.strip_suffix(']'))
+            {
+                assert!(
+                    matches!(block, Block::Outside),
+                    "nested feature block in a help fixture"
+                );
+                block = if feature_on(name) {
+                    Block::On
+                } else {
+                    Block::Off
+                };
+            } else if line == "#[end]" {
+                assert!(
+                    !matches!(block, Block::Outside),
+                    "`#[end]` outside a feature block"
+                );
+                block = Block::Outside;
+            } else {
+                panic!("malformed help fixture directive: {line:?}");
+            }
+        } else if !line.trim().is_empty() && !line.starts_with('#') && !matches!(block, Block::Off)
+        {
+            rows.push(line.replace("{codecs}", &compiled_codecs()));
+        }
+    }
+    assert!(
+        matches!(block, Block::Outside),
+        "unterminated feature block in a help fixture"
+    );
+    rows
+}
+
+/// Whether the cargo feature a help fixture block names is on in this
+/// build. `cfg!` needs the literal, so each feature a fixture may gate on
+/// is one arm; an unknown name fails loudly rather than reading as off.
+fn feature_on(name: &str) -> bool {
+    match name {
+        "vortex-store" => cfg!(feature = "vortex-store"),
+        other => panic!("help fixture names an unknown feature `{other}`"),
+    }
 }
 
 /// The `Commands:` block of a top-level help output.

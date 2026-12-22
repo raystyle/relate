@@ -1,6 +1,7 @@
 use super::*;
 use relate_catalog::ConstraintDef;
 use relate_executor::Graph;
+use relate_test_support::read_log::ReadLog;
 use std::sync::Arc;
 
 mod bundle;
@@ -18,6 +19,71 @@ mod migrate;
 mod reset;
 #[cfg(all(parquet_codec, not(target_arch = "wasm32")))]
 mod wide;
+
+/// The crate's one read-logging `Vfs` wrapper: every open is recorded in the
+/// workspace's [`ReadLog`] and everything else delegates. It lives here, not
+/// in one suite, because it is codec-neutral — the Parquet harness's
+/// fault-injecting `InjectVfs` is the parquet-gated sibling and shares the
+/// same log type.
+pub(super) struct ReadLogVfs {
+    inner: Arc<dyn Vfs>,
+    log: Arc<ReadLog>,
+}
+
+impl ReadLogVfs {
+    pub(super) fn new(inner: Arc<dyn Vfs>) -> Self {
+        Self {
+            inner,
+            log: Arc::new(ReadLog::default()),
+        }
+    }
+
+    /// The shared log handle, so a wrapper that composes this one records
+    /// through the same log instead of re-implementing the recording. Its
+    /// one caller is the Parquet snapshot harness, so it compiles only with
+    /// that codec — a JSON-codec build has no reader for it.
+    #[cfg(parquet_codec)]
+    pub(super) fn log(&self) -> Arc<ReadLog> {
+        Arc::clone(&self.log)
+    }
+}
+
+impl Vfs for ReadLogVfs {
+    fn durable(&self) -> bool {
+        self.inner.durable()
+    }
+    fn create_dir_all(&self, path: &str) -> Result<()> {
+        self.inner.create_dir_all(path)
+    }
+    fn create_dir_all_for_atomic(&self, path: &str) -> Result<()> {
+        self.inner.create_dir_all_for_atomic(path)
+    }
+    fn list_dir(&self, path: &str) -> Result<Vec<String>> {
+        self.inner.list_dir(path)
+    }
+    fn exists(&self, path: &str) -> Result<bool> {
+        self.inner.exists(path)
+    }
+    fn metadata(&self, path: &str) -> Result<VfsMeta> {
+        self.inner.metadata(path)
+    }
+    fn open(&self, path: &str, opts: VfsOpen) -> Result<Box<dyn VfsFile>> {
+        self.log.record_open(path, opts.reads_only());
+        self.inner.open(path, opts)
+    }
+    fn remove_file(&self, path: &str) -> Result<()> {
+        self.inner.remove_file(path)
+    }
+    fn remove_dir_all(&self, path: &str) -> Result<()> {
+        self.inner.remove_dir_all(path)
+    }
+    fn rename(&self, from: &str, to: &str) -> Result<()> {
+        self.inner.rename(from, to)
+    }
+    fn sync_dir(&self, path: &str) -> Result<()> {
+        self.inner.sync_dir(path)
+    }
+}
 
 #[test]
 fn storage_context_names_the_object_of_storage_and_io_messages_only() {
@@ -65,11 +131,10 @@ pub(crate) fn wal_dir_state(vfs: &dyn Vfs, prefix: &str) -> Vec<(String, Vec<u8>
 /// (ADR-0127 Decision 1), one `:Person` node named "Ada".
 pub(crate) const LEGACY_JSON_GRAPH: &str = r#"{"nodes":[{"id":1,"labels":["Person"],"properties":{"name":"Ada"}}],"relationships":[],"indexes":[],"constraints":[],"next_node_id":2,"next_rel_id":1}"#;
 
-/// A Parquet-codec `Manifest` at `version` with no shard parts, index or
+/// An empty manifest at `version` with caller-provided IDs and LSN, no
 /// constraint definitions, or theater; at a pre-v3 version, the legacy
-/// monolith manifest (ADR-0127). The one place the multi-field literal is
-/// constructed; shared by the migrate-on-open tests and
-/// `snapshot::native::tests`.
+/// monolith manifest (ADR-0127). Delegates to [`Manifest::empty`]; shared by
+/// the migrate-on-open tests and `snapshot::native::tests`.
 #[cfg(parquet_codec)]
 pub(crate) fn bare_manifest(
     version: u32,
@@ -84,18 +149,54 @@ pub(crate) fn bare_manifest(
         next_rel_id,
         checkpoint_lsn,
         commit_ts,
-        node_parts: vec![],
-        rel_parts: vec![],
-        bytes_per_node: 0.0,
-        bytes_per_rel: 0.0,
-        codec: SnapshotCodecKind::Parquet,
-        indexes: vec![],
-        constraints: vec![],
-        theater: None,
-        ontology_path: None,
-        query_engine: relate_engine_api::MEMORY_QUERY_ENGINE.to_owned(),
-        write_engine: relate_engine_api::LOCAL_WRITE_ENGINE.to_owned(),
+        ..Manifest::empty(SnapshotCodecKind::Parquet)
     }
+}
+
+/// A node part over `[lo, hi)` under a generated shard name, whose file
+/// holds `rows` rows in `bytes` — the one builder every shard-store test
+/// builds its part descriptors with.
+#[cfg(parquet_codec)]
+pub(crate) fn node_part(lo: i64, hi: i64, rows: u64, bytes: u64) -> crate::snapshot::ShardPart {
+    use crate::snapshot::native::ShardName;
+    use crate::snapshot::Kind;
+    crate::snapshot::ShardPart {
+        path: ShardName::random(Kind::Node, lo, hi).unwrap().path(),
+        id_lo: lo,
+        id_hi: hi,
+        rows,
+        bytes,
+    }
+}
+
+/// Finish the open write on `graph`: the redo leaves the scratch, lands
+/// in `wal`, then is applied onto the graph (ops moved once, never cloned).
+/// Returns the commit timestamp. The one spelling of the finish → pin →
+/// append → apply commit policy for tests that need the WAL record.
+pub(crate) fn commit_open_write(graph: &Graph, wal: &mut Wal) -> u64 {
+    let ops = graph.take_redo();
+    let ts = graph.pending_commit_ts();
+    graph.abort_write();
+    wal.append_commit(ts, &ops).unwrap();
+    graph.apply_redo(ops, ts).unwrap();
+    ts
+}
+
+/// Commit two nodes at ids 0 and 300_000 — far enough apart that, at a
+/// rewrite target of 1, no two rows share a rewrite unit, so the store's
+/// node parts split in two.
+#[cfg(parquet_codec)]
+pub(crate) fn commit_two_nodes(graph: &Graph, wal: &mut Wal) {
+    graph.begin_write().unwrap();
+    graph.set_next_node_id(0);
+    graph
+        .create_node(vec!["A".into()], Default::default())
+        .unwrap();
+    graph.set_next_node_id(300_000);
+    graph
+        .create_node(vec!["B".into()], Default::default())
+        .unwrap();
+    commit_open_write(graph, wal);
 }
 
 pub(crate) fn person_ada() -> (Graph, Wal) {
@@ -110,11 +211,7 @@ pub(crate) fn person_ada() -> (Graph, Wal) {
         )]),
     )
     .unwrap();
-    let ops = g.take_redo();
-    let ts = g.pending_commit_ts();
-    g.abort_write();
-    wal.append_commit(ts, &ops).unwrap();
-    g.apply_redo(ops.clone(), ts).unwrap();
+    commit_open_write(&g, &mut wal);
     (g, wal)
 }
 
@@ -136,12 +233,7 @@ pub(crate) fn commit_nodes(
     for (labels, props) in nodes {
         graph.create_node(labels, props).unwrap();
     }
-    let ops = graph.take_redo();
-    let ts = graph.pending_commit_ts();
-    graph.abort_write();
-    wal.append_commit(ts, &ops).unwrap();
-    graph.apply_redo(ops, ts).unwrap();
-    ts
+    commit_open_write(graph, wal)
 }
 
 /// The manifest of an on-disk store, as the crate's one manifest reader
@@ -153,16 +245,17 @@ pub(crate) fn on_disk_manifest(target: &StoreTarget) -> Manifest {
         .unwrap()
 }
 
-/// The codecs whose checkpoint image is a root-level store object —
-/// the set layout-asserting tests iterate: the markdown codec keeps its
-/// manifest under the `.cypherlite/` sidecar with journal-based crash
-/// safety of its own (ADR-0406 §5), so a test that asserts on the
-/// JSON/Parquet root-object layout directly covers these two only.
-fn root_layout_codecs() -> impl Iterator<Item = SnapshotCodecKind> {
-    // The typed layout facts decide (engine_dir, needs_native_root) —
-    // never a variant-name comparison a future sidecar codec would
-    // silently drift past.
-    SnapshotCodecKind::compiled_with_root_layout()
+/// Read, edit, and write back a JSON snapshot object — the one edit-in-place
+/// helper the gate and migration tests share.
+pub(crate) fn rewrite_json_object(
+    target: &StoreTarget,
+    name: &str,
+    edit: impl FnOnce(&mut serde_json::Value),
+) {
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&snapshot::get_object(target, name).unwrap()).unwrap();
+    edit(&mut value);
+    snapshot::put_object(target, name, &serde_json::to_vec(&value).unwrap()).unwrap();
 }
 
 #[test]
@@ -175,7 +268,7 @@ fn snapshot_is_wal_applied_state() {
     let loaded = load_with_wal::<relate_executor::Graph>(&store, &wal).unwrap();
     assert_eq!(loaded.live_node_count(), 1);
     assert_eq!(
-        loaded.node(0).unwrap().properties["name"],
+        loaded.node(0).unwrap().properties()["name"],
         relate_core::Value::String("Ada".into())
     );
 }
@@ -220,29 +313,13 @@ fn legacy_wal_label_constraint_replays_with_typed_marker_after_recycle() {
 
 #[test]
 fn direct_graph_incomplete_label_constraint_fails_before_checkpoint_writes() {
-    for codec in root_layout_codecs() {
+    for codec in SnapshotCodecKind::compiled_snapshot_containers() {
         let store = memory_store_with_codec(codec).unwrap();
         let graph = Graph::default();
         checkpoint_with_lsn(&store, &graph, 0, None).unwrap();
-        // The root objects this codec's checkpoint rewrites, stated from
-        // the typed codec the loop holds — its checkpoint image plus,
-        // for the JSON codec, the root envelope that checkpoint also
-        // republishes — never a filesystem probe deciding the layout.
-        let covered: Vec<&str> = match codec {
-            SnapshotCodecKind::Parquet => vec![codec.checkpoint_image()],
-            SnapshotCodecKind::Json => {
-                vec![crate::snapshot::MANIFEST_JSON, codec.checkpoint_image()]
-            }
-            SnapshotCodecKind::Markdown => {
-                unreachable!("root_layout_codecs yields only codecs without an engine sidecar")
-            }
-            // Unconditional arms like Parquet's: the loop yields only
-            // compiled codecs, so an uncompiled codec's arm is never
-            // taken.
-            SnapshotCodecKind::Rkyv => {
-                vec![crate::snapshot::MANIFEST_JSON, crate::codec::GRAPH_RKYV]
-            }
-        };
+        // The root objects this codec's checkpoint rewrites, read from
+        // its typed layout fact.
+        let covered = codec.checkpoint_objects();
         let old: Vec<(&str, Vec<u8>)> = covered
             .iter()
             .map(|&path| (path, crate::snapshot::get_object(&store, path).unwrap()))
@@ -658,7 +735,7 @@ fn json_codec_full_rewrite_roundtrip() {
     let loaded = load_with_wal::<relate_executor::Graph>(&store, &wal).unwrap();
     assert_eq!(loaded.live_node_count(), 1);
     assert_eq!(
-        loaded.node(0).unwrap().properties["name"],
+        loaded.node(0).unwrap().properties()["name"],
         relate_core::Value::String("Ada".into())
     );
     let raw = snapshot::get_object(&store, "graph.json").unwrap();
@@ -679,7 +756,7 @@ fn json_codec_mixed_types_match_relate_graphdata() {
             ("n".into(), relate_core::Value::Int(7)),
             (
                 "pt".into(),
-                relate_core::Value::Point(relate_core::PointValue {
+                relate_core::Value::point(relate_core::PointValue {
                     srid: 4326,
                     x: 1.5,
                     y: 2.5,
@@ -689,12 +766,8 @@ fn json_codec_mixed_types_match_relate_graphdata() {
         ]),
     )
     .unwrap();
-    let ops = g.take_redo();
-    let ts = g.pending_commit_ts();
-    g.abort_write();
     let mut wal = Wal::memory();
-    wal.append_commit(ts, &ops).unwrap();
-    g.apply_redo(ops.clone(), ts).unwrap();
+    commit_open_write(&g, &mut wal);
     checkpoint_with_lsn(&store, &g, wal.lsn, None).unwrap();
     let raw = String::from_utf8(snapshot::get_object(&store, "graph.json").unwrap()).unwrap();
     let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
@@ -703,7 +776,7 @@ fn json_codec_mixed_types_match_relate_graphdata() {
     assert_eq!(props["pt"]["__type"], "point");
     let loaded = load::<relate_executor::Graph>(&store).unwrap();
     assert_eq!(
-        loaded.node(0).unwrap().properties["n"],
+        loaded.node(0).unwrap().properties()["n"],
         relate_core::Value::Int(7)
     );
 }
@@ -718,7 +791,7 @@ fn json_import_graphdata_without_manifest() {
     let (g, _wal) = open_store::<relate_executor::Graph>(&target).unwrap();
     assert_eq!(g.live_node_count(), 1);
     assert_eq!(
-        g.node(1).unwrap().properties["name"],
+        g.node(1).unwrap().properties()["name"],
         relate_core::Value::String("Ada".into())
     );
 }
@@ -729,6 +802,6 @@ fn codec_mix_is_error() {
     let uri = dir.path().to_str().unwrap();
     std::fs::write(dir.path().join("graph.json"), "{}").unwrap();
     std::fs::write(dir.path().join("nodes.parquet"), b"not parquet").unwrap();
-    let err = parse_uri(uri).err().expect("mixed files");
+    let err = parse_uri(uri).expect_err("mixed files");
     assert!(err.to_string().contains("mixed"), "{err}");
 }

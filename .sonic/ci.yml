@@ -14,8 +14,12 @@ audit:
 
 runners:
   docker-cli: docker.io/library/docker:27-cli
-  sonic-rust: localhost/relate-sonic-rust:1.88
-  sonic-polyglot: localhost/relate-sonic-polyglot:1.88
+  # Both image tags are anchored here at their first use so the whole file
+  # spells each once: the runner image, the rust build's -t and the
+  # polyglot build's RUST_IMAGE resolve to the rust node, and the polyglot
+  # build's -t resolves to the polyglot node.
+  sonic-rust: &sonic-rust-image localhost/relate-sonic-rust:1.99
+  sonic-polyglot: &sonic-polyglot-image localhost/relate-sonic-polyglot:1.99
 
 matrix:
   shard:
@@ -23,7 +27,7 @@ matrix:
       priority: 1
     - name: storage
       priority: 2
-    - name: planner
+    - name: light
       priority: 3
   # Same split as the feature-bundles job. The two feature sets share no
   # cargo fingerprints, so CI runs them on separate runners.
@@ -71,10 +75,11 @@ actions:
     # Point the docker CLI config at a writable path.
     environment:
       DOCKER_CONFIG: /tmp/docker-config
+      RUST_IMAGE: *sonic-rust-image
     commands:
       - |
         set -eu
-        set -- build -t localhost/relate-sonic-rust:1.88 -f .sonic/docker/sonic-rust.Dockerfile --build-context scripts=scripts
+        set -- build -t "${RUST_IMAGE}" -f .sonic/docker/sonic-rust.Dockerfile --build-context scripts=scripts
         if [ -n "${GITHUB_TOKEN:-}" ] && [ "$GITHUB_TOKEN" != "GITHUB_TOKEN" ]; then
           set -- "$@" --secret id=GITHUB_TOKEN,env=GITHUB_TOKEN
         fi
@@ -92,8 +97,15 @@ actions:
     once: true
     environment:
       DOCKER_CONFIG: /tmp/docker-config
+      RUST_IMAGE: *sonic-rust-image
+      POLYGLOT_IMAGE: *sonic-polyglot-image
     commands:
-      - docker build --pull=false -t localhost/relate-sonic-polyglot:1.88 -f .sonic/docker/sonic-polyglot.Dockerfile .sonic/docker
+      # A block, like the rust build above: the Sonic runner gives a block
+      # command a shell, so the environment's ${…} expand; a single-line
+      # command runs without one and the tag would reach docker literally.
+      - |
+        set -eu
+        docker build --pull=false -t "${POLYGLOT_IMAGE}" --build-arg "RUST_IMAGE=${RUST_IMAGE}" -f .sonic/docker/sonic-polyglot.Dockerfile .sonic/docker
 
 suites:
   smoke-test:
@@ -102,6 +114,7 @@ suites:
     - loadtest-smoke
   full-test:
     - lint
+    - lint-features
     - test
     - feature-bundles
     - stack-release
@@ -159,9 +172,29 @@ stages:
       - cargo clippy -p relate-storage --all-targets --no-default-features -- -D warnings
       - cargo clippy -p relate --all-targets --no-default-features -- -D warnings
       - cargo test -p xtask
-      - cargo xtask check-boundaries
+      # Every repository guard, one verb and one table (testing/xtask,
+      # `cargo xtask check-guards --list`): boundaries, shape, unsafe,
+      # invariants, gate-change, dup, lint-baseline. None stops the others;
+      # the summary lists each. The history guards compare with the merge
+      # base, so the lint job checks out full history (ci.yml).
+      - cargo xtask check-guards --base origin/main
       - python3 scripts/keyword_symbolic_name_probe.py --summary
       - python3 scripts/check-os-matrix.py
+
+  # The all-features clippy run (ADR-0963), its own stage so CI runs it as a
+  # job parallel to `lint`: code behind an optional feature is never linted
+  # by the default run. The feature list comes from
+  # scripts/non_vortex_features.py, which leaves out Vortex features
+  # (excluded from the gates like the vortex lab).
+  lint-features:
+    runner: sonic-rust
+    before: *before-rust
+    environment:
+      <<: *cargo-env
+      CARGO_TARGET_DIR: /cargo-target/lint-features
+    volumes: *cargo-cache
+    commands:
+      - bash scripts/clippy-all-features.sh
 
   test:
     runner: sonic-rust
@@ -176,13 +209,17 @@ stages:
         set -euo pipefail
         case "$shard" in
           engine) crates=(relate) ;;
-          storage) crates=(relate-storage relate-cli relate-ffi relate-load relate-write-local) ;;
+          # The relate examples build and run (dev profile, a different
+          # compile from the test profile) as their own shard so they stay
+          # off the engine shard's critical path.
+          examples) crates=() ;;
+          storage) crates=(relate-storage relate-cli relate-import relate-ffi relate-load relate-write-local) ;;
           # The light mixed shard's load-balancing table
           # (docs/testing/runtime.md), one crate per line so every
           # rebalance or new-crate addition diffs as a single-line move.
-          # Still named `planner` for the cache-key prefix it has always
-          # had — the rename to `light` is tracked, not drifted.
-          planner) crates=(
+          # Shard `light` (renamed from `planner`; the cache-key prefix is
+          # now `test-light`).
+          light) crates=(
             relate-engine-api
             relate-executor
             relate-model
@@ -205,22 +242,49 @@ stages:
             relate-ideas
             relate-ontology
             relate-markdown
+            relate-codec-markdown
+            relate-codec-host
+            relate-codec-yaml
+            relate-storage-codec-structured
+            relate-feedback
             relate-test-support
+            relate-codec-fixture
+            relate-graph-examples
+            relate-property-bench
           ) ;;
           *) echo "unknown shard: $shard" >&2; exit 1 ;;
         esac
+        export CARGO_TARGET_DIR="/cargo-target/test-${shard}"
+        rec="target/test-timing-${shard}.txt"
+        # A restored target/ may carry an earlier run's record.
+        rm -f "$rec" "target/test-junit-${shard}.xml" target/nextest/default/junit.xml
+        if [ "$shard" = examples ]; then
+          bash scripts/stage-timing.sh "$rec" examples-build cargo build -p relate --examples
+          bash scripts/stage-timing.sh "$rec" examples-run bash -c '
+            set -euo pipefail
+            for example in relate/relate/examples/*.rs; do
+              cargo run -q -p relate --example "$(basename "$example" .rs)"
+            done'
+          exit 0
+        fi
         args=()
         for crate in "${crates[@]}"; do args+=(-p "$crate"); done
-        export CARGO_TARGET_DIR="/cargo-target/test-${shard}"
-        cargo nextest run "${args[@]}"
-        cargo test --doc "${args[@]}"
-        if [ "$shard" = engine ]; then
-          find "$CARGO_TARGET_DIR/debug/deps" -maxdepth 1 -type f -perm -u+x ! -name "*.*" -delete
-          rm -rf "$CARGO_TARGET_DIR/debug/incremental"
-          cargo build -p relate --examples
-          for example in relate/relate/examples/*.rs; do
-            cargo run -q -p relate --example "$(basename "$example" .rs)"
-          done
+        # Each phase runs through stage-timing.sh: its label and seconds go to
+        # a record the job prints afterwards (the stage's own output is not
+        # shown on a passing run). Compile and run are separate phases, and
+        # nextest's JUnit file is copied beside the record for the per-binary
+        # and per-test split (scripts/nextest_timing_report.py).
+        bash scripts/stage-timing.sh "$rec" compile cargo nextest run --no-run "${args[@]}"
+        bash scripts/stage-timing.sh "$rec" nextest-run cargo nextest run "${args[@]}"
+        # nextest keeps its store under the workspace target/, whatever CARGO_TARGET_DIR says.
+        cp target/nextest/default/junit.xml "target/test-junit-${shard}.xml"
+        bash scripts/stage-timing.sh "$rec" doc-tests cargo test --doc "${args[@]}"
+        if [ "$shard" = storage ]; then
+          # Feature-gated test helper no dependent enables yet: its own
+          # suites and doctests run here (the crash-injecting VFS), on the
+          # shard with the most slack.
+          bash scripts/stage-timing.sh "$rec" crash-vfs-nextest cargo nextest run -p relate-test-support --features crash_vfs
+          bash scripts/stage-timing.sh "$rec" crash-vfs-doc-tests cargo test --doc -p relate-test-support --features crash_vfs
         fi
 
   feature-bundles:
@@ -362,6 +426,11 @@ stages:
     volumes: *cargo-cache
     commands:
       - cargo test --profile corpus -p relate-query-latency --test graph_benchmark_ldbc
+      # The ungated parse/plan net over every corpus file (tests/corpus.rs):
+      # a corpus query file that stops parsing fails here, not silently
+      # later. `env -u` drops the stage's gate for this command only, so
+      # the file's env-gated ratchets skip as in a plain `cargo test`.
+      - env -u RELATE_QUERY_LATENCY cargo test --profile corpus -p relate-query-latency --test corpus
 
   bolt:
     runner: sonic-polyglot
@@ -448,8 +517,14 @@ stages:
       CARGO_TARGET_DIR: /cargo-target/wasm
     volumes: *cargo-cache
     commands:
-      - cargo check -p relate-storage --target wasm32-unknown-unknown
-      - cargo check -p relate-wasm --target wasm32-unknown-unknown
+      # ADR-0988: clippy for the target (it subsumes `cargo check`), the
+      # wasm_bindgen_test suites included. relate-storage's tests do not
+      # build for wasm32 (a dev dependency), so the engine crates that carry
+      # cfg(target_arch = "wasm32") code are linted as libs.
+      - |
+        cargo clippy -p relate -p relate-executor -p relate-core -p relate-parser -p relate-storage --lib --target wasm32-unknown-unknown -- -D warnings \
+          && cargo clippy -p relate-wasm --lib --tests --target wasm32-unknown-unknown -- -D warnings \
+          || { printf '%s\n' '' '---- lint (wasm32 target) failed ----' 'Why it is a rule: ADR-0988: code behind cfg(target_arch = "wasm32") is never compiled by the host lint.' 'How to fix: fix the lint at the file named above; reproduce with the two commands in .sonic/ci.yml (rustup target add wasm32-unknown-unknown first). Never allow the lint to pass.' 'Escalate when: a lint that cannot be fixed is escalated to the human driver.' 'All gates: docs/testing/verification-gates.md' >&2; exit 1; }
 
   npm-smoke:
     runner: sonic-polyglot
@@ -473,6 +548,9 @@ stages:
   loadtest-smoke:
     runner: sonic-rust
     before: *before-rust
+    # A hang guard, not a performance budget: a stage with no deadline can
+    # hold a runner forever. A healthy run takes about 590 s (REL8-3916).
+    timeout: 1800s
     environment:
       <<: *cargo-env
       CARGO_TARGET_DIR: /cargo-target/loadtest-smoke
@@ -483,12 +561,17 @@ stages:
       RELATE_BIN: /cargo-target/loadtest-smoke/debug/relate
     volumes: *cargo-cache
     commands:
-      - cargo build -p relate-cli --bin relate
-      - cargo test -p relate-datasets
+      # Each command runs through stage-timing.sh, which appends its label and
+      # seconds to a record the job prints afterwards (the stage's own output
+      # is not shown on a passing run): where the stage's time goes is the
+      # input to its cost.
+      - bash scripts/stage-timing.sh target/smoke-timing.txt cargo-build cargo build -p relate-cli --bin relate
+      - bash scripts/stage-timing.sh target/smoke-timing.txt datasets-compile cargo test -p relate-datasets --no-run
+      - bash scripts/stage-timing.sh target/smoke-timing.txt datasets-run cargo test -p relate-datasets
       # Every scripts/tests suite through its one owner (the Makefile's
       # test-scripts aggregate) — a new script guard extends that
       # prerequisite list, not this stage's command flow.
-      - make test-scripts
+      - bash scripts/stage-timing.sh target/smoke-timing.txt test-scripts make test-scripts
 
   loadtest-baselines:
     runner: sonic-rust
@@ -542,6 +625,12 @@ stages:
     environment:
       <<: *cargo-env
       CARGO_TARGET_DIR: /cargo-target/query-latency
+      # The runner pool rotates EPYC SKUs under the one class label
+      # (ADR-0831): a report run on a different cpu_model than the frozen
+      # envelope's demotes latency-p50 breaches to warnings instead of
+      # failing the ratchet for hardware noise; hard failures, db_hits
+      # and peak RSS still gate.
+      QUERY_LATENCY_WARN_ON_DIFFERENT_CPU: "1"
     volumes: *cargo-cache
     commands:
       - *baseline-docker-setup

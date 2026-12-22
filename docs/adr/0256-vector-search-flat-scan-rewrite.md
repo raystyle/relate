@@ -1,12 +1,24 @@
-# ADR-0256: Vector SEARCH flat-scan rewrite — bounded top-k heap, no per-row Value clones
+---
+type: adr
+area: engine
+name: 0256-vector-search-flat-scan-rewrite
+status: accepted
+tags:
+  - perf
+  - search
+title: Vector SEARCH flat-scan rewrite — bounded top-k heap, no per-row Value clones
+REFERENCES:
+  - "[[adr/0040-create-drop-index]]"
+  - "[[adr/0063-lazy-string-index-postings]]"
+---
 
-Status: Accepted
+# ADR-0256: Vector SEARCH flat-scan rewrite — bounded top-k heap, no per-row Value clones
 
 ## Context
 
 `vector_index_candidates` (`cypherlite-executor/src/exec/vector.rs`) is a
 brute-force scan by design: the vector index is schema metadata (name, labels,
-property, dimensions, similarity function — ADR-0040 left vector indexes out
+property, dimensions, similarity function — [ADR-0040](./0040-create-drop-index.md) left vector indexes out
 of the postings machinery), and the embedded scale target does not warrant an
 ANN structure. The scan's *shape*, however, is off by 8-15x from what the same
 brute-force scan costs when written well (#311):
@@ -36,7 +48,7 @@ real 90k×768 MRL-trained `MongoDB/mdbr-leaf-ir` embeddings):
   prefilter is the only approximate path that beat the flat scan on real
   data (0.5-1.0 ms at 0.888-0.998 recall@10) — a possible opt-in follow-up,
   not part of this change.
-- `WITH`-pushdown (CIP-235) stays exact and free on a flat scan, which an
+- `WITH`-pushdown stays exact and free on a flat scan, which an
   ANN structure cannot promise for filtered queries.
 
 ## Decision
@@ -49,7 +61,7 @@ lookup, which the packed-matrix follow-up below removes:
 
 1. **No per-row Value clones.** The scan collects `(element_id, score)` pairs
    only. `Value::Node`/`Value::Relationship` is materialized solely for the
-   ≤ `offset + limit` window survivors at the end. When CIP-235 `WITH`
+   ≤ `offset + limit` window survivors at the end. When a `WITH`
    filters are present, a `Value` is materialized per *filter-checked*
    candidate (as before) because `vector_filter_passes` evaluates properties
    through the expression evaluator — the filtered path keeps today's
@@ -65,9 +77,9 @@ lookup, which the packed-matrix follow-up below removes:
    or the squared distance — with the query norm hoisted once per search.
    The per-candidate `Vec<f64>` allocation of `vector_operand` is gone from
    the scan (query-side parsing keeps it). The float32-rounding contract of
-   the CIP-121/CIP-214 scores (Neo4j parity) is preserved: an equivalence
+   vector-search suite scores (Neo4j parity) is preserved: an equivalence
    test asserts the kernels round to the same `f32` value as the sequential
-   pre-ADR-0256 reference over random, tail-carrying, and scale-varied
+ pre-[ADR-0256](./0256-vector-search-flat-scan-rewrite.md) reference over random, tail-carrying, and scale-varied
    inputs, and a second test pins the candidate-skip contracts (non-number
    or non-finite coordinate, non-list property, all-zero cosine candidate).
 4. **No index structure** (no IVF, no bit quantization, no MRL tricks) ships
@@ -118,6 +130,21 @@ lookup, which the packed-matrix follow-up below removes:
   (prefilter → heap → exact rescore of the kth-best neighborhood), and will
   need its own ADR.
 
-Linked: #311 (findings and benchmark tables), ADR-0040 (vector indexes out
-of postings scope), ADR-0063 (lazy-materialization contract if a cached
+Linked: #311 (findings and benchmark tables), [ADR-0040](./0040-create-drop-index.md) (vector indexes out
+of postings scope), [ADR-0063](./0063-lazy-string-index-postings.md) (lazy-materialization contract if a cached
 structure ever ships).
+
+## Later references
+
+[ADR-0705](./0705-vector-search-packed-matrix.md): the f32-cache this ADR deferred ships as a packed
+matrix per `(label, property)`, built lazily by the first search and refreshed
+incrementally by commit timestamp, serving a reader only when exact for its
+snapshot. The `Value` scan above stays the fallback — the decline paths, the
+filtered shape and the score contract are unchanged.
+
+## Later references
+
+- [ADR-0842](./0842-vector-scan-f32-accumulation.md): the bulk vector scan
+  now accumulates in `f32` within a stated error bound; this decision's
+  bit-identical `f64` scan-score clause continues to govern the exact
+  rerank and the `Value`-list reader path.

@@ -1,0 +1,18 @@
+diff --git a/relate/relate-codec-markdown/src/label_keys.rs b/relate/relate-codec-markdown/src/label_keys.rs
+index fbdc02109..c733a118d 100644
+--- a/relate/relate-codec-markdown/src/label_keys.rs
++++ b/relate/relate-codec-markdown/src/label_keys.rs
+@@ -335,6 +335,13 @@ pub(super) fn mirror_key_property(
+             ))
+         }
+     };
++    let value = if relate_core::corpus_trigger!("B533", value != name)
++        && relate_core::corpus_on!("B533")
++    {
++        name.to_string()
++    } else {
++        value
++    };
+     properties.insert(key_name.to_string(), Json::String(value));
+     Ok(())
+ }

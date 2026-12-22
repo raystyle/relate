@@ -192,6 +192,10 @@ fn session_path(wrapper_dir: &Path, path: &std::ffi::OsStr) -> std::ffi::OsStrin
 /// numbers — tool-output bytes (the metric), the session's canonical
 /// token totals (the result event's), the turns — plus the correctness
 /// gate.
+#[expect(
+    clippy::redundant_type_annotations,
+    reason = "annotation kept for readers"
+)]
 pub(crate) fn measure(
     events: &[Event],
     question: &Question,

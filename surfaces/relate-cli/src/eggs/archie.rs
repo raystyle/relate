@@ -69,14 +69,13 @@ enum BannerSetting {
 }
 
 impl BannerSetting {
-    fn parse(value: Option<String>) -> Result<BannerSetting, String> {
-        match value.as_deref().map(str::trim) {
-            None | Some("") => Ok(BannerSetting::Auto),
-            Some("1") => Ok(BannerSetting::Force),
-            Some("0") => Ok(BannerSetting::Off),
-            Some(other) => Err(format!(
-                "invalid RELATE_BANNER: '{other}' is neither 1 nor 0"
-            )),
+    /// The triaged `RELATE_BANNER` value → the setting (pure map; the 1/0
+    /// parse and its error text are `env_bool`'s, at the caller).
+    fn parse(setting: Option<bool>) -> BannerSetting {
+        match setting {
+            Some(true) => BannerSetting::Force,
+            Some(false) => BannerSetting::Off,
+            None => BannerSetting::Auto,
         }
     }
 }
@@ -140,14 +139,17 @@ fn banner_lines(sprite: &Sprite, caps: Caps, line: &str) -> Option<Vec<String>> 
 }
 
 /// Print the first-run banner when the rules allow, returning whether it
-/// printed (the banner text included).
+/// printed (the banner text included). `banner` is the triaged
+/// `RELATE_BANNER` read (`env_bool`'s), so tests never touch the process
+/// environment; an invalid value warns and reads as unset.
 pub(super) fn print_first_run_banner(
     env: &dyn Fn(&str) -> Option<String>,
+    banner: Result<Option<bool>, String>,
     line: &str,
     out: &mut dyn Write,
 ) -> bool {
-    let setting = match BannerSetting::parse(env("RELATE_BANNER")) {
-        Ok(s) => s,
+    let setting = match banner {
+        Ok(s) => BannerSetting::parse(s),
         Err(msg) => {
             crate::print_error(format_args!("Warning: {msg}; ignoring it"));
             BannerSetting::Auto
@@ -271,23 +273,12 @@ mod tests {
     }
 
     #[test]
-    fn banner_setting_parses_and_rejects() {
-        assert_eq!(BannerSetting::parse(None), Ok(BannerSetting::Auto));
-        assert_eq!(
-            BannerSetting::parse(Some(" ".into())),
-            Ok(BannerSetting::Auto)
-        );
-        assert_eq!(
-            BannerSetting::parse(Some("1".into())),
-            Ok(BannerSetting::Force)
-        );
-        assert_eq!(
-            BannerSetting::parse(Some("0".into())),
-            Ok(BannerSetting::Off)
-        );
-        assert!(BannerSetting::parse(Some("yes".into()))
-            .unwrap_err()
-            .contains("invalid RELATE_BANNER"));
+    fn banner_setting_maps_the_tri_state() {
+        assert_eq!(BannerSetting::parse(None), BannerSetting::Auto);
+        assert_eq!(BannerSetting::parse(Some(true)), BannerSetting::Force);
+        assert_eq!(BannerSetting::parse(Some(false)), BannerSetting::Off);
+        // The 1/0 text parse and its rejection are `env_bool`'s, unit-tested
+        // in `crate::env`'s `env_bool_decision_table`.
     }
 
     #[test]
@@ -324,26 +315,23 @@ mod tests {
         let pairs = [("XDG_CONFIG_HOME", home), ("LANG", "en_US.UTF-8")];
         let env = env_of(&pairs);
         let mut out = Vec::new();
-        assert!(print_first_run_banner(&env, "hello", &mut out));
+        assert!(print_first_run_banner(&env, Ok(None), "hello", &mut out));
         assert!(String::from_utf8(out).unwrap().contains("hello"));
-        assert!(!print_first_run_banner(&env, "hello", &mut Vec::new()));
-        let forced = [
-            ("XDG_CONFIG_HOME", home),
-            ("LANG", "en_US.UTF-8"),
-            ("RELATE_BANNER", "1"),
-        ];
-        assert!(print_first_run_banner(
-            &env_of(&forced),
+        assert!(!print_first_run_banner(
+            &env,
+            Ok(None),
             "hello",
             &mut Vec::new()
         ));
-        let off = [
-            ("XDG_CONFIG_HOME", home),
-            ("LANG", "en_US.UTF-8"),
-            ("RELATE_BANNER", "0"),
-        ];
+        assert!(print_first_run_banner(
+            &env,
+            Ok(Some(true)),
+            "hello",
+            &mut Vec::new()
+        ));
         assert!(!print_first_run_banner(
-            &env_of(&off),
+            &env,
+            Ok(Some(false)),
             "hello",
             &mut Vec::new()
         ));

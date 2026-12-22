@@ -21,16 +21,14 @@ pub(crate) struct MergeKeys {
 }
 
 impl MergeKeys {
-    /// The key properties for a node label: the `--merge-key` override
-    /// when one was given (explicit user intent wins), else the
-    /// constraint-derived key, else none — unkeyed.
+    /// The key properties for a node label, or none — unkeyed. The table
+    /// already holds the winner; [`read_merge_keys`] decides precedence.
     pub(crate) fn node_key(&self, label: &str) -> Option<&[String]> {
         self.nodes.get(label).map(Vec::as_slice)
     }
 
-    /// The key properties for a relationship type: the `--rel-key`
-    /// override when one was given, else the constraint-derived key,
-    /// else none — structural (ADR-0401 §5).
+    /// The key properties for a relationship type, or none — structural
+    /// (ADR-0401 §5). Precedence is decided in [`read_merge_keys`].
     pub(crate) fn rel_key(&self, rel_type: &str) -> Option<&[String]> {
         self.rels.get(rel_type).map(Vec::as_slice)
     }
@@ -41,8 +39,9 @@ impl MergeKeys {
 /// uniqueness, so both are merge keys — projected per label/type. A label
 /// with several such constraints uses the alphabetically-first constraint
 /// name's properties. `node_overrides` / `rel_overrides` are the parsed
-/// `--merge-key` / `--rel-key` values; both win over the
-/// constraint-derived key for their label or type (ADR-0401 §5).
+/// `--merge-key` / `--rel-key` values; precedence is decided here, once:
+/// an override (explicit user intent) beats the constraint-derived key
+/// for its label or type, which beats no key (ADR-0401 §5).
 pub(crate) fn read_merge_keys(
     conn: &mut Connection,
     node_overrides: &BTreeMap<String, Vec<String>>,
@@ -54,14 +53,13 @@ pub(crate) fn read_merge_keys(
     let columns: Vec<&str> = result.header.columns.iter().map(String::as_str).collect();
     let mut constraints: Vec<(String, bool, String, Vec<String>)> = Vec::new();
     for row in &result.rows {
-        // One typed read of the five YIELD columns: a missing or mistyped
-        // column is this row's own error, never a silent skip (F-1-13).
+        // Typed reads of the YIELD columns: a missing or mistyped column
+        // is this row's own error, never a silent skip (F-1-13).
         let row: BTreeMap<&str, &Value> = columns.iter().copied().zip(row.iter()).collect();
         let name = required_str(row.get("name").copied(), "name")?;
         let kind = required_str(row.get("type").copied(), "type")?;
         let entity_type = required_str(row.get("entityType").copied(), "entityType")?;
         let labels = required_string_list(row.get("labelsOrTypes").copied(), "labelsOrTypes")?;
-        let properties = required_string_list(row.get("properties").copied(), "properties")?;
         // The kind's entity prefix must equal entityType (F-4-1/2), and only
         // uniqueness and key shapes are merge keys; existence and property
         // type constraints are not.
@@ -84,6 +82,11 @@ pub(crate) fn read_merge_keys(
         let [label] = labels.as_slice() else {
             continue;
         };
+        // Only a row that can be a merge key carries `properties`: the
+        // graph-type endpoint constraints (`RELATIONSHIP_SOURCE_LABEL`,
+        // `RELATIONSHIP_TARGET_LABEL`) report it as null and are skipped
+        // above by their shape, so the typed read waits until here.
+        let properties = required_string_list(row.get("properties").copied(), "properties")?;
         if properties.is_empty() {
             return Err(LoadError::Engine(format!(
                 "SHOW CONSTRAINTS row {name:?} has no properties"
@@ -214,6 +217,32 @@ mod tests {
             keys.node_key("Event"),
             Some(&["tenant".to_string(), "code".to_string()][..])
         );
+    }
+
+    /// A graph type that declares relationship endpoints adds
+    /// `RELATIONSHIP_SOURCE_LABEL` / `RELATIONSHIP_TARGET_LABEL` constraints
+    /// whose `properties` is null; they are not merge keys and must not
+    /// stop the read (GH #1332). The node key beside them still derives.
+    #[test]
+    fn endpoint_constraints_with_null_properties_are_skipped() {
+        let db = Database::open(":memory:").unwrap();
+        let mut conn = db.connect().unwrap();
+        conn.query(
+            "ALTER CURRENT GRAPH TYPE SET { (p:Person => {id :: STRING NOT NULL}) \
+             REQUIRE p.id IS KEY, (:Person)-[:KNOWS =>]->(:Person) }",
+        )
+        .unwrap();
+        let shown = conn
+            .query("SHOW CONSTRAINTS YIELD type, properties WHERE properties IS NULL RETURN type")
+            .unwrap();
+        assert_eq!(
+            shown.rows.len(),
+            2,
+            "the graph type must produce the two null-properties endpoint rows"
+        );
+        let keys = read_merge_keys(&mut conn, &BTreeMap::new(), &BTreeMap::new()).unwrap();
+        assert_eq!(keys.node_key("Person"), Some(&["id".to_string()][..]));
+        assert_eq!(keys.rel_key("KNOWS"), None);
     }
 
     /// A `--merge-key` override wins over the constraint-derived key for

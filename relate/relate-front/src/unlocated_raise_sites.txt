@@ -1,0 +1,40 @@
+# Semantic raise sites the guard (`raise_sites_tests.rs`) sees unlocated at construction, with why
+# that is sound (ADR-0867). One line per `file::function | reason`; the list only shrinks.
+ast/collect.rs::admit_value_binding | VALUE-definition bindings (preview) carry no name span, and the reference oracle lacks the preview
+ast/collect.rs::check_name_defined | constructor: every caller locates the error (`at_node` or `.located`)
+ast/tree.rs::nesting_depth_error | no reference counterpart: a Relate-specific limit or policy
+call_scope/mod.rs::duplicate_outer_variable | constructor: every caller locates the error (`at_node` or `.located`)
+call_scope/mod.rs::reject_naked_call_shape | located at the enclosing clause by its walker, unless a finer site claims it first
+call_scope/mod.rs::shadow_error | located at the enclosing clause by its walker, unless a finer site claims it first
+call_scope/walk.rs::return_exports | located at the enclosing clause by its walker, unless a finer site claims it first
+local_callables/validate.rs::rejection | no reference counterpart: a Relate-specific limit or policy (local callables are a Relate extension)
+lower/search_filter.rs::invalid_fulltext_family_error | raised at lowering from the IR; SEARCH is a preview feature the reference oracle lacks
+lower/search_filter.rs::invalid_predicate_error | raised at lowering from the IR; SEARCH is a preview feature the reference oracle lacks
+validate/aggregation/mod.rs::aggregate_arity_rejection | constructor: every caller locates the error (`at_node` or `.located`)
+validate/aggregation/mod.rs::check_agg_args_with | constructor: every caller locates the error (`at_node` or `.located`)
+validate/aggregation/non_aggregating.rs::reject_aggregation | constructor: every caller locates the error (`at_node` or `.located`)
+validate/aggregation/order_by/projection.rs::check_subquery_correlation | not yet located: the name carries no span here (the walk records names only)
+validate/boolean_position.rs::boolean_mismatch | constructor: every caller locates the error (`at_node` or `.located`)
+validate/boolean_position.rs::list_coercion_error | constructor: every caller locates the error (`at_node` or `.located`)
+validate/delete.rs::check_delete_target | constructor: every caller locates the error (`at_node` or `.located`)
+validate/dynamic.rs::dynamic_access_error | constructor: every caller locates the error (`at_node` or `.located`)
+validate/expressions/kind_rules.rs::reject_operand_kind | constructor: every caller locates the error (`at_node` or `.located`)
+validate/functions.rs::unknown_function_error | constructor: every caller locates the error (`at_node` or `.located`)
+validate/match_shape.rs::out_of_scope_group_reference | constructor: every caller locates the error (`at_node` or `.located`)
+validate/match_shape.rs::unbound_shortest_path_endpoint | constructor: every caller locates the error (`at_node` or `.located`)
+validate/page_bounds.rs::check_page_constant | constructor: every caller locates the error (`at_node` or `.located`)
+validate/page_bounds.rs::check_page_negative | constructor: every caller locates the error (`at_node` or `.located`)
+validate/safe_mode.rs::safe_mode_violation | no reference counterpart: a Relate-specific limit or policy (safe mode)
+validate/scope/pattern_usage.rs::collect_element_usages | unreachable from parsed text: a hand-built AST only
+validate/search.rs::check_window_slot | constructor: every caller locates the error (`at_node` or `.located`) (the MATCH clause)
+validate/search.rs::validate_search_clause_rules | constructor: every caller locates the error (`at_node` or `.located`) (the MATCH clause)
+validate/self_reference.rs::self_reference_error | constructor: every caller locates the error (`at_node` or `.located`)
+validate/set_map_source.rs::non_map_source | constructor: every caller locates the error (`at_node` or `.located`)
+validate/show.rs::not_allowed_on_system_database | constructor: every caller locates the error (`at_node` or `.located`)
+validate/static_arithmetic.rs::check_quantifier_arithmetic | constructor: every caller locates the error (`at_node` or `.located`) (the call)
+validate/static_calls.rs::check_builtin_arity | constructor: every caller locates the error (`at_node` or `.located`) (the call)
+validate/static_calls.rs::check_path_construct_arity | constructor: every caller locates the error (`at_node` or `.located`) (the expression)
+validate/static_calls.rs::check_path_selector | constructor: every caller locates the error (`at_node` or `.located`)
+validate/static_literal.rs::reject_static_type | constructor: every caller locates the error (`at_node` or `.located`)
+validate/structure/expression_body.rs::validate_expression_body | constructor: every caller locates the error (`at_node` or `.located`) (the body's last clause)
+validate/structure/traversal.rs::check_hop_bound | no reference counterpart: a Relate-specific limit or policy (the traversal depth cap)

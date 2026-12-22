@@ -2,6 +2,8 @@
 //! one implementation, one gate, one vocabulary — asserted here so both
 //! surfaces' suites can stay about their own transport and lifecycle.
 
+use relate::Database;
+
 use super::*;
 
 /// A fresh in-memory store and the connection the tool layer runs over.
@@ -14,7 +16,7 @@ fn store() -> (Database, Connection) {
 /// Run one tool call over a fresh store, returning the outcome.
 fn run(name: &str, arguments: Json) -> Result<ToolOutcome, ToolError> {
     let (_db, mut conn) = store();
-    Tools::new(&mut conn, Limits::shipped()).call(name, &arguments)
+    Tools::new(&mut conn, Limits::shipped()).call(name, arguments.as_object().expect("an object"))
 }
 
 /// The counters of the first result of a written statement.
@@ -67,6 +69,129 @@ fn read_cypher_returns_the_rows_and_refuses_a_write() {
         .unwrap_err(),
         ToolError::ReadOnly
     );
+}
+
+/// `queryType` reports `r` for a read-only `LOAD CSV` and a dead write
+/// (ADR-0937), but both stay write-routed: the read tool refuses them (no
+/// host file read, no reliance on the constant fold) and the write tool
+/// admits the dead write.
+#[test]
+fn read_cypher_refuses_load_csv_and_dead_writes_and_write_cypher_admits_them() {
+    let (_db, mut conn) = store();
+    for statement in [
+        "LOAD CSV FROM 'file:///x.csv' AS r RETURN r",
+        "MATCH (n) WHERE false CREATE (:Zed)",
+    ] {
+        let err = Tools::new(&mut conn, Limits::shipped())
+            .call(
+                READ_CYPHER,
+                serde_json::json!({"statement": statement})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap_err();
+        assert_eq!(err, ToolError::ReadOnly, "{statement}");
+    }
+    let count = conn.query("MATCH (n:Zed) RETURN count(n) AS c").unwrap();
+    assert_eq!(count.rows[0][0], relate::Value::Int(0));
+
+    let classified = conn
+        .classify("MATCH (n) WHERE false CREATE (:Zed)", BTreeMap::new())
+        .unwrap();
+    assert_eq!(classified.header.query_type, QueryType::Read);
+    assert!(classified.is_write_routed());
+    Tools::new(&mut conn, Limits::shipped())
+        .call(
+            WRITE_CYPHER,
+            serde_json::json!({"statement": "MATCH (n) WHERE false CREATE (:Zed)"})
+                .as_object()
+                .unwrap(),
+        )
+        .expect("the write tool admits a dead write");
+}
+
+/// The gate classifies the statement as sent (`Connection::classify`), so
+/// the preambles a wrapped `EXPLAIN` could never parse now classify: a
+/// PROFILEd read is served, a PROFILEd write is refused as the write it
+/// wraps (and never executes), and a caller-typed EXPLAIN classifies its
+/// inner statement.
+#[test]
+fn read_cypher_classifies_the_preamble_forms_as_sent() {
+    let outcome = run(
+        READ_CYPHER,
+        serde_json::json!({"statement": "PROFILE MATCH (n) RETURN n"}),
+    )
+    .unwrap();
+    let ToolOutcome::Query(outcome) = outcome else {
+        panic!("a PROFILEd read answers a query outcome");
+    };
+    assert_eq!(outcome.classified.header.query_type, QueryType::Read);
+
+    // PROFILE executes through normal dispatch when run; the gate only
+    // ever plans it, and refuses the write it wraps.
+    let (_db, mut conn) = store();
+    let mut tools = Tools::new(&mut conn, Limits::shipped());
+    assert_eq!(
+        tools
+            .call(
+                READ_CYPHER,
+                args!({"statement": "PROFILE CREATE (n:Profiled)"}),
+            )
+            .unwrap_err(),
+        ToolError::ReadOnly
+    );
+    let count = conn
+        .query("MATCH (n:Profiled) RETURN count(n) AS c")
+        .unwrap();
+    assert_eq!(count.rows[0][0], Value::Int(0), "the gate executed nothing");
+
+    // A caller-typed EXPLAIN (CYPHER-prefixed included) plans its inner
+    // statement — no doubled-preamble parse error.
+    for statement in [
+        "EXPLAIN MATCH (n) RETURN n",
+        "CYPHER 25 EXPLAIN MATCH (n) RETURN n",
+    ] {
+        let outcome = run(READ_CYPHER, serde_json::json!({"statement": statement}));
+        assert!(
+            matches!(outcome, Ok(ToolOutcome::Query(_))),
+            "{statement}: {outcome:?}"
+        );
+    }
+}
+
+/// A syntax error quotes the statement as sent — the caller's own echo and
+/// caret column, never the `EXPLAIN`-wrapped text the gate used to plan —
+/// identical to what a plain engine run of the same statement reports.
+#[test]
+fn read_cypher_reports_a_syntax_error_against_the_statement_as_sent() {
+    let (_db, mut conn) = store();
+    for (statement, caret) in [
+        ("MATCH (n RETURN n", format!("  {}^", " ".repeat(9))),
+        (
+            "CYPHER 25 MATCH (n RETURN n",
+            format!("  {}^", " ".repeat(19)),
+        ),
+    ] {
+        // The reference text first: a plain run of the same statement.
+        let ran = relate::client_message(&conn.query(statement).unwrap_err()).into_owned();
+        let error = Tools::new(&mut conn, Limits::shipped())
+            .call(READ_CYPHER, args!({"statement": statement}))
+            .map(|_| ())
+            .unwrap_err();
+        let ToolError::Engine { detail } = &error else {
+            panic!("a syntax error is the engine's own text: {error}");
+        };
+        assert_eq!(detail, &ran, "{statement}");
+        assert!(
+            detail.contains(statement),
+            "{statement} echoed as sent: {detail}"
+        );
+        assert!(!detail.contains("EXPLAIN"), "{statement}: {detail}");
+        assert!(
+            detail.lines().nth(2) == Some(caret.as_str()),
+            "{statement}: the caret sits at the caller's column: {detail}"
+        );
+    }
 }
 
 #[test]
@@ -153,7 +278,7 @@ fn the_caps_refuse_before_the_engine() {
         tools
             .call(
                 WRITE_CYPHER,
-                &serde_json::json!({"statement": "UNWIND $rows AS row CREATE (n:N {id: row.id})"}),
+                args!({"statement": "UNWIND $rows AS row CREATE (n:N {id: row.id})"}),
             )
             .unwrap_err(),
         ToolError::StatementTooLarge { limit: 16 }
@@ -162,7 +287,7 @@ fn the_caps_refuse_before_the_engine() {
         tools
             .call(
                 WRITE_CYPHER,
-                &serde_json::json!({
+                args!({
                     "statement": "X",
                     "parameters": {"rows": [{"id": 1}, {"id": 2}, {"id": 3}]},
                 }),
@@ -174,7 +299,7 @@ fn the_caps_refuse_before_the_engine() {
         tools
             .call(
                 BATCH_CYPHER,
-                &serde_json::json!({"statements": [{"statement": "X"}, {"statement": "Y"}]}),
+                args!({"statements": [{"statement": "X"}, {"statement": "Y"}]}),
             )
             .unwrap_err(),
         ToolError::TooManyStatements { count: 2, limit: 1 }
@@ -187,27 +312,22 @@ fn a_malformed_payload_names_what_is_missing() {
     let mut tools = Tools::new(&mut conn, Limits::shipped());
     for (call, detail) in [
         (
-            tools.call(WRITE_CYPHER, &serde_json::json!({})),
+            tools.call(WRITE_CYPHER, args!({})),
             "missing string \"statement\"",
         ),
         (
             tools.call(
                 WRITE_CYPHER,
-                &serde_json::json!({"statement": "RETURN 1", "parameters": 4}),
+                args!({"statement": "RETURN 1", "parameters": 4}),
             ),
             "\"parameters\" must be an object",
         ),
         (
-            tools.call(BATCH_CYPHER, &serde_json::json!({})),
+            tools.call(BATCH_CYPHER, args!({})),
             "missing array \"statements\"",
         ),
-        // A non-object arguments object names the member it malformed.
         (
-            tools.call(READ_CYPHER, &serde_json::json!(4)),
-            "\"arguments\" must be an object",
-        ),
-        (
-            tools.call(BATCH_CYPHER, &serde_json::json!({"statements": [4]})),
+            tools.call(BATCH_CYPHER, args!({"statements": [4]})),
             "statements[0] must be an object",
         ),
     ] {
@@ -227,15 +347,25 @@ fn call_parts_reads_the_name_and_arguments() {
     let params = serde_json::json!({"name": "read_cypher", "arguments": {"statement": "RETURN 1"}});
     let (name, arguments) = call_parts(Some(&params)).unwrap();
     assert_eq!(name, READ_CYPHER);
-    assert_eq!(*arguments, serde_json::json!({"statement": "RETURN 1"}));
-    // Absent arguments is the empty call, not a refusal.
-    let params = serde_json::json!({"name": "get_schema"});
-    assert_eq!(*call_parts(Some(&params)).unwrap().1, Json::Null);
+    assert_eq!(arguments, args!({"statement": "RETURN 1"}));
+    // Absent or null arguments is the empty call, not a refusal.
     for params in [
-        Json::Null,
-        serde_json::json!({}),
-        serde_json::json!({"name": 4}),
+        serde_json::json!({"name": "get_schema"}),
+        serde_json::json!({"name": "get_schema", "arguments": null}),
     ] {
+        assert!(call_parts(Some(&params)).unwrap().1.is_empty());
+    }
+    // A non-object arguments is refused in the one shared wording.
+    assert_eq!(
+        call_parts(Some(
+            &serde_json::json!({"name": "read_cypher", "arguments": 4})
+        ))
+        .unwrap_err(),
+        ToolError::InvalidParams {
+            detail: "\"arguments\" must be an object".to_string()
+        }
+    );
+    for params in [Json::Null, serde_json::json!({})] {
         assert_eq!(
             call_parts(Some(&params)).unwrap_err(),
             ToolError::InvalidParams {
@@ -243,6 +373,12 @@ fn call_parts_reads_the_name_and_arguments() {
             }
         );
     }
+    assert_eq!(
+        call_parts(Some(&serde_json::json!({"name": 4}))).unwrap_err(),
+        ToolError::InvalidParams {
+            detail: "\"name\" must be a string".to_string()
+        }
+    );
     assert_eq!(
         call_parts(Some(&serde_json::json!([1]))).unwrap_err(),
         ToolError::InvalidParams {
@@ -303,205 +439,62 @@ fn the_shipped_limits_are_the_kit_numbers() {
     assert_eq!(Limits::default(), limits);
 }
 
+/// Null is absent for every optional member: `parameters.rows: null` is not
+/// a shape error, exactly like a null `parameters` or `arguments`.
 #[test]
-fn get_schema_lists_a_labels_properties() {
-    let (db, mut conn) = store();
-    conn.query("CREATE (n:Person {name: 'Ada'})").unwrap();
-    let schema: Json =
-        serde_json::from_str(&get_schema_json(&db, Some(100)).unwrap()).expect("a schema map");
-    assert!(
-        schema.to_string().contains("Person"),
-        "the schema names the label: {schema}"
-    );
-    // An explicit full scan is the same shape.
-    assert!(get_schema_json(&db, None).is_ok());
-}
-
-// ---------------------------------------------------------------------
-// The product server's face: the same table, its two policies on top
-// ---------------------------------------------------------------------
-
-/// A server over a fresh in-memory store.
-fn server() -> McpServer {
-    McpServer::new(
-        Database::open(":memory:").unwrap(),
-        crate::server::McpServerConfig::default(),
-    )
-}
-
-fn tool_names(specs: &Json) -> Vec<&str> {
-    specs["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|tool| tool["name"].as_str().unwrap())
-        .collect()
-}
-
-#[test]
-fn the_server_lists_the_product_rows_under_its_namespace() {
-    let specs = tool_specs(&server());
-    assert_eq!(tool_names(&specs), [WRITE_CYPHER, READ_CYPHER, GET_SCHEMA]);
-    // The kit's annotations, not a per-surface copy.
-    assert_eq!(
-        specs["tools"][1]["annotations"]["readOnlyHint"],
-        serde_json::json!(true)
-    );
-    assert_eq!(
-        specs["tools"][0]["annotations"]["destructiveHint"],
-        serde_json::json!(true)
-    );
-    // The read tool's input schema is the shared one: a statement and its
-    // parameters.
-    assert_eq!(
-        specs["tools"][1]["inputSchema"]["required"],
-        serde_json::json!(["statement"])
-    );
-
-    let namespaced = McpServer::new(
-        Database::open(":memory:").unwrap(),
-        crate::server::McpServerConfig {
-            namespace: "db1".to_string(),
-            ..crate::server::McpServerConfig::default()
-        },
-    );
-    assert_eq!(
-        tool_names(&tool_specs(&namespaced)),
-        [
-            format!("db1-{WRITE_CYPHER}"),
-            format!("db1-{READ_CYPHER}"),
-            format!("db1-{GET_SCHEMA}")
-        ]
-    );
-}
-
-#[test]
-fn a_read_only_server_hides_and_rejects_the_writing_tool() {
-    let read_only = McpServer::new(
-        Database::open(":memory:").unwrap(),
-        crate::server::McpServerConfig {
-            read_only: true,
-            ..crate::server::McpServerConfig::default()
-        },
-    );
-    assert_eq!(
-        tool_names(&tool_specs(&read_only)),
-        [READ_CYPHER, GET_SCHEMA]
-    );
-    assert_eq!(
-        call_tool(
-            &read_only,
-            WRITE_CYPHER,
-            &serde_json::json!({"statement": "CREATE (n)"}),
-        )
-        .unwrap_err(),
-        format!("unknown tool '{WRITE_CYPHER}'")
-    );
-}
-
-/// The tool results keep the product server's envelope contract: rows under
-/// `rows` with the engine's column types for a read, the counters under
-/// `stats` for a write.
-#[test]
-fn the_tool_results_carry_the_canonical_envelope() {
-    let server = server();
-    let counters = call_tool(
-        &server,
-        WRITE_CYPHER,
-        &serde_json::json!({
-            "statement": "CREATE (n:Person {name: $name})",
-            "parameters": {"name": "Ada"},
-        }),
-    )
-    .unwrap();
-    let counters: Json = serde_json::from_str(&counters).unwrap();
-    assert_eq!(counters["stats"]["nodes_created"], serde_json::json!(1));
-
-    let rows = call_tool(
-        &server,
+fn null_rows_is_absent_like_every_optional_member() {
+    let outcome = run(
         READ_CYPHER,
-        &serde_json::json!({"statement": "MATCH (n:Person) RETURN n.name AS name"}),
+        serde_json::json!({"statement": "RETURN 1 AS x", "parameters": {"rows": null}}),
     )
     .unwrap();
-    let rows: Json = serde_json::from_str(&rows).unwrap();
-    assert_eq!(rows["rows"], serde_json::json!([{"name": "Ada"}]));
-    assert_eq!(rows["columnTypes"], serde_json::json!(["STRING"]));
-    // The classification plan rides the result (LABS-418, ADR-0381).
-    assert_eq!(rows["plan"]["schema"], serde_json::json!("relate.plan/v1"));
-}
-
-/// ADR-0491: both cypher tools carry the executed statement's phase split —
-/// `parse_ms` / `plan_ms` / `execute_ms` beside the envelope's
-/// `elapsed_ms` — as non-negative milliseconds whose sum never exceeds
-/// the total (§4: the phases partition the window the total spans).
-#[test]
-fn the_tool_results_carry_the_phase_split_beside_elapsed_ms() {
-    let server = server();
-    let rows = call_tool(
-        &server,
+    assert!(matches!(outcome, ToolOutcome::Query(_)));
+    let outcome = run(
         READ_CYPHER,
-        &serde_json::json!({"statement": "RETURN 1 AS n"}),
+        serde_json::json!({"statement": "RETURN 1 AS x", "parameters": null}),
     )
     .unwrap();
-    let envelope: Json = serde_json::from_str(&rows).unwrap();
-    let elapsed = envelope["elapsed_ms"].as_f64().expect("elapsed_ms");
-    let mut sum = 0.0;
-    for key in ["parse_ms", "plan_ms", "execute_ms"] {
-        let ms = envelope[key]
-            .as_f64()
-            .unwrap_or_else(|| panic!("{key} must be a JSON number: {envelope}"));
-        assert!(ms >= 0.0, "{key} is a non-negative duration: {ms}");
-        sum += ms;
-    }
-    assert!(
-        sum <= elapsed,
-        "the phases partition the total's window (ADR-0491 §4): {sum} > {elapsed}"
-    );
+    assert!(matches!(outcome, ToolOutcome::Query(_)));
 }
 
-/// A guard refusal reaches the client as the shared text, and an engine
-/// failure keeps the server's `Error:` convention.
+/// ADR-0692: a call's `timeout_seconds` is its statement budget, resolved
+/// against the host's policy; a statement past it fails with the typed
+/// timeout and the connection stays usable.
 #[test]
-fn the_guard_and_engine_refusals_keep_their_texts() {
-    let server = server();
-    assert_eq!(
-        call_tool(
-            &server,
+fn a_call_timeout_seconds_bounds_its_statement() {
+    let (_db, mut conn) = store();
+    let mut tools =
+        Tools::new(&mut conn, Limits::shipped()).with_timeout(relate::TimeoutPolicy::SERVED);
+    let error = tools
+        .call(
             READ_CYPHER,
-            &serde_json::json!({"statement": "CREATE (n)"}),
+            args!({
+                "statement": "UNWIND range(1, 2000000000) AS x RETURN count(x) AS n",
+                "timeout_seconds": 0.2,
+            }),
         )
-        .unwrap_err(),
-        READ_ONLY_REJECTION
+        .map(|_| ())
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("query timed out after 200ms"),
+        "{error}"
     );
-    assert_eq!(
-        call_tool(
-            &server,
-            WRITE_CYPHER,
-            &serde_json::json!({"statement": "MATCH (n) RETURN n"}),
-        )
-        .unwrap_err(),
-        WRITE_ONLY_REJECTION
-    );
-    let engine = call_tool(
-        &server,
-        READ_CYPHER,
-        &serde_json::json!({"statement": "MATCH (n RETURN n"}),
-    )
-    .unwrap_err();
-    assert!(engine.starts_with("Error: "), "{engine}");
+    let ok = tools.call(READ_CYPHER, args!({"statement": "RETURN 1 AS one"}));
+    assert!(ok.is_ok(), "the connection stays usable");
 }
 
-/// `get_schema` answers the schema map, and an unknown prefix is an unknown
-/// tool.
 #[test]
-fn get_schema_answers_the_map_and_unknown_names_are_refused() {
-    let server = server();
-    assert_eq!(
-        call_tool(&server, "drop_everything", &serde_json::json!({})).unwrap_err(),
-        "unknown tool 'drop_everything'"
-    );
-    let schema: Json =
-        serde_json::from_str(&call_tool(&server, GET_SCHEMA, &serde_json::json!({})).unwrap())
-            .expect("the schema map is JSON");
-    assert!(schema.get("labels").is_some() || schema.get("nodes").is_some() || schema.is_object());
+fn a_bad_timeout_seconds_is_invalid_params() {
+    for bad in [serde_json::json!(-1), serde_json::json!("soon")] {
+        let error = run(
+            READ_CYPHER,
+            serde_json::json!({"statement": "RETURN 1", "timeout_seconds": bad}),
+        )
+        .map(|_| ())
+        .unwrap_err();
+        assert!(
+            matches!(error, ToolError::InvalidParams { .. }),
+            "{error:?}"
+        );
+    }
 }

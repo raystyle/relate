@@ -1,6 +1,6 @@
 {
   "name": "@relate/relate-linux-arm64",
-  "version": "1.0.0",
+  "version": "1.7.1",
   "description": "Linux arm64 (glibc) native library for @relate/relate",
   "license": "Apache-2.0",
   "repository": {

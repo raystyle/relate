@@ -57,17 +57,18 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use relate_core::{temporal, NodeId, Result, Value};
-use relate_ir::{BinaryOp, Expr, NodePattern, PathPattern};
+use relate_core::{temporal, CancelToken, NodeId, Result, Value};
+use relate_ir::{is_pred_op, BinaryOp, Expr, NodePattern, PathPattern};
 use relate_names::SmallName;
 use relate_planner::Bound;
 
 use crate::eval::{binary_pure, expr_vars};
 use crate::overlay::{ExecGraph, ScanNode};
 use crate::row::Row;
+use crate::store::ValueRef;
 
-use super::agg_fold::is_pred_op;
-use super::pushdown::Residual;
+use super::completion::Completion;
+use super::pattern_policies::node_occurrence_counts;
 
 #[cfg(test)]
 use std::cell::Cell;
@@ -108,7 +109,7 @@ enum InlinePred {
     /// precomputed constant.
     Prop {
         key: String,
-        kid: Option<u32>,
+        kid: Option<relate_names::PropKeyId>,
         op: BinaryOp,
         bound: Value,
     },
@@ -117,7 +118,7 @@ enum InlinePred {
     Temporal {
         ctor: String,
         key: String,
-        kid: Option<u32>,
+        kid: Option<relate_names::PropKeyId>,
         op: BinaryOp,
         bound: Value,
     },
@@ -127,14 +128,18 @@ impl InlinePred {
     /// Evaluate against one candidate's record. The comparison is the
     /// shared `binary` over the same operands the generic evaluation
     /// produces, so truthiness, null handling, and errors are identical.
-    fn ok(&self, node: &ScanNode<'_>) -> Result<bool> {
+    /// `cancel` is the statement's bare handle — a `=~` conjunct's match
+    /// is a bounded backtracking attempt (ADR-0763), and the candidate
+    /// gate runs per node with no row-production cadence of its own to
+    /// observe a cancellation between attempts.
+    fn ok(&self, cancel: Option<&CancelToken>, node: &ScanNode<'_>) -> Result<bool> {
         let value = match self {
             Self::Prop {
                 key,
                 kid,
                 op,
                 bound,
-            } => binary_pure(*op, node.prop(key, *kid), bound.clone())?,
+            } => binary_pure(cancel, *op, node.prop(key, *kid), bound.clone())?,
             Self::Temporal {
                 ctor,
                 key,
@@ -147,23 +152,25 @@ impl InlinePred {
                 // fast path parses a `&str`, so the hot per-candidate read
                 // never clones the stored string. `Value::Null` is the
                 // absent property — the same value `prop` would clone.
-                let null = Value::Null;
-                let arg = node.prop_value(key, *kid).unwrap_or(&null);
+                let arg = node.prop_value(key, *kid);
                 // The general construction, the one shape every
                 // non-fast argument takes.
-                let construct = || temporal::construct_named(ctor, std::slice::from_ref(arg));
+                let construct = |arg: Option<&ValueRef<'_>>| {
+                    let arg = arg.map_or(Value::Null, |v| v.to_owned());
+                    temporal::construct_named(ctor, std::slice::from_ref(&arg))
+                };
                 // The stored padded-ISO form constructs through the
                 // fast value (`padded_iso_date_value` — the same value
                 // the general policy builds, pinned by its differential
                 // test); every other shape parses through the policy.
-                let left = match (arg, ctor.as_str()) {
-                    (Value::String(s), "date") => match temporal::padded_iso_date_value(s) {
+                let left = match (&arg, ctor.as_str()) {
+                    (Some(ValueRef::Str(s)), "date") => match temporal::padded_iso_date_value(s) {
                         Some(value) => value,
-                        None => construct()?,
+                        None => construct(arg.as_ref())?,
                     },
-                    _ => construct()?,
+                    _ => construct(arg.as_ref())?,
                 };
-                binary_pure(*op, left, bound.clone())?
+                binary_pure(cancel, *op, left, bound.clone())?
             }
         };
         Ok(matches!(value, Value::Bool(true)))
@@ -218,7 +225,12 @@ impl InlinePred {
             }
             _ => return None,
         };
-        let kid = key_id.id_or_else(|| key.with_str(|text| graph.base().prop_key_id(text)));
+        // The kid resolves through the view's rebase-aware token read: a
+        // key the plan saw as never interned can have been interned by
+        // this statement's own `IN TRANSACTIONS` batch commits
+        // (ADR-0210), and the gate must then read the real value, not
+        // silently answer null for every candidate.
+        let kid = key.with_str(|text| graph.prop_key_id_resolved(text, key_id));
         Some(match ctor {
             None => Self::Prop {
                 key: key.to_string(),
@@ -245,7 +257,7 @@ fn is_var(expr: &Expr, var: &SmallName) -> bool {
 /// One node variable's compiled scan material: the pattern's static
 /// labels interned once, and the conjuncts over exactly that variable.
 pub(crate) struct VarSpec {
-    labels: Vec<(String, Option<u32>)>,
+    labels: Vec<(String, Option<relate_names::LabelId>)>,
     preds: Vec<InlinePred>,
 }
 
@@ -255,7 +267,7 @@ impl VarSpec {
     /// the caller opened. The label-first order is `node_ok`'s — a
     /// predicate that errors must not run for a candidate the label
     /// check would have rejected.
-    fn ok(&self, node: &ScanNode<'_>) -> Result<bool> {
+    fn ok(&self, cancel: Option<&CancelToken>, node: &ScanNode<'_>) -> Result<bool> {
         if !self
             .labels
             .iter()
@@ -264,7 +276,7 @@ impl VarSpec {
             return Ok(false);
         }
         for pred in &self.preds {
-            if !pred.ok(node)? {
+            if !pred.ok(cancel, node)? {
                 return Ok(false);
             }
         }
@@ -277,33 +289,38 @@ impl VarSpec {
 /// run the residual pass (a conjunct over already-bound node variables is
 /// settled truthy, or the walk died, before any later node's candidates),
 /// rel binds do not (their conjuncts first evaluate at the NEXT node
-/// bind). Built once per [`WalkSpec::compile`].
+/// bind). Built once per [`WalkSpec::compile`]. The node side is the
+/// occurrence counts — the one home of the repeated-variable fact
+/// (issue 21), computed by
+/// [`super::pattern_policies::node_occurrence_counts`], never a second
+/// membership table over the same names.
 struct PathVars {
-    nodes: HashSet<String>,
+    node_occurrences: HashMap<String, usize>,
     rels: HashSet<String>,
 }
 
 impl PathVars {
     fn of(path: &PathPattern) -> Self {
-        let mut nodes = HashSet::new();
         let mut rels = HashSet::new();
-        // Text render: the compiled var sets are String-keyed.
-        for np in &path.nodes {
-            if let Some(v) = &np.variable {
-                nodes.insert(v.to_string());
-            }
-        }
         for rp in &path.rels {
             if let Some(v) = &rp.variable {
                 rels.insert(v.to_string());
             }
         }
-        Self { nodes, rels }
+        Self {
+            node_occurrences: node_occurrence_counts(path),
+            rels,
+        }
+    }
+
+    /// Whether `var` names exactly one node entry of the path.
+    fn occurs_once(&self, var: &SmallName) -> bool {
+        var.with_str(|text| self.node_occurrences.get(text)) == Some(&1)
     }
 }
 
 /// The per-walk compiled scan predicates, keyed by node variable. Built
-/// once per `match_resolved_path` (per row per path), carried by
+/// once per (pattern, entry schema) by the pattern's walk-plan memo, carried by
 /// [`super::expand::PathMatch`], and consulted by the three walk loops'
 /// candidate gates. `settled` names the residual conjuncts (by their
 /// index in the walk's `Residual::conjuncts` slice) the gates already
@@ -318,11 +335,13 @@ impl WalkSpec {
     /// Compile for one path walk. A node variable gets an entry only when
     /// the pattern is scan-shaped (a static label conjunction or no label
     /// expression, no pattern property map — those keep `node_ok`'s
-    /// property checks), its variable is not already bound by the entry
-    /// row (the gate would decline it; the generic path owns rebinds),
-    /// and **every** conjunct over exactly that variable compiles — the
-    /// all-or-nothing rule that keeps the evaluation order, and so the
-    /// error surface, the generic path's.
+    /// property checks), it occurs on exactly one node entry of the path
+    /// (a repeated variable's gate is keyed by name and would skip the
+    /// other occurrence's checks — issue 21), its variable is not already
+    /// bound by the entry row (the gate would decline it; the generic
+    /// path owns rebinds), and **every** conjunct over exactly that
+    /// variable compiles — the all-or-nothing rule that keeps the
+    /// evaluation order, and so the error surface, the generic path's.
     ///
     /// The compiled conjuncts are also the walk's `settled` set: the gate
     /// evaluated each of them against the candidate's live record under
@@ -337,7 +356,7 @@ impl WalkSpec {
         graph: &ExecGraph<'_>,
         path: &PathPattern,
         params: &BTreeMap<String, Value>,
-        residual: &Residual<'_>,
+        conjuncts: &[Expr],
         entry_bound: Bound<'_>,
     ) -> Self {
         #[cfg(test)]
@@ -345,6 +364,12 @@ impl WalkSpec {
             // The A/B hook kills the whole specialization — no gates, and
             // no settled skips: the disabled run is the generic path
             // exactly, or the differential compares two specializations.
+            return Self {
+                vars: HashMap::new(),
+                settled: Vec::new(),
+            };
+        }
+        if conjuncts.is_empty() {
             return Self {
                 vars: HashMap::new(),
                 settled: Vec::new(),
@@ -367,7 +392,7 @@ impl WalkSpec {
                     np,
                     &path_vars,
                     params,
-                    residual,
+                    conjuncts,
                     entry_bound,
                     &mut settled,
                 )
@@ -408,7 +433,7 @@ impl WalkSpec {
         np: &NodePattern,
         path_vars: &PathVars,
         params: &BTreeMap<String, Value>,
-        residual: &Residual<'_>,
+        conjuncts: &[Expr],
         entry_bound: Bound<'_>,
         settled: &mut Vec<usize>,
     ) -> Option<(String, VarSpec)> {
@@ -419,64 +444,24 @@ impl WalkSpec {
         if var.with_str(|text| entry_bound(text)) {
             return None;
         }
-        // The scan shapes only: a dynamic label expression and a pattern
-        // property map keep `node_ok`'s own checks.
-        if np.properties.is_some() {
+        // A variable repeated on another entry of the path (a cycle
+        // closing onto it) never takes a gate: gates are keyed by
+        // variable name, so one occurrence's gate would be applied to the
+        // other, skipping that occurrence's labels and property map
+        // (issue 21). The generic `node_ok` checks every occurrence.
+        if !path_vars.occurs_once(var) {
             return None;
         }
-        if np
-            .label_expr
-            .as_ref()
-            .is_some_and(|expr| !expr.is_static_conjunction())
-        {
+        // The scan shapes only — the property map and the label
+        // requirement the retained list cannot serve by name
+        // (`labels_serve_by_name`) both keep `node_ok`'s own checks.
+        if np.properties.is_some() || !np.labels_serve_by_name() {
             return None;
         }
-        let mut named = HashSet::new();
-        let mut preds = Vec::new();
-        // Set once a conjunct the gate cannot evaluate — and that is
-        // evaluable at this node's bind — precedes this variable's
-        // compiled conjuncts: the evaluation order the gate would flip.
-        let mut gate_order_broken = false;
-        for (index, conjunct) in residual.conjuncts.iter().enumerate() {
-            named.clear();
-            expr_vars(conjunct, &mut named);
-            // `named` is the expr_vars String sink; the IR variable
-            // probes it through the text bridge.
-            if named.len() != 1 || !var.with_str(|text| named.contains(text)) {
-                // Not this variable's conjunct. Safe ahead of a compiled
-                // one only when an earlier node bind settles it: it names
-                // at least one node variable of this path, never this
-                // variable (a cross-variable comparison's readiness is
-                // the walk orientation's choice), never a rel variable
-                // (rel binds run no residual pass), and at least one name
-                // at all (a constant or an outer/subquery-only name is
-                // ready at every bind).
-                let safe_ahead = !var.with_str(|text| named.contains(text))
-                    && !named.is_empty()
-                    && !named.iter().any(|name| path_vars.rels.contains(name))
-                    && named.iter().any(|name| path_vars.nodes.contains(name));
-                if !safe_ahead {
-                    gate_order_broken = true;
-                }
-                continue;
-            }
-            // The order-safety gate: the compiled conjunct would evaluate
-            // before the conjunct that precedes it, so the variable takes
-            // the generic path wholesale.
-            if gate_order_broken {
-                return None;
-            }
-            // All-or-nothing: one declined conjunct over this variable
-            // returns the whole variable to the generic path.
-            preds.push(InlinePred::compile(graph, var, conjunct, params)?);
-            // The gate evaluates this conjunct for every candidate it
-            // accepts: the residual's re-run is redundant, and the walk's
-            // residual pass skips it by this index.
-            settled.push(index);
-        }
-        if preds.is_empty() {
-            return None;
-        }
+        let (preds, mine) = Self::gate_conjuncts(graph, var, path_vars, params, conjuncts)?;
+        // Published only on success — a declined variable leaves no
+        // settled claim behind.
+        settled.extend(mine);
         let labels = np
             .labels
             .iter()
@@ -488,6 +473,101 @@ impl WalkSpec {
             })
             .collect();
         Some((var.to_string(), VarSpec { labels, preds }))
+    }
+
+    /// The conjunct classification for one gated variable: the residual
+    /// conjuncts it owns — compiled to gate predicates — versus the ones
+    /// safe ahead of them, returned as the compiled preds and this
+    /// variable's settled indices. All-or-nothing: a declined or
+    /// order-unsafe conjunct returns `None`, and the caller publishes
+    /// the indices only on `Some` — a declined variable leaves no
+    /// settled claim behind. The classification facts are computed once
+    /// per conjunct: `names_this_var` binds the one text-bridge probe
+    /// the classification reads.
+    fn gate_conjuncts(
+        graph: &ExecGraph<'_>,
+        var: &SmallName,
+        path_vars: &PathVars,
+        params: &BTreeMap<String, Value>,
+        conjuncts: &[Expr],
+    ) -> Option<(Vec<InlinePred>, Vec<usize>)> {
+        // The classification's three outcomes, stated once — each
+        // conjunct is exactly one of them.
+        enum Class {
+            /// Exactly one name and it is this variable's: compiled
+            /// into the gate.
+            Owned,
+            /// Never names this variable, and an earlier node bind
+            /// settles it: it names at least one node variable of this
+            /// path and no rel variable (rel binds run no residual
+            /// pass — a cross-variable comparison's readiness is the
+            /// walk orientation's choice).
+            Ahead,
+            /// Anything else: a conjunct the gate cannot evaluate — or
+            /// that is only evaluable after this variable's bind —
+            /// sitting ahead of this variable's compiled conjuncts
+            /// would flip the evaluation order. A constant or an
+            /// outer/subquery-only name lands here too: the generic
+            /// order raises or short-circuits it at this node's bind,
+            /// so evaluating the compiled conjuncts ahead of it
+            /// diverges.
+            Breaks,
+        }
+        let mut named = HashSet::new();
+        let mut preds = Vec::new();
+        // This variable's gated conjunct indices, returned to the
+        // caller for `settled` — published only on success.
+        let mut mine = Vec::new();
+        // Set once a `Breaks` conjunct precedes any of this variable's
+        // compiled conjuncts: the evaluation order the gate would flip.
+        let mut gate_order_broken = false;
+        for (index, conjunct) in conjuncts.iter().enumerate() {
+            named.clear();
+            expr_vars(conjunct, &mut named);
+            // `named` is the expr_vars String sink; the IR variable
+            // probes it through the text bridge — once, the fact the
+            // classification reads.
+            let names_this_var = var.with_str(|text| named.contains(text));
+            let class = if named.len() == 1 && names_this_var {
+                Class::Owned
+            } else if !names_this_var
+                && !named.is_empty()
+                && !named.iter().any(|name| path_vars.rels.contains(name))
+                && named
+                    .iter()
+                    .any(|name| path_vars.node_occurrences.contains_key(name))
+            {
+                Class::Ahead
+            } else {
+                Class::Breaks
+            };
+            match class {
+                Class::Owned => {
+                    // The order-safety gate: the compiled conjunct would
+                    // evaluate before the conjunct that precedes it, so
+                    // the variable takes the generic path wholesale.
+                    if gate_order_broken {
+                        return None;
+                    }
+                    // All-or-nothing: one declined conjunct over this
+                    // variable returns the whole variable to the generic
+                    // path.
+                    preds.push(InlinePred::compile(graph, var, conjunct, params)?);
+                    // The gate evaluates this conjunct for every
+                    // candidate it accepts: the residual's re-run is
+                    // redundant, and the walk's residual pass skips it
+                    // by this index.
+                    mine.push(index);
+                }
+                // Safe ahead of every compiled conjunct below it.
+                Class::Ahead => {}
+                Class::Breaks => gate_order_broken = true,
+            }
+        }
+        if preds.is_empty() {
+            return None;
+        }
+        Some((preds, mine))
     }
 
     /// The gate material one walk loop hoists OUT of its candidate loop
@@ -508,18 +588,48 @@ impl WalkSpec {
 
 /// One candidate under hoisted gate material ([`WalkSpec::gate_spec`]):
 /// the single store read that settles it. `None` material settles every
-/// candidate — the generic path runs unchanged.
+/// candidate — the generic path runs unchanged. `completion` is where the
+/// gate runs in the walk ([`Completion`]): before the path's last node a
+/// raising predicate admits the candidate instead of raising — its label
+/// check already passed (labels run first) — and the clause's completion
+/// filter, which re-evaluates every conjunct the gate settled, raises it
+/// on each row that completes the pattern.
 pub(crate) fn candidate_ok(
     graph: &ExecGraph<'_>,
     gate: Option<&VarSpec>,
     id: NodeId,
+    completion: Completion,
 ) -> Result<bool> {
     match gate {
         Some(spec) => {
             #[cfg(test)]
             SPEC_GATES.with(|count| count.set(count.get() + 1));
-            graph.node_scan_check(id, |node| spec.ok(&node))
+            completion
+                .verdict(graph.node_scan_check(id, |node| spec.ok(graph.cancel_token(), &node)))
         }
         None => Ok(true),
+    }
+}
+
+/// The complement of [`candidate_ok`] — the second half of a candidate
+/// loop's admission, beside it: a gated candidate's one store read
+/// already settled the labels and predicates the pattern's own
+/// `node_ok` re-checks (the gate's eligibility guarantees the variable
+/// is unbound and the pattern carries no property map), so `node_ok`
+/// runs only for the ungated. The one spelling of that fact (stellar
+/// round 2, F-2-23/F-2-44): the candidate loops — `match_node`,
+/// `cheapest_start_expansion`, `backward_candidate` — read this pair,
+/// never a hand-spelled `gate.is_none() &&` beside a `node_ok` call.
+pub(crate) fn admit(
+    graph: &ExecGraph<'_>,
+    gate: Option<&VarSpec>,
+    id: NodeId,
+    np: &NodePattern,
+    row: &Row,
+    params: &BTreeMap<String, Value>,
+) -> Result<bool> {
+    match gate {
+        Some(_) => Ok(true),
+        None => super::candidates::node_ok(graph, id, np, row, params),
     }
 }

@@ -20,6 +20,11 @@
       "name": "git-to-graph",
       "crate_dir": "extensions/relate-git-to-graph",
       "manifest": "extensions/relate-git-to-graph/package/extension.json"
+    },
+    {
+      "name": "storage-codec-structured",
+      "crate_dir": "extensions/relate-storage-codec-structured",
+      "manifest": "extensions/relate-storage-codec-structured/package/extension.json"
     }
   ]
 }

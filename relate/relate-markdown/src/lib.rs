@@ -65,49 +65,66 @@
 //! assert_eq!(parsed, doc);
 //! ```
 
+#![forbid(unsafe_code)]
+
 mod body;
 mod doc;
 mod link;
 mod name;
 mod yaml;
+/// The YAML 1.2 core-schema scalar toolkit (ADR-0406, ADR-0837).
+pub mod yaml_scalar;
 
 use relate_core::Error;
+use relate_model::folder_codec::CodecError;
 
-/// The crate's one `markdown vault: ` error-prefix policy — every
-/// grammar module reports through this helper instead of re-spelling the
-/// prefix (doc-level and name-level errors share it; the YAML and body
-/// modules own their own, differently-scoped prefixes). The storage
-/// codec's `codec_error` delegates here too, so the prefix has one home
-/// across both crates.
+/// The markdown folder codec's name: the codec its refusals name and the
+/// sidecar records.
+pub const CODEC_NAME: &str = "markdown";
+
+/// The crate's one refusal policy — every grammar module reports a vault
+/// it cannot read through this helper, as the markdown folder codec's
+/// typed refusal (`folder codec 'markdown': malformed: …`); the storage
+/// codec reports through it too, so the shape has one home across both
+/// crates. The YAML module keeps its own prefix: its grammar also reads
+/// the store config file, which is no codec's.
 pub fn vault_error(message: impl Into<String>) -> Error {
-    Error::storage(format!("markdown vault: {}", message.into()))
+    Error::codec_refused(CODEC_NAME, CodecError::malformed(message))
 }
 
-/// The C0 control characters (U+0000–U+001F) plus DEL (U+007F): the one
-/// spelling of the control set, shared by the name sanitizer and the
-/// YAML string emitters. `char::is_ascii_control` alone stops at U+001F
-/// — std documents that DEL is not an ASCII control character — so the
-/// DEL arm is spelled here, once.
-pub(crate) fn is_c0_del(ch: char) -> bool {
-    ch.is_ascii_control() || ch == '\u{7f}'
+/// A graph state the markdown codec cannot write, as its typed refusal
+/// (`folder codec 'markdown': unsupported: …`).
+pub fn vault_unsupported(message: impl Into<String>) -> Error {
+    Error::codec_refused(CODEC_NAME, CodecError::unsupported(message))
 }
 
 // The public surface is exactly what the single consumer
 // (relate-storage's markdown codec) imports, plus the doctest's
-// entry points; nothing is exported speculatively.
-pub use body::fold_case;
-pub use body::{parse_body, BODY_KEY};
+// entry points (`parse_node_doc`, the only item without a storage
+// caller); nothing is exported speculatively. Audited: every other
+// item below has a storage caller. `yaml_scalar` is the one module the
+// YAML span kit (`relate-codec-yaml`) links besides.
+pub use body::BODY_KEY;
 pub use doc::{
-    is_reserved_view_file_name, parse_node_doc, parse_node_doc_root, render_node_doc,
-    validate_body_properties, LinkEntry, NodeDoc, INDEX_VIEW, KEY_TARGET, LOG_VIEW,
+    canonical_props_json, is_reserved_view_file_name, parse_node_doc, parse_node_doc_root,
+    render_node_doc, validate_body_properties, LinkEntry, NodeDoc, INDEX_VIEW, KEY_TARGET,
+    LOG_VIEW,
 };
 pub use link::{parse_link, LinkTarget};
-pub use name::{sanitize_label, sanitize_name_path};
-pub use yaml::{parse_yaml_value, split_frontmatter};
+pub use name::{compose, fold_case, sanitize_label, sanitize_name_path};
+pub use yaml::{
+    parse_frontmatter, parse_yaml_document, parse_yaml_value, split_frontmatter, YamlDocument,
+};
 
 /// The one body-property-list constructor the crate's test modules
 /// share (the body and doc suites both build lists from name slices).
 #[cfg(test)]
 pub(crate) fn body_props(names: &[&str]) -> Vec<String> {
     names.iter().map(|name| name.to_string()).collect()
+}
+
+/// The C0 control characters (U+0000–U+001F) plus DEL (U+007F) — exactly
+/// `char::is_ascii_control`, kept for callers of the published crate.
+pub fn is_c0_del(ch: char) -> bool {
+    ch.is_ascii_control()
 }

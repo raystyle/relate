@@ -14,7 +14,6 @@
         "id": {
           "type": "STRING",
           "key": true,
-          "name": "Identifier",
           "description": "Stable person identifier.",
           "reference": "https://example.com/ontology/Person#id"
         },
@@ -23,20 +22,19 @@
           "must_exist": true,
           "unique": true,
           "aliases": ["Full name", "Display name"],
-          "one_of": ["Ada", "Grace", "Linus"],
-          "pattern": "^[A-Z][a-z]+$"
+          "one_of": ["Ada", "Grace", "Linus"]
         },
         "email": {
           "type": "STRING",
-          "unique": true
+          "unique": true,
+          "pattern": "^[^@]+@[^@]+$"
         },
         "score": {
           "type": "INTEGER",
           "dimension": null,
           "must_exist": null,
           "unique": null,
-          "key": null,
-          "name": null
+          "key": null
         },
         "location": {
           "type": "POINT"
@@ -46,8 +44,7 @@
           "dimension": 3
         },
         "tags": {
-          "type": "LIST<STRING>",
-          "name": "Tags"
+          "type": "LIST<STRING>"
         },
         "": {
           "type": "STRING",
@@ -80,9 +77,9 @@
           "properties": ["name"],
           "name": "person_name_type"
         },
-        "person-empty-properties": {
+        "person-email-exists": {
           "type": "EXISTS",
-          "properties": [],
+          "properties": ["email"],
           "name": null
         }
       },
@@ -173,7 +170,7 @@
         },
         "custom": {
           "owner": "relate",
-          "note": null
+          "note": "authored for the Relate fixture suite"
         }
       }
     },
@@ -300,7 +297,6 @@
       "properties": {
         "roles": {
           "type": "LIST<STRING>",
-          "name": "Roles",
           "extensions": {
             "custom": {
               "ordered": true
@@ -352,10 +348,10 @@
       "from": {},
       "to": {
         "count": null,
-        "min_count": -1,
+        "min_count": 0,
         "max_count": null
       },
-      "description": "Empty and negative-count targets are accepted at validation; apply fails because from has no node."
+      "description": "Empty targets are accepted at validation; apply fails because from has no node."
     },
     "produced": {
       "type": "PRODUCED",
@@ -487,7 +483,7 @@
           },
           "mode": "MERGE",
           "match_label": "Person",
-          "key": ["id"],
+          "identifying_properties": ["id"],
           "depends_on": "",
           "id": "people-nodes"
         },
@@ -495,17 +491,12 @@
           "type": "RELATIONSHIP",
           "relationship": "acted-in",
           "table": "people",
-          "from_node": {
-            "label": "Person",
-            "properties": {
-              "id": {
-                "column": "person_id"
-              }
-            }
-          },
-          "to_node": {
-            "label": "Movie"
-          },
+          "from_node_identifier": [
+            { "relationship_column": "person_id", "node_column": "person_id" }
+          ],
+          "to_node_identifier": [
+            { "relationship_column": "movie_id", "node_column": "movie_id" }
+          ],
           "match_label": null,
           "properties": {
             "roles": {
@@ -513,7 +504,7 @@
             }
           },
           "mode": "CREATE",
-          "key": ["id"],
+          "identifying_properties": ["roles"],
           "depends_on": "people-nodes",
           "id": "people-relationships"
         },

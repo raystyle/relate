@@ -12,6 +12,9 @@ license.workspace = true
 # only flate2 for the gzip inflater) and the loader bridge (`loopback_opts`
 # builds `LoadOpts`, so `loopback` pulls relate-load and serde_json).
 # The fixture itself serves over std::net, no HTTP stack.
+[lints]
+workspace = true
+
 [dependencies]
 # The DST-overlap fixture (`temporal`) builds `Temporal` values.
 chrono = { workspace = true }
@@ -25,7 +28,10 @@ relate-error = { workspace = true, optional = true }
 # canonical budget constant, so the asserted contract cannot drift from
 # the enforced one.
 relate-executor = { workspace = true, optional = true }
+relate-ir = { workspace = true, optional = true }
+relate-names = { workspace = true, optional = true }
 relate-core = { workspace = true }
+relate-model = { workspace = true }
 relate-engine-api = { workspace = true }
 relate-write-local = { workspace = true }
 relate-load = { workspace = true, optional = true }
@@ -34,7 +40,12 @@ relate-load = { workspace = true, optional = true }
 relate-storage = { workspace = true, optional = true }
 # The `wire` fixture's gzip inflate helper (the wire tests' gzip bodies).
 flate2 = { workspace = true, optional = true }
+# The capture sink's JSON-array accessor (`json_bodies`, wire side) and
+# the `envelope`/`loopback` corners parse bodies and objects, so the
+# dependency rides `wire` and those features, not the whole crate.
 serde_json = { workspace = true, optional = true }
+# The mount-contract pin (`envelope`) asserts the wire kit's own constants.
+relate-wire = { workspace = true, optional = true }
 # The shared pinned fetch kit (`fetch`, ADR-0243): the
 # per-data-set lock (fs4), the streamed sha256 (sha2) and the verified
 # download (ureq).
@@ -57,6 +68,10 @@ pprof = { version = "0.15", default-features = false, features = ["flamegraph", 
 relate-storage = { workspace = true }
 
 [features]
+# The A/B property-store attach hook (`AttachHook`, ADR-0665): the type
+# names the engine's `Database`, so the facade rides this feature instead
+# of every default build of the shared test helpers.
+attach = ["dep:relate"]
 bolt = ["dep:relate-bolt"]
 # The in-process profiler (`profiler.rs`): query-latency's `sampling`
 # feature and `bulk-loadtest --sample` forward it. Named for the module it
@@ -66,23 +81,37 @@ profiler = ["dep:pprof"]
 # (spelling, mode) enumeration the engine, CLI and Bolt durability pins
 # iterate.
 durability = ["dep:relate"]
+# The store readers the identifier round-trip suites share (`store_names`):
+# the labels, relationship types and property keys a store reports.
+store_names = ["dep:relate"]
+# The safe-mode invariance harness (`safe_invariance`, ADR-0477): runs scenario
+# files with safe mode off and on and reports every difference; the facade's
+# matrix test and `make safe-invariance` share it.
+safe_invariance = ["dep:relate", "dep:serde_json"]
 # The ADR-0395 budget assertion (`nested_eval`): pulls the error registry
 # and the executor's budget constant. Only the two budget-test consumers
 # (relate-executor and relate as dev-deps) enable it, so the
 # general-purpose users of this crate do not compile the engine.
 nested_eval = ["dep:relate-error", "dep:relate-executor"]
-# The envelope-keys pin (ADR-0430 §6) the first-party children's tests and
-# the wire kit's own call.
-envelope = ["dep:serde_json"]
+# The envelope-keys and mount-contract pins (ADR-0430 §6) the first-party
+# children's tests call.
+envelope = ["dep:relate-wire", "dep:serde_json"]
 # The wire fixtures: raw client, request builders, response parsers,
 # scripted servers. No loader.
-wire = ["dep:flate2"]
+wire = ["dep:flate2", "dep:serde_json"]
 # The full loopback Query API fixture: `wire` plus the `LoadOpts` bridge the
 # pull/loader tests use.
-loopback = ["wire", "dep:relate-load", "dep:serde_json"]
+loopback = ["wire", "dep:relate-load"]
 # The recursive `Vfs` traversal (`vfs_walk`): the golden-store and
 # markdown-vault suites' one walk policy.
 vfs_walk = ["dep:relate-storage"]
+# The read-tracking `Vfs` wrapper (`read_log`): the store suites' one
+# read-open log, so a checkpoint test names the shards it read.
+read_log = ["dep:relate-storage"]
+# The crash-injecting `Vfs` (`crash_vfs`): a forwarding wrapper that records
+# an event trace and builds crash images from it. Dev-only by convention: no
+# normal dependency enables it.
+crash_vfs = ["dep:relate-storage"]
 # The shared pinned fetch kit (`fetch`): the pin-table parse, the streamed
 # sha256, the verified download and the lock-and-stamp ensure the
 # query-latency data-set fetches use.
@@ -92,8 +121,17 @@ fetch = ["dep:fs4", "dep:sha2", "dep:ureq"]
 # builder. Pulls the executor's Graph (the in-memory model the signature
 # walks).
 graph = ["dep:relate-executor"]
+# The disjunction-fold shape builders (`fold_shapes`): the plain-`Or`
+# node, its `Or` expression, the `And`-spine-beside-base shape, and the
+# `var.prop <op> bound` conjunct the plan-node and candidate-funnel
+# suites share. Pulls the planner IR and the name types it builds on.
+fold_shapes = ["dep:relate-ir", "dep:relate-names"]
 # The deterministic synthetic pokec-shaped store (`pokec`): the
 # in-memory fixture the integration, small-perf and validation suites
 # open. Pulls the facade (the population path is the public API, under
 # test wherever a suite opens the fixture).
 pokec = ["dep:relate"]
+
+[[example]]
+name = "safe_invariance"
+required-features = ["safe_invariance"]

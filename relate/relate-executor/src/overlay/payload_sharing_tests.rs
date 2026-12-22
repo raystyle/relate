@@ -18,8 +18,8 @@ fn returned_copies_of_one_node_share_its_allocation() {
     let Value::Node(second) = &result.rows[1][0] else {
         panic!("row 1: {:?}", result.rows);
     };
-    assert!(Arc::ptr_eq(&first.properties, &second.properties));
-    assert!(Arc::ptr_eq(&first.labels, &second.labels));
+    assert!(Arc::ptr_eq(first.properties_arc(), second.properties_arc()));
+    assert!(Arc::ptr_eq(first.labels_arc(), second.labels_arc()));
 }
 
 #[test]
@@ -36,13 +36,13 @@ fn stubs_for_the_same_label_share_their_payloads() {
     let first = g.node_stub_at(ids[0], ts).unwrap();
     let second = g.node_stub_at(ids[1], ts).unwrap();
     assert!(
-        Arc::ptr_eq(&first.labels, &second.labels),
+        Arc::ptr_eq(first.labels_arc(), second.labels_arc()),
         "one label vector serves every :Person stub"
     );
     assert!(
-        Arc::ptr_eq(&first.properties, &second.properties),
+        Arc::ptr_eq(first.properties_arc(), second.properties_arc()),
         "stubs share the empty property map"
     );
     let rel = g.rel_stub_at(g.all_rel_ids()[0], ts).unwrap();
-    assert!(Arc::ptr_eq(&first.properties, &rel.properties));
+    assert!(Arc::ptr_eq(first.properties_arc(), rel.properties_arc()));
 }

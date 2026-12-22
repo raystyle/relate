@@ -41,55 +41,105 @@
 //! *lookup cost* (hashing/equality over a `u64` instead of str bytes), not
 //! struct width.
 
+mod function_name;
+mod kinds;
+
+pub use function_name::FunctionName;
+pub use kinds::{LabelId, LabelSetId, PropKeyId, RelTypeId};
+
 use std::fmt;
 use std::sync::Arc;
 
-/// A per-store catalog token id: the id a store's name interner assigned to
-/// a label, relationship type or property key (the id space of
-/// [`SmallName::Id`], ADR-0509 §2).
+/// A name's resolution state against a store. `K` is the id kind the
+/// name's position fixes (ADR-0900): [`LabelId`] for a label list,
+/// [`RelTypeId`] for a relationship-type list, [`PropKeyId`] for a key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct TokenId(pub u32);
-
-/// A name's resolution state against a store.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum Token {
+pub enum Token<K> {
     /// Planning has not resolved the name: look it up by text.
-    #[default]
     Unresolved,
     /// The store has never interned the name, so no stored entity carries it.
     Absent,
     /// The store's id for the name.
-    Id(TokenId),
+    Id(K),
+}
+
+/// `Unresolved` — the state a fixture or an unset slot starts in. No bound
+/// on `K`: the default is the token state, not an id.
+impl<K> Default for Token<K> {
+    fn default() -> Self {
+        Token::Unresolved
+    }
 }
 
 /// A name beside its [`Token`]: the entry type of a pattern's label and
 /// relationship-type lists.
-pub type NamedToken = (SmallName, Token);
+pub type NamedToken<K> = (SmallName, Token<K>);
 
-impl Token {
-    /// The store id when planning resolved one: `Absent` and `Unresolved`
-    /// answer `None` without any lookup. One dispatch with
-    /// [`Self::id_or_else`].
-    pub fn id(self) -> Option<u32> {
+/// `name` beside [`Token::Unresolved`]: the one spelling of a name planning
+/// has not resolved, read by text wherever it is consumed.
+pub fn unresolved<K>(name: SmallName) -> NamedToken<K> {
+    (name, Token::Unresolved)
+}
+
+/// [`unresolved`] over a list of names, in order.
+pub fn unresolved_all<K>(names: impl IntoIterator<Item = SmallName>) -> Vec<NamedToken<K>> {
+    names.into_iter().map(unresolved).collect()
+}
+
+/// The one bridge where resolved strings become interned
+/// [`SmallName`]s — every resolved-name site (a dynamic label
+/// operand's evaluation, a creation's resolved labels) reads this,
+/// never re-spelling the conversion.
+pub fn intern_all(names: &[String]) -> Vec<SmallName> {
+    names
+        .iter()
+        .map(|name| SmallName::from_name(name))
+        .collect()
+}
+
+/// The id accessors of a [`Token`], independent of the id kind: a token is
+/// the same three-state answer whatever dictionary minted its id.
+impl<K> Token<K> {
+    /// The store id when planning resolved one: `Absent` and
+    /// `Unresolved` answer `None` without any lookup. One dispatch
+    /// with [`Self::id_or_else`].
+    pub fn id(self) -> Option<K> {
         self.id_or_else(|| None)
     }
 
-    /// The store id this token names: `Id` answers it, `Absent` answers
-    /// `None` without calling `lookup`, and only `Unresolved` asks `lookup`
-    /// (the by-name interner read).
-    pub fn id_or_else(self, lookup: impl FnOnce() -> Option<u32>) -> Option<u32> {
+    /// The store id this token names: `Id` answers it, `Absent`
+    /// answers `None` without calling `lookup`, and only
+    /// `Unresolved` asks `lookup` (the by-name interner read).
+    pub fn id_or_else(self, lookup: impl FnOnce() -> Option<K>) -> Option<K> {
         match self {
-            Token::Id(id) => Some(id.0),
+            Token::Id(id) => Some(id),
             Token::Absent => None,
             Token::Unresolved => lookup(),
+        }
+    }
+
+    /// The resolver seam's `Option`→token bridge: `Some(id)` is
+    /// [`Token::Id`], `None` is [`Token::Absent`]. A [`TokenResolver`]
+    /// never answers [`Token::Unresolved`], so the trait's written
+    /// contract becomes structural here.
+    pub fn from_option(id: Option<K>) -> Token<K> {
+        match id {
+            Some(id) => Token::Id(id),
+            None => Token::Absent,
         }
     }
 }
 
 /// Maps a static name to its [`Token`]: [`Token::Absent`] or [`Token::Id`],
-/// never [`Token::Unresolved`].
+/// never [`Token::Unresolved`]. One method per id kind, so a name resolves
+/// against the dictionary its position names.
 pub trait TokenResolver {
-    fn resolve(&self, name: &str) -> Token;
+    /// A node label, against the label dictionary.
+    fn resolve_label(&self, name: &str) -> Token<LabelId>;
+    /// A relationship type, against the relationship-type dictionary.
+    fn resolve_rel_type(&self, name: &str) -> Token<RelTypeId>;
+    /// A property key, against the property-key dictionary.
+    fn resolve_key(&self, name: &str) -> Token<PropKeyId>;
 }
 
 /// Longest name text carried inline: 7 payload bytes + the top length tag.
@@ -326,8 +376,38 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::{
-        decode_inline, is_identifier_continue, is_identifier_start, SmallName, MAX_INLINE_LEN,
+        decode_inline, is_identifier_continue, is_identifier_start, LabelId, SmallName, Token,
+        MAX_INLINE_LEN,
     };
+
+    /// The token accessors: `Id` answers without a lookup, `Absent` answers
+    /// `None` without one, only `Unresolved` asks — and the resolver seam's
+    /// `Option` bridge never produces `Unresolved`.
+    #[test]
+    fn token_accessors_dispatch_once_and_from_option_never_answers_unresolved() {
+        let id = LabelId::from_raw(7);
+        assert_eq!(Token::Id(id).id(), Some(id));
+        assert_eq!(Token::<LabelId>::Absent.id(), None);
+        let mut asked = false;
+        assert_eq!(
+            Token::<LabelId>::Unresolved.id_or_else(|| {
+                asked = true;
+                Some(id)
+            }),
+            Some(id)
+        );
+        assert!(asked, "Unresolved asks the lookup");
+        assert_eq!(
+            Token::Id(id).id_or_else(|| panic!("Id must not ask the lookup")),
+            Some(id)
+        );
+        assert_eq!(
+            Token::<LabelId>::Absent.id_or_else(|| panic!("Absent must not ask the lookup")),
+            None
+        );
+        assert_eq!(Token::from_option(Some(id)), Token::Id(id));
+        assert_eq!(Token::from_option(None::<LabelId>), Token::Absent);
+    }
 
     /// Every one- and two-character plain identifier — the exhaustive
     /// short-name universe the injectivity test sweeps.

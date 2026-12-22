@@ -13,20 +13,26 @@ exits 0. The target is a Relate directory (WAL + snapshot), not
 `:memory:`.
 
 `NEO4J_URI` is an http(s) Query API origin (e.g. `https://host:7473`); a
-Bolt `neo4j://host:7687` maps to `http://host:7474`, an Aura `neo4j+s://` URI
-to `https://<host>/`. The hosted demo's Query API is
-`https://demo.neo4jlabs.com:7473` (database `companies`).
+Bolt `neo4j://host:7687` tries `http://host:7474` then `http://host`, a
+TLS Bolt `neo4j+s://host:7687` tries `https://host:7473` then
+`https://host` (ADR-0633 — each candidate until one answers), an Aura
+`neo4j+s://` URI resolves to `https://<host>/`. The hosted demo's Query
+API is `https://demo.neo4jlabs.com:7473` (database `companies`), reached
+from its TLS Bolt connection URI `neo4j+s://demo.neo4jlabs.com:7687`.
 
-Repeat the same query to reuse identities (no duplicate nodes):
+A pull writes into an **empty** database only (ADR-0158): the identity map
+that tells a node it was already pulled lives in memory for one pull, so a
+second pull into `./mirror` is refused, never merged:
 
 ```bash
 relate pull --from neo4j.env --query "MATCH (n) RETURN n" --database ./mirror
-# pulled 0 new / N reused nodes, 0 new / 0 reused rels to ./mirror
+# Error: destination database is not empty; pull writes into an empty database only
 ```
 
-A different overlapping query adds only remote ids that are not already
-mapped for this source:
+To pull a different subgraph, pull it into a new database. A `;`-separated
+statement list in one `--query` shares one load, so nodes the statements
+have in common are reused within that pull (the `reused` counts):
 
 ```bash
-relate pull --from neo4j.env --query "MATCH (a:Account {id: 'acc-745'})-[t:TRANSFER]-(b) RETURN a, t, b" --database ./mirror
+relate pull --from neo4j.env --query "MATCH (a:Account {id: 'acc-745'})-[t:TRANSFER]-(b) RETURN a, t, b" --database ./mirror2
 ```

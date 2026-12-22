@@ -16,6 +16,9 @@ license.workspace = true
 # `package/extension.json` is the package the `--from` install stages.
 # It is `hidden`: it runs and parses but appears in no listing.
 
+[lints]
+workspace = true
+
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }

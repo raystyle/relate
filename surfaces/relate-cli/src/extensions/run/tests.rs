@@ -9,26 +9,18 @@
 
 use super::*;
 use crate::extensions::testkit::{
-    extension, install_package, manifest_for, registry_with, EVERY_KIND_FLAGS,
+    empty_registry, extension, install_package, load_registry, manifest_for, registry_with,
+    EVERY_KIND_FLAGS,
 };
-
-/// The empty registry — the fresh-install state (`$XDG_CONFIG_HOME`
-/// resolving to neither base).
-fn empty_registry() -> ActionRegistry {
-    ActionRegistry::load_with(&crate::telemetry::env_of(&[])).unwrap()
-}
 
 /// Two visible extensions under one tempdir XDG, in the walk's sorted
 /// order — the multi-action listing fixture.
-fn installed_pair() -> (ActionRegistry, tempfile::TempDir) {
+fn installed_pair() -> (PackageRegistry, tempfile::TempDir) {
     let tmp = tempfile::tempdir().unwrap();
     for name in ["beta", "alpha"] {
         install_package(&tmp, name, &manifest_for(name, "", ""));
     }
-    let xdg = tmp.path().to_string_lossy().into_owned();
-    let pairs = [("XDG_CONFIG_HOME", xdg.as_str())];
-    let registry = ActionRegistry::load_with(&crate::telemetry::env_of(&pairs)).unwrap();
-    (registry, tmp)
+    (load_registry(tmp.path()), tmp)
 }
 
 // ---------------------------------------------------------------------
@@ -83,12 +75,12 @@ fn a_hidden_extension_is_unlisted_but_still_runs() {
           relate extension install <name> adds one)"
     );
     let cmd = parse_run_word(&crate::args(&["greet"]), &registry).unwrap();
-    assert_eq!(cmd.entry.mount_name(), "greet");
+    assert_eq!(cmd.entry.manifest.name.as_str(), "greet");
 }
 
-/// ADR-0429 §7's pinned discovery text (LABS-552 §4): an unresolvable
-/// name fails closed with the exact wording — never a fetch, never a
-/// suggestion.
+/// ADR-0429 §7's fail-closed shape with ADR-0840's wording: an
+/// unresolvable name fails closed naming the two discovery verbs —
+/// never a fetch, never a suggestion, never an availability claim.
 #[test]
 fn an_unknown_name_fails_closed_with_the_pinned_discovery_text() {
     let (registry, _tmp) = registry_with("greet", EVERY_KIND_FLAGS, "");
@@ -98,8 +90,8 @@ fn an_unknown_name_fails_closed_with_the_pinned_discovery_text() {
     };
     assert_eq!(
         err.to_string(),
-        "no installed action 'bogus' — first-party extension available: \
-          relate extension install bogus"
+        "no installed action 'bogus' — 'relate extension list --available' lists the \
+          channel's packages; 'relate extension install bogus' installs one"
     );
     // The refusal is a plain message: no rejected argument, so no
     // did-you-mean can attach to it.
@@ -132,7 +124,7 @@ fn an_installed_action_parses_through_the_hosts_grammar() {
         &registry,
     )
     .unwrap();
-    assert_eq!(cmd.entry.mount_name(), "greet");
+    assert_eq!(cmd.entry.manifest.name.as_str(), "greet");
     // The host's parse: the flag's value, the positional, and the
     // host-resolved store target (ADR-0429 §5, ADR-0430 §6).
     assert_eq!(
@@ -171,7 +163,7 @@ fn an_action_scope_refusal_carries_the_actions_own_usage_hint_and_candidates() {
         error.to_string(),
         "unexpected argument to run greet: --mesage"
     );
-    let entry = extension(&registry, "greet");
+    let entry = &extension(&registry, "greet");
     assert_eq!(usage, action_usage(entry));
     assert_eq!(
         usage,
@@ -206,7 +198,7 @@ fn an_action_scope_refusal_carries_the_actions_own_usage_hint_and_candidates() {
 #[test]
 fn the_help_page_is_the_resolved_actions_own() {
     let (registry, _tmp) = registry_with("greet", EVERY_KIND_FLAGS, "");
-    let entry = extension(&registry, "greet");
+    let entry = &extension(&registry, "greet");
     assert_eq!(
         help_page("greet", &registry),
         ParsedRun::ActionHelp(action_help(entry))
@@ -252,13 +244,13 @@ fn a_manifest_fragment_cannot_forge_structure_into_the_actions_page() {
 #[test]
 fn the_listing_is_the_visible_extension_rows_in_walk_order() {
     let (registry, _tmp) = installed_pair();
-    let listed: Vec<&str> = installed_actions(&registry)
-        .map(|entry| entry.mount_name())
+    let listed: Vec<String> = installed_actions(&registry)
+        .map(|manifest| manifest.name.clone())
         .collect();
     assert_eq!(listed, ["alpha", "beta"]);
     let (hidden, _tmp) = registry_with("shy", "", r#","hidden": true"#);
-    let listed: Vec<&str> = installed_actions(&hidden)
-        .map(|entry| entry.mount_name())
+    let listed: Vec<String> = installed_actions(&hidden)
+        .map(|manifest| manifest.name.clone())
         .collect();
-    assert_eq!(listed, Vec::<&str>::new());
+    assert_eq!(listed, Vec::<String>::new());
 }

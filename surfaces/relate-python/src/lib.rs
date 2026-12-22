@@ -38,8 +38,11 @@
 //!
 //! # Threading
 //!
-//! `execute` / `execute_arrow` release the GIL (`py.allow_threads`) around the
-//! Rust engine call, so other Python threads make progress while a query runs.
+//! The GIL is released (`py.detach`) for queries (including introspection),
+//! transaction control, the memory-usage read, store open and clone,
+//! checkpoint, and explicit teardown. Other Python threads can make
+//! progress even during a blocking engine call such as a commit's WAL sync.
+//! `Database.cancel()` is the one exception to the affinity rule (ADR-0906).
 //! A `Database` is thread-affine (the DB-API `threadsafety` level is 1: module
 //! shareable, connections not): it records the thread that opened it and every
 //! engine access from another thread fails with a typed
@@ -50,142 +53,67 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use pyo3::create_exception;
-use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyType};
 use relate::{
-    binding_error_metadata, cypher_to_value, error_info, query_result_to_cypher_rows,
-    Connection as RelateConnection, Database as RelateDatabase, Error as RelateError, ErrorInfo,
-    OpenMode, OpenOptions, Value,
+    query_result_to_cypher_rows, CloneOptions, Connection as RelateConnection,
+    Database as RelateDatabase, Error as RelateError, OpenMode, OpenOptions, SnapshotCodecKind,
+    Value,
 };
 use relate_arrow::record_batch::result_to_record_batch;
+use std::str::FromStr;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 mod convert;
+mod errors;
 mod graph_values;
+mod open;
 mod result;
 mod temporal_values;
 mod vector_values;
+mod walk;
 
-use convert::optional_params_to_cypher;
+use convert::optional_params_to_values;
+use errors::{binding_err_to_py, relate_err_to_py, BindingErrorKind, RelateNativeError};
 use graph_values::{Node, Path, Point, Relationship};
+use open::{bundle_bytes_from_py, create_mode_from_py, OpenSource, Origin};
 use result::QueryResult;
 use temporal_values::{Duration, Temporal};
 use vector_values::Vector;
-
-create_exception!(
-    _native,
-    RelateNativeError,
-    PyRuntimeError,
-    "A Relate engine error. Carries `.kind` and `.tck_class` string \
-     attributes drawn from the typed engine error, which the `relate` \
-     package maps onto the DB-API 2.0 exception tree, and the engine's \
-     classification: `.neo4j_code`, `.gql_status`, `.stage` \
-     (`compile`/`runtime`/`internal`) and `.retryable` — all `None` on a \
-     binding-level failure, which the engine never classified."
-);
-
-/// Build a [`RelateNativeError`] from a typed Relate error, attaching the
-/// `.kind` and `.tck_class` attributes so the Python package can map onto the
-/// DB-API exception tree without parsing the message, and the engine's
-/// [`ErrorInfo`] facts (ADR-0502 §2).
-///
-/// `relate::binding_error_metadata` is the single source of truth for
-/// the binding vocabulary — it already resolves OpenCypher error names nested
-/// inside an outer message (e.g. `ConstraintVerificationFailed` under a
-/// semantic wrapper), so no message re-scanning happens here — and
-/// `relate::error_info` is the single source of the Neo4j code,
-/// GQLSTATUS, stage and retryable verdict: the binding holds no
-/// kind-to-code table.
-fn relate_err_to_py(py: Python<'_>, e: &RelateError) -> PyErr {
-    let (kind, tck_class) = binding_error_metadata(e);
-    native_error(py, e.to_string(), kind, tck_class, Some(error_info(e)))
-}
-
-/// Set one attribute on a fresh [`RelateNativeError`] — the invariant
-/// [`native_error`] documents.
-fn set_error_attr<'py>(value: &Bound<'py, PyAny>, name: &str, attr: impl IntoPyObject<'py>) {
-    value
-        .setattr(name, attr)
-        .expect("setting attributes on a fresh RelateNativeError");
-}
-
-/// The binding-level error kinds, spelled exactly once: each string must
-/// byte-match a key of `relate.exceptions._KIND_TO_EXCEPTION`, which maps
-/// it onto the DB-API tree. Closing the set at this boundary means a
-/// misspelling fails to compile instead of silently misclassifying.
-#[derive(Clone, Copy)]
-enum BindingErrorKind {
-    /// A connection used from a thread other than the one that opened it.
-    WrongThread,
-    /// A connection used after `close()`.
-    ConnectionClosed,
-    /// A binding-level invariant violation (Arrow conversion, introspection).
-    InternalError,
-}
-
-impl BindingErrorKind {
-    fn as_str(self) -> &'static str {
-        match self {
-            BindingErrorKind::WrongThread => "WrongThread",
-            BindingErrorKind::ConnectionClosed => "ConnectionClosed",
-            BindingErrorKind::InternalError => "InternalError",
-        }
-    }
-}
-
-/// Build a [`RelateNativeError`] for a binding-level failure — one raised
-/// by the binding itself, not carried out of the engine. `tck_class` stays
-/// empty: a binding-level failure has no openCypher error class, so the
-/// Python package maps it by `kind` alone through the same
-/// `exception_for(kind, tck_class)` path. The engine never classified it,
-/// so its [`ErrorInfo`] facts are absent (`None` in Python), never
-/// fabricated.
-fn binding_err_to_py(py: Python<'_>, kind: BindingErrorKind, message: String) -> PyErr {
-    native_error(py, message, kind.as_str(), "", None)
-}
-
-/// The one native-error constructor: build a [`RelateNativeError`] and
-/// attach the `.kind` / `.tck_class` metadata the Python package's
-/// `exception_for(kind, tck_class)` mapping reads, plus the four
-/// [`ErrorInfo`] facts (`.neo4j_code`, `.gql_status`, `.stage`,
-/// `.retryable`; each `None` when `info` is). Engine failures
-/// ([`relate_err_to_py`]) and binding-level failures
-/// ([`binding_err_to_py`]) both pass through here, so the attribute set has
-/// exactly one home.
-///
-/// Setting attributes on a fresh instance of our own exception type cannot
-/// fail (a heap type with a `__dict__`, plain `str`/`bool`/`None` values) —
-/// a failure would mean the error contract itself is broken, so it is an
-/// invariant, never a silently dropped classification.
-fn native_error(
-    py: Python<'_>,
-    message: String,
-    kind: &str,
-    tck_class: &str,
-    info: Option<ErrorInfo>,
-) -> PyErr {
-    let err = RelateNativeError::new_err(message);
-    let value = err.value(py).as_any();
-    set_error_attr(value, "kind", kind);
-    set_error_attr(value, "tck_class", tck_class);
-    set_error_attr(value, "neo4j_code", info.map(|i| i.neo4j_code));
-    set_error_attr(value, "gql_status", info.map(|i| i.gql_status));
-    set_error_attr(value, "stage", info.map(|i| i.stage.as_str()));
-    set_error_attr(value, "retryable", info.map(|i| i.retryable));
-    err
-}
 
 /// A Relate graph database instance.
 ///
 /// `Database()` or `Database(":memory:")` opens an in-memory database.
 /// Any other path opens a Relate directory with a WAL; its data persists on
-/// each commit and is checkpointed by `flush()` / `close()`.
+/// each commit and is checkpointed by `flush()` / `close()`. The bytes of a
+/// `.rl` bundle — a downloaded artifact, an attachment, an in-process
+/// buffer — open through the `open_bytes` classmethod (ADR-0835): an
+/// ephemeral read-only view with no host file and no lock;
+/// `clone_from_bytes` copies them into a new writable store.
 ///
 /// The optional second argument selects the session namespace (ADR-0117 §4):
-/// `"neo4j"` (default), `"system"` or `"system_ontologies"`, matched
-/// case-insensitively.
+/// `"neo4j"` (default) or `"system"`, matched case-insensitively. Any
+/// other name fails with the ordinary `Graph not found` rejection.
+///
+/// The keyword-only `preview` argument is the typed preview opt-in
+/// (ADR-0719, ADR-0931): a comma-separated feature-name list, the same
+/// grammar as `RELATE_PREVIEW`, unioned at the open with the variable and
+/// the store's `relate.yaml` declaration. An unknown preview feature name
+/// emits `warning: unknown preview feature '<name>' in preview; ignoring
+/// (known features: ...)` on `stderr` and the open proceeds with the valid
+/// names; only a non-UTF-8 `RELATE_PREVIEW` remains a hard open error. The
+/// opt-in survives `reset()`.
+///
+/// The keyword-only `create` argument (ADR-0890) selects whether the open
+/// may create the store: `"if_missing"` (the default) adopts an existing
+/// store and creates a missing one, `"must_exist"` never creates (a
+/// missing store raises with `kind = "StoreNotFound"`, a zero-length
+/// `.rl` file with the invalid-store-file refusal), and
+/// `"must_not_exist"` creates only (an existing store raises with
+/// `kind = "StoreAlreadyExists"`; of concurrent opens exactly one wins).
+/// An unknown value is a `ProgrammingError`. The choice is the
+/// construction's alone: `reset()` reopens the store that now exists,
+/// with the default create mode.
 ///
 /// Thread-affine (DB-API `threadsafety = 1`): the opening thread is recorded
 /// and every engine access from any other thread raises a
@@ -196,17 +124,30 @@ fn native_error(
 #[pyclass]
 struct Database {
     engine: Option<EngineHandles>,
-    path: String,
+    /// What `reset()` reopens: the store path this instance was
+    /// constructed with, together with its open request (the mode and the
+    /// typed preview opt-in, ADR-0719, reused whole by `reset()` so a
+    /// reset keeps what the caller asked for) — or the nothing an
+    /// ephemeral bundle-bytes open leaves behind, its source released
+    /// once the load completes (ADR-0835). One enum owns the whole
+    /// reopen request: a bytes handle structurally carries nothing to
+    /// reopen, and reset answers from the handle's own shape.
+    origin: Origin,
     /// The thread that constructed this instance — the only thread allowed to
     /// touch the engine (GH #352 / LABS-700).
     owner: std::thread::ThreadId,
 }
 
 /// The live engine handles behind a [`Database`]: one liveness fact, present
-/// from `new` until `close` / `reset` takes it — never one handle without the
-/// other, which is why the pair is only ever built by [`EngineHandles::open`].
+/// from `new` until `close` / `reset` takes it — never one handle without
+/// the other, which is why the pair is only ever assembled inside
+/// [`Database::open_handles_off_gil`].
 struct EngineHandles {
     db: RelateDatabase,
+    /// The connection's cancel handle (ADR-0906): `Send + Sync`, never
+    /// behind `conn`'s mutex, so [`Database::cancel`] reaches a running
+    /// statement from any thread without the affinity check or the lock.
+    cancel: relate::CancelHandle,
     /// The engine connection is `Send` but not `Sync` (it owns a write-scratch
     /// `RefCell` and interior `Cell`s), while a sendable pyclass must be
     /// `Sync`. The `Mutex` supplies the missing bound; it is structurally
@@ -215,53 +156,51 @@ struct EngineHandles {
     conn: Mutex<RelateConnection>,
 }
 
-impl EngineHandles {
-    /// The one constructor for the handle pair: open the store in the given
-    /// mode, then connect the session namespace — `Database::new` (namespace
-    /// string) and `reset` (namespace already typed) both go through here,
-    /// so the open policy and the pair assembly have one home.
-    fn open(
-        path: &str,
-        read_only: bool,
-        connect: impl FnOnce(&RelateDatabase) -> Result<RelateConnection, RelateError>,
-    ) -> Result<Self, RelateError> {
-        let db = RelateDatabase::open_with(path, OpenOptions::with_mode(open_mode(read_only)))?;
-        let conn = connect(&db)?;
-        Ok(EngineHandles {
-            db,
-            conn: Mutex::new(conn),
-        })
-    }
-}
-
-fn open_mode(read_only: bool) -> OpenMode {
-    if read_only {
-        OpenMode::ReadOnly
-    } else {
-        OpenMode::Writable
-    }
-}
-
 impl Drop for Database {
     fn drop(&mut self) {
         // The deferred cleanup for a foreign-thread release (GH #352): the one
         // engine touch that runs without the affinity check, from whatever
         // thread drops the last reference — so a failure is reported, never
-        // swallowed.
+        // swallowed. The close shape, not the force-dump: a session with
+        // nothing pending over the published snapshot writes nothing
+        // (ADR-0646) — the `flush`/`reset`/`close` methods stay the
+        // explicit always-write spellings.
         if let Some(engine) = self.engine.as_ref() {
-            if let Err(e) = engine.db.checkpoint_if_writable() {
+            if let Err(e) = engine.db.checkpoint_if_pending() {
                 eprintln!("relate: final checkpoint on drop failed: {e}");
             }
         }
     }
 }
 
-/// A Rust-side execution error carried out of `allow_threads` (where the GIL is
+/// A Rust-side execution error carried out of `detach` (where the GIL is
 /// released and a `PyErr` cannot be constructed), mapped to a `PyErr` once the
 /// GIL is reacquired.
 enum ExecError {
     Relate(RelateError),
     Other(String),
+}
+
+impl From<RelateError> for ExecError {
+    fn from(e: RelateError) -> Self {
+        ExecError::Relate(e)
+    }
+}
+
+/// The one off-GIL engine hand-off: release the GIL around `run` (which
+/// touches no Python state), then map its error to a `PyErr` once the GIL
+/// is back. Binding-level failures (the Arrow conversion path) carry the
+/// `InternalError` kind so the Python package maps them onto the DB-API
+/// tree instead of degrading to the generic `DatabaseError` fallback.
+fn off_gil<T: Send, E: Into<ExecError>>(
+    py: Python<'_>,
+    run: impl FnOnce() -> Result<T, E> + Send,
+) -> PyResult<T> {
+    py.detach(|| run().map_err(Into::into))
+        .map_err(|e: ExecError| match e {
+            ExecError::Relate(e) => relate_err_to_py(py, &e),
+            ExecError::Other(msg) => binding_err_to_py(py, BindingErrorKind::InternalError, msg),
+        })
 }
 
 impl Database {
@@ -276,6 +215,19 @@ impl Database {
     fn check_owner_thread(&self, py: Python<'_>) -> PyResult<()> {
         if self.owner == std::thread::current().id() {
             return Ok(());
+        }
+        // A connection finalized at interpreter exit after its owning thread
+        // ended (GH #1803): the typed error below normalizes a `PyErr`, and
+        // pyo3 panics when it attaches to an interpreter that is no longer
+        // initialized (`Py_IsInitialized` is already 0 while `Py_Finalize`
+        // clears modules). A plain lazy `RuntimeError` is never normalized
+        // here, and the Python package maps it to `OperationalError` like
+        // any other native failure; `__del__` discards it.
+        // SAFETY: `Py_IsInitialized` is callable with or without the GIL.
+        if unsafe { pyo3::ffi::Py_IsInitialized() } == 0 {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "Relate connection finalized after its opening thread ended",
+            ));
         }
         Err(binding_err_to_py(
             py,
@@ -323,65 +275,68 @@ impl Database {
     }
 
     /// Checkpoint one engine handle, mapping the engine error — the one
-    /// spelling of the checkpoint call, used by `flush`, `reset` and `close`.
-    /// The engine itself no-ops read-only stores; `Drop` is the exception
-    /// (no GIL, so no error mapping).
+    /// spelling of the explicit checkpoint call, used by `flush` and `reset`.
+    /// The engine itself no-ops read-only stores. The snapshot write runs
+    /// with the GIL released (GH #1017): it touches no Python state.
     fn checkpoint_of(engine: &EngineHandles, py: Python<'_>) -> PyResult<()> {
-        engine
-            .db
-            .checkpoint_if_writable()
-            .map_err(|e| relate_err_to_py(py, &e))
+        off_gil(py, || engine.db.checkpoint_if_writable())
+    }
+
+    /// The close-shape sibling of [`Self::checkpoint_of`] (ADR-0646): a
+    /// session with nothing pending over the published snapshot writes no
+    /// byte, so a writable open + close leaves the store file untouched.
+    /// `flush` and `reset` stay the explicit always-write spellings.
+    fn close_checkpoint_of(engine: &EngineHandles, py: Python<'_>) -> PyResult<()> {
+        off_gil(py, || engine.db.checkpoint_if_pending())
     }
 
     /// Checkpoint the live store after the affinity and closed checks — the
-    /// policy for `flush` and `reset`, which refuse a closed store.
+    /// `flush` policy, which refuses a closed store.
     fn checkpoint(&self, py: Python<'_>) -> PyResult<()> {
         Self::checkpoint_of(self.engine(py)?, py)
     }
 
-    /// The one off-GIL engine hand-off behind `execute` and
-    /// `execute_arrow`: convert the Python params, release the GIL, run the
-    /// query, and feed the result to `tail` — all in one GIL-release
-    /// window, with the `ExecError` mapped to a `PyErr` once the GIL is
-    /// back. The connection guard stays on this thread for the window's
-    /// whole duration; the closure captures a `&mut` reborrow of it, which
-    /// is `Send` (pyo3's `allow_threads` takes any `Send` capture — the
-    /// engine connection carries no Python/GIL-bound state), so no unsafe
-    /// pointer is needed to cross the GIL-release boundary.
+    /// After the affinity and closed checks, run Rust work on the calling
+    /// thread without holding the GIL. The guard stays here; only the `Send`
+    /// reborrow enters the closure; [`off_gil`] maps the error once the GIL
+    /// is back.
+    fn with_conn_off_gil<T: Send, E: Into<ExecError>>(
+        &self,
+        py: Python<'_>,
+        run: impl FnOnce(&mut RelateConnection) -> Result<T, E> + Send,
+    ) -> PyResult<T> {
+        let mut conn = self.lock_conn(py)?;
+        let connection: &mut RelateConnection = &mut conn;
+        off_gil(py, move || run(connection))
+    }
+
+    /// The one off-GIL engine hand-off behind `execute`, `execute_arrow`
+    /// and `classify`: convert the Python params, release the GIL, run the
+    /// statement call (`run` — `query_with_params` or `classify`, the two
+    /// `(&mut Connection, &str, BTreeMap<String, Value>) -> Result<QueryResult>`
+    /// entry points), and feed the result to `tail` — all in one GIL-release
+    /// window, with the error mapped to a `PyErr` once the GIL is back.
+    #[allow(clippy::type_complexity)]
     fn run_engine_off_gil<T: Send>(
         &self,
         py: Python<'_>,
+        run: fn(
+            &mut RelateConnection,
+            &str,
+            std::collections::BTreeMap<String, Value>,
+        ) -> Result<relate::QueryResult, RelateError>,
         query: &str,
         params: Option<&Bound<'_, PyAny>>,
         tail: impl FnOnce(relate::QueryResult) -> Result<T, ExecError> + Send,
     ) -> PyResult<T> {
-        let rust_params = optional_params_to_cypher(params)?;
-        let mut conn = self.lock_conn(py)?;
-        let connection: &mut RelateConnection = &mut conn;
-        let out = py.allow_threads(move || {
-            let params = rust_params
-                .into_iter()
-                .map(|(key, value)| (key, cypher_to_value(&value)))
-                .collect();
-            let result = connection
-                .query_with_params(query, params)
-                .map_err(ExecError::Relate)?;
-            tail(result)
-        });
-        // Binding-level failures (the Arrow conversion path) carry the
-        // `InternalError` kind so the Python package maps them onto the DB-API
-        // tree instead of degrading to the generic `DatabaseError` fallback.
-        out.map_err(|e| match e {
-            ExecError::Relate(e) => relate_err_to_py(py, &e),
-            ExecError::Other(msg) => binding_err_to_py(py, BindingErrorKind::InternalError, msg),
+        let rust_params = optional_params_to_values(params)?;
+        self.with_conn_off_gil(py, move |connection| {
+            tail(run(connection, query, rust_params)?)
         })
     }
 
     fn scalar_count(&self, py: Python<'_>, query: &str) -> PyResult<usize> {
-        let result = self
-            .lock_conn(py)?
-            .query(query)
-            .map_err(|e| relate_err_to_py(py, &e))?;
+        let result = self.with_conn_off_gil(py, |conn| conn.query(query))?;
         match result.rows.first().and_then(|row| row.first()) {
             Some(Value::Int(value)) => usize::try_from(*value).map_err(|_| {
                 binding_err_to_py(
@@ -399,10 +354,7 @@ impl Database {
     }
 
     fn string_column(&self, py: Python<'_>, query: &str) -> PyResult<Vec<String>> {
-        let result = self
-            .lock_conn(py)?
-            .query(query)
-            .map_err(|e| relate_err_to_py(py, &e))?;
+        let result = self.with_conn_off_gil(py, |conn| conn.query(query))?;
         result
             .rows
             .iter()
@@ -418,23 +370,110 @@ impl Database {
     }
 }
 
+/// `Connection::query_with_params` under the read access mode for the call
+/// alone (ADR-0887): the scoped arm restores the connection's mode on every
+/// exit, so the flag cannot leak into the next statement.
+fn query_read_only(
+    conn: &mut RelateConnection,
+    query: &str,
+    params: std::collections::BTreeMap<String, Value>,
+) -> Result<relate::QueryResult, RelateError> {
+    conn.with_read_only(|c| c.query_with_params(query, params))
+}
+
 #[pymethods]
 impl Database {
     #[new]
-    #[pyo3(signature = (path = ":memory:".to_string(), namespace = "neo4j".to_string(), *, read_only = false))]
-    fn new(py: Python<'_>, path: String, namespace: String, read_only: bool) -> PyResult<Self> {
-        let engine = EngineHandles::open(&path, read_only, |db| db.connect_namespace(&namespace))
-            .map_err(|e| relate_err_to_py(py, &e))?;
-        Ok(Database {
-            engine: Some(engine),
-            path,
-            owner: std::thread::current().id(),
-        })
+    #[pyo3(signature = (path = ":memory:".to_string(), namespace = "neo4j".to_string(), *, read_only = false, preview = None, create = "if_missing".to_string()))]
+    fn new(
+        py: Python<'_>,
+        path: String,
+        namespace: String,
+        read_only: bool,
+        preview: Option<String>,
+        create: String,
+    ) -> PyResult<Self> {
+        let options = OpenOptions {
+            mode: if read_only {
+                OpenMode::ReadOnly
+            } else {
+                OpenMode::Writable
+            },
+            create: create_mode_from_py(py, &create)?,
+            ..Default::default()
+        };
+        Self::open_constructed(py, options, preview, &namespace, OpenSource::Path(path))
+    }
+
+    /// Open the store a `.rl` bundle's bytes carry as an ephemeral
+    /// read-only view (ADR-0835): `data` are the exact contents of a
+    /// `.rl` single-file bundle — a downloaded artifact, an attachment,
+    /// an in-process buffer — parsed in memory through the same container
+    /// validation a `.rl` path open runs, with no host file, no lock and
+    /// no filesystem touch. The snapshot loads and any in-bundle WAL past
+    /// the checkpoint replays. Read-only by construction: writes and
+    /// checkpoints refuse exactly like `read_only=True`, and there is no
+    /// mode to ask for. `reset()` refuses — the bytes are released once
+    /// the load completes, so there is no source to reopen; a writable
+    /// store comes only from `clone_from_bytes`.
+    ///
+    /// `preview` follows `Database(path, preview=...)` (ADR-0719): the
+    /// typed opt-in, unioned at the open with `RELATE_PREVIEW` and the
+    /// bundle's in-band `relate.yaml` list.
+    #[classmethod]
+    #[pyo3(signature = (data, namespace = "neo4j".to_string(), *, preview = None))]
+    fn open_bytes(
+        _cls: &Bound<'_, PyType>,
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        namespace: String,
+        preview: Option<String>,
+    ) -> PyResult<Self> {
+        let bytes = bundle_bytes_from_py(data)?;
+        Self::open_constructed(
+            py,
+            OpenOptions::default(),
+            preview,
+            &namespace,
+            OpenSource::BundleBytes(bytes),
+        )
+    }
+
+    /// Copy the database a `.rl` bundle's bytes carry into a new store
+    /// (ADR-0835): the bytes open in memory as the clone's frozen source
+    /// — read-only, WAL replayed, container and committed config
+    /// validated — and publish through the clone machinery: the
+    /// destination format follows its path suffix (`.rl` = bundle,
+    /// anything else a directory), the create is exclusive (an existing
+    /// destination is refused; a failure removes what it created), and
+    /// the source codec is kept unless `to_snapshot_format` names
+    /// another. The bytes never receive a host path, and a refused
+    /// source never creates the destination. The clone opens nothing:
+    /// open `dest` with `Database(dest)` / `relate.connect(dest)` for
+    /// the writable store.
+    #[classmethod]
+    #[pyo3(signature = (data, dest, *, to_snapshot_format = None))]
+    fn clone_from_bytes(
+        _cls: &Bound<'_, PyType>,
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        dest: String,
+        to_snapshot_format: Option<String>,
+    ) -> PyResult<()> {
+        let bytes = bundle_bytes_from_py(data)?;
+        let to_snapshot_format = to_snapshot_format
+            .map(|name| SnapshotCodecKind::from_str(&name).map_err(|e| relate_err_to_py(py, &e)))
+            .transpose()?;
+        let options = CloneOptions {
+            to_snapshot_format,
+            ..CloneOptions::default()
+        };
+        py.detach(move || RelateDatabase::clone_from_bytes(&bytes, &dest, options))
+            .map_err(|e| relate_err_to_py(py, &e))
     }
 
     /// The session namespace this connection's statements run in when they
-    /// carry no `USE` clause (ADR-0117 §4): `neo4j`, `system` or
-    /// `system_ontologies`.
+    /// carry no `USE` clause (ADR-0117 §4): `neo4j` or `system`.
     fn namespace(&self, py: Python<'_>) -> PyResult<String> {
         Ok(self.lock_conn(py)?.namespace().to_string())
     }
@@ -450,15 +489,93 @@ impl Database {
         Ok(())
     }
 
-    /// Execute a Cypher query and return the result.
-    #[pyo3(signature = (query, params=None))]
+    /// The statement budget in seconds (ADR-0692), or `None` when each
+    /// statement runs unbounded (the default).
+    fn statement_timeout(&self, py: Python<'_>) -> PyResult<Option<f64>> {
+        Ok(self
+            .lock_conn(py)?
+            .statement_timeout()
+            .map(|budget| budget.as_secs_f64()))
+    }
+
+    /// Bound each following statement to `seconds` (ADR-0692); `None` or `0`
+    /// clears the bound. A statement past its budget is cancelled and
+    /// raises with the timeout message; the connection stays usable. A
+    /// negative, NaN or infinite value is a `ValueError`.
+    #[pyo3(signature = (seconds=None))]
+    fn set_statement_timeout(&self, py: Python<'_>, seconds: Option<f64>) -> PyResult<()> {
+        let limit = match seconds {
+            None => None,
+            Some(s) if s.is_finite() && s >= 0.0 => {
+                let budget = std::time::Duration::try_from_secs_f64(s).map_err(|_| {
+                    pyo3::exceptions::PyValueError::new_err("statement timeout is out of range")
+                })?;
+                (!budget.is_zero()).then_some(budget)
+            }
+            Some(_) => {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "statement timeout must be a non-negative number of seconds",
+                ))
+            }
+        };
+        self.lock_conn(py)?.set_statement_timeout(limit);
+        Ok(())
+    }
+
+    /// End the statement running on this connection at its next poll
+    /// (ADR-0906). The one method callable from any thread: it skips the
+    /// thread-affinity check and takes no connection lock, so it reaches a
+    /// statement another thread is running (the GIL is released around it).
+    /// The cancelled statement raises with the cancellation error
+    /// (`query cancelled`); a cancel with no statement running is dropped,
+    /// never queued, and a closed database ignores it.
+    fn cancel(&self) {
+        if let Some(engine) = self.engine.as_ref() {
+            engine.cancel.cancel();
+        }
+    }
+
+    /// Execute a Cypher query and return the result. With `read_only` the
+    /// statement runs under the read access mode for this call alone
+    /// (ADR-0887): a write is refused at admission with the AccessMode error.
+    #[pyo3(signature = (query, params=None, read_only=false))]
     fn execute(
         &self,
         py: Python<'_>,
         query: &str,
         params: Option<&Bound<'_, PyAny>>,
+        read_only: bool,
     ) -> PyResult<QueryResult> {
-        let result = self.run_engine_off_gil(py, query, params, Ok)?;
+        let result = self.run_engine_off_gil(
+            py,
+            if read_only {
+                query_read_only
+            } else {
+                RelateConnection::query_with_params
+            },
+            query,
+            params,
+            Ok,
+        )?;
+        QueryResult::from_engine(py, result)
+    }
+
+    /// Classify a Cypher statement without executing it (ADR-0773): the
+    /// `EXPLAIN` run's result shape — no columns or rows, the plan-derived
+    /// `query_type`, the structured `plan` and the plan-time
+    /// `notifications` — over the statement **as sent**, with `params`
+    /// bound so the plan is exactly the run's. A caller-typed `PROFILE`
+    /// classifies as the statement it wraps and never runs; a syntax
+    /// error echoes the caller's own statement, caret included, exactly
+    /// as `execute` reports it.
+    #[pyo3(signature = (query, params=None))]
+    fn classify(
+        &self,
+        py: Python<'_>,
+        query: &str,
+        params: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<QueryResult> {
+        let result = self.run_engine_off_gil(py, RelateConnection::classify, query, params, Ok)?;
         QueryResult::from_engine(py, result)
     }
 
@@ -478,27 +595,33 @@ impl Database {
         py: Python<'_>,
         query: &str,
         params: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<PyObject> {
+    ) -> PyResult<Py<PyAny>> {
         // Serialize the engine result to Arrow IPC in the same GIL-release
         // window the query ran in.
-        let buf = self.run_engine_off_gil(py, query, params, |result| {
-            let rows = query_result_to_cypher_rows(&result);
-            let batch = result_to_record_batch(&result.header.columns, &rows)
-                .map_err(|e| ExecError::Other(format!("Arrow conversion error: {e}")))?;
-            let mut buf = Vec::new();
-            {
-                let mut writer =
-                    arrow_ipc::writer::StreamWriter::try_new(&mut buf, &batch.schema())
-                        .map_err(|e| ExecError::Other(format!("IPC writer error: {e}")))?;
-                writer
-                    .write(&batch)
-                    .map_err(|e| ExecError::Other(format!("IPC write error: {e}")))?;
-                writer
-                    .finish()
-                    .map_err(|e| ExecError::Other(format!("IPC finish error: {e}")))?;
-            }
-            Ok(buf)
-        })?;
+        let buf = self.run_engine_off_gil(
+            py,
+            RelateConnection::query_with_params,
+            query,
+            params,
+            |result| {
+                let rows = query_result_to_cypher_rows(&result);
+                let batch = result_to_record_batch(&result.header.columns, &rows)
+                    .map_err(|e| ExecError::Other(format!("Arrow conversion error: {e}")))?;
+                let mut buf = Vec::new();
+                {
+                    let mut writer =
+                        arrow_ipc::writer::StreamWriter::try_new(&mut buf, &batch.schema())
+                            .map_err(|e| ExecError::Other(format!("IPC writer error: {e}")))?;
+                    writer
+                        .write(&batch)
+                        .map_err(|e| ExecError::Other(format!("IPC write error: {e}")))?;
+                    writer
+                        .finish()
+                        .map_err(|e| ExecError::Other(format!("IPC finish error: {e}")))?;
+                }
+                Ok(buf)
+            },
+        )?;
 
         Ok(PyBytes::new(py, &buf).into_any().unbind())
     }
@@ -508,16 +631,32 @@ impl Database {
         true
     }
 
+    /// The store's logical memory charge and its cap (ADR-0042): live graph
+    /// plus index logical bytes across every namespace — the meter the
+    /// `logical_graph_size_limit` is enforced on, never OS RSS — and the
+    /// configured limit (`None` when unlimited). A closed or poisoned
+    /// store is a typed error.
+    fn memory_usage(&self, py: Python<'_>) -> PyResult<(u64, Option<u64>)> {
+        let db = &self.engine(py)?.db;
+        off_gil(py, || db.memory_usage())
+    }
+
     /// Whether a transaction is currently active on the backing store.
     fn transaction_active(&self, py: Python<'_>) -> PyResult<bool> {
         Ok(self.lock_conn(py)?.in_transaction())
     }
 
-    /// Begin a transaction on the backing store.
-    fn begin_transaction(&self, py: Python<'_>) -> PyResult<()> {
-        self.lock_conn(py)?
-            .begin()
-            .map_err(|e| relate_err_to_py(py, &e))
+    /// Begin a transaction on the backing store; with `read_only` every
+    /// statement of it runs under the read access mode (ADR-0887).
+    #[pyo3(signature = (read_only=false))]
+    fn begin_transaction(&self, py: Python<'_>, read_only: bool) -> PyResult<()> {
+        self.with_conn_off_gil(py, |conn| {
+            if read_only {
+                conn.begin_read_only()
+            } else {
+                conn.begin()
+            }
+        })
     }
 
     /// Durably commit the active transaction and return its bookmark
@@ -525,16 +664,12 @@ impl Database {
     /// (ADR-0310), monotonic per store, or `None` when the transaction
     /// committed nothing (it wrote nothing).
     fn commit_transaction(&self, py: Python<'_>) -> PyResult<Option<String>> {
-        self.lock_conn(py)?
-            .commit()
-            .map_err(|e| relate_err_to_py(py, &e))
+        self.with_conn_off_gil(py, RelateConnection::commit)
     }
 
     /// Roll back the active transaction, discarding its changes.
     fn rollback_transaction(&self, py: Python<'_>) -> PyResult<()> {
-        self.lock_conn(py)?
-            .rollback()
-            .map_err(|e| relate_err_to_py(py, &e))
+        self.with_conn_off_gil(py, RelateConnection::rollback)
     }
 
     /// Flush pending changes to disk (no-op for in-memory and read-only
@@ -543,7 +678,15 @@ impl Database {
         self.checkpoint(py)
     }
 
-    /// Flush pending changes and close the database. On a foreign thread this
+    /// Whether this database handle has been closed (its engine handles
+    /// released). Reads only handle liveness and never touches the engine.
+    #[getter]
+    fn closed(&self) -> bool {
+        self.engine.is_none()
+    }
+
+    /// Checkpoint pending changes (nothing is written when none are
+    /// pending, ADR-0646) and close the database. On a foreign thread this
     /// refuses with the typed thread-affinity error; the deferred cleanup
     /// then happens in `Drop`, which checkpoints safely from any thread.
     /// Closing an already-closed database is a no-op.
@@ -557,30 +700,71 @@ impl Database {
     fn close(&mut self, py: Python<'_>) -> PyResult<()> {
         self.check_owner_thread(py)?;
         if let Some(engine) = self.engine.take() {
-            Self::checkpoint_of(&engine, py)?;
+            let checkpoint = Self::close_checkpoint_of(&engine, py);
+            // Freeing the in-memory graph touches no Python state; keep the
+            // GIL released for the teardown too (GH #1017) — on a failed
+            // checkpoint as well, where the store closes either way.
+            py.detach(move || drop(engine));
+            checkpoint?;
         }
         Ok(())
     }
 
     /// Reset the database by reopening the same path in the live connection's
-    /// current session namespace (ADR-0117 §4).
+    /// current session namespace (ADR-0117 §4). A bundle-bytes open has no
+    /// path to reopen — `reset()` on one raises `NotSupportedError` and the
+    /// view stays usable (ADR-0835).
     ///
     /// The writer lease (ADR-0136) forces the old handles to be dropped before
     /// the reopen, so a failed reopen leaves the database closed (`engine =
     /// None`) and returns the open error; a successful one is atomic from the
     /// caller's view.
     fn reset(&mut self, py: Python<'_>) -> PyResult<()> {
+        // The handle guards first (affinity, closed): a closed or
+        // foreign-thread handle answers those refusals whatever its
+        // source shape, keeping the binding's error taxonomy uniform.
+        self.engine(py)?;
+        // The one reopen request this handle carries: a path open's path
+        // and open request, or the nothing an ephemeral bundle-bytes open
+        // leaves behind — its source is released once the load completes
+        // (ADR-0835) — so reset is a typed refusal before any teardown,
+        // never a fresh empty store; the view stays usable after the
+        // refusal.
+        let Origin::Path { path, options } = self.origin.clone() else {
+            return Err(binding_err_to_py(
+                py,
+                BindingErrorKind::NotSupported,
+                "reset() is not available on a bundle-bytes open: the bytes are \
+                 released once the store is loaded. Clone them into a store with \
+                 Database.clone_from_bytes and open that path."
+                    .to_string(),
+            ));
+        };
         // The live connection is the single source of truth for the session
         // namespace; read it (typed, no string round trip) before reopening.
         // The handle accessors carry the affinity and closed checks.
         let namespace = self.lock_conn(py)?.namespace();
-        let read_only = self.engine(py)?.db.is_read_only();
+        // Checkpoint while the handles are still live — a failed checkpoint
+        // leaves the store usable, like every other engine error — then take
+        // them once (the accessor above already refused a closed store) and
+        // free them off the GIL, the same teardown shape as `close`. The old
+        // handles must be gone before the reopen: a second writable open of
+        // the same store is refused by the writer lease (ADR-0136). The
+        // teardown and the reopen touch no Python state, and `detach` stays
+        // on the calling thread (GH #1017).
         self.checkpoint(py)?;
-        // Drop the old handles before reopening: a second writable open of the
-        // same store is refused by the writer lease (ADR-0136).
-        self.engine = None;
-        let engine = EngineHandles::open(&self.path, read_only, |db| db.connect_typed(namespace))
-            .map_err(|e| relate_err_to_py(py, &e))?;
+        let old = self
+            .engine
+            .take()
+            .expect("engine live: the handle accessor refused a closed store");
+        py.detach(move || drop(old));
+        // The construction-time open request rides the reopen: a reset
+        // keeps the mode and the dialect (ADR-0719) the caller asked for.
+        let engine = Self::open_handles_off_gil(
+            py,
+            move || RelateDatabase::open_with(&path, options),
+            move |db| db.connect_typed(namespace),
+        )?;
         self.engine = Some(engine);
         Ok(())
     }
@@ -620,9 +804,12 @@ impl Database {
     }
 }
 
-/// Relate native extension module (imported as `relate._native`).
+/// Relate native extension module (imported as `relate._native`). The
+/// import registers the installed folder codec extensions as the process's
+/// codec provider.
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    relate_codec_host::register(|_| None);
     m.add_class::<Database>()?;
     m.add_class::<QueryResult>()?;
     m.add_class::<Node>()?;

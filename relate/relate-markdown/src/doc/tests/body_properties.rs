@@ -124,6 +124,25 @@ fn a_body_section_and_its_frontmatter_twin_collide() {
 }
 
 #[test]
+fn the_collision_error_names_both_carriers_and_the_recovery() {
+    // An empty body property renders to frontmatter (a blank section
+    // re-parses as absent), so a person who then writes its section by
+    // hand hits the collision: the refusal says which copy sits where and
+    // which one to remove.
+    let list = body_props(&["summary", "extra"]);
+    let text = "---\ntype: Person\nextra: \"\"\n---\n\nS.\n\n## extra\n\nadded by hand\n";
+    let msg = parse_node_doc("Person", "f", text, &rel_types(&[]), &list)
+        .unwrap_err()
+        .to_string();
+    assert!(msg.contains("property 'extra' arrives twice"), "{msg}");
+    assert!(
+        msg.contains("frontmatter key `extra` and a body section"),
+        "{msg}"
+    );
+    assert!(msg.contains("remove the `extra` frontmatter key"), "{msg}");
+}
+
+#[test]
 fn unrepresentable_body_property_values_stay_in_frontmatter() {
     // The demotion rule holds per listed property: a non-string, blank,
     // or outer-whitespace value stays a frontmatter property and the
@@ -240,23 +259,4 @@ fn nul_body_fails_closed_at_render() {
     let doc = doc_with_properties(&[("body", json!("a\u{0}b"))]);
     let err = render_node_doc(&doc, &rel_types(&[]), &body_props(&["body"])).unwrap_err();
     assert!(err.to_string().contains("NUL byte in body text"));
-}
-
-#[test]
-fn with_body_property_ignores_blank_text() {
-    let doc = NodeDoc::default().with_body_property("body", "  \n ".into());
-    assert!(
-        doc.properties.is_empty(),
-        "blank body must not insert a property"
-    );
-    // The builder consults the same representability rule: an
-    // outer-whitespace body demotes to no property, never a body the
-    // next open would silently rewrite.
-    let doc = NodeDoc::default().with_body_property("body", " x ".into());
-    assert!(
-        doc.properties.is_empty(),
-        "outer-whitespace body must not insert a property"
-    );
-    let doc = NodeDoc::default().with_body_property("body", "text".into());
-    assert_eq!(doc.properties.get("body"), Some(&json!("text")));
 }

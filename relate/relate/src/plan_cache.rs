@@ -4,11 +4,25 @@
 //!
 //! Each entry is one auto-parameterized template: the lowered AST of the
 //! rewritten statement (literals as `$__AUTO_*__` parameters), the plan
-//! compiled from it, and the **stats generation** it was planned at. The
-//! entry is reused only while no commit has landed since (the generation
-//! check runs under the publication read guard, the same guard that
-//! stamped it); on mismatch the admission path re-plans from the cached
-//! AST with fresh stats and updates the entry.
+//! compiled from it, the plan's **token footprint** — the store tokens it
+//! reads and the counts it was priced at (ADR-0687) — the **stats
+//! generation** and **full-invalidation epoch** it was planned at, the
+//! **per-key statistics epoch** whose statistics its planning read
+//! (ADR-0700, `None` when it read none), and its **plan grade**, the
+//! measured store reads per execution ([`crate::plan_grade`]).
+//! The entry is reused while no commit touched a footprint token, the
+//! epoch stands, and the statistics it read stand (ADR-0687, ADR-0700;
+//! the check runs under the publication read guard, the same guard that
+//! stamped it): a token changed with cardinality drift inside
+//! `DRIFT_FACTOR` re-stamps the entry at the current generation and serves
+//! clean, drift at or past the factor marks it dirty and it keeps serving
+//! until its grade says the plan degraded — a dirty entry whose average
+//! reaches `GRADE_FACTOR` times its baseline re-plans on that hit — while
+//! an epoch mismatch, a statistics publication past the entry's
+//! statistics stamp, or an absent-name resolution re-plans from the cached
+//! AST with fresh stats. A re-plan refreshes the entry's plan, footprint,
+//! generation, epoch and statistics stamp together and starts its grade
+//! over.
 //!
 //! The cache keys the plan, never the metadata: namespace, query type,
 //! write route, notifications and the compile-time gates all still derive
@@ -18,29 +32,34 @@
 //! last raw statement text that hit it plus that text's extracted values,
 //! so an exact retry resolves without the normalizer pass.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, MutexGuard};
 
 use relate_ir::Query;
+use relate_parser::parser::ResolvedHopParam;
 use relate_parser::NormalizedValue;
 use relate_planner::LogicalPlan;
 
 use crate::plan_bytes::entry_bytes;
+use crate::plan_coherence::EntryStamp;
+use crate::plan_footprint::PlanFootprint;
+use crate::plan_grade::PlanGrade;
 use crate::shared::Shared;
 use crate::token_budget::PlanHold;
 use crate::Value;
 
-/// The store's stats generation (ADR-0503): the monotonic counter this
-/// cache checks its entries against.
+/// The store's stats generation (ADR-0503): the monotonic counter the
+/// per-token change table stamps and the cache records a plan at.
 ///
 /// Every applied commit — data or schema, the follower's batch apply, and
 /// a graph replacement (a follow reload installs a different data state)
 /// — advances the generation under the publication write boundary. An
 /// entry carries the generation its plan was compiled at, and admission
 /// reads the current one under the publication read guard (the same guard
-/// that reads the planner's live cardinalities), so an entry is reused
-/// only while nothing has committed since it was planned; on mismatch the
-/// entry re-plans from its cached AST.
+/// that reads the planner's live cardinalities and the change table).
+/// ADR-0687 replaced the any-commit check with the footprint check: the
+/// generation itself only orders a token's last change against a plan.
 ///
 /// `commit_ts` is deliberately NOT this counter: a follower's
 /// checkpoint+reload replays fewer records than the prior graph instance
@@ -61,14 +80,11 @@ impl StatsGeneration {
         self.current.load(Ordering::Acquire)
     }
 
-    /// Advance past every cached plan: called at each applied commit and
-    /// at graph replacement, under the publication write boundary, and at
-    /// the follower's batch apply, under its *read* apply guard (an
-    /// applying follower shares that guard with readers — the advance
-    /// lands after the batch, before the next poll, the same mid-batch
-    /// window the live planner has always had). The publication read
-    /// guard pairs a stamp with its check: a reader holding one never
-    /// observes a mid-mutation pair on the writer paths.
+    /// Open the next generation: called at each applied commit, follower
+    /// batch apply, and graph replacement under the publication write
+    /// boundary (and under the `token_changes` lock during plan invalidation).
+    /// The publication read guard pairs a stamp with its check so a reader
+    /// holding one never observes a mid-mutation pair.
     pub(crate) fn advance(&self) {
         self.current.fetch_add(1, Ordering::Release);
     }
@@ -94,12 +110,12 @@ pub(crate) const MAX_CACHED_STATEMENT_BYTES: usize = 64 * 1024;
 /// One cached template.
 pub(crate) struct PlanCacheEntry {
     /// The entry's shared handles (ADR-0503) — its template (the real
-    /// key; the raw string is only the fast path), the lowered AST a
-    /// stats-generation mismatch re-plans from (the replan clones the
-    /// AST itself, once, on the mismatch path only), the plan compiled
-    /// from that AST, and the stats generation it was compiled at —
-    /// stored as one bundle so a lookup hit hands all four out as
-    /// pointer clones, never copies.
+    /// key; the raw string is only the fast path), the lowered AST the
+    /// re-plan rebuilds from (the replan clones the AST itself, once, on
+    /// the re-plan path only), the plan compiled from that AST, the
+    /// plan's token footprint, the stamps it was compiled at and its plan
+    /// grade (ADR-0687) — stored as one bundle so a lookup hit hands them
+    /// out as one clone, the `Arc`s pointer clones, never per-field copies.
     pub(crate) handles: EntryHandles,
     /// The last raw statement text within the 64 KiB insert bound that
     /// resolved to this entry, with that text's extracted values — the
@@ -116,30 +132,251 @@ pub(crate) struct PlanCacheEntry {
     pub(crate) hold: Option<PlanHold>,
 }
 
+/// One literal the normalizer extracted from a statement: the engine
+/// value it parameterizes and its authored spelling (ADR-0718 — the
+/// placeholder the compiled plan names it by, and the source text the
+/// naming path substitutes back). One record per literal on every cache
+/// channel, so the value and its spelling cannot drift apart; the
+/// effective-parameter map, the substitution lookup and the byte charge
+/// are all derived from it at their consumers.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Extracted {
+    pub(crate) value: Value,
+    pub(crate) spelling: relate_parser::AuthoredSpelling,
+}
+
+impl Extracted {
+    /// The placeholder name (`__AUTO_INT_0__`) the plan carries it as.
+    pub(crate) fn placeholder(&self) -> &str {
+        &self.spelling.placeholder
+    }
+}
+
 /// The raw-string fast path's memory: one exact statement text and the
-/// values its literals extracted. The same text always extracts the same
-/// values, so the pair stays valid for as long as the entry does.
+/// literals it extracted (ADR-0718 — recorded once so a raw hit never
+/// normalizes). The same text always extracts the same literals, so the
+/// pair stays valid for as long as the entry does.
 pub(crate) struct RawStatement {
     pub(crate) text: Box<str>,
-    /// Shared so a raw hit hands the values out as a pointer clone: the
+    /// Shared so a raw hit hands the literals out as a pointer clone: the
     /// hit path's only copy is the one it must make anyway, into the
     /// statement's effective parameter map.
-    pub(crate) values: Arc<Vec<(String, Value)>>,
+    pub(crate) extracted: Arc<[Extracted]>,
 }
 
 /// The entry's shared handles a lookup hit carries (ADR-0503): its
-/// template, lowered AST, compiled plan, and the stats generation that
-/// plan was compiled at — all pointer clones of the entry's own storage.
-/// Stage 3 never re-finds the entry: an eviction after the lookup cannot
-/// invalidate the plan (the `Arc`s keep it alive, and freshness is
-/// decided by the generation check under the publication guard, not by
+/// template, lowered AST, compiled plan, the plan's token footprint, and
+/// the per-plan state that plan was left in — the stamps it was compiled
+/// at, the per-key statistics epoch it was priced at (ADR-0700), its
+/// dirty mark and its plan grade (ADR-0687). The `Arc`s are
+/// pointer clones of the entry's own storage; the numbers are its current
+/// snapshot, which is what the admission check decides on. Stage 3 never
+/// re-finds the entry: an eviction after the lookup cannot invalidate the
+/// plan (the `Arc`s keep it alive, and freshness is decided by the
+/// footprint, epoch and grade checks under the publication guard, not by
 /// the entry's presence).
 #[derive(Clone, Debug)]
 pub(crate) struct EntryHandles {
     pub(crate) template: Arc<str>,
+    /// Variable-length hop bounds resolved from caller parameters during parse
+    /// (ADR-0869, REL8-3435), canonicalized (sorted/deduplicated by name).
+    /// Empty for statements without parameterized hop bounds.
+    pub(crate) hop_bounds: Arc<[ResolvedHopParam]>,
     pub(crate) query: Arc<Query>,
     pub(crate) plan: Arc<LogicalPlan>,
-    pub(crate) generation: u64,
+    /// ADR-0914: the opt-in cached physical execution plan, compiled
+    /// when `PreviewFeature::PhysicalPlan` is enabled and lowering succeeds.
+    pub(crate) physical: Option<Arc<relate_executor::PhysicalPlan>>,
+    /// The tokens the plan reads and the counts it was planned against
+    /// (ADR-0687) — the fact a later commit is checked against.
+    pub(crate) footprint: Arc<PlanFootprint>,
+    /// The generation and epoch this plan was compiled at (ADR-0687) and
+    /// the per-key statistics epoch it was priced at (ADR-0700), one value.
+    pub(crate) stamp: EntryStamp,
+    /// Whether a footprint number changed with drift at or past
+    /// [`crate::plan_footprint::DRIFT_FACTOR`] since this plan was
+    /// compiled (ADR-0687 decisions 5-6): the entry still serves, and its
+    /// plan grade decides a later re-plan. A re-plan or an insert clears
+    /// it; a within-threshold re-stamp leaves it as it stands.
+    pub(crate) dirty: bool,
+    /// The measured store reads over this plan's graded executions
+    /// (ADR-0687 decision 6), against the baseline its first one recorded:
+    /// the gate a dirty entry re-plans on. A re-plan clears it — the new
+    /// plan starts over — while a re-stamp or a dirty mark leaves it.
+    pub(crate) grade: PlanGrade,
+    /// How often this template re-planned because a value moved its
+    /// priced buckets, and whether that settled it as value-volatile
+    /// (ADR-0712 decision 5).
+    pub(crate) churn: ValueChurn,
+    /// Precomputed plan-intrinsic gate facts captured when the plan was
+    /// compiled/replanned (REL8-3477).
+    pub(crate) gate_facts: crate::gate::CachedGateFacts,
+    /// Plan-intrinsic facts derived once at compile/re-plan time from
+    /// `(plan, query)` so cache hits never re-walk the plan.
+    pub(crate) plan_facts: PlanFacts,
+}
+
+/// Precomputed post-EXPLAIN gates (ADR-0308 parameter completeness and the
+/// `SHOW DATABASES + NEXT` restriction) derived once per plan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PostExplainFacts {
+    pub(crate) required_params: Arc<[Box<str>]>,
+    pub(crate) is_show_databases_with_next: bool,
+}
+
+impl PostExplainFacts {
+    pub(crate) fn from_plan(plan: &LogicalPlan) -> Self {
+        let required_params: Arc<[Box<str>]> = relate_planner::plan_parameter_names(plan)
+            .into_iter()
+            .map(|s| s.to_string().into_boxed_str())
+            .collect::<Vec<_>>()
+            .into();
+        let is_show_databases_with_next = relate_planner::is_show_databases_with_next(plan);
+        Self {
+            required_params,
+            is_show_databases_with_next,
+        }
+    }
+
+    pub(crate) fn check(
+        &self,
+        params: &std::collections::BTreeMap<String, Value>,
+    ) -> crate::Result<()> {
+        let mut missing: Vec<&str> = Vec::new();
+        for p in self.required_params.iter() {
+            if !params.contains_key(p.as_ref()) {
+                missing.push(p.as_ref());
+            }
+        }
+        if !missing.is_empty() {
+            return Err(crate::Error::parameters_missing(missing));
+        }
+        if self.is_show_databases_with_next {
+            return Err(crate::Error::execution(
+                "SystemDatabaseRequired: SHOW DATABASES cannot be combined with NEXT",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Plan-intrinsic facts derived once at compile/re-plan time from `(plan, query)`.
+#[derive(Clone, Debug)]
+pub(crate) struct PlanFacts {
+    /// Whether this plan and query are shallow and bounded work so raw
+    /// cache hits can run inline without worker handoff (ADR-0663, widened
+    /// with ADR-0718).
+    pub(crate) inline_safe: bool,
+    /// Structural hit-veto site summary so cache hits skip irrelevant veto walks.
+    pub(crate) hit_veto_sites: relate_planner::HitVetoSites,
+    /// Required parameter names and `SHOW DATABASES + NEXT` check for post-explain gates.
+    pub(crate) post_explain: PostExplainFacts,
+}
+
+impl PlanFacts {
+    pub(crate) fn derive(plan: &LogicalPlan, query: &Query) -> Self {
+        Self {
+            inline_safe: relate_planner::hit_is_inline_safe(plan, query),
+            hit_veto_sites: relate_planner::HitVetoSites::scan(plan),
+            post_explain: PostExplainFacts::from_plan(plan),
+        }
+    }
+}
+
+/// The value-driven re-plan budget of one template (ADR-0712 decision 5).
+/// A template whose recorded buckets keep moving re-plans at most
+/// [`VALUE_REPLAN_LIMIT`] times; past it the entry is value-volatile — it
+/// plans from the key's distribution, records no buckets, and is never
+/// re-planned for a value again — so a workload sweeping one parameter
+/// across the whole range converges on one plan instead of one per hit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ValueChurn {
+    replans: u8,
+}
+
+/// Re-plans a template may spend on moved value buckets before it settles
+/// as value-volatile. A tunable of the cost model, not a contract: the
+/// contract is that a recorded bucket is re-checked and a mismatch
+/// re-plans.
+pub(crate) const VALUE_REPLAN_LIMIT: u8 = 8;
+
+impl ValueChurn {
+    /// The budget after one more value-driven re-plan.
+    pub(crate) fn spent_one(self) -> ValueChurn {
+        ValueChurn {
+            replans: self.replans.saturating_add(1),
+        }
+    }
+
+    /// Whether the budget is spent: the template plans from the
+    /// distribution and is never re-planned for a value again.
+    pub(crate) fn volatile(self) -> bool {
+        self.replans >= VALUE_REPLAN_LIMIT
+    }
+}
+
+impl EntryHandles {
+    /// The canonical constructor for entry handles: computes `inline_safe`
+    /// from the plan and query, setting `dirty: false` and default grade.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compiled(
+        template: Arc<str>,
+        hop_bounds: Arc<[ResolvedHopParam]>,
+        query: Arc<Query>,
+        plan: Arc<LogicalPlan>,
+        physical: Option<Arc<relate_executor::PhysicalPlan>>,
+        footprint: Arc<PlanFootprint>,
+        stamp: EntryStamp,
+        churn: ValueChurn,
+        gate_facts: crate::gate::CachedGateFacts,
+    ) -> Self {
+        let plan_facts = PlanFacts::derive(&plan, &query);
+        Self {
+            template,
+            hop_bounds,
+            query,
+            plan,
+            physical,
+            footprint,
+            stamp,
+            dirty: false,
+            grade: PlanGrade::default(),
+            churn,
+            gate_facts,
+            plan_facts,
+        }
+    }
+
+    /// Update the entry's plan and coherence facts on re-plan: recomputes
+    /// [`PlanFacts`] against the carried query, sets the fresh plan, footprint,
+    /// stamps, statistics epoch, churn and gate facts, clears `dirty`, and
+    /// resets `grade`. Returns the newly derived [`PlanFacts`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn install_plan(
+        &mut self,
+        plan: Arc<LogicalPlan>,
+        physical: Option<Arc<relate_executor::PhysicalPlan>>,
+        footprint: Arc<PlanFootprint>,
+        stamp: EntryStamp,
+        churn: ValueChurn,
+        gate_facts: crate::gate::CachedGateFacts,
+    ) -> PlanFacts {
+        self.plan_facts = PlanFacts::derive(&plan, &self.query);
+        self.plan = plan;
+        self.physical = physical;
+        self.footprint = footprint;
+        self.stamp = stamp;
+        self.churn = churn;
+        self.dirty = false;
+        self.grade = PlanGrade::default();
+        self.gate_facts = gate_facts;
+        self.plan_facts.clone()
+    }
+
+    /// Whether this plan and query can run inline without worker handoff.
+    pub(crate) fn inline_safe(&self) -> bool {
+        self.plan_facts.inline_safe
+    }
 }
 
 impl PlanCacheEntry {
@@ -160,9 +397,12 @@ impl PlanCacheEntry {
 #[derive(Debug)]
 pub(crate) struct HitPayload {
     pub(crate) handles: EntryHandles,
-    pub(crate) values: Arc<Vec<(String, Value)>>,
+    /// The statement's extracted literals (ADR-0718): stage 1's come from
+    /// the entry's recorded raw statement, stage 2's from the
+    /// normalization that just ran — either way, one pointer clone.
+    pub(crate) extracted: Arc<[Extracted]>,
     /// Which lookup stage produced the hit (LABS-1120), typed as the
-    /// outcome it becomes when the generation check agrees — the hit
+    /// outcome it becomes when admission serves it as carried — the hit
     /// flavor itself, never a second vocabulary it converts into.
     pub(crate) stage: PlanCacheOutcome,
 }
@@ -172,19 +412,26 @@ pub(crate) struct HitPayload {
 /// beside the phase timings so "is the plan cache active for this
 /// workload?" is answered from the result, never from the source. The
 /// wire spelling ([`Self::as_str`], kebab-case) is the one every surface
-/// renders; the enum is the engine's single vocabulary.
+/// renders; the enum is the engine's single vocabulary. ADR-0687 renamed
+/// the re-plan variant: it owns the timing story (no parse, a fresh
+/// plan), not the cause.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlanCacheOutcome {
     /// Stage 2 served the cached plan: the auto-parameterized template
-    /// matched, the stats generation agreed.
+    /// matched and no footprint token changed since the plan.
     HitTemplate,
     /// Stage 1 served the cached plan: the raw statement text matched an
     /// entry's last raw hit, no normalizer pass.
     HitRawFastPath,
-    /// A hit whose entry's stats generation no longer matched — the store
-    /// committed since the plan was compiled — so the carried AST
-    /// re-planned under the fresh generation.
-    ReplanGenerationMismatch,
+    /// A hit whose entry re-planned before serving (ADR-0687, ADR-0700):
+    /// the full-invalidation epoch moved (schema DDL or graph
+    /// replacement), the per-key value statistics the plan read changed
+    /// (ADR-0700 — only a plan that consulted them is compared), an
+    /// absent-name resolution saw a commit, or a dirty entry's plan grade
+    /// degraded. The carried AST rebuilt the plan under fresh stats — no
+    /// parse, a fresh plan. Drift alone never re-plans here: it re-stamps
+    /// the entry or marks it dirty and serves.
+    Replan,
     /// No entry matched — or a hit whose cached plan was rejected for
     /// literal-shape safety, so the statement ran an original compile:
     /// either way, no cached plan served the statement (a cacheable miss
@@ -196,19 +443,70 @@ pub enum PlanCacheOutcome {
     Bypassed,
 }
 
+/// The one variant→wire-spelling declaration (LABS-1120): the macro expands
+/// both [`PlanCacheOutcome::as_str`]'s exhaustive match and the test's
+/// iteration from one list, so a new variant must be spelled here to compile
+/// and cannot be spelled for the match while the test's list forgets it.
+macro_rules! plan_cache_outcomes {
+    ($($variant:ident => $spelling:literal),+ $(,)?) => {
+        impl PlanCacheOutcome {
+            /// The outcome's wire spelling (LABS-1120), rendered by every
+            /// surface that carries the signal — the one table, never
+            /// re-spelled per surface.
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $spelling),+
+                }
+            }
+
+            /// Every variant beside its wire spelling — the one list the
+            /// vocabulary test iterates, produced by the same declaration as
+            /// [`Self::as_str`], so the two cannot diverge.
+            #[cfg(test)]
+            pub(crate) const SPELLINGS: &'static [(PlanCacheOutcome, &'static str)] =
+                &[$( (PlanCacheOutcome::$variant, $spelling) ),+];
+        }
+    };
+}
+
+plan_cache_outcomes! {
+    HitTemplate => "hit-template",
+    HitRawFastPath => "hit-raw-fastpath",
+    Replan => "replan",
+    Miss => "miss",
+    Bypassed => "bypassed",
+}
+
 impl PlanCacheOutcome {
-    /// The outcome's wire spelling (LABS-1120), rendered by every surface
-    /// that carries the signal — the one table, never re-spelled per
-    /// surface.
-    pub fn as_str(self) -> &'static str {
+    /// Whether this outcome served a cached artifact (REL8-1120): the
+    /// template hit, the raw-string fast path, and the re-plan alike —
+    /// the three flavors that skipped the front's value-dependent
+    /// validation, and so the retry eligibility of the statement that
+    /// reported it. Exhaustive by construction: a future variant must
+    /// classify here to compile.
+    pub(crate) fn served_from_cache(self) -> bool {
         match self {
-            Self::HitTemplate => "hit-template",
-            Self::HitRawFastPath => "hit-raw-fastpath",
-            Self::ReplanGenerationMismatch => "replan-generation-mismatch",
-            Self::Miss => "miss",
-            Self::Bypassed => "bypassed",
+            Self::HitTemplate | Self::HitRawFastPath | Self::Replan => true,
+            Self::Miss | Self::Bypassed => false,
         }
     }
+}
+
+/// Whether a caller parameter map satisfies every resolved variable-length hop
+/// bound recorded on a cache entry (REL8-3435). Always `true` when `bounds` is
+/// empty (zero overhead on normal queries); when non-empty, every bound must be
+/// present as a non-negative `u32`-range integer equal to the entry's value so
+/// missing/typed/out-of-range values miss and keep their original parser error.
+pub(crate) fn hop_bounds_match(
+    bounds: &[ResolvedHopParam],
+    params: &BTreeMap<String, Value>,
+) -> bool {
+    bounds.iter().all(|bound| {
+        matches!(
+            params.get(bound.name.as_str()),
+            Some(Value::Int(value)) if u32::try_from(*value) == Ok(bound.value)
+        )
+    })
 }
 
 /// The per-store cache: entries most-recent-first, at most
@@ -219,70 +517,162 @@ pub(crate) struct PlanCache {
 }
 
 impl PlanCache {
-    /// The entry position a template occupies, or `None` — the one
-    /// spelling of the template-key lookup every method below consults.
-    fn position_of(&self, template: &str) -> Option<usize> {
-        self.entries
-            .iter()
-            .position(|e| e.handles.template.as_ref() == template)
+    /// The entry position a `(template, hop_bounds)` key occupies, or `None` —
+    /// the one spelling of the entry-key lookup every method below consults.
+    fn position_of(&self, template: &str, hop_bounds: &[ResolvedHopParam]) -> Option<usize> {
+        self.entries.iter().position(|e| {
+            e.handles.template.as_ref() == template && e.handles.hop_bounds.as_ref() == hop_bounds
+        })
     }
 
     /// Move the entry at `index` to the front — the one LRU touch.
     fn touch_at(&mut self, index: usize) {
+        if index == 0 {
+            return;
+        }
         let entry = self.entries.remove(index);
         self.entries.insert(0, entry);
     }
 
     /// The raw-string fast path: the entry whose last raw text is exactly
-    /// `cypher`, moved to the front. No normalizer pass runs.
-    pub(crate) fn lookup_raw(&mut self, cypher: &str) -> Option<HitPayload> {
-        let index = self
-            .entries
-            .iter()
-            .position(|entry| entry.raw.text.as_ref() == cypher)?;
+    /// `cypher` and whose resolved hop bounds match `params`, moved to the
+    /// front. No normalizer pass runs.
+    pub(crate) fn lookup_raw(
+        &mut self,
+        cypher: &str,
+        params: &BTreeMap<String, Value>,
+    ) -> Option<HitPayload> {
+        let index = self.entries.iter().position(|entry| {
+            entry.raw.text.as_ref() == cypher && hop_bounds_match(&entry.handles.hop_bounds, params)
+        })?;
         let handles = self.entries[index].handles();
-        let values = Arc::clone(&self.entries[index].raw.values);
+        let extracted = Arc::clone(&self.entries[index].raw.extracted);
         let hit = HitPayload {
             handles,
-            values,
+            extracted,
             stage: PlanCacheOutcome::HitRawFastPath,
         };
         self.touch_at(index);
         Some(hit)
     }
 
-    /// The template's entry handles, moved to the front: a stage-2 hit
-    /// hands the entry's own shared template (with its plan, AST and
-    /// generation) out as pointer clones — the freshly normalized
-    /// template string is dropped, never copied into the hit.
-    pub(crate) fn find_template(&mut self, template: &str) -> Option<EntryHandles> {
-        let index = self.position_of(template)?;
+    /// The template's entry handles matching `params`'s resolved hop bounds,
+    /// moved to the front: a stage-2 hit hands the entry's own shared template
+    /// (with its plan, AST, footprint and stamps) out as pointer clones — the
+    /// freshly normalized template string is dropped, never copied into the hit.
+    pub(crate) fn find_template(
+        &mut self,
+        template: &str,
+        params: &BTreeMap<String, Value>,
+    ) -> Option<EntryHandles> {
+        let index = self.entries.iter().position(|entry| {
+            entry.handles.template.as_ref() == template
+                && hop_bounds_match(&entry.handles.hop_bounds, params)
+        })?;
         let handles = self.entries[index].handles();
         self.touch_at(index);
         Some(handles)
     }
 
-    /// Record the replan a generation mismatch produced: the fresh plan
-    /// and the generation it was planned at. A no-op when the template
-    /// was evicted in between (the next miss re-inserts it).
-    pub(crate) fn update_plan(&mut self, template: &str, plan: Arc<LogicalPlan>, generation: u64) {
-        if let Some(index) = self.position_of(template) {
+    /// Record the re-plan admission produced (ADR-0687, ADR-0700): the
+    /// fresh plan, the token footprint and counts it was planned against,
+    /// the generation and epoch it was planned at — one [`EntryStamp`]
+    /// value with the per-key statistics epoch it read, so a re-plan cannot
+    /// land a plan with mismatched stamps (`None` when the re-plan
+    /// consulted no statistics — ADR-0700 decision 2). The entry is clean
+    /// again and its grade starts over — a re-plan is a fresh plan, graded
+    /// from its own first execution. A no-op when the template was evicted
+    /// in between (the next miss re-inserts it).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn update_plan(
+        &mut self,
+        template: &str,
+        hop_bounds: &[ResolvedHopParam],
+        plan: Arc<LogicalPlan>,
+        physical: Option<Arc<relate_executor::PhysicalPlan>>,
+        footprint: Arc<PlanFootprint>,
+        stamp: EntryStamp,
+        churn: ValueChurn,
+        gate_facts: crate::gate::CachedGateFacts,
+    ) -> Option<PlanFacts> {
+        let index = self.position_of(template, hop_bounds)?;
+        let entry = &mut self.entries[index];
+        let logical = entry_bytes(
+            &entry.handles.template,
+            &entry.handles.hop_bounds,
+            &entry.handles.query,
+            &plan,
+            physical.as_deref(),
+            &entry.raw.text,
+            &entry.raw.extracted,
+            &footprint,
+        );
+        // A re-plan must land even when the pool cannot grow the hold:
+        // the entry would otherwise keep serving a plan for the
+        // previous stamps. The previous reservation stays.
+        if let Some(hold) = entry.hold.as_mut() {
+            hold.grow_best_effort(logical);
+        }
+        Some(
+            entry
+                .handles
+                .install_plan(plan, physical, footprint, stamp, churn, gate_facts),
+        )
+    }
+
+    /// Re-stamp a footprint-touched entry whose drift stayed inside the
+    /// threshold (ADR-0687 decision 5): it serves at the current
+    /// generation, and its dirty mark stands as it was. A no-op when the
+    /// template was evicted in between.
+    pub(crate) fn restamp(
+        &mut self,
+        template: &str,
+        hop_bounds: &[ResolvedHopParam],
+        generation: u64,
+    ) {
+        if let Some(index) = self.position_of(template, hop_bounds) {
+            self.entries[index].handles.stamp.plan.generation = generation;
+        }
+    }
+
+    /// Mark a footprint-touched entry whose drift reached the threshold
+    /// (ADR-0687 decisions 5-6), re-stamping it at the current generation:
+    /// the plan keeps serving, and the plan grade decides the later
+    /// re-plan. A no-op when the template was evicted in between.
+    pub(crate) fn mark_dirty(
+        &mut self,
+        template: &str,
+        hop_bounds: &[ResolvedHopParam],
+        generation: u64,
+    ) {
+        if let Some(index) = self.position_of(template, hop_bounds) {
             let entry = &mut self.entries[index];
-            let logical = entry_bytes(
-                &entry.handles.template,
-                &entry.handles.query,
-                &plan,
-                &entry.raw.text,
-                &entry.raw.values,
-            );
-            // A replan must land even when the pool cannot grow the hold:
-            // the entry would otherwise keep serving a plan for the
-            // previous generation. The previous reservation stays.
-            if let Some(hold) = entry.hold.as_mut() {
-                let _ = hold.try_raise(logical);
-            }
-            entry.handles.plan = plan;
-            entry.handles.generation = generation;
+            entry.handles.stamp.plan.generation = generation;
+            entry.handles.dirty = true;
+        }
+    }
+
+    /// Fold one graded execution's reading — the store reads it performed —
+    /// into the plan's entry (ADR-0687 decision 6): the hit path's one cache
+    /// write after the driver returned, so no cache lock is held across an
+    /// execution. The write is keyed on the plan the run served (`plan`, the
+    /// entry's own `Arc` identity), never the template alone: a no-op when
+    /// the template was evicted in between, and a *dropped* reading when a
+    /// re-plan landed — the fresh entry starts over, and the superseded
+    /// plan's measurement is not its work.
+    pub(crate) fn record_grade(
+        &mut self,
+        template: &str,
+        hop_bounds: &[ResolvedHopParam],
+        plan: &Arc<LogicalPlan>,
+        reads: f64,
+    ) {
+        let Some(index) = self.position_of(template, hop_bounds) else {
+            return;
+        };
+        let entry = &mut self.entries[index];
+        if Arc::ptr_eq(&entry.handles.plan, plan) {
+            entry.handles.grade.record(reads);
         }
     }
 
@@ -291,9 +681,14 @@ impl PlanCache {
     /// stage-1 hit found the entry *by* exactly this text, so its
     /// re-record compares equal and skips with no allocation — the values
     /// a raw hit carries are, by construction, the ones the entry already
-    /// remembers. Ownership is taken only in the record arm, where the
-    /// slice is cloned into the entry.
-    pub(crate) fn note_raw(&mut self, template: &str, text: &str, values: &[(String, Value)]) {
+    /// remembers. The record arm shares the caller's `Arc`, copying nothing.
+    pub(crate) fn note_raw(
+        &mut self,
+        template: &str,
+        hop_bounds: &[ResolvedHopParam],
+        text: &str,
+        extracted: &Arc<[Extracted]>,
+    ) {
         // The same memory bound the insert enforces: a template hit can
         // carry a text far larger than the one the entry was built from
         // (whitespace and comments normalize away), and the raw memory
@@ -303,38 +698,43 @@ impl PlanCache {
         if text.len() > MAX_CACHED_STATEMENT_BYTES {
             return;
         }
-        if let Some(index) = self.position_of(template) {
+        if let Some(index) = self.position_of(template, hop_bounds) {
             let entry = &mut self.entries[index];
-            if entry.raw.text.as_ref() == text && entry.raw.values.as_slice() == values {
+            if entry.raw.text.as_ref() == text && entry.raw.extracted == *extracted {
                 return;
             }
             let logical = entry_bytes(
                 &entry.handles.template,
+                &entry.handles.hop_bounds,
                 &entry.handles.query,
                 &entry.handles.plan,
+                entry.handles.physical.as_deref(),
                 text,
-                values,
+                extracted,
+                &entry.handles.footprint,
             );
             // A larger raw text is remembered only when the cache hold can
             // grow to it. The template still serves the statement.
             if let Some(hold) = entry.hold.as_mut() {
-                if !hold.try_raise(logical) {
+                if !hold.grow_or_skip(logical) {
                     return;
                 }
             }
             entry.raw = RawStatement {
                 text: text.into(),
-                values: Arc::new(values.to_vec()),
+                extracted: Arc::clone(extracted),
             };
         }
     }
 
-    /// Insert an entry: replace the same template's entry if present,
-    /// otherwise push the front and evict the least-recently-used beyond
-    /// [`PLAN_CACHE_CAPACITY`].
+    /// Insert an entry: replace the same `(template, hop_bounds)` entry if
+    /// present, otherwise push the front and evict the least-recently-used
+    /// beyond [`PLAN_CACHE_CAPACITY`].
     pub(crate) fn insert(&mut self, entry: PlanCacheEntry) {
-        self.entries
-            .retain(|e| e.handles.template.as_ref() != entry.handles.template.as_ref());
+        self.entries.retain(|e| {
+            e.handles.template.as_ref() != entry.handles.template.as_ref()
+                || e.handles.hop_bounds.as_ref() != entry.handles.hop_bounds.as_ref()
+        });
         self.entries.insert(0, entry);
         while self.entries.len() > PLAN_CACHE_CAPACITY {
             self.entries.pop();
@@ -345,6 +745,67 @@ impl PlanCache {
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// The most recently used entry's token footprint (tests): the plan's
+    /// resolved tokens and the counts it was planned against.
+    #[cfg(test)]
+    pub(crate) fn front_footprint(&self) -> Option<Arc<PlanFootprint>> {
+        self.entries
+            .first()
+            .map(|entry| Arc::clone(&entry.handles.footprint))
+    }
+
+    /// The most recently used entry's dirty mark (tests): whether a
+    /// footprint commit at or past the drift threshold marked the plan
+    /// (ADR-0687).
+    #[cfg(test)]
+    pub(crate) fn front_dirty(&self) -> Option<bool> {
+        self.entries.first().map(|entry| entry.handles.dirty)
+    }
+
+    /// The most recently used entry's plan epoch (tests): the
+    /// full-invalidation epoch its plan was compiled at (ADR-0687).
+    #[cfg(test)]
+    pub(crate) fn front_epoch(&self) -> Option<u64> {
+        self.entries
+            .first()
+            .map(|entry| entry.handles.stamp.plan.epoch)
+    }
+
+    /// The most recently used entry's generation stamp (tests): the plan
+    /// generation, moved by a within-threshold re-stamp (ADR-0687).
+    #[cfg(test)]
+    pub(crate) fn front_generation(&self) -> Option<u64> {
+        self.entries
+            .first()
+            .map(|entry| entry.handles.stamp.plan.generation)
+    }
+
+    /// The most recently used entry's template (tests): one half of the
+    /// grade seam's (`record_grade`) address.
+    #[cfg(test)]
+    pub(crate) fn front_template(&self) -> Option<Arc<str>> {
+        self.entries
+            .first()
+            .map(|entry| Arc::clone(&entry.handles.template))
+    }
+
+    /// The most recently used entry's plan, as the `Arc` identity the grade
+    /// seam checks (tests): the other half of `record_grade`'s address.
+    #[cfg(test)]
+    pub(crate) fn front_plan(&self) -> Option<Arc<LogicalPlan>> {
+        self.entries
+            .first()
+            .map(|entry| Arc::clone(&entry.handles.plan))
+    }
+
+    /// The most recently used entry's plan grade (tests): the baseline its
+    /// first graded execution recorded and the EWMA over the rest
+    /// (ADR-0687 decision 6).
+    #[cfg(test)]
+    pub(crate) fn front_grade(&self) -> Option<PlanGrade> {
+        self.entries.first().map(|entry| entry.handles.grade)
     }
 
     /// Drop everything (the poison recovery path — a panic mid-critical-
@@ -358,7 +819,10 @@ impl PlanCache {
 /// Lock the store's plan cache (ADR-0503), recovering from a poisoned
 /// mutex by clearing it: the critical sections are pure data operations,
 /// so a panic mid-section can at worst leave a half-updated entry, and a
-/// cache is derived state that rebuilds itself. The guard is never held
+/// cache is derived state that rebuilds itself. The whole cache is cleared,
+/// not one entry: a poisoned lock carries no record of which entry was
+/// mid-update, so a torn entry cannot be told from a clean poison and no
+/// narrower recovery is sound. The guard is never held
 /// across a parse, a plan, or another lock.
 pub(crate) fn lock(shared: &Shared) -> MutexGuard<'_, PlanCache> {
     match shared.plan_cache.lock() {
@@ -374,251 +838,45 @@ pub(crate) fn lock(shared: &Shared) -> MutexGuard<'_, PlanCache> {
     }
 }
 
-/// Convert the normalizer's extracted values into the engine's parameter
-/// values, at the one boundary where both vocabularies exist.
-pub(crate) fn engine_values(values: Vec<(String, NormalizedValue)>) -> Vec<(String, Value)> {
-    values
+/// The statement's [`Extracted`] literals: each normalizer literal's value
+/// converted to the engine's parameter value, at the one boundary where
+/// both vocabularies exist, beside its authored spelling — one entry per
+/// replaced literal, in creation order, out of one
+/// `Normalized::into_parts`. `None` is the depth refusal (ADR-0462,
+/// [`Value::checked_list`]): a literal list nested past the value-depth
+/// bound fails here, exactly where the uncached run's evaluation would
+/// fail it — the lookup then declines the cache for the statement, whose
+/// own compile reports the error (REL8-1120: the one value-dependent
+/// literal class the hit path must still catch).
+pub(crate) fn extracted(
+    literals: Vec<relate_parser::NormalizedLiteral>,
+) -> Option<Arc<[Extracted]>> {
+    literals
         .into_iter()
-        .map(|(name, value)| (name, engine_value(value)))
+        .map(|literal| {
+            engine_value(literal.value).map(|value| Extracted {
+                value,
+                spelling: literal.spelling,
+            })
+        })
         .collect()
 }
 
-fn engine_value(value: NormalizedValue) -> Value {
+fn engine_value(value: NormalizedValue) -> Option<Value> {
     match value {
-        NormalizedValue::Int(i) => Value::Int(i),
-        NormalizedValue::Float(f) => Value::Float(f),
-        NormalizedValue::Str(s) => Value::String(s.as_str().into()),
-        NormalizedValue::List(elements) => {
-            Value::List(Arc::new(elements.into_iter().map(engine_value).collect()))
-        }
+        NormalizedValue::Int(i) => Some(Value::Int(i)),
+        NormalizedValue::Float(f) => Some(Value::Float(f)),
+        NormalizedValue::Str(s) => Some(Value::String(s.as_str().into())),
+        NormalizedValue::List(elements) => Value::checked_list(
+            elements
+                .into_iter()
+                .map(engine_value)
+                .collect::<Option<Vec<_>>>()?,
+        )
+        .ok(),
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// LABS-1120: the outcome vocabulary pinned against the enum's own
-    /// spelling — the wire table `as_str` owns, in full and exactly once
-    /// per variant, kebab-case throughout. The wire envelope carries this
-    /// spelling as a bare string across the crate boundary, so this pin
-    /// (not a hand-maintained list in a doc comment) is what a rename or
-    /// an added variant must pass through.
-    #[test]
-    fn outcome_spellings_are_the_complete_kebab_vocabulary() {
-        let expected = [
-            PlanCacheOutcome::HitTemplate,
-            PlanCacheOutcome::HitRawFastPath,
-            PlanCacheOutcome::ReplanGenerationMismatch,
-            PlanCacheOutcome::Miss,
-            PlanCacheOutcome::Bypassed,
-        ];
-        let spellings: Vec<&str> = expected.iter().map(|o| o.as_str()).collect();
-        assert_eq!(
-            spellings,
-            [
-                "hit-template",
-                "hit-raw-fastpath",
-                "replan-generation-mismatch",
-                "miss",
-                "bypassed",
-            ]
-        );
-        for spelling in &spellings {
-            assert!(
-                !spelling.contains(|c: char| c.is_uppercase() || c == '_'),
-                "the wire spelling is kebab-case: {spelling}"
-            );
-        }
-    }
-
-    /// One entry for the cache-shape tests: a stand-in lowered AST and
-    /// plan (a fixed `RETURN 1 AS one` — the tests exercise keying, LRU
-    /// and generation, never the plan's content) and a stand-in raw
-    /// memory (the given text, no extracted values). The stand-ins are
-    /// the fixture's contract, not a real admission's output.
-    fn entry(template: &str, generation: u64, raw: &str) -> PlanCacheEntry {
-        let query = relate_front::parse_and_lower("RETURN 1 AS one").unwrap();
-        let plan = relate_planner::plan(query.clone(), &mut |_| false).unwrap();
-        PlanCacheEntry {
-            handles: EntryHandles {
-                template: template.into(),
-                query: Arc::new(query),
-                plan: Arc::new(plan),
-                generation,
-            },
-            raw: RawStatement {
-                text: raw.into(),
-                values: Arc::new(Vec::new()),
-            },
-            hold: None,
-        }
-    }
-
-    /// The raw fast path: an entry remembers its last raw text, and an
-    /// exact repeat resolves to that entry's template without any
-    /// normalizer input.
-    #[test]
-    fn raw_lookup_finds_the_last_raw_text() {
-        let mut cache = PlanCache::default();
-        cache.insert(entry("RETURN $__AUTO_INT_0__ AS one", 0, "RETURN 1 AS one"));
-        assert!(cache.lookup_raw("RETURN 1 AS one").is_some());
-        assert_eq!(
-            &*cache
-                .lookup_raw("RETURN 1 AS one")
-                .unwrap()
-                .handles
-                .template,
-            "RETURN $__AUTO_INT_0__ AS one"
-        );
-        assert!(cache.lookup_raw("RETURN 2 AS one").is_none());
-    }
-
-    /// The template is the real key: present/absent, and the entry
-    /// handles it carries for the stage-3 check.
-    #[test]
-    fn template_lookup_hands_the_entry_handles() {
-        let mut cache = PlanCache::default();
-        assert!(cache.find_template("t").is_none());
-        cache.insert(entry("t", 7, "RETURN 1 AS one"));
-        let handles = cache.find_template("t").expect("present");
-        assert_eq!(handles.generation, 7);
-        // The shared plan is the one the entry was built with.
-        assert!(Arc::strong_count(&handles.plan) >= 1);
-        assert!(cache.find_template("other").is_none());
-        // A replan updates the plan and the generation in place.
-        let query = (*handles.query).clone();
-        assert_eq!(query.parts.len(), 1);
-        let fresh = Arc::new(relate_planner::plan(query, &mut |_| false).unwrap());
-        cache.update_plan("t", Arc::clone(&fresh), 8);
-        let replanned = cache.find_template("t").expect("present");
-        assert_eq!(replanned.generation, 8);
-        assert!(Arc::ptr_eq(&replanned.plan, &fresh));
-    }
-
-    /// At most `PLAN_CACHE_CAPACITY` entries: the least recently used
-    /// falls off the back.
-    #[test]
-    fn capacity_evicts_the_least_recently_used() {
-        let mut cache = PlanCache::default();
-        for i in 0..PLAN_CACHE_CAPACITY {
-            cache.insert(entry(&format!("t{i}"), 0, "RETURN 1 AS one"));
-        }
-        assert_eq!(cache.len(), PLAN_CACHE_CAPACITY);
-        // Touch the oldest so the next insert evicts the second-oldest
-        // instead.
-        assert!(cache.find_template("t0").is_some());
-        cache.insert(entry("fresh", 0, "RETURN 1 AS one"));
-        assert_eq!(cache.len(), PLAN_CACHE_CAPACITY);
-        assert!(
-            cache.find_template("t0").is_some(),
-            "the touched entry survives"
-        );
-        assert!(cache.find_template("fresh").is_some());
-        assert!(
-            cache.find_template("t1").is_none(),
-            "the untouched LRU evicts"
-        );
-    }
-
-    /// Inserting the same template replaces the old entry (an insert
-    /// after an eviction race, or a re-insert of a dropped shape).
-    #[test]
-    fn insert_replaces_the_same_template() {
-        let mut cache = PlanCache::default();
-        cache.insert(entry("t", 1, "RETURN 1 AS one"));
-        cache.insert(entry("t", 2, "RETURN 2 AS one"));
-        assert_eq!(cache.len(), 1);
-        assert_eq!(cache.find_template("t").unwrap().generation, 2);
-        assert!(cache.lookup_raw("RETURN 2 AS one").is_some());
-        assert!(cache.lookup_raw("RETURN 1 AS one").is_none());
-    }
-
-    /// `note_raw` keeps the fast path's memory per template.
-    #[test]
-    fn note_raw_remembers_the_latest_text_and_values() {
-        let mut cache = PlanCache::default();
-        cache.insert(entry("t", 0, "RETURN 1 AS one"));
-        cache.note_raw(
-            "t",
-            "RETURN 41 AS one",
-            &[("__AUTO_INT_0__".into(), Value::Int(41))],
-        );
-        let hit = cache
-            .lookup_raw("RETURN 41 AS one")
-            .expect("the noted text hits");
-        assert_eq!(
-            hit.values.as_ref(),
-            &[("__AUTO_INT_0__".into(), Value::Int(41))]
-        );
-    }
-
-    /// The normalizer's values convert to the engine's parameter values,
-    /// lists included.
-    #[test]
-    fn engine_values_convert_lists() {
-        let values = engine_values(vec![
-            ("a".into(), NormalizedValue::Int(1)),
-            (
-                "b".into(),
-                NormalizedValue::List(vec![
-                    NormalizedValue::Str("x".into()),
-                    NormalizedValue::Float(2.5),
-                ]),
-            ),
-        ]);
-        assert_eq!(values[0].1, Value::Int(1));
-        assert_eq!(
-            values[1].1,
-            Value::List(Arc::new(
-                vec![Value::String("x".into()), Value::Float(2.5),]
-            ))
-        );
-    }
-
-    /// ADR-0541: tokens are resolved only in the compiled plan. The cached
-    /// statement tree stays `Unresolved`; the plan carries the store's ids.
-    #[test]
-    fn statement_tree_holds_no_resolved_tokens() {
-        use relate_names::{Token, TokenId};
-        struct Interned;
-        impl relate_names::TokenResolver for Interned {
-            fn resolve(&self, name: &str) -> Token {
-                if name == "Person" || name == "KNOWS" || name == "age" {
-                    Token::Id(TokenId(7))
-                } else {
-                    Token::Absent
-                }
-            }
-        }
-        let query = relate_front::parse_and_lower(
-            "MATCH (n:Person)-[:KNOWS]->(m) WHERE n.age > 1 RETURN m",
-        )
-        .unwrap();
-        let resolved = relate_planner::plan_with_tokens(
-            query.clone(),
-            &mut |_| false,
-            &relate_planner::NoPatternStats,
-            &Interned,
-        )
-        .unwrap();
-
-        let relate_ir::Clause::Match { patterns, .. } = &query.parts[0].clauses[0] else {
-            panic!("expected MATCH first");
-        };
-        assert!(patterns[0]
-            .nodes
-            .iter()
-            .all(|n| n.labels.iter().all(|(_, t)| *t == Token::Unresolved)));
-        assert!(patterns[0]
-            .rels
-            .iter()
-            .all(|r| r.types.iter().all(|(_, t)| *t == Token::Unresolved)));
-
-        let relate_ir::Clause::Match { patterns, .. } = &resolved.parts[0][0] else {
-            panic!("expected MATCH first");
-        };
-        assert_eq!(patterns[0].nodes[0].labels[0].1, Token::Id(TokenId(7)));
-        assert_eq!(patterns[0].rels[0].types[0].1, Token::Id(TokenId(7)));
-    }
-}
+#[path = "plan_cache_tests.rs"]
+mod tests;

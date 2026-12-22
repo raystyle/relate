@@ -1,0 +1,78 @@
+name: PR review map
+
+# Every same-repo pull request — drafts included — gets one sticky Mermaid
+# architecture review map comment showing only the touched parts of the
+# Cargo workspace graph:
+#
+# - 0 touched crates (docs/CI-only): skips commenting (and removes any
+#   stale bot comment from an earlier push).
+# - 1-2 touched crates: auto-zooms to module level inside each touched
+#   crate with intra-crate `crate::`/`super::` edges and Cargo dep edges.
+# - 3+ touched crates: crate level grouped by workspace layer, with module
+#   chips and Cargo dep edges.
+#
+# Untouched impacted crates and non-crate files sit in collapsed `<details>`
+# tables below the diagram. Informational only, never a merge gate.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: pr-review-map-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review-map:
+    # Fork PRs receive a read-only GITHUB_TOKEN on `pull_request`; skip cleanly
+    # instead of failing on comment write.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Patch CVE-2026-111943 (eMudhra CA compromise)
+        if: runner.os == 'Linux'
+        run: |
+          if [ -f /etc/apt/apt-mirrors.txt ] && ! grep -q mirror.init7.net /etc/apt/apt-mirrors.txt; then
+            printf 'http://mirror.init7.net/ubuntu/\tpriority:0\n' | sudo tee -a /etc/apt/apt-mirrors.txt >/dev/null
+          fi
+          sudo apt-get update
+          sudo apt-get install --only-upgrade -y ca-certificates
+          sudo update-ca-certificates --fresh
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
+            echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
+            exit 1
+          fi
+          dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
+
+      # Runs from the PR's BASE ref, never its head: this lane carries a
+      # write-scoped token and never executes PR-authored code.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.base.sha }}
+
+      - name: Update PR review map comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_REPO: ${{ github.repository }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ ! -f scripts/pr_review_map.py ]; then
+            echo "::notice::pr_review_map is not on the base ref yet — the lane activates when the introducing PR merges"
+            exit 0
+          fi
+          python3 scripts/pr_review_map.py \
+            --pr "$PR_NUMBER" \
+            --repo "$PR_REPO" \
+            --head-sha "$PR_HEAD_SHA"

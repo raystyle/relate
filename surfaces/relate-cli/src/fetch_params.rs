@@ -29,6 +29,7 @@ pub(crate) fn fetch_source(name: &str, source: &FetchSource) -> Result<CypherVal
         FetchSource::File(path) => read_file(path),
     }
     .map_err(|e| format!("{prefix}{e}"))?;
+    relate_model::serde_value::check_integer_tokens(&bytes).map_err(|e| format!("{prefix}{e}"))?;
     let json: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|e| format!("{prefix}invalid JSON: {e}"))?;
     try_json_to_param_value(&json).map_err(|e| format!("{prefix}{e}"))

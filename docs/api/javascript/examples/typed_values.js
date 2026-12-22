@@ -45,14 +45,15 @@ console.log(`round-trip ${echoed.dOk}, ${echoed.dur.months} months, srid ${echoe
 const f = conn.query("RETURN $f AS f, toString($f) AS s", { f: float(1) }).single();
 console.log(`float(1) renders as ${f.s}`); // "1.0", like the literal 1.0
 
-// Errors are one typed shape (ADR-0502 §2) with the engine's own
-// classification — code, GQLSTATUS, stage and the retryable flag.
+// Errors are one typed shape (ADR-0502 §2, ADR-0745) with the engine's
+// own classification — code, GQLSTATUS, stage, the retryable flag and
+// the machine kind.
 try {
   conn.query("RETURN 1/0");
   throw new Error("unreachable");
 } catch (e) {
   if (!(e instanceof RelateError)) throw e;
-  console.log(`${e.code} (${e.gqlStatus}, ${e.stage}, retryable=${e.retryable}): ${e.message}`);
+  console.log(`${e.code} (${e.gqlStatus}, ${e.stage}, retryable=${e.retryable}, kind=${e.kind}): ${e.message}`);
 }
 
 // Bookmarks (ADR-0502 §7): an auto-commit write's bookmark rides the

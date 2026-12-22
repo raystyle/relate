@@ -1,0 +1,63 @@
+{
+  "codec": "markdown",
+  "checkpoint_lsn": 2,
+  "commit_ts": 2,
+  "value_encoding": 4,
+  "next_node_id": 3,
+  "next_rel_id": 1,
+  "indexes": [],
+  "constraints": [],
+  "theater": {
+    "databases": {
+      "neo4j": [
+        25,
+        false
+      ],
+      "system": [
+        25,
+        false
+      ],
+      "system_ontologies": [
+        25,
+        false
+      ]
+    },
+    "index_details": {},
+    "index_options": {},
+    "graph_types": {},
+    "current_graph_type": {
+      "node_types": [],
+      "edge_types": [],
+      "constraints": [],
+      "drop_constraint_names": []
+    },
+    "derived_constraints": {}
+  },
+  "read_only": false,
+  "learned": {
+    "keys": {
+      "Tail": "name"
+    },
+    "rel_types": [],
+    "folded_keys": []
+  },
+  "embeddings": {},
+  "guards_store_files": true,
+  "files": {
+    "Tail/one.md": {
+      "len": 39,
+      "crc": 1077530774,
+      "mtime": 1797811295072160014
+    },
+    "Tail/two.md": {
+      "len": 39,
+      "crc": 2516455125,
+      "mtime": 1797811295082492270
+    }
+  },
+  "node_ids": {
+    "Tail/one": 1,
+    "Tail/two": 2
+  },
+  "rel_ids": {}
+}

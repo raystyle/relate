@@ -3,11 +3,13 @@
 //! (ADR-0470), and the ADR-0209 bulk-write batch knobs. Checkpoint
 //! execution stays in [`crate::checkpoint`].
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use relate_core::{
     parse_expression_memory_limit, parse_memory_limit, parse_positive_memory_limit,
-    require_positive_memory_limit, require_traversal_depth, PreviewFeatures, MAX_TRAVERSAL_DEPTH,
+    require_positive_memory_limit, require_traversal_depth, ParsedPreview, PreviewFeatures,
+    PreviewSources, ResolvedPreview, MAX_TRAVERSAL_DEPTH,
 };
 use relate_executor::PatternEngine;
 use relate_storage::{CodecOpenConfig, SnapshotCodecKind};
@@ -27,20 +29,52 @@ fn env_setting(key: &str) -> Option<String> {
     }
 }
 
-pub(crate) fn resolve_snapshot_codec(opts: &OpenOptions) -> Result<Option<SnapshotCodecKind>> {
-    if let Some(kind) = opts.snapshot_codec {
-        return Ok(Some(kind));
-    }
-    match env_setting("RELATE_SNAPSHOT_FORMAT") {
-        Some(s) => Ok(Some(s.parse()?)),
-        None => Ok(None),
-    }
+/// The snapshot codec this open requests and the codec-specific
+/// open-time configuration it carries (ADR-0460, ADR-0834), resolved in
+/// one pass: the configuration (the markdown vault's body properties, or
+/// the folder codec), then the requested codec (the option, else
+/// `RELATE_SNAPSHOT_FORMAT`) — judged against the configuration through
+/// the configuration's own codec match, or, with none requested, the
+/// codec the configuration selects (a folder codec opens only a folder
+/// store).
+pub(crate) fn resolve_codec_and_config(
+    opts: &OpenOptions,
+) -> Result<(Option<SnapshotCodecKind>, Option<CodecOpenConfig>)> {
+    let config = resolve_codec_config(opts)?;
+    let requested = match opts.snapshot_codec {
+        Some(kind) => Some(kind),
+        None => env_setting("RELATE_SNAPSHOT_FORMAT")
+            .map(|s| s.parse())
+            .transpose()?,
+    };
+    let codec = match (&config, requested) {
+        (Some(config), Some(requested)) => {
+            config.ensure_matches(requested)?;
+            Some(requested)
+        }
+        (Some(config), None) => config.selected_codec(),
+        (None, requested) => requested,
+    };
+    Ok((codec, config))
 }
 
-/// The codec-specific open-time configuration this open carries
-/// (ADR-0460): the markdown vault's body properties.
-pub(crate) fn resolve_codec_config(opts: &OpenOptions) -> Result<Option<CodecOpenConfig>> {
-    Ok(resolve_markdown_bodies(opts)?.map(CodecOpenConfig::MarkdownBodies))
+/// The codec-specific open-time configuration this open carries: the
+/// markdown vault's body properties (ADR-0460), or the folder codec
+/// (ADR-0834). Both at once is the body configuration set on the
+/// folder store the folder codec selects — refused with the
+/// configuration's own set-but-ignored error.
+fn resolve_codec_config(opts: &OpenOptions) -> Result<Option<CodecOpenConfig>> {
+    if let Some(codec) = &opts.folder_codec {
+        crate::folder_codec::check_name(codec.info())?;
+    }
+    let bodies = resolve_markdown_bodies(opts)?.map(CodecOpenConfig::MarkdownBodies);
+    match (&opts.folder_codec, bodies) {
+        (Some(_), Some(bodies)) => Err(bodies.mismatch_error(SnapshotCodecKind::Folder)),
+        (Some(codec), None) => Ok(Some(CodecOpenConfig::Folder(
+            relate_storage::FolderOpen::new(Arc::clone(codec)),
+        ))),
+        (None, bodies) => Ok(bodies),
+    }
 }
 
 /// The markdown vault's body-property configuration (ADR-0460): the
@@ -67,14 +101,8 @@ fn present_env_value(
     name: &'static str,
     raw: std::result::Result<String, std::env::VarError>,
 ) -> Result<Option<String>> {
-    match raw {
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => Err(crate::Error::semantic(format!(
-            "invalid {name}: value is not valid UTF-8"
-        ))),
-        Ok(value) if value.trim().is_empty() => Ok(None),
-        Ok(value) => Ok(Some(value)),
-    }
+    relate_core::present_env_value(raw)
+        .map_err(|_| crate::Error::semantic(format!("invalid {name}: value is not valid UTF-8")))
 }
 
 /// The markdown vault's body-property configuration from an already-read
@@ -91,14 +119,36 @@ fn markdown_bodies_from_setting(
     Ok(Some(relate_storage::MarkdownBodyProperties::parse(&spec)?))
 }
 
-/// Bytes from an already-read `RELATE_LOGICAL_GRAPH_SIZE_LIMIT` value.
-/// `None` (unset or blank) is unlimited. A present value uses
-/// [`parse_memory_limit`]; a bad value is that error, the same rejection
-/// as `--logical-graph-size-limit`.
-pub(crate) fn memory_limit_from_setting(raw: Option<&str>) -> Result<u64> {
-    match raw {
-        Some(s) => parse_memory_limit(s),
-        None => Ok(0),
+/// The LOAD CSV per-file byte cap (ADR-0081) from an already-read
+/// `RELATE_LOAD_CSV_MAX_BYTES` value: unset, blank, and whitespace are
+/// `None` (the 8 MiB default); a present value uses the SIZE grammar of
+/// the CLI flag and the same 1..=64 MiB range the typed option enforces,
+/// so a bad value — or one that is not valid UTF-8 — fails the open
+/// naming the variable, never a silent fall-back to the default. Pure in
+/// the raw result, so tests never touch the process environment.
+pub(crate) fn load_csv_max_bytes_from_setting(
+    raw: std::result::Result<String, std::env::VarError>,
+) -> Result<Option<u64>> {
+    const NAME: &str = "RELATE_LOAD_CSV_MAX_BYTES";
+    let Some(raw) = present_env_value(NAME, raw)? else {
+        return Ok(None);
+    };
+    relate_executor::parse_load_csv_max_bytes(NAME, raw.trim()).map(Some)
+}
+
+/// The LOAD CSV per-file byte cap (ADR-0081), resolved once at open: the
+/// typed `OpenOptions` value wins — range-checked through the one
+/// enforcer, naming the field, the sibling knobs' shape
+/// ([`resolve_max_traversal_depth`]) — then `RELATE_LOAD_CSV_MAX_BYTES`,
+/// then `None` (the 8 MiB default, which `CsvPolicy::new` applies). The
+/// root's own ladder (`OpenOptions.load_csv_dir`, then
+/// `RELATE_LOAD_CSV_DIR`) for the cap; the direct `CsvPolicy::new`
+/// constructor keeps the generic invalid-configuration refusal for
+/// executor-level callers.
+pub(crate) fn resolve_load_csv_max_bytes(opts: &OpenOptions) -> Result<Option<u64>> {
+    match opts.load_csv_max_bytes {
+        Some(n) => relate_executor::require_load_csv_max_bytes("load_csv_max_bytes", n).map(Some),
+        None => load_csv_max_bytes_from_setting(std::env::var("RELATE_LOAD_CSV_MAX_BYTES")),
     }
 }
 
@@ -126,6 +176,9 @@ fn renamed_env_error(
 /// spelling is itself a retired name (the pre-rename engine had already
 /// renamed them once): each names its current spelling directly, so the
 /// guard never points at a knob the engine also rejects.
+// Only the native environment scan reaches this; wasm32 has no
+// environment to rename.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn current_spelling(old: &str) -> Option<&'static str> {
     match old {
         "CYPHERLITE_MEMORY_LIMIT" => Some("RELATE_LOGICAL_GRAPH_SIZE_LIMIT"),
@@ -145,6 +198,9 @@ fn current_spelling(old: &str) -> Option<&'static str> {
 /// because Windows environment lookup is, and three knobs the pre-rename
 /// engine had already renamed once are guided to their *current*
 /// spelling, not the mechanical intermediate the engine also rejects.
+// The wasm32 early return leaves the native scan and its tail
+// unreachable there by construction, so the lint is scoped to this fn.
+#[cfg_attr(target_arch = "wasm32", allow(unreachable_code))]
 pub fn reject_cypherlite_env() -> Result<()> {
     // The scan iterates the whole environment. wasm32 has none —
     // `std::env::vars_os` is unsupported there and panics (the per-name
@@ -178,30 +234,56 @@ pub(crate) fn resolve_memory_limit(opts: &OpenOptions) -> Result<u64> {
     reject_renamed_env("RELATE_MEMORY_LIMIT", "RELATE_LOGICAL_GRAPH_SIZE_LIMIT")?;
     match opts.logical_graph_size_limit {
         Some(n) => Ok(n),
-        None => {
-            memory_limit_from_setting(env_setting("RELATE_LOGICAL_GRAPH_SIZE_LIMIT").as_deref())
-        }
+        None => Ok(logical_graph_size_limit_from_setting(std::env::var(
+            "RELATE_LOGICAL_GRAPH_SIZE_LIMIT",
+        ))?
+        .unwrap_or(0)),
     }
 }
 
+/// The live graph + index cap from an already-read
+/// `RELATE_LOGICAL_GRAPH_SIZE_LIMIT` value (ADR-0390). Unset, blank, and
+/// whitespace are `None` (unlimited); a present value uses
+/// [`parse_memory_limit`] — a bad value is that error, the same rejection
+/// as `--logical-graph-size-limit`, and a value that is not valid UTF-8
+/// fails open naming the variable, the sibling resolvers' contract
+/// ([`present_env_value`]). Pure in the raw result, so tests never touch
+/// the process environment.
+pub fn logical_graph_size_limit_from_setting(
+    raw: std::result::Result<String, std::env::VarError>,
+) -> Result<Option<u64>> {
+    from_setting("RELATE_LOGICAL_GRAPH_SIZE_LIMIT", raw, parse_memory_limit)
+}
+
+/// The load thread count: the option's `Some` value wins, then
+/// `RELATE_LOAD_THREADS`, then the machine's available parallelism. Zero and
+/// invalid values fail the open in the fail-before-lease preflight.
+pub(crate) fn resolve_load_threads(opts: &OpenOptions) -> Result<relate_core::LoadThreads> {
+    relate_core::resolve_load_threads(opts.load_threads)
+}
+
 /// The traversal-depth admission limit from an already-read
-/// `RELATE_MAX_TRAVERSAL_DEPTH` value (LABS-610). Unset or blank is the
-/// default ([`MAX_TRAVERSAL_DEPTH`]). A present value must parse as an
-/// integer and pass [`require_traversal_depth`]; a bad value fails open
-/// naming the variable, the same contract as the memory limit. Pure in the
-/// raw value, so tests never touch the process environment.
-pub(crate) fn max_traversal_depth_from_setting(raw: Option<&str>) -> Result<u32> {
-    match raw {
-        Some(raw) => {
-            let n = raw.trim().parse::<u32>().map_err(|_| {
-                crate::Error::semantic(format!(
-                    "invalid RELATE_MAX_TRAVERSAL_DEPTH: '{raw}' is not a number"
-                ))
-            })?;
-            require_traversal_depth("RELATE_MAX_TRAVERSAL_DEPTH", n)
-        }
-        None => Ok(MAX_TRAVERSAL_DEPTH),
-    }
+/// `RELATE_MAX_TRAVERSAL_DEPTH` value (LABS-610). Unset, blank, and
+/// whitespace are `None` (the caller applies [`MAX_TRAVERSAL_DEPTH`]). A
+/// present value must parse as an integer and pass
+/// [`require_traversal_depth`]; a bad value — or one that is not valid
+/// UTF-8 — fails open naming the variable, the same contract as the other
+/// setting-seam resolvers ([`present_env_value`]). Pure in the raw result,
+/// so tests never touch the process environment.
+pub fn max_traversal_depth_from_setting(
+    raw: std::result::Result<String, std::env::VarError>,
+) -> Result<Option<u32>> {
+    const NAME: &str = "RELATE_MAX_TRAVERSAL_DEPTH";
+    let Some(raw) = present_env_value(NAME, raw)? else {
+        return Ok(None);
+    };
+    // The reason only; the `invalid <name>:` prefix is the shared wrap's.
+    let n = raw
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| crate::Error::semantic(format!("'{raw}' is not a number")))
+        .map_err(|e| invalid_named(NAME, e))?;
+    require_traversal_depth(NAME, n).map(Some)
 }
 
 /// The traversal-depth admission limit (LABS-610, ADR-0466): the flag's
@@ -211,9 +293,10 @@ pub(crate) fn max_traversal_depth_from_setting(raw: Option<&str>) -> Result<u32>
 pub(crate) fn resolve_max_traversal_depth(opts: &OpenOptions) -> Result<u32> {
     match opts.max_traversal_depth {
         Some(n) => require_traversal_depth("max_traversal_depth", n),
-        None => {
-            max_traversal_depth_from_setting(env_setting("RELATE_MAX_TRAVERSAL_DEPTH").as_deref())
-        }
+        None => Ok(
+            max_traversal_depth_from_setting(std::env::var("RELATE_MAX_TRAVERSAL_DEPTH"))?
+                .unwrap_or(MAX_TRAVERSAL_DEPTH),
+        ),
     }
 }
 
@@ -234,6 +317,47 @@ pub(crate) fn resolve_expression_memory_limit(opts: &OpenOptions) -> Result<Opti
     })
 }
 
+/// The largest memo budget (whole MiB) whose byte form fits a `u64`.
+const MAX_MEMO_BUDGET_MIB: u64 = u64::MAX >> 20;
+
+/// Resolve the executor memo budget in whole MiB (ADR-0657): an explicit
+/// [`OpenOptions`] value wins, then `RELATE_EXPRESSION_MEMO_BUDGET`, then
+/// the default. A bad value fails the open naming the setting.
+pub(crate) fn resolve_expression_memo_budget(opts: &OpenOptions) -> Result<u64> {
+    match opts.expression_memo_budget {
+        Some(mib) => require_memo_budget("expression_memo_budget", mib),
+        None => expression_memo_budget_from_setting(std::env::var("RELATE_EXPRESSION_MEMO_BUDGET")),
+    }
+}
+
+/// The memo budget from the raw `RELATE_EXPRESSION_MEMO_BUDGET` read:
+/// unset or blank is the default; otherwise a plain non-negative integer
+/// of MiB (no sign, no unit). Pure in the raw result, so tests never touch
+/// the process environment.
+pub(crate) fn expression_memo_budget_from_setting(
+    raw: std::result::Result<String, std::env::VarError>,
+) -> Result<u64> {
+    const NAME: &str = "RELATE_EXPRESSION_MEMO_BUDGET";
+    let Some(raw) = present_env_value(NAME, raw)? else {
+        return Ok(relate_executor::DEFAULT_MEMO_BUDGET_MIB);
+    };
+    let mib = raw.trim().parse::<u64>().map_err(|_| {
+        crate::Error::semantic(format!(
+            "invalid {NAME} '{raw}': expected a non-negative whole number of MiB"
+        ))
+    })?;
+    require_memo_budget(NAME, mib)
+}
+
+fn require_memo_budget(name: &str, mib: u64) -> Result<u64> {
+    if mib > MAX_MEMO_BUDGET_MIB {
+        return Err(crate::Error::semantic(format!(
+            "invalid {name} {mib}: exceeds {MAX_MEMO_BUDGET_MIB} MiB"
+        )));
+    }
+    Ok(mib)
+}
+
 /// Bytes from the raw `RELATE_EXPRESSION_MEMORY_LIMIT` read: `None`
 /// (unset or blank) leaves the engine default to the caller; `none`/`0` is
 /// the explicit no-cap opt-out. A present-but-unusable value (bad UTF-8 or a
@@ -241,23 +365,43 @@ pub(crate) fn resolve_expression_memory_limit(opts: &OpenOptions) -> Result<Opti
 pub fn expression_limit_from_setting(
     raw: std::result::Result<String, std::env::VarError>,
 ) -> Result<Option<u64>> {
-    match present_env_value("RELATE_EXPRESSION_MEMORY_LIMIT", raw)? {
-        Some(raw) => parse_expression_memory_limit(&raw)
-            .map(Some)
-            .map_err(|e| match e {
-                crate::Error::Semantic(msg) => {
-                    crate::Error::semantic(format!("invalid RELATE_EXPRESSION_MEMORY_LIMIT: {msg}"))
-                }
-                other => other,
-            }),
-        None => Ok(None),
+    from_setting(
+        "RELATE_EXPRESSION_MEMORY_LIMIT",
+        raw,
+        parse_expression_memory_limit,
+    )
+}
+
+/// The one present→parse→wrap flow the named setting seams share:
+/// [`present_env_value`]'s triage, the knob's parse, the [`invalid_named`]
+/// wrap. A seam with a post-parse gate (the traversal depth's range
+/// enforcer) keeps its own body — the gate's error is already authored.
+fn from_setting<T>(
+    name: &'static str,
+    raw: std::result::Result<String, std::env::VarError>,
+    parse: impl FnOnce(&str) -> Result<T>,
+) -> Result<Option<T>> {
+    let Some(raw) = present_env_value(name, raw)? else {
+        return Ok(None);
+    };
+    parse(raw.trim())
+        .map(Some)
+        .map_err(|e| invalid_named(name, e))
+}
+
+/// The `invalid <name>: <reason>` wrap the named setting seams share —
+/// one spelling, so two knobs' bad-value errors cannot drift.
+fn invalid_named(name: &str, e: Error) -> Error {
+    match e {
+        crate::Error::Semantic(msg) => crate::Error::semantic(format!("invalid {name}: {msg}")),
+        other => other,
     }
 }
 
 /// A positive u64 env knob with the memory limit's contract: a set value
 /// that does not parse fails open with the same semantic error; zero is
 /// rejected (these knobs gate on `>= threshold`, where 0 would batch
-/// everything). Pure in the raw value, like [`memory_limit_from_setting`],
+/// everything). Pure in the raw value, like [`parse_memory_limit`],
 /// so tests never touch the process environment.
 fn positive_u64_setting(name: &str, raw: Option<&str>, default: u64) -> Result<u64> {
     match raw {
@@ -268,6 +412,72 @@ fn positive_u64_setting(name: &str, raw: Option<&str>, default: u64) -> Result<u
             .ok_or_else(|| crate::Error::semantic(format!("invalid {name} '{raw}'"))),
         None => Ok(default),
     }
+}
+
+/// The per-commit WAL payload cap (ADR-0650): the
+/// `OpenOptions::wal_payload_limit` option with the
+/// `RELATE_WAL_PAYLOAD_LIMIT` fallback, unset keeping the 256 MiB default
+/// (`Error::WAL_PAYLOAD_CAP_BYTES`). A present-but-invalid value fails open
+/// naming the source the value came from — the same contract as every
+/// memory knob, never a silent fall-back to the default. The cap is
+/// bounded by the WAL frame format's own record-length field
+/// (`MAX_RECORD_PAYLOAD`), so a value the format cannot encode is refused
+/// at resolution.
+pub(crate) fn resolve_wal_payload_limit(opts: &OpenOptions) -> Result<u64> {
+    resolved_wal_payload_limit(
+        opts.wal_payload_limit,
+        std::env::var("RELATE_WAL_PAYLOAD_LIMIT"),
+    )
+}
+
+/// The pure core of [`resolve_wal_payload_limit`]: the option, the
+/// already-read environment value, and the default. Each source's parse
+/// failure and frame-bound refusal name that source — the field or the
+/// variable the operator actually set — and unset-everywhere keeps the
+/// 256 MiB default.
+fn resolved_wal_payload_limit(
+    option: Option<u64>,
+    setting: std::result::Result<String, std::env::VarError>,
+) -> Result<u64> {
+    match option {
+        Some(n) => bounded_wal_payload_limit(
+            require_positive_memory_limit("wal_payload_limit", n)?,
+            "wal_payload_limit",
+        ),
+        None => match wal_payload_limit_from_setting(setting)? {
+            Some(cap) => bounded_wal_payload_limit(cap, "RELATE_WAL_PAYLOAD_LIMIT"),
+            None => Ok(relate_core::Error::WAL_PAYLOAD_CAP_BYTES),
+        },
+    }
+}
+
+/// Refuse a cap the WAL frame format cannot encode (ADR-0650), through
+/// relate-storage's one check — the same comparison, bound and refusal
+/// sentence its own constructors run — so the two spellings cannot drift;
+/// the source label names where the value came from.
+fn bounded_wal_payload_limit(cap: u64, source: &str) -> Result<u64> {
+    relate_storage::check_payload_cap(cap, source).map(|()| cap)
+}
+
+fn positive_size_from_setting(
+    name: &'static str,
+    raw: std::result::Result<String, std::env::VarError>,
+) -> Result<Option<u64>> {
+    match present_env_value(name, raw)? {
+        Some(raw) => parse_positive_memory_limit(name, &raw).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The `RELATE_WAL_PAYLOAD_LIMIT` value: unset, blank, and whitespace are
+/// `Ok(None)` (the caller keeps the default); a present value uses
+/// [`parse_positive_memory_limit`], the same `SIZE` grammar as every memory
+/// knob, and a bad value fails naming the variable. Pure in the raw value,
+/// so tests never touch the process environment.
+fn wal_payload_limit_from_setting(
+    raw: std::result::Result<String, std::env::VarError>,
+) -> Result<Option<u64>> {
+    positive_size_from_setting("RELATE_WAL_PAYLOAD_LIMIT", raw)
 }
 
 /// The ADR-0209 bulk-write batching knobs, resolved once at open from
@@ -301,12 +511,7 @@ pub(crate) fn resolve_bulk_batch_limits() -> Result<(u64, u64)> {
 pub fn workspace_limit_from_setting(
     raw: std::result::Result<String, std::env::VarError>,
 ) -> Result<Option<u64>> {
-    match present_env_value("RELATE_CONCURRENT_LOGICAL_WORKSPACE_LIMIT", raw)? {
-        Some(raw) => {
-            parse_positive_memory_limit("RELATE_CONCURRENT_LOGICAL_WORKSPACE_LIMIT", &raw).map(Some)
-        }
-        None => Ok(None),
-    }
+    positive_size_from_setting("RELATE_CONCURRENT_LOGICAL_WORKSPACE_LIMIT", raw)
 }
 
 /// Token admission limits (ADR-0452). A positive concurrent
@@ -329,33 +534,62 @@ pub(crate) fn resolve_token_limits(opts: &OpenOptions) -> Result<crate::token_bu
         None => workspace_limit_from_setting(std::env::var(
             "RELATE_CONCURRENT_LOGICAL_WORKSPACE_LIMIT",
         ))?,
-    };
+    }
+    .map(|n| std::num::NonZeroU64::new(n).expect("positive memory limit validators reject zero"));
     Ok(crate::token_budget::TokenLimits { capacity })
 }
 
-/// The preview-feature opt-in from an already-read `RELATE_PREVIEW`
-/// value (ADR-0371). Unset or empty enables nothing; an unknown feature
-/// name fails open with a loud usage error naming the known names, the
-/// same fail-closed contract as the bulk-batch knobs. A value present but
-/// not valid UTF-8 also fails open naming the variable: the documented
-/// contract is that an invalid value is never silently ignored, and
-/// [`env_setting`] would fold `VarError::NotUnicode` into unset. Pure in
-/// the raw value, so tests never touch the process environment.
 pub(crate) fn preview_features_from_setting(
     raw: std::result::Result<String, std::env::VarError>,
-) -> Result<PreviewFeatures> {
-    match present_env_value("RELATE_PREVIEW", raw)? {
-        Some(value) => PreviewFeatures::parse(&value),
-        // Unset and blank both enable nothing — `parse("")` is
-        // `PreviewFeatures::none()`.
-        None => Ok(PreviewFeatures::none()),
+) -> Result<ParsedPreview> {
+    Ok(PreviewFeatures::parse_env(
+        present_env_value(relate_core::PREVIEW_ENV_VAR, raw)?.as_deref(),
+    ))
+}
+
+pub(crate) struct PreflightPreview {
+    env: ParsedPreview,
+    option: PreviewFeatures,
+}
+
+impl PreflightPreview {
+    pub(crate) fn union_with(&self, config: &relate_storage::StoreConfig) -> PreviewFeatures {
+        PreviewSources::new(
+            self.env.features(),
+            config.preview().features(),
+            self.option,
+        )
+        .union()
+    }
+
+    pub(crate) fn complete(self, config: &relate_storage::StoreConfig) -> ResolvedPreview {
+        ResolvedPreview::new(&self.env, config.preview(), self.option)
     }
 }
 
-/// The preview-feature opt-in (ADR-0371): `RELATE_PREVIEW`, read once
-/// at open. See [`preview_features_from_setting`] for the contract.
-pub(crate) fn resolve_preview_features() -> Result<PreviewFeatures> {
-    preview_features_from_setting(std::env::var("RELATE_PREVIEW"))
+pub(crate) fn resolve_preflight_preview(opts: &OpenOptions) -> Result<PreflightPreview> {
+    Ok(PreflightPreview {
+        env: preview_features_from_setting(std::env::var(relate_core::PREVIEW_ENV_VAR))?,
+        option: opts.preview,
+    })
+}
+
+/// Pre-open preview features known before opening `uri` (ADR-0371, ADR-0719, ADR-0931):
+/// resolves `RELATE_PREVIEW` (failing loud only on non-UTF-8), joins `opts.preview`,
+/// and peeks any directory-store `relate.yaml` through [`relate_storage::peek_preflight_config`].
+/// Returns `Ok(None)` when `uri` names a `.rl` bundle or a remote scheme (both may carry store
+/// config that only open reads), and `Ok(Some(features))` for existing directory stores,
+/// memory URIs, or nonexistent local paths.
+#[doc(hidden)]
+pub fn preflight_preview_features(
+    uri: &str,
+    opts: &OpenOptions,
+) -> Result<Option<PreviewFeatures>> {
+    let preflight = resolve_preflight_preview(opts)?;
+    let Some(declared) = relate_storage::peek_preflight_config(uri)? else {
+        return Ok(None);
+    };
+    Ok(Some(preflight.union_with(&declared)))
 }
 
 /// The diagnostic pattern-engine switch (ADR-0519) from an already-read
@@ -386,13 +620,60 @@ pub(crate) fn resolve_pattern_engine() -> Result<PatternEngine> {
     pattern_engine_from_setting(std::env::var("RELATE_PATTERN_ENGINE"))
 }
 
-pub(crate) fn resolve_checkpoint_interval(opts: &OpenOptions) -> Duration {
+/// The LOAD CSV root from the ladder's chosen raw value (ADR-0081): blank
+/// is unset ([`relate_core::is_blank_env_value`], the one blank test), so a
+/// blank typed option and a blank variable both leave local files denied; a
+/// set value is a path as written, so a path that is not valid UTF-8 stays
+/// usable. Pure in the raw value.
+pub(crate) fn load_csv_dir_from_setting(
+    raw: Option<std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
+    raw.filter(|v| !relate_core::is_blank_env_value(v))
+        .map(std::path::PathBuf::from)
+}
+
+/// The LOAD CSV root (ADR-0081), resolved once at open: the typed
+/// `OpenOptions.load_csv_dir` wins, then `RELATE_LOAD_CSV_DIR`, then `None`
+/// (local files denied); blank at either rung is unset
+/// ([`load_csv_dir_from_setting`]).
+pub(crate) fn resolve_load_csv_dir(opts: &OpenOptions) -> Option<std::path::PathBuf> {
+    load_csv_dir_from_setting(
+        opts.load_csv_dir
+            .clone()
+            .map(Into::into)
+            .or_else(|| std::env::var_os("RELATE_LOAD_CSV_DIR")),
+    )
+}
+
+/// The timed-checkpoint period from an already-read
+/// `RELATE_CHECKPOINT_INTERVAL_SECS` value. Unset, blank, and whitespace
+/// are `None` (the default governs); a present value is whole seconds
+/// (`0` disables the timer) and one that is not fails the open naming the
+/// variable and the value — never a silent default. Pure in the raw
+/// result, so tests never touch the process environment.
+pub(crate) fn checkpoint_interval_from_setting(
+    raw: std::result::Result<String, std::env::VarError>,
+) -> Result<Option<Duration>> {
+    from_setting("RELATE_CHECKPOINT_INTERVAL_SECS", raw, |value| {
+        value.parse::<u64>().map(Duration::from_secs).map_err(|_| {
+            Error::semantic(format!(
+                "expected a whole number of seconds (0 disables), got '{value}'"
+            ))
+        })
+    })
+}
+
+/// The timed-checkpoint period: the option's value wins, then
+/// `RELATE_CHECKPOINT_INTERVAL_SECS`, then the 300 s default. A set value
+/// that does not parse fails the open (in the fail-before-lease
+/// preflight), the contract every value variable carries.
+pub(crate) fn resolve_checkpoint_interval(opts: &OpenOptions) -> Result<Duration> {
     match opts.checkpoint_interval {
-        Some(d) => d,
-        None => match env_setting("RELATE_CHECKPOINT_INTERVAL_SECS") {
-            Some(s) => Duration::from_secs(s.parse().unwrap_or(DEFAULT_CHECKPOINT_INTERVAL_SECS)),
-            None => Duration::from_secs(DEFAULT_CHECKPOINT_INTERVAL_SECS),
-        },
+        Some(d) => Ok(d),
+        None => Ok(checkpoint_interval_from_setting(std::env::var(
+            "RELATE_CHECKPOINT_INTERVAL_SECS",
+        ))?
+        .unwrap_or(Duration::from_secs(DEFAULT_CHECKPOINT_INTERVAL_SECS))),
     }
 }
 
@@ -420,9 +701,8 @@ pub fn durability_mode_from_setting(
 /// The commit durability policy (ADR-0077, ADR-0470): the option's
 /// `Some(mode)` wins, then `RELATE_DURABILITY_MODE`, then
 /// [`DurabilityMode::default`] (`full`) — the same ladder as
-/// [`resolve_checkpoint_interval`], but with the fail-open contract every
-/// value variable documented since the interval carries: a set value that
-/// does not parse fails the open (in the fail-before-lease preflight),
+/// [`resolve_checkpoint_interval`]: a set value that does not parse fails
+/// the open (in the fail-before-lease preflight),
 /// never a silent default.
 pub(crate) fn resolve_durability_mode(opts: &OpenOptions) -> Result<DurabilityMode> {
     Ok(match opts.durability_mode {

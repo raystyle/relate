@@ -8,8 +8,13 @@
 //! A cloned graph `Arc` contributes its slot, not the payload again.
 //! [`Value::logical_bytes`](relate_core::Value::logical_bytes) stays the
 //! deep payload function and is not applied to borrowed values.
+//!
+//! The identity tables here (distinct schemas, allocations already
+//! charged) are keyed by allocation addresses, which no client chooses,
+//! so they use the id policy ([`IdMap`] / [`IdSet`], `hash_seed`); the
+//! meters read them for membership and counts, never for order.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
 use std::sync::Arc;
 
@@ -20,6 +25,7 @@ use relate_core::{str_logical_bytes, Node, NodeId, RelId, Relationship, Value};
 use crate::UsedSet;
 
 use crate::group_key::GroupKey;
+use crate::hash_seed::{IdMap, IdSet};
 use crate::memory::{reserved_len, OVERHEAD_MAP_ENTRY, VEC_HEADER};
 use crate::row::Row;
 
@@ -40,11 +46,19 @@ pub(crate) fn buffer_bytes(len: usize, stride: u64) -> u64 {
 /// than wrapping the byte figure to a small value and letting
 /// `Vec::with_capacity` abort the process.
 pub(crate) fn buffer_bytes_saturating(len: usize, stride: u64) -> u64 {
-    if len == 0 {
+    slots_bytes_saturating(crate::memory::reserved_len_saturating(len), stride)
+}
+
+/// Header plus `slots` slots of `stride` bytes, saturating; no slots, no
+/// buffer. The one spelling of the header-plus-product arithmetic: the
+/// reserved-capacity figure ([`buffer_bytes_saturating`]) and the exact
+/// figure ([`exact_value_buffer_bytes`]) differ only in the slot count
+/// they pass.
+fn slots_bytes_saturating(slots: u64, stride: u64) -> u64 {
+    if slots == 0 {
         return 0;
     }
-    let reserved = crate::memory::reserved_len_saturating(len);
-    VEC_HEADER.saturating_add(reserved.saturating_mul(stride))
+    VEC_HEADER.saturating_add(slots.saturating_mul(stride))
 }
 
 /// The slot-buffer figure of one `Vec<Value>`: the one spelling beside
@@ -52,6 +66,26 @@ pub(crate) fn buffer_bytes_saturating(len: usize, stride: u64) -> u64 {
 /// compose several buffer figures into one combined charge.
 pub(crate) fn value_buffer_bytes(len: usize) -> u64 {
     buffer_bytes_saturating(len, size_of::<Value>() as u64)
+}
+
+/// The slot-buffer figure of a `Vec<Value>` allocated with exactly
+/// `len` slots (`Vec::with_capacity(len)`, never grown): header plus
+/// `len` slots, with no [`reserved_len`] rounding. [`value_buffer_bytes`]
+/// models a buffer that grows by `push`; billing a never-grown buffer at
+/// its next power of two overstates it by up to 2x and refuses a list
+/// that fits the cap (ADR-0463: `range` charges its exact buffer).
+/// Saturating, like [`buffer_bytes_saturating`].
+pub(crate) fn exact_value_buffer_bytes(len: usize) -> u64 {
+    slots_bytes_saturating(len as u64, size_of::<Value>() as u64)
+}
+
+/// One materialized row's landing figure: the payload heap the row solely
+/// owns plus its value-buffer slots — what a row costs its container
+/// before the container's own slot for it. The one spelling of that
+/// figure: a retained `Vec`'s per-row charge and the ordered window's
+/// per-entry figure both read it, so the two cannot drift apart.
+pub(crate) fn row_landing_bytes(values: &[Value]) -> u64 {
+    row_retained_heap(values) + value_buffer_bytes(values.len())
 }
 
 /// The retained bytes of `count` materialized rows of `slots_per_row` value
@@ -66,6 +100,21 @@ pub(crate) fn retained_rows_bytes(count: usize, slots_per_row: usize) -> u64 {
     )
 }
 
+/// The retained figure of a held row slice — the count's bytes at the
+/// first row's width — the one width derivation every batch charge reads:
+/// an empty slice is zero, never a fabricated width.
+pub(crate) fn retained_rows_of(rows: &[Row]) -> u64 {
+    retained_rows_bytes(rows.len(), rows.first().map_or(0, Row::len))
+}
+
+/// The bytes one row adds to a container that holds it in a row vector:
+/// [`row_landing_bytes`] plus the row's slot in that vector. The one
+/// spelling of the whole-row charge — the retained total's `add_row` and
+/// the aggregate seed's whole-row mode read it.
+pub(crate) fn row_entry_bytes(values: &[Value]) -> u64 {
+    row_landing_bytes(values).saturating_add(size_of::<Row>() as u64)
+}
+
 /// The entry storage of a map of `len` entries: one
 /// [`OVERHEAD_MAP_ENTRY`] per entry. The map container's own figure — a
 /// `BTreeMap` is not a `Vec`, so it must not be seeded with the value-slot
@@ -74,8 +123,10 @@ pub(crate) fn map_entries_bytes(len: usize) -> u64 {
     (len as u64).saturating_mul(OVERHEAD_MAP_ENTRY)
 }
 
-/// Heap this value owns. Inline values sit in their enum slot. A shared
-/// `Arc` is borrowed from the graph or from another row and adds nothing.
+/// Heap this value owns. Inline values sit in their enum slot; the boxed
+/// `Temporal`/`Point` payloads (ADR-0904) are one allocation the value
+/// owns outright. A shared `Arc` is borrowed from the graph or from
+/// another row and adds nothing.
 ///
 /// `#[inline]` here and on the helpers below is ADR-0499's fix, not
 /// decoration: the aggregate fold charges this walk per row, and when the
@@ -88,13 +139,11 @@ pub(crate) fn map_entries_bytes(len: usize) -> u64 {
 #[inline]
 pub(crate) fn owned_heap(value: &Value) -> u64 {
     match value {
-        Value::Null
-        | Value::Bool(_)
-        | Value::Int(_)
-        | Value::Float(_)
-        | Value::Temporal(_)
-        | Value::Point(_)
-        | Value::Uuid(_) => 0,
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Uuid(_) => 0,
+        // The boxed payloads (ADR-0904) read the one sizing-policy figure
+        // (`crate::memory::boxed_payload_heap`), shared with the store's
+        // record account.
+        Value::Temporal(_) | Value::Point(_) => crate::memory::boxed_payload_heap(value),
         Value::String(text) => {
             if Arc::strong_count(text) == 1 {
                 str_logical_bytes(text)
@@ -110,7 +159,17 @@ pub(crate) fn owned_heap(value: &Value) -> u64 {
             }
         }
         Value::List(items) => unique_list(items),
-        Value::Vector { values, .. } => unique_list(values),
+        // The packed coordinates are one Arc'd slice (ADR-0706): the
+        // unique heap is the slice's own bytes, charged only when this
+        // value is the buffer's sole owner — the width and uniqueness
+        // tests are the model's own accessors.
+        Value::Vector { coords, .. } => {
+            if coords.is_unique() {
+                coords.byte_len()
+            } else {
+                0
+            }
+        }
         Value::Map(entries) => {
             if Arc::strong_count(entries) == 1 {
                 map_value_heap(entries)
@@ -150,16 +209,24 @@ pub(crate) fn owned_heap(value: &Value) -> u64 {
     }
 }
 
+/// The slot buffer and owned payloads of a uniquely owned value vector —
+/// the one spelling [`unique_list`] and any retained `Vec<Value>` (such as
+/// FOREACH's isolated lists) share.
+#[inline]
+pub(crate) fn value_vec_heap(items: &[Value]) -> u64 {
+    buffer_bytes(items.len(), size_of::<Value>() as u64) + items.iter().map(owned_heap).sum::<u64>()
+}
+
 #[inline]
 fn unique_list(items: &Arc<Vec<Value>>) -> u64 {
     if Arc::strong_count(items) != 1 {
         return 0;
     }
-    buffer_bytes(items.len(), size_of::<Value>() as u64) + items.iter().map(owned_heap).sum::<u64>()
+    value_vec_heap(items)
 }
 
 #[inline]
-fn map_value_heap(entries: &BTreeMap<String, Value>) -> u64 {
+fn map_value_heap(entries: &relate_core::ValueMap) -> u64 {
     let mut bytes = 0;
     for (key, value) in entries {
         bytes += OVERHEAD_MAP_ENTRY;
@@ -177,23 +244,20 @@ fn property_heap(entries: &relate_core::PropertyMap) -> u64 {
 #[inline]
 fn node_heap(node: &Node) -> u64 {
     let mut bytes = 0;
-    if Arc::strong_count(&node.labels) == 1 {
-        bytes += buffer_bytes(node.labels.len(), size_of::<String>() as u64);
-        for label in node.labels.iter() {
-            bytes += str_logical_bytes(label);
-        }
+    if Arc::strong_count(node.labels_arc()) == 1 {
+        bytes += created_label_bytes(node.labels());
     }
-    if Arc::strong_count(&node.properties) == 1 {
-        bytes += property_heap(&node.properties);
+    if Arc::strong_count(node.properties_arc()) == 1 {
+        bytes += property_heap(node.properties());
     }
     bytes
 }
 
 #[inline]
 fn rel_heap(rel: &Relationship) -> u64 {
-    let mut bytes = str_logical_bytes(&rel.rel_type);
-    if Arc::strong_count(&rel.properties) == 1 {
-        bytes += property_heap(&rel.properties);
+    let mut bytes = str_logical_bytes(rel.rel_type());
+    if Arc::strong_count(rel.properties_arc()) == 1 {
+        bytes += property_heap(rel.properties());
     }
     bytes
 }
@@ -202,7 +266,7 @@ fn rel_heap(rel: &Relationship) -> u64 {
 /// first sight of the row's schema — the one derivation of schema
 /// freshness (F-1-19): the meter's rollback flag and its byte charge
 /// come from the same `insert`, so they cannot disagree.
-fn row_contents(row: &Row, schemas: &mut HashSet<usize>) -> (u64, bool) {
+fn row_contents(row: &Row, schemas: &mut IdSet<usize>) -> (u64, bool) {
     let mut bytes = 0;
     let fresh_schema = schemas.insert(row.schema_ptr() as usize);
     if fresh_schema {
@@ -217,7 +281,7 @@ fn row_contents(row: &Row, schemas: &mut HashSet<usize>) -> (u64, bool) {
 
 fn rows_accounted<'a>(len: usize, rows: impl Iterator<Item = &'a Row>) -> u64 {
     let mut bytes = buffer_bytes(len, size_of::<Row>() as u64);
-    let mut schemas = HashSet::new();
+    let mut schemas = IdSet::default();
     for row in rows {
         bytes += row_contents(row, &mut schemas).0;
     }
@@ -230,149 +294,31 @@ pub(crate) fn row_buffer_bytes(rows: &[Row]) -> u64 {
     rows_accounted(rows.len(), rows.iter())
 }
 
-/// Retained heap of a fully materialized public result. Shared payloads are
-/// counted once by allocation identity, including payloads referenced by
-/// more than one output row.
-pub fn result_rows_bytes(rows: &[Vec<Value>]) -> u64 {
-    let mut seen = HashSet::new();
-    let mut bytes = buffer_bytes(rows.len(), size_of::<Vec<Value>>() as u64);
-    for row in rows {
-        bytes += buffer_bytes(row.len(), size_of::<Value>() as u64);
-        for value in row {
-            bytes += result_value_heap(value, &mut seen);
-        }
-    }
-    bytes
+/// Reserve one whole row buffer's charge — the one spelling of "this table
+/// is held until its stage ends", read by the projection's held input, the
+/// distinct pre-pass and the in-place adoption.
+pub(crate) fn charge_row_buffer(
+    rows: &[Row],
+) -> relate_core::Result<relate_core::tokens::WorkspaceCharge> {
+    relate_core::tokens::WorkspaceCharge::retain_with(|| row_buffer_bytes(rows))
 }
 
+mod prepared;
+mod result;
 mod retained;
 
+pub(crate) use prepared::prepared_pattern_bytes;
+pub use result::{result_rows_bytes, ResultRowsMeter};
 pub(crate) use retained::row_retained_heap;
 #[cfg(test)]
 pub(crate) use retained::{note_ops, reset_note_ops};
-
-fn mark_arc<T: ?Sized>(value: &Arc<T>, seen: &mut HashSet<usize>) -> bool {
-    seen.insert(Arc::as_ptr(value) as *const () as usize)
-}
-
-fn result_value_heap(value: &Value, seen: &mut HashSet<usize>) -> u64 {
-    match value {
-        Value::Null
-        | Value::Bool(_)
-        | Value::Int(_)
-        | Value::Float(_)
-        | Value::Temporal(_)
-        | Value::Point(_)
-        | Value::Uuid(_) => 0,
-        Value::String(text) => {
-            if mark_arc(text, seen) {
-                str_logical_bytes(text)
-            } else {
-                0
-            }
-        }
-        Value::Bytes(bytes) => {
-            if mark_arc(bytes, seen) {
-                relate_core::bytes_logical_bytes(bytes)
-            } else {
-                0
-            }
-        }
-        Value::List(items) | Value::Vector { values: items, .. } => {
-            if !mark_arc(items, seen) {
-                return 0;
-            }
-            buffer_bytes(items.len(), size_of::<Value>() as u64)
-                + items
-                    .iter()
-                    .map(|item| result_value_heap(item, seen))
-                    .sum::<u64>()
-        }
-        Value::Map(entries) => {
-            if !mark_arc(entries, seen) {
-                return 0;
-            }
-            entries
-                .iter()
-                .map(|(key, value)| {
-                    OVERHEAD_MAP_ENTRY + str_logical_bytes(key) + result_value_heap(value, seen)
-                })
-                .sum()
-        }
-        Value::Node(node) => {
-            if !mark_arc(node, seen) {
-                return 0;
-            }
-            size_of::<Node>() as u64 + result_node_heap(node, seen)
-        }
-        Value::Relationship(rel) => {
-            if !mark_arc(rel, seen) {
-                return 0;
-            }
-            size_of::<Relationship>() as u64 + result_rel_heap(rel, seen)
-        }
-        Value::Path(path) => {
-            if !mark_arc(path, seen) {
-                return 0;
-            }
-            size_of::<relate_core::Path>() as u64
-                + buffer_bytes(path.nodes.len(), size_of::<Node>() as u64)
-                + buffer_bytes(path.rels.len(), size_of::<Relationship>() as u64)
-                + path
-                    .nodes
-                    .iter()
-                    .map(|node| result_node_heap(node, seen))
-                    .sum::<u64>()
-                + path
-                    .rels
-                    .iter()
-                    .map(|rel| result_rel_heap(rel, seen))
-                    .sum::<u64>()
-        }
-    }
-}
-
-fn result_node_heap(node: &Node, seen: &mut HashSet<usize>) -> u64 {
-    let labels = if mark_arc(&node.labels, seen) {
-        buffer_bytes(node.labels.len(), size_of::<String>() as u64)
-            + node
-                .labels
-                .iter()
-                .map(|label| str_logical_bytes(label))
-                .sum::<u64>()
-    } else {
-        0
-    };
-    labels + result_property_heap(&node.properties, seen)
-}
-
-fn result_rel_heap(rel: &Relationship, seen: &mut HashSet<usize>) -> u64 {
-    str_logical_bytes(&rel.rel_type) + result_property_heap(&rel.properties, seen)
-}
-
-fn result_property_heap(entries: &Arc<relate_core::PropertyMap>, seen: &mut HashSet<usize>) -> u64 {
-    if !mark_arc(entries, seen) {
-        return 0;
-    }
-    let stride = size_of::<(String, Value)>() as u64;
-    let mut bytes = if entries.slot_capacity() == 0 {
-        0
-    } else {
-        VEC_HEADER + entries.slot_capacity() as u64 * stride
-    };
-    for (key, value) in entries.iter() {
-        bytes += str_logical_bytes(key);
-        bytes += result_value_heap(value, seen);
-    }
-    bytes
-}
 
 /// Input rows an aggregation still owns. Releasing a row drops that row's
 /// payload; the vector's reserved slots stay until the charge is dropped,
 /// because draining the vector does not free its buffer.
 pub(crate) struct RetainedRows {
     bytes: u64,
-    schemas: HashMap<usize, SchemaHold>,
+    schemas: IdMap<usize, SchemaHold>,
 }
 
 struct SchemaHold {
@@ -382,7 +328,7 @@ struct SchemaHold {
 
 impl RetainedRows {
     pub(crate) fn measure(rows: &[Row]) -> Self {
-        let mut schemas = HashMap::new();
+        let mut schemas = IdMap::default();
         for row in rows {
             let hold = schemas
                 .entry(row.schema_ptr() as usize)
@@ -452,7 +398,7 @@ fn binding_stride() -> u64 {
 pub(crate) fn binding_bytes(rows: &[(Row, UsedSet)]) -> u64 {
     let stride = binding_stride();
     let mut bytes = buffer_bytes(rows.len(), stride);
-    let mut schemas = HashSet::new();
+    let mut schemas = IdSet::default();
     for (row, used) in rows {
         bytes += row_contents(row, &mut schemas).0;
         bytes += buffer_bytes(used.len(), size_of::<RelId>() as u64);
@@ -460,12 +406,15 @@ pub(crate) fn binding_bytes(rows: &[(Row, UsedSet)]) -> u64 {
     bytes
 }
 
+#[cfg(test)]
 fn group_key_heap(key: &GroupKey) -> u64 {
     key.logical_bytes()
 }
 
-/// A `HashSet<GroupKey>`: its table plus each key's accounted heap.
-pub(crate) fn group_key_set_bytes(keys: &HashSet<GroupKey>) -> u64 {
+/// A set of `GroupKey`s under any hasher: its table plus each key's
+/// accounted heap.
+#[cfg(test)]
+pub(crate) fn group_key_set_bytes<S>(keys: &HashSet<GroupKey, S>) -> u64 {
     let mut bytes = buffer_bytes(keys.len(), size_of::<GroupKey>() as u64);
     for key in keys {
         bytes += group_key_heap(key);
@@ -475,6 +424,7 @@ pub(crate) fn group_key_set_bytes(keys: &HashSet<GroupKey>) -> u64 {
 
 /// The word tier of a distinct set holding `len` words of one tag: the
 /// stride-8 figure T1 and a T2 tag table share, so promotion is free.
+#[cfg(test)]
 pub(crate) fn word_set_bytes(len: usize) -> u64 {
     buffer_bytes(len, size_of::<u64>() as u64)
 }
@@ -482,7 +432,8 @@ pub(crate) fn word_set_bytes(len: usize) -> u64 {
 /// A distinct set's row-key table. The hot path adds
 /// [`distinct_row_insert_delta`]; this walk is the oracle and the figure a
 /// cloned set retains.
-pub(crate) fn distinct_row_set_bytes(keys: &HashSet<Vec<GroupKey>>) -> u64 {
+#[cfg(test)]
+pub(crate) fn distinct_row_set_bytes<S>(keys: &HashSet<Vec<GroupKey>, S>) -> u64 {
     let mut bytes = buffer_bytes(keys.len(), size_of::<Vec<GroupKey>>() as u64);
     for key in keys {
         bytes += buffer_bytes(key.len(), size_of::<GroupKey>() as u64);
@@ -493,8 +444,9 @@ pub(crate) fn distinct_row_set_bytes(keys: &HashSet<Vec<GroupKey>>) -> u64 {
     bytes
 }
 
-/// Live grouped aggregation: the map, the group keys, and the retained rows.
-/// The hot path updates [`GroupMapMeter`]; this walk is the oracle.
+/// Live grouped aggregation, as the streaming folds' map retains it: the
+/// map, the group keys, and the retained rows. The oracle
+/// [`group_entry_insert_delta`] is pinned against.
 #[cfg(test)]
 pub(crate) fn group_map_bytes(groups: &IndexMap<Vec<GroupKey>, Vec<Row>>) -> u64 {
     let stride = (size_of::<Vec<GroupKey>>() + size_of::<Vec<Row>>()) as u64;
@@ -510,11 +462,9 @@ pub(crate) fn group_map_bytes(groups: &IndexMap<Vec<GroupKey>, Vec<Row>>) -> u64
 }
 
 /// Scratch the statement created. Property values use [`owned_heap`], so a
-/// string still owned by the graph is not billed again. The property map
-/// and the redo log are charged for the slots they reserve, not for a
-/// `BTreeMap` leaf or a catalog-sized record. Redo shares the map `Arc`;
-/// the container is still this statement's, so it is charged without a
-/// strong-count check.
+/// string still owned by the graph is not billed again. Covers created
+/// entities, adjacency, and property state only — redo is excluded so each
+/// reader adds `RedoLog::reserved_bytes()` where its own figure wants it.
 pub(crate) fn scratch_created_bytes(
     nodes: &HashMap<NodeId, Node>,
     rels: &HashMap<RelId, Relationship>,
@@ -522,7 +472,6 @@ pub(crate) fn scratch_created_bytes(
     created_rels: &HashSet<RelId>,
     out_adj: &HashMap<NodeId, Vec<RelId>>,
     in_adj: &HashMap<NodeId, Vec<RelId>>,
-    redo_bytes: u64,
 ) -> u64 {
     let mut bytes = buffer_bytes(created_nodes.len(), size_of::<NodeId>() as u64);
     bytes += buffer_bytes(created_rels.len(), size_of::<RelId>() as u64);
@@ -538,34 +487,35 @@ pub(crate) fn scratch_created_bytes(
     }
     bytes += adj_map_bytes(out_adj);
     bytes += adj_map_bytes(in_adj);
-    bytes += redo_bytes;
     bytes
 }
 
 fn created_node_bytes(node: &Node) -> u64 {
-    let mut bytes = OVERHEAD_MAP_ENTRY + size_of::<Node>() as u64;
-    bytes += buffer_bytes(node.labels.len(), size_of::<String>() as u64);
-    for label in node.labels.iter() {
-        bytes += str_logical_bytes(label);
-    }
-    bytes += created_property_bytes(&node.properties);
-    bytes
+    OVERHEAD_MAP_ENTRY
+        + size_of::<Node>() as u64
+        + created_label_bytes(node.labels())
+        + created_property_bytes(node.properties())
 }
 
 fn created_rel_bytes(rel: &Relationship) -> u64 {
     OVERHEAD_MAP_ENTRY
         + size_of::<Relationship>() as u64
-        + str_logical_bytes(&rel.rel_type)
-        + created_property_bytes(&rel.properties)
+        + str_logical_bytes(rel.rel_type())
+        + created_property_bytes(rel.properties())
+}
+
+/// The slot buffer a property map reserves: nothing for an empty map, a
+/// header plus its capacity's slots otherwise. The container figure the
+/// statement's scratch and a result's property maps both bill.
+pub(crate) fn property_container_bytes(entries: &relate_core::PropertyMap) -> u64 {
+    match entries.slot_capacity() {
+        0 => 0,
+        slots => VEC_HEADER + slots as u64 * size_of::<(String, Value)>() as u64,
+    }
 }
 
 fn created_property_bytes(entries: &relate_core::PropertyMap) -> u64 {
-    let stride = size_of::<(String, Value)>() as u64;
-    let mut bytes = if entries.slot_capacity() == 0 {
-        0
-    } else {
-        VEC_HEADER + entries.slot_capacity() as u64 * stride
-    };
+    let mut bytes = property_container_bytes(entries);
     for (key, value) in entries {
         bytes += str_logical_bytes(key);
         bytes += owned_heap(value);
@@ -584,7 +534,7 @@ pub(crate) fn buffer_growth(old_len: usize, new_len: usize, stride: u64) -> u64 
 pub(crate) struct BindingMeter {
     pub bytes: u64,
     len: usize,
-    schemas: HashSet<usize>,
+    schemas: IdSet<usize>,
 }
 
 /// Snapshot taken before a [`BindingMeter::push`], so a refused resize can
@@ -625,94 +575,40 @@ impl BindingMeter {
     }
 }
 
-#[derive(Debug, Default)]
-struct GroupSlot {
-    rows: usize,
-    schemas: HashSet<usize>,
-}
-
-impl GroupSlot {
-    fn add_row(&mut self, row: &Row) -> u64 {
-        let old = self.rows;
-        self.rows += 1;
-        let mut delta = buffer_growth(old, self.rows, size_of::<Row>() as u64);
-        if self.schemas.insert(row.schema_ptr() as usize) {
-            delta += row.schema_bytes();
-        }
-        delta += buffer_bytes(row.values().len(), size_of::<Value>() as u64);
-        for value in row.values() {
-            delta += owned_heap(value);
-        }
-        delta
-    }
-}
-
-/// Running total for an aggregation map. Adding a group or a row matches
-/// [`group_map_bytes`] of the same map.
-#[derive(Debug, Default)]
-pub(crate) struct GroupMapMeter {
-    pub bytes: u64,
-    groups: Vec<GroupSlot>,
-    payload: u64,
-}
-
-impl GroupMapMeter {
-    fn stride() -> u64 {
-        (size_of::<Vec<GroupKey>>() + size_of::<Vec<Row>>()) as u64
-    }
-
-    fn recompute(&mut self) {
-        self.bytes = buffer_bytes(self.groups.len(), Self::stride()) + self.payload;
-    }
-
-    pub(crate) fn add_group(&mut self, key: &[GroupKey], row: &Row) {
-        let mut slot = GroupSlot::default();
-        let row_bytes = slot.add_row(row);
-        self.groups.push(slot);
-        self.payload += key_account(key) + row_bytes;
-        self.recompute();
-    }
-
-    pub(crate) fn add_row(&mut self, index: usize, row: &Row) {
-        self.payload += self.groups[index].add_row(row);
-        self.recompute();
-    }
-
-    /// The keyless group aggregation inserts before any input row arrives.
-    pub(crate) fn add_empty_group(&mut self) {
-        self.groups.push(GroupSlot::default());
-        self.recompute();
-    }
-}
-
 fn key_account(key: &[GroupKey]) -> u64 {
     buffer_bytes(key.len(), size_of::<GroupKey>() as u64)
         + key.iter().map(GroupKey::logical_bytes).sum::<u64>()
 }
 
-/// The one group-map entry-landing charge: the map slot's buffer growth
-/// (the slot holds the key vector's and the row vector's headers) plus
-/// the key's slot buffer and owned payload — the same figures
-/// [`GroupMapMeter`]'s `key_account` counts for the workspace ledger,
-/// spelled once for the expression-budget running total a new group
-/// grows it by.
+/// The streaming folds' group-map entry-landing charge: the map slot's
+/// buffer growth (the slot holds the key vector's and the row vector's
+/// headers) plus the key's slot buffer and owned payload, spelled once for
+/// the expression-budget running total a new group grows it by. (The
+/// grouped aggregate's own table bills its own layout, `exec::aggregate`.)
 pub(crate) fn group_entry_insert_delta(old_len: usize, key: &[GroupKey]) -> u64 {
-    buffer_growth(old_len, old_len + 1, GroupMapMeter::stride()) + key_account(key)
+    let stride = (size_of::<Vec<GroupKey>>() + size_of::<Vec<Row>>()) as u64;
+    buffer_growth(old_len, old_len + 1, stride) + key_account(key)
 }
 
 pub(crate) fn distinct_row_insert_delta(old_len: usize, key: &[GroupKey]) -> u64 {
     buffer_growth(old_len, old_len + 1, size_of::<Vec<GroupKey>>() as u64) + key_account(key)
 }
 
-/// The one distinct-entry charge policy, applied by
-/// [`DistinctSet`](crate::distinct_set::DistinctSet) to each new key: the
-/// delta is computed only while a ledger is installed, so an admission-off
-/// run never walks a key for bytes (ADR-0507 §5); a zero delta charges
-/// nothing; otherwise grow the meter and hold the peak. `delta` comes from
-/// the representation that took the key ([`word_insert_delta`],
-/// [`group_key_insert_delta`] or [`distinct_row_insert_delta`]).
-pub(crate) fn charge_distinct_delta(
+/// The peak-hold family the distinct set's charges bill under; a raw-key
+/// consumer of the tiered word set names its own family instead.
+pub(crate) const DISTINCT_PEAK_FAMILY: &str = "distinct";
+
+/// The one set-entry charge policy, applied to each new key of a charged
+/// set ([`DistinctSet`](crate::distinct_set::DistinctSet), the tiered word
+/// set): the delta is computed only while a ledger is installed, so an
+/// admission-off run never walks a key for bytes (ADR-0507 §5); a zero
+/// delta charges nothing; otherwise grow the meter and hold the peak under
+/// `family`. `delta` comes from the representation that took the key
+/// ([`word_insert_delta`], [`group_key_insert_delta`] or
+/// [`distinct_row_insert_delta`]).
+pub(crate) fn charge_set_delta(
     charge: &mut relate_core::tokens::WorkspaceCharge,
+    family: &'static str,
     delta: impl FnOnce() -> u64,
 ) -> relate_core::Result<()> {
     if !relate_core::tokens::workspace_accounting() {
@@ -723,7 +619,7 @@ pub(crate) fn charge_distinct_delta(
         return Ok(());
     }
     charge.resize(charge.bytes().saturating_add(delta))?;
-    relate_core::tokens::peak_hold("distinct");
+    relate_core::tokens::peak_hold(family);
     Ok(())
 }
 
@@ -740,8 +636,10 @@ pub(crate) fn created_node_insert_delta(existing: usize, node: &Node) -> u64 {
     buffer_growth(existing, existing + 1, size_of::<NodeId>() as u64) + created_node_bytes(node)
 }
 
+/// Deleting a created node drops its record and id-set slot: the figure
+/// inserting it into a set of `remaining` ids adds, read back.
 pub(crate) fn created_node_remove_delta(remaining: usize, node: &Node) -> u64 {
-    buffer_growth(remaining, remaining + 1, size_of::<NodeId>() as u64) + created_node_bytes(node)
+    created_node_insert_delta(remaining, node)
 }
 
 pub(crate) fn created_rel_insert_delta(
@@ -750,14 +648,12 @@ pub(crate) fn created_rel_insert_delta(
     out_len: Option<usize>,
     in_len: Option<usize>,
 ) -> u64 {
-    buffer_growth(existing, existing + 1, size_of::<RelId>() as u64)
-        + created_rel_bytes(rel)
-        + adj_len_delta(out_len)
-        + adj_len_delta(in_len)
+    created_rel_remove_delta(existing, rel) + adj_len_delta(out_len) + adj_len_delta(in_len)
 }
 
-/// Deleting a created relationship drops its record and id-set slot. The
-/// adjacency lists keep the id, matching [`delete_rel`].
+/// Deleting a created relationship drops its record and id-set slot; the
+/// insert's id-set and record share, with no adjacency term. The adjacency
+/// lists keep the id, matching [`delete_rel`].
 pub(crate) fn created_rel_remove_delta(remaining: usize, rel: &Relationship) -> u64 {
     buffer_growth(remaining, remaining + 1, size_of::<RelId>() as u64) + created_rel_bytes(rel)
 }

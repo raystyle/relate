@@ -18,7 +18,7 @@ var DecodePlanForTest = decodePlan
 var DecodeQueryTypeForTest = decodeQueryType
 
 // DecodeNamespaceForTest exposes the namespace decoder to the external
-// test package: the C ABI always returns one of the three fixed names, so
+// test package: the C ABI always returns one of the listed names, so
 // pinning the unknown-value rejection needs the decoder without a real
 // ABI violation.
 var DecodeNamespaceForTest = decodeNamespace

@@ -9,6 +9,93 @@ pub(crate) struct CommitTimingBuf {
     pub(super) sync_calls: u64,
 }
 
+impl CommitTimingBuf {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.samples.is_empty() && self.sync_calls == 0
+    }
+
+    pub(crate) fn absorb(&mut self, delta: Self) {
+        self.sync_calls += delta.sync_calls;
+        self.samples.extend(delta.samples);
+    }
+}
+
+/// Opt-in timing sink passed into the commit pipeline: `Off` avoids
+/// allocating or sampling; `Collect` records one sample per applied record
+/// and folds into a [`CommitTimingBuf`] at commit finish.
+pub(crate) enum TimingSink {
+    Off,
+    Collect(Vec<TimingSample>),
+}
+
+impl TimingSink {
+    pub(crate) fn new(enabled: bool, capacity: usize) -> Self {
+        if enabled {
+            Self::Collect(Vec::with_capacity(capacity))
+        } else {
+            Self::Off
+        }
+    }
+
+    pub(crate) fn mark(&self) -> Option<web_time::Instant> {
+        match self {
+            Self::Off => None,
+            Self::Collect(_) => Some(web_time::Instant::now()),
+        }
+    }
+
+    pub(crate) fn record(
+        &mut self,
+        timing: CommitTiming,
+        sync_ns: u64,
+        apply_start: Option<web_time::Instant>,
+    ) {
+        if let Self::Collect(samples) = self {
+            samples.push(timing.into_sample(sync_ns, elapsed_nanos(apply_start)));
+        }
+    }
+
+    pub(crate) fn finish(self, synced: bool) -> CommitTimingBuf {
+        match self {
+            Self::Off => CommitTimingBuf::default(),
+            Self::Collect(samples) => CommitTimingBuf {
+                samples,
+                sync_calls: u64::from(synced),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CommitTiming {
+    pub(crate) parse_plan_ns: u64,
+    pub(crate) execute_ns: u64,
+    pub(crate) wal_lock_ns: u64,
+    pub(crate) encode_write_ns: u64,
+}
+
+impl CommitTiming {
+    pub(crate) fn new(parse_plan_ns: u64, execute_ns: u64) -> Self {
+        Self {
+            parse_plan_ns,
+            execute_ns,
+            wal_lock_ns: 0,
+            encode_write_ns: 0,
+        }
+    }
+
+    pub(crate) fn into_sample(self, sync_ns: u64, apply_ns: u64) -> TimingSample {
+        TimingSample {
+            parse_plan_ns: self.parse_plan_ns,
+            execute_ns: self.execute_ns,
+            wal_lock_ns: self.wal_lock_ns,
+            encode_write_ns: self.encode_write_ns,
+            sync_ns,
+            apply_ns,
+        }
+    }
+}
+
 pub(super) struct TimingSample {
     pub(super) parse_plan_ns: u64,
     pub(super) execute_ns: u64,

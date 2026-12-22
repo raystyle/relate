@@ -57,7 +57,12 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+// Sanctioned per-root dead code (module convention): the handshake
+// literals only the roots that hand-roll an offer (`concurrency`,
+// `e2e_websocket`, the compat replayer) consume.
+#[allow(dead_code)]
 pub const MAGIC: [u8; 4] = [0x60, 0x60, 0xB0, 0x17];
+#[allow(dead_code)]
 pub const VERSION_4_4: [u8; 16] = [0, 0, 4, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
 /// A running in-process server: its serve thread plus its bound address.
@@ -115,18 +120,68 @@ fn boot(extra: &[&str], attempt: u32) -> Result<Server, String> {
             serve_on(&args, Some(listener))
         }))
         .unwrap_or_else(|_| Err("the serve thread panicked (payload logged above)".into()));
-        // The empty string is a clean return; anything else is the error the
-        // boot report carries.
-        let message = match result {
-            Ok(()) => String::new(),
-            Err(error) => error.to_string(),
-        };
-        let _ = tx.send(message);
+        // `Ok(())` is a clean return; `Err` is the error the boot report
+        // carries.
+        let _ = tx.send(result.map_err(|error| error.to_string()));
     });
     if let Err(why) = wait_for_listen(&done, &bind) {
         return Err(format!("attempt {attempt} on {bind}: {why}"));
     }
     Ok(Server { addr: bind })
+}
+
+/// The boot error for a serve thread whose verdict arrived before the
+/// harness called the port ready (it returned, or its listener was
+/// dropped on the way out).
+fn early_exit(outcome: Result<(), String>) -> String {
+    match outcome {
+        Ok(()) => "serve returned before binding".to_string(),
+        Err(error) => format!("serve failed before binding: {error}"),
+    }
+}
+
+/// The outcome of one readiness probe against a bound address.
+enum Probe {
+    /// The server accepted and closed the probe: ready.
+    Ready,
+    /// The connection was reset: the serve thread has failed or is about
+    /// to report why, so its verdict decides. A thread still live five
+    /// seconds later means the reset was not the listener dying, so the
+    /// port counts as ready.
+    Reset,
+}
+
+/// Half-close and drain a connected probe until the peer closes.
+/// Half-closing instead of merely dropping the socket matters: reading to
+/// peer EOF proves the server-side handler consumed that EOF and closed
+/// its stream, so its connection-cap permit is released as the handler
+/// thread exits.
+fn probe_once(mut probe: TcpStream, deadline: Instant) -> Result<Probe, String> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    probe
+        .set_read_timeout(Some(remaining))
+        .map_err(|e| format!("configuring readiness probe: {e}"))?;
+    probe
+        .shutdown(std::net::Shutdown::Write)
+        .map_err(|e| format!("closing readiness probe input: {e}"))?;
+    let mut discarded = [0u8; 256];
+    loop {
+        match probe.read(&mut discarded) {
+            Ok(0) => return Ok(Probe::Ready),
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::NotConnected
+                ) =>
+            {
+                return Ok(Probe::Reset)
+            }
+            Err(e) => return Err(format!("draining readiness probe: {e}")),
+        }
+    }
 }
 
 /// Poll until the server accepts connections and has closed the readiness
@@ -136,58 +191,30 @@ fn boot(extra: &[&str], attempt: u32) -> Result<Server, String> {
 /// that probe (LABS-144).
 ///
 /// A serve thread that returns first is a startup crash — fail fast with its
-/// error rather than polling a dead port for the full timeout.
-fn wait_for_listen(done: &mpsc::Receiver<String>, addr: &str) -> Result<(), String> {
+/// error rather than polling a dead port for the full timeout. The two
+/// verdict reads differ on purpose: the poll loop only peeks (`try_recv`,
+/// the thread usually has not reported), while a reset probe is evidence
+/// the thread is failing and so waits up to 5s for its verdict.
+fn wait_for_listen(done: &mpsc::Receiver<Result<(), String>>, addr: &str) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
-        // A serve thread that already returned is a startup crash, so fail
-        // fast with its error instead of polling for the full timeout.
-        if let Ok(error) = done.try_recv() {
-            return Err(if error.is_empty() {
-                "serve returned before binding".to_string()
-            } else {
-                format!("serve failed before binding: {error}")
-            });
+        if let Ok(outcome) = done.try_recv() {
+            return Err(early_exit(outcome));
         }
-        if let Ok(mut probe) = TcpStream::connect(addr) {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            probe
-                .set_read_timeout(Some(remaining))
-                .map_err(|e| format!("configuring readiness probe: {e}"))?;
-            // Half-close instead of merely dropping the socket. Reading to
-            // peer EOF proves the server-side handler consumed that EOF and
-            // closed its stream; its connection-cap permit is then released
-            // as the handler thread exits.
-            probe
-                .shutdown(std::net::Shutdown::Write)
-                .map_err(|e| format!("closing readiness probe input: {e}"))?;
-            let mut discarded = [0u8; 256];
-            loop {
-                match probe.read(&mut discarded) {
-                    Ok(0) => return Ok(()),
-                    Ok(_) => {}
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::ConnectionReset
-                                | std::io::ErrorKind::BrokenPipe
-                                | std::io::ErrorKind::NotConnected
-                        ) =>
-                    {
-                        // The harness holds the listener, and `serve` drops
-                        // it on the way out. A reset therefore means the
-                        // serve thread has already failed or is about to
-                        // report why, so wait for its verdict rather than
-                        // calling the port ready.
-                        return match done.recv_timeout(Duration::from_secs(5)) {
-                            Ok(error) if error.is_empty() => {
-                                Err("serve returned before binding".to_string())
-                            }
-                            Ok(error) => Err(format!("serve failed before binding: {error}")),
-                            Err(_) => Ok(()),
-                        };
-                    }
-                    Err(e) => return Err(format!("draining readiness probe: {e}")),
+        if let Ok(stream) = TcpStream::connect(addr) {
+            match probe_once(stream, deadline)? {
+                Probe::Ready => return Ok(()),
+                // The harness holds the listener, and `serve` drops it on
+                // the way out, so wait for the verdict rather than calling
+                // the port ready.
+                Probe::Reset => {
+                    return match done.recv_timeout(Duration::from_secs(5)) {
+                        Ok(outcome) => Err(early_exit(outcome)),
+                        Err(mpsc::RecvTimeoutError::Timeout) => Ok(()),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            Err("serve thread vanished without a verdict".to_string())
+                        }
+                    };
                 }
             }
         }
@@ -216,11 +243,7 @@ pub fn send<W: Write>(client: &mut W, tag: u8, fields: Vec<Pack>) {
 // through `connect_and_hello`.
 #[allow(dead_code)]
 pub fn handshake(client: &mut TcpStream) {
-    client.write_all(&MAGIC).unwrap();
-    client.write_all(&VERSION_4_4).unwrap();
-    let mut selected = [0u8; 4];
-    client.read_exact(&mut selected).unwrap();
-    assert_eq!(selected, [0, 0, 4, 4], "server must offer Bolt 4.4");
+    relate_test_support::bolt::handshake(client);
 }
 
 /// Connect to `addr`, set a read timeout, negotiate Bolt 4.4, and complete
@@ -241,16 +264,7 @@ pub fn connect_and_hello(addr: &str) -> TcpStream {
 pub fn try_connect_and_hello(addr: &str) -> std::io::Result<TcpStream> {
     let mut client = TcpStream::connect(addr)?;
     client.set_read_timeout(Some(Duration::from_secs(10)))?;
-    client.write_all(&MAGIC)?;
-    client.write_all(&VERSION_4_4)?;
-    let mut selected = [0u8; 4];
-    client.read_exact(&mut selected)?;
-    if selected != [0, 0, 4, 4] {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("server selected {selected:?}"),
-        ));
-    }
+    relate_test_support::bolt::try_handshake(&mut client)?;
     // Bolt 4.4 requires a `user_agent` in the HELLO map (ADR-0313).
     let user_agent = (
         Pack::String("user_agent".into()),

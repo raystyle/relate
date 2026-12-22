@@ -16,7 +16,7 @@
 use relate::StatementEffect;
 
 use crate::exec_query::StatementRun;
-use crate::{errors, telemetry};
+use crate::{progress, telemetry};
 
 /// The ADR-0402 Decision 4 commit summary: printed once when a `.commit`
 /// closes a transaction that attempted a write but applied nothing.
@@ -75,7 +75,7 @@ pub(crate) fn commit_note(
 /// renderer, and the only place the note's bytes are assembled: the optional
 /// ADR-0199 position is the sentence's one substitution slot, so the two
 /// forms cannot drift into different wording.
-pub(crate) fn zero_effect_write_note(at: Option<errors::Position>) -> String {
+pub(crate) fn zero_effect_write_note(at: Option<progress::Position>) -> String {
     let at = at.map(|at| format!(" {at}")).unwrap_or_default();
     format!("note: write statement{at} changed nothing; the graph is unchanged")
 }
@@ -91,7 +91,7 @@ pub(crate) fn note_run(
     ledger: &mut StatementEffect,
     source: telemetry::QuerySource,
     run: &StatementRun,
-    at: Option<errors::Position>,
+    at: Option<progress::Position>,
 ) -> Option<String> {
     ledger.merge(run.effect);
     reports_zero_effect_statement_note(source, run.effect, run.plan_produced, run.code == 0)
@@ -110,6 +110,7 @@ mod note_run_tests {
             code,
             effect,
             plan_produced: false,
+            hint_code: None,
         }
     }
 
@@ -119,7 +120,7 @@ mod note_run_tests {
     /// summary, so a persisted write is never called a no-op.
     #[test]
     fn a_failed_run_folds_its_effect_without_a_note() {
-        let at = Some(errors::Position::new(2, 3));
+        let at = Some(progress::Position::new(2, 3));
         let mut ledger = StatementEffect::None;
         let applied = run(1, StatementEffect::Applied);
         assert_eq!(
@@ -139,7 +140,7 @@ mod note_run_tests {
     /// attempted effect still reaches the summary.
     #[test]
     fn an_attempted_effect_prints_its_note_only_on_success() {
-        let at = Some(errors::Position::new(2, 3));
+        let at = Some(progress::Position::new(2, 3));
         let mut ledger = StatementEffect::None;
         let succeeded = run(0, StatementEffect::Attempted);
         assert_eq!(
@@ -261,7 +262,7 @@ mod tests {
             "note: write statement changed nothing; the graph is unchanged"
         );
         assert_eq!(
-            zero_effect_write_note(Some(errors::Position::new(2, 3))),
+            zero_effect_write_note(Some(progress::Position::new(2, 3))),
             "note: write statement 2 of 3 changed nothing; the graph is unchanged"
         );
         assert_eq!(

@@ -1,6 +1,8 @@
 //! Path selectors (`ANY`/`SHORTEST`, per-endpoint partitioning and
 //! groups) and path-count resolution.
 
+use std::borrow::Borrow;
+use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -25,10 +27,19 @@ pub(crate) fn resolve_gpm_count(
                 "path selector count must be an integer",
             )),
             None => Err(Error::parameter_missing(format!(
-                "path selector parameter ${name} was not supplied"
+                "path selector parameter {} was not supplied",
+                relate_model::identifier::parameter_reference(name)
             ))),
         },
     }
+}
+
+/// Validate `selector`'s count parameter (when present) against `params`.
+pub(in crate::exec) fn validate_selector_count(
+    selector: Option<&PathSelector>,
+    params: &BTreeMap<String, Value>,
+) -> Result<()> {
+    Plan::resolve(selector, params).map(|_| ())
 }
 
 /// One partitioned state (F-1-1: the selector's member tuple grew a
@@ -59,6 +70,44 @@ enum Plan {
     ShortestGroups(usize),
 }
 
+impl Plan {
+    /// Resolve `selector` against `params` once; `None` and `PathSelector::All`
+    /// need no partitioning plan and return `Ok(None)`.
+    fn resolve(
+        selector: Option<&PathSelector>,
+        params: &BTreeMap<String, Value>,
+    ) -> Result<Option<Self>> {
+        let Some(selector) = selector else {
+            return Ok(None);
+        };
+        Ok(match selector {
+            PathSelector::All => None,
+            // `ANY` chooses arbitrarily, and the reference's arbitrary choice is
+            // its breadth-first enumeration order — so the `count` paths it keeps
+            // are the `count` shortest, sharing `SHORTEST`'s tie-break. The
+            // conformance suite pins exactly that: every `ANY k` expectation is
+            // its `SHORTEST k` row (`ANY` == `ANY SHORTEST`, `ANY 2` == `SHORTEST
+            // 2`), and a DFS enumeration's first `count` paths are the deepest,
+            // which no reference result matches.
+            PathSelector::Any(count) => Some(Self::ShortestPaths(resolve_gpm_count(
+                count.as_ref(),
+                1,
+                params,
+            )?)),
+            PathSelector::AnyShortest => Some(Self::ShortestPaths(1)),
+            PathSelector::AllShortest => Some(Self::ShortestGroups(1)),
+            PathSelector::Shortest { count, group } => {
+                let count = resolve_gpm_count(count.as_ref(), 1, params)?;
+                Some(if *group {
+                    Self::ShortestGroups(count)
+                } else {
+                    Self::ShortestPaths(count)
+                })
+            }
+        })
+    }
+}
+
 /// Keep the members `selector` chooses from the complete `states`.
 /// The walk's states carry rel ids (`GpmState`), so the rel-type
 /// tie-break reads each walked rel's type through `rel_type` — the
@@ -70,34 +119,11 @@ pub(crate) fn apply_gpm_selector(
     params: &BTreeMap<String, Value>,
     rel_type: impl Fn(RelId) -> Arc<str>,
 ) -> Result<Vec<GpmState>> {
-    let Some(selector) = selector else {
-        return Ok(states);
-    };
-    // `All` keeps every state — no partition map at all (F-1-2: it used to
-    // build the whole map, clone every state's node sequence, and then
+    // `None` and `All` keep every state — no partition map at all (F-1-2: it
+    // used to build the whole map, clone every state's node sequence, and then
     // return the input unchanged).
-    let plan = match selector {
-        PathSelector::All => return Ok(states),
-        // `ANY` chooses arbitrarily, and the reference's arbitrary choice is
-        // its breadth-first enumeration order — so the `count` paths it keeps
-        // are the `count` shortest, sharing `SHORTEST`'s tie-break. The
-        // conformance suite pins exactly that: every `ANY k` expectation is
-        // its `SHORTEST k` row (`ANY` == `ANY SHORTEST`, `ANY 2` == `SHORTEST
-        // 2`), and a DFS enumeration's first `count` paths are the deepest,
-        // which no reference result matches.
-        PathSelector::Any(count) => {
-            Plan::ShortestPaths(resolve_gpm_count(count.as_ref(), 1, params)?)
-        }
-        PathSelector::AnyShortest => Plan::ShortestPaths(1),
-        PathSelector::AllShortest => Plan::ShortestGroups(1),
-        PathSelector::Shortest { count, group } => {
-            let count = resolve_gpm_count(count.as_ref(), 1, params)?;
-            if *group {
-                Plan::ShortestGroups(count)
-            } else {
-                Plan::ShortestPaths(count)
-            }
-        }
+    let Some(plan) = Plan::resolve(selector, params)? else {
+        return Ok(states);
     };
     // Each walk's rel-type sequence, read once per walked rel; then the
     // names are interned once per select call: a BTreeSet yields them
@@ -152,13 +178,73 @@ pub(crate) fn apply_gpm_selector(
     Ok(selected)
 }
 
+/// The materializing head of a selector's tail: complete each walked state
+/// through the one per-candidate pipeline, then let the selector choose
+/// across them. A selector's choice is cross-candidate, so the walk cannot
+/// halt mid-enumeration and no rider may ride it — the chosen rows are
+/// pushed through the one sink by the caller, which is where a probe
+/// answers from them and a cap charges (LABS-1301).
+pub(super) fn complete_and_select_candidates(
+    gctx: &GpmCtx<'_>,
+    path: &PathPattern,
+    states: Vec<GpmState>,
+) -> Result<Vec<GpmState>> {
+    let mut candidates = Vec::new();
+    for mut state in states {
+        // the one per-candidate completion pipeline (see complete_state) —
+        // the same spelling the rider's offer runs, so the candidates the
+        // selector chooses among are the rows the rider would emit
+        if !complete_state(gctx, path, &mut state)? {
+            continue;
+        }
+        candidates.push(state);
+    }
+    apply_gpm_selector(candidates, path.selector.as_ref(), gctx.params, |rid| {
+        expect_enumerated_candidate(gctx.graph.rel_type_shared(rid), rid)
+    })
+}
+
+/// The selector's one tie-break (ADR-0203) between two equal-length walks:
+/// the rel-type sequence, then the node-id sequence, lexicographically (a
+/// prefix sorts first). The type items are interned indices here and type
+/// names in the length-class route's retained candidates
+/// ([`super::shortest_route`]) — each side may hold its own borrowed form
+/// of the key `K` — and both order through this one function, so the two
+/// cannot drift.
+pub(super) fn tie_break<K, A, B>(
+    mut types: impl Iterator<Item = A>,
+    nodes: &[NodeId],
+    mut other_types: impl Iterator<Item = B>,
+    other_nodes: &[NodeId],
+) -> Ordering
+where
+    K: Ord + ?Sized,
+    A: Borrow<K>,
+    B: Borrow<K>,
+{
+    let by_types = loop {
+        match (types.next(), other_types.next()) {
+            (None, None) => break Ordering::Equal,
+            (None, Some(_)) => break Ordering::Less,
+            (Some(_), None) => break Ordering::Greater,
+            (Some(mine), Some(held)) => {
+                let order = mine.borrow().cmp(held.borrow());
+                if order.is_ne() {
+                    break order;
+                }
+            }
+        }
+    };
+    by_types.then_with(|| nodes.cmp(other_nodes))
+}
+
 /// The shared ordering for both selectors: by rel count, then the rel-type
 /// tiebreak, then the walk's node-id sequence, then the stable position.
 /// The node-sequence key reproduces the reference's equal-length tie order
 /// (ADR-0203): Neo4j's stateful shortest path pops its priority queue by
 /// cost and then by node id, so among equal-length, equal-type walks it is
 /// the lexicographically smallest node-id sequence that is selected — e.g.
-/// CIP-73's `SHORTEST 1 WALK` closed walk returns `[1, 2, 1]`, not the
+/// a `SHORTEST 1 WALK` closed walk returns `[1, 2, 1]`, not the
 /// walk the (newest-first) expansion enumerated first. Expansion order
 /// still decides fully tied members (parallel relationships share the node
 /// sequence).
@@ -167,8 +253,14 @@ fn sorted_members(members: &[Member]) -> Vec<&Member> {
     sorted.sort_by(|left, right| {
         left.rels_len
             .cmp(&right.rels_len)
-            .then_with(|| left.type_key.cmp(&right.type_key))
-            .then_with(|| left.node_seq.cmp(&right.node_seq))
+            .then_with(|| {
+                tie_break::<u32, _, _>(
+                    left.type_key.iter(),
+                    &left.node_seq,
+                    right.type_key.iter(),
+                    &right.node_seq,
+                )
+            })
             .then_with(|| left.index.cmp(&right.index))
     });
     sorted
@@ -210,7 +302,7 @@ mod tests {
         }
     }
 
-    /// CIP-73 [14] (@neo4j-verified): equal-length, equal-type closed walks
+    /// (@neo4j-verified): equal-length, equal-type closed walks
     /// `[1,2,1]` / `[1,3,1]` / `[1,4,1]` — the reference selects the
     /// lexicographically smallest node-id sequence regardless of the
     /// (newest-first) enumeration order (ADR-0203, LABS-255/LABS-258).

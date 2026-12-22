@@ -16,26 +16,18 @@ def main():
     driver = GraphDatabase.driver(
         bolt_uri("RELATE_BOLT_PORT_IDENTITY"), auth=("neo4j", "unused"))
     # `database_` is sent as `db` in the auto-commit RUN extra. Routed to
-    # `system_ontologies` the one statement kind that still runs is the
-    # administration set (ADR-0116 §2): SHOW DATABASES keeps its three rows.
-    records, _, _ = driver.execute_query(
-        "SHOW DATABASES", database_="system_ontologies"
-    )
-    assert len(records) == 3
-    # A data query routed there fails ADR-0229's not-queryable gate (42N17),
-    # reads included.
+    # `system`, the administration set runs (ADR-0116 §2): SHOW DATABASES
+    # lists the two namespaces.
+    records, _, _ = driver.execute_query("SHOW DATABASES", database_="system")
+    assert sorted(r["name"] for r in records) == ["neo4j", "system"], records
+    # A data query routed to `system` fails: it holds no graph.
     try:
-        driver.execute_query(
-            "MATCH (n) RETURN count(n) AS c", database_="system_ontologies"
-        )
-        raise AssertionError("a data query on system_ontologies must fail")
+        driver.execute_query("MATCH (n) RETURN count(n) AS c", database_="system")
+        raise AssertionError("a data query on system must fail")
     except ClientError as e:
-        assert (
-            "This database is not queryable. Use the db.ontology.* procedures "
-            "on the user database 'neo4j' instead." in str(e)
-        ), e
+        assert "The following unsupported clauses were used: MATCH." in str(e), e
     # The selection does not carry over: this RUN is back in `neo4j`, and
-    # the failed queries above left the driver usable.
+    # the failed query above left the driver usable.
     records, _, _ = driver.execute_query(
         "CREATE (p:Probe {name: 'Ada'}) RETURN p.name AS name"
     )

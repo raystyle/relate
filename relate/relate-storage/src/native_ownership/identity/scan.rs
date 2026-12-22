@@ -5,11 +5,46 @@ use std::path::{Path, PathBuf};
 use relate_core::file_identity;
 use relate_core::{Error, Result};
 
-use super::super::LOCK_MARKER;
+use super::super::LOCK_SPELLINGS;
 use super::evidence::direct_wal;
 use super::preflight::{preflight_role, RoleCheck};
 use super::{markdown_root_shape, markdown_wal, RootShape};
 use crate::vfs::native::{native_entry_kind, NativeEntryKind};
+
+/// The storage operation invoking [`scan_nested_databases`], so a refusal
+/// names the operation that actually ran rather than hardcoding `reset`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NestedScanOp {
+    Open,
+    Adopt,
+    Reset,
+}
+
+impl NestedScanOp {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Adopt => "offline adoption",
+            Self::Reset => "reset",
+        }
+    }
+
+    fn refusal(self, subject: &str, path: &Path) -> Error {
+        Error::storage(format!(
+            "{} refuses {subject} {}",
+            self.label(),
+            path.display()
+        ))
+    }
+}
+
+fn resolved_root<'a>(cache: &'a mut Option<PathBuf>, root: &Path) -> Result<&'a Path> {
+    let resolved = match cache {
+        Some(resolved) => resolved,
+        slot @ None => slot.insert(std::fs::canonicalize(root)?),
+    };
+    Ok(resolved.as_path())
+}
 
 /// The caller's WAL context for a nested-owner scan: one three-state fact
 /// instead of two independent Options whose fourth combination (an owned
@@ -31,7 +66,7 @@ pub(crate) enum WalExemption<'a> {
 ///
 /// The one spelling of the exemption decision (ADR-0406 §3): the slot is
 /// the direct `wal/` child when the root retains one, else the markdown
-/// vault's `.cypherlite/wal/` when the caller's WAL is that spelling. An
+/// vault's `.relate/wal/` when the caller's WAL is that spelling. An
 /// owned WAL is trusted exactly when it is that slot itself — the direct
 /// layout proves it by physical alias, the vault layout by spelling; every
 /// other WAL-shaped candidate re-verifies by preflight. A pre-existing
@@ -44,7 +79,7 @@ fn owned_wal_exemption(root: &Path, exemption: WalExemption<'_>) -> Result<Optio
     };
     let direct = root.join(crate::codec::SnapshotCodecKind::Json.wal_dir());
     // The vault shape is decided first: a markdown store's engine WAL is
-    // the `.cypherlite/` sidecar layout, so a root-level `wal/`
+    // the `.relate/` sidecar layout, so a root-level `wal/`
     // directory in a vault is an ordinary label directory of user
     // content (the engine itself writes `wal/<name>.md` for a `:wal`
     // label) — never the classic direct-WAL slot, and never an
@@ -71,17 +106,24 @@ fn owned_wal_exemption(root: &Path, exemption: WalExemption<'_>) -> Result<Optio
 
 // Do not recurse through symlinks or Windows junctions. A reset unlinks the
 // alias itself, not the independently owned tree it points to.
-pub(crate) fn scan_nested_databases(root: &Path, exemption: WalExemption<'_>) -> Result<()> {
+pub(crate) fn scan_nested_databases(
+    root: &Path,
+    exemption: WalExemption<'_>,
+    op: NestedScanOp,
+) -> Result<()> {
     let exempt_wal = owned_wal_exemption(root, exemption)?;
+    let mut root_cache: Option<PathBuf> = None;
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
         for entry in std::fs::read_dir(&dir)? {
             let entry = entry?;
             let path = entry.path();
             let name = entry.file_name();
-            let lock_name = name
-                .to_str()
-                .is_some_and(|name| name.eq_ignore_ascii_case(LOCK_MARKER));
+            let lock_name = name.to_str().is_some_and(|name| {
+                LOCK_SPELLINGS
+                    .iter()
+                    .any(|marker| name.eq_ignore_ascii_case(marker))
+            });
             let bundle_name = crate::vfs::is_bundle_path(&path);
             let kind = entry.file_type()?;
             #[cfg(windows)]
@@ -97,19 +139,14 @@ pub(crate) fn scan_nested_databases(root: &Path, exemption: WalExemption<'_>) ->
             #[cfg(not(windows))]
             let reparse = false;
             if lock_name && !owned_identity_marker(&path, root, exempt_wal.as_deref())? {
-                return Err(Error::storage(format!(
-                    "reset refuses nested database identity {}",
-                    path.display()
-                )));
+                return Err(op.refusal("nested database identity", &path));
             }
             if kind.is_symlink() || reparse {
                 if bundle_name {
                     let target = std::fs::canonicalize(&path)?;
-                    if reset_path_starts_with(&target, root)? {
-                        return Err(Error::storage(format!(
-                            "reset refuses nested .rl bundle alias {}",
-                            path.display()
-                        )));
+                    let canonical_root = resolved_root(&mut root_cache, root)?;
+                    if reset_path_starts_with(&target, canonical_root)? {
+                        return Err(op.refusal("nested .rl bundle alias", &path));
                     }
                 }
                 continue;
@@ -117,10 +154,7 @@ pub(crate) fn scan_nested_databases(root: &Path, exemption: WalExemption<'_>) ->
             if kind.is_dir() {
                 pending.push(path);
             } else if kind.is_file() && bundle_name {
-                return Err(Error::storage(format!(
-                    "reset refuses nested .rl bundle {}",
-                    path.display()
-                )));
+                return Err(op.refusal("nested .rl bundle", &path));
             }
         }
     }
@@ -213,16 +247,32 @@ fn owned_identity_entry(actual: &Path, expected: &Path, shape: EntryShape) -> Re
         && same_physical_identity(actual, expected)?)
 }
 
+/// Whether `path` is `base`'s own lock marker — physically that
+/// directory's marker file, at either spelling (ADR-0738): a store the
+/// caller has not yet adopted carries it at the legacy one, and the
+/// scan's own matching already reads both. The one ownership probe the
+/// root and the exempt-WAL branches share.
+fn owned_lock_marker_at(path: &Path, base: &Path) -> Result<bool> {
+    for marker in LOCK_SPELLINGS {
+        if owned_identity_entry(path, &base.join(marker), EntryShape::File)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn owned_identity_marker(path: &Path, root: &Path, exempt_wal: Option<&Path>) -> Result<bool> {
-    if path.parent() == Some(root)
-        && owned_identity_entry(path, &root.join(LOCK_MARKER), EntryShape::File)?
-    {
+    if path.parent() == Some(root) && owned_lock_marker_at(path, root)? {
         return Ok(true);
     }
     // The exempt WAL's own marker — the direct `wal/` child (including a
     // differently-cased alias of it) or the markdown vault's
-    // `.cypherlite/wal/` (ADR-0406 §3) — is owned exactly like the root's:
+    // `.relate/wal/` (ADR-0406 §3) — is owned exactly like the root's:
     // verified through inode identity, never by lexical path spelling.
+    // The own marker answers at either spelling (ADR-0738): a store the
+    // caller has not yet adopted carries it at the legacy one, and the
+    // scan's own matching already reads both — an un-adopted own WAL
+    // must not read as a nested child.
     let Some(wal) = exempt_wal else {
         return Ok(false);
     };
@@ -234,7 +284,7 @@ fn owned_identity_marker(path: &Path, root: &Path, exempt_wal: Option<&Path>) ->
         _ => return Ok(false),
     };
     Ok(owned_identity_entry(parent, wal, EntryShape::Directory)?
-        && owned_identity_entry(path, &wal.join(LOCK_MARKER), EntryShape::File)?)
+        && owned_lock_marker_at(path, wal)?)
 }
 
 fn direct_reset_wal(root: &Path, wal: &Path) -> Result<bool> {
@@ -302,4 +352,56 @@ pub(crate) fn validate_reset_overlap(root: &Path, wal: &Path) -> Result<Overlap>
         )));
     }
     Ok(layout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_ownership::LOCK_MARKER;
+
+    #[test]
+    fn scan_nested_databases_names_the_invoking_operation() {
+        let ops = [
+            (NestedScanOp::Open, "open"),
+            (NestedScanOp::Adopt, "offline adoption"),
+            (NestedScanOp::Reset, "reset"),
+        ];
+        let assert_all_ops = |root: &Path, subject: &str| {
+            for (op, expected) in ops {
+                let err = scan_nested_databases(root, WalExemption::Unset, op).unwrap_err();
+                let prefix = format!("{expected} refuses {subject} ");
+                assert!(
+                    matches!(err, Error::Storage(ref msg) if msg.starts_with(&prefix)),
+                    "op {op:?}: expected prefix {prefix:?}, got {err}"
+                );
+            }
+        };
+
+        // Nested database identity marker.
+        let dir = tempfile::tempdir().unwrap();
+        let child = dir.path().join("child");
+        std::fs::create_dir(&child).unwrap();
+        std::fs::write(child.join(LOCK_MARKER), b"").unwrap();
+        assert_all_ops(dir.path(), "nested database identity");
+
+        // Nested .rl bundle file.
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("fixture.rl"), b"not empty").unwrap();
+        assert_all_ops(dir.path(), "nested .rl bundle");
+
+        // Nested .rl bundle symlink alias targeting inside the root,
+        // even when `root` carries an uncanonicalized `sub/..` spelling.
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let sub = dir.path().join("sub");
+            std::fs::create_dir(&sub).unwrap();
+            let target = dir.path().join("backing.bin");
+            std::fs::write(&target, b"bundle").unwrap();
+            std::os::unix::fs::symlink(&target, dir.path().join("alias.rl")).unwrap();
+            assert_all_ops(&sub.join(".."), "nested .rl bundle alias");
+        }
+    }
 }

@@ -1,8 +1,16 @@
-//! The adjacency store tier (ADR-0031 / ADR-0033 / ADR-0551): the live
-//! delta and its hop order in [`delta`](self::delta), and the sealed tier
-//! here — compressed immutable hop chunks plus versioned tombstones. The
-//! sealed tier is a `Graph`-level side table keyed by node and direction
-//! ([`SealedAdj`]); a node that never folds has no entry in it.
+//! The adjacency store tier (ADR-0031 / ADR-0033 / ADR-0551 / ADR-0599):
+//! the live delta and its hop order in [`delta`](self::delta), and the
+//! sealed tier here — compressed immutable hop chunks plus versioned
+//! tombstones, held in one graph-level, node-major [`SealedArena`].
+//!
+//! The sealed tier is a `Graph`-level structure keyed by node and direction
+//! ([`SealedArena`], one per direction); a node that never folds has no
+//! entry in it. The chunk bytes live in the arena's single `Vec<u8>` — a
+//! node's chunks adjacent — addressed by a per-node span of 12-byte
+//! [`Entry`]s (`type_id`, arena `off`, hop count), replacing the old
+//! per-chunk `Vec<u8>`. The codec's leading `u32` hop-count header is gone:
+//! the count rides the entry, and the first raw id leads the id stream the
+//! entry points at.
 //!
 //! Not to be confused with [`crate::graph::adjacency`], the graph's
 //! adjacency accessors (degree, neighbor iteration, snapshot-visible
@@ -13,12 +21,20 @@
 //! [`COMPACTION_DELTA_FLOOR`] hops, or a delta past 25% of the sealed hops,
 //! or a tombstone reclaimable at the GC horizon). A due chunk never drags its
 //! siblings. See ADR-0551 for the gate and the confluence argument.
+//!
+//! The fold appends the new encoding to the arena and marks the replaced
+//! range dead; arena compaction rides the checkpoint fold
+//! ([`SealedArena::compact`]).
 
-mod bitpack;
+pub(crate) mod bitpack;
 mod codec;
 mod delta;
+#[cfg(test)]
+mod pages;
 
-pub(crate) use self::delta::{cmp_ts_desc, AdjHop, TypedAdj};
+pub(crate) use self::delta::{
+    adjacency_bytes, cmp_ts_desc, resolve, AdjHop, DeltaChunk, Hop, TypedAdj,
+};
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -26,265 +42,118 @@ use std::mem::size_of;
 
 use relate_core::RelId;
 
-use crate::memory::vec_heap;
+/// The paging format's reader surface, for the correctness suite's
+/// pruning proofs outside this module (the format stays test-gated until
+/// a consumer engages it).
+#[cfg(test)]
+pub(crate) use self::pages::{decode_block, decode_ranged, encode_block, zone_maps};
+use crate::memory::vec_growth;
 
 /// A never-sealed chunk seals only when its delta reaches this hop count
 /// (ADR-0551: the measured knee of the cutoff sweep).
 pub(crate) const COMPACTION_DELTA_FLOOR: usize = 32;
 
-/// What superseded a sealed position. The fold needs it: a deleted row has
-/// no successor hop, a repositioned one is still live at its delta hop.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Supersede {
-    /// The row was deleted.
-    Deleted,
-    /// A ts update moved the row to a new hop.
-    Repositioned,
+/// A never-sealed chunk whose delta length held across two fold passes
+/// seals at this hop count instead of [`COMPACTION_DELTA_FLOOR`]: a chunk
+/// that stopped growing is at its steady state, so the knee's reason for
+/// waiting — a still-growing chunk would only re-fold later — is gone. The
+/// floor is the seal's break-even at the tier's own strides: sealing
+/// retires a [`AdjHop`]'s 16 B per hop against a 56 B sealed entry plus the
+/// arena stream's ~1.1 B/hop, while the 40 B delta entry is retained either
+/// way and cancels — net positive at 4 hops, a wash at 3, a loss below
+/// (ADR-0655). The wholesale build keeps its own [`RESTORE_SEAL_HOPS`] gate.
+pub(crate) const STABILITY_SEAL_FLOOR: usize = 4;
+
+/// A rebuilt chunk whose delta reaches this hop count is sealed by the
+/// wholesale adjacency build's own pass (ADR-0599 / ADR-0608). The measured
+/// break-even from the seal-policy record: sealing swaps a chunk's 16 B/hop
+/// delta heap for a 56 B sealed entry plus a ~1.1 B/hop stream while its
+/// 40 B delta entry is retained either way — net positive at 4 hops, a wash
+/// at 3, a loss below. Deliberately below [`COMPACTION_DELTA_FLOOR`] (32):
+/// the build folds short chunks the write path leaves delta.
+pub(crate) const RESTORE_SEAL_HOPS: usize = 4;
+
+/// The read timestamp that hides nothing: a tombstone's `xmax` is always
+/// at least 1 (the write path stamps from the commit clock, which starts
+/// there), so a read at 0 walks the raw physical adjacency in merged order.
+pub(crate) const PHYSICAL_READ_TS: u64 = 0;
+mod arena;
+mod span_table;
+
+#[cfg(test)]
+pub(crate) use self::arena::with_arena_wall;
+pub(crate) use self::arena::{
+    arena_admits, hop_count, streams_admit, tombstone_bucket_stride, ArenaReadGuard, Entry,
+    SealedArena, SealedRegion, SealedStream, Supersede, Tombstone, TombstoneColumn,
+};
+pub(crate) use self::span_table::{span_stride, MAX_SPAN_TYPES};
+
+/// Bytes the entry array and its tombstone column gain from `added` new
+/// entries, at the lengths `entries`/`tombstones` hold now.
+pub(crate) fn entry_column_growth(entries: usize, tombstones: usize, added: usize) -> u64 {
+    vec_growth(entries, added, size_of::<Entry>() as u64)
+        + vec_growth(tombstones, added, size_of::<TombstoneColumn>() as u64)
 }
 
-/// One superseded or deleted sealed position: the hop id and two version
-/// stamps. `xmax` is when the sealed position was superseded; `deleted` is
-/// when the id's delta hop was deleted. A delete after a reposition needs
-/// both: the sealed position is gone from the reposition on, while the
-/// relocated delta hop stays readable until the delete. A snapshot older
-/// than a stamp still sees what it hides, so the tombstone is versioned like
-/// a version chain's `xmax`. Ids are monotonic and never reused, so the id
-/// alone names the hop (ADR-0551 §Invariants).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Tombstone {
-    pub id: RelId,
-    /// When the sealed position was superseded (a reposition or a delete);
-    /// `hidden_at` filters the sealed stream on it.
-    pub xmax: u64,
-    /// When the id's delta hop was deleted; `None` while a reposition keeps
-    /// it live. The reclaim drops the delta hop on it.
-    pub deleted: Option<u64>,
-}
-
-/// One compressed, immutable hop chunk and the tombstones that filter it.
-#[derive(Clone, Debug)]
-pub(crate) struct SealedChunk {
-    /// The hybrid-codec hop stream, in `cmp_ts_desc` order.
-    pub bytes: Vec<u8>,
-    pub tombstones: Vec<Tombstone>,
-}
-
-impl SealedChunk {
-    /// Physical hop count from the encoded header — no decode.
-    pub(crate) fn len(&self) -> usize {
-        codec::chunk_len(&self.bytes)
-    }
-
-    /// Whether a tombstone can be reclaimed at `horizon` (ADR-0551): its
-    /// sealed position or its delta hop is at or below it.
-    pub(crate) fn reclaimable(&self, horizon: u64) -> bool {
-        self.tombstones
-            .iter()
-            .any(|t| t.xmax <= horizon || t.deleted.is_some_and(|d| d <= horizon))
-    }
-
-    /// Whether the sealed hop `id` is hidden at read timestamp `ts` — the
-    /// sealed position's supersede stamp only. The delta hop has its own
-    /// delete stamp and folds only once no reader needs it.
-    fn hidden_at(&self, id: RelId, ts: u64) -> bool {
-        self.tombstones.iter().any(|t| t.id == id && t.xmax <= ts)
-    }
-
-    /// Record `id`'s sealed position as superseded at `ts`. Never decodes
-    /// the stream: a hop that only lives in the delta records a tombstone too
-    /// (the write path cannot tell without a decode), and the fold resolves
-    /// it — a spurious reposition tombstone is dropped there, a deleted hop
-    /// folds in under its tombstone (ADR-0551). A delete after a
-    /// reposition keeps the sealed stamp and adds the delete stamp: the
-    /// sealed position was superseded at the reposition, the relocated delta
-    /// hop dies at the delete.
-    pub(crate) fn tombstone(&mut self, id: RelId, ts: u64, supersede: Supersede) {
-        let deleted = match supersede {
-            Supersede::Deleted => Some(ts),
-            Supersede::Repositioned => None,
-        };
-        if let Some(t) = self.tombstones.iter_mut().find(|t| t.id == id) {
-            if deleted.is_some() {
-                t.deleted = deleted;
-            }
-            return;
-        }
-        self.tombstones.push(Tombstone {
-            id,
-            xmax: ts,
-            deleted,
-        });
-        crate::memory::fit_reserved(&mut self.tombstones);
-    }
-
-    /// The hop stream this chunk holds, decoded, tombstones unfiltered.
-    pub(crate) fn decoded(&self) -> Vec<AdjHop> {
-        codec::decode_chunk(&self.bytes)
-    }
-
-    /// The hop stream this chunk holds, decoded and with the hops a
-    /// tombstone hides at `ts` dropped.
-    pub(crate) fn visible_hops(&self, ts: u64) -> Vec<AdjHop> {
-        let mut hops = codec::decode_chunk(&self.bytes);
-        if !self.tombstones.is_empty() {
-            hops.retain(|h| !self.hidden_at(h.id, ts));
-        }
-        hops
-    }
-
-    /// Hold exactly the capacity [`floor_bytes`](Self::floor_bytes) charges,
-    /// so the charge is the vectors' real heap.
-    fn fit_reserved(&mut self) {
-        crate::memory::fit_reserved(&mut self.bytes);
-        crate::memory::fit_reserved(&mut self.tombstones);
-    }
-
-    /// Heap of one chunk's bytes and tombstones. The chunk struct itself is
-    /// inline in [`SealedAdj::chunks`], whose stride owns its `Vec` headers.
-    pub(crate) fn floor_bytes(&self) -> u64 {
-        vec_heap(self.bytes.len(), 1)
-            + vec_heap(self.tombstones.len(), size_of::<Tombstone>() as u64)
-    }
-}
-
-/// One node's sealed region — the value of the `Graph`-level side table
-/// (ADR-0551): compressed chunks keyed by the same type ids as the delta's
-/// `TypedAdj::chunks`, in the same first-seen type order.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct SealedAdj {
-    pub chunks: Vec<(u32, SealedChunk)>,
-}
-
-impl SealedAdj {
-    pub(crate) fn chunk(&self, type_id: u32) -> Option<&SealedChunk> {
-        self.chunks
-            .iter()
-            .find(|(t, _)| *t == type_id)
-            .map(|(_, c)| c)
-    }
-
-    pub(crate) fn chunk_mut(&mut self, type_id: u32) -> Option<&mut SealedChunk> {
-        self.chunks
-            .iter_mut()
-            .find(|(t, _)| *t == type_id)
-            .map(|(_, c)| c)
-    }
-
-    /// Physical hop count of `type_id`'s chunk — no decode.
-    pub(crate) fn chunk_len(&self, type_id: u32) -> usize {
-        self.chunk(type_id).map_or(0, SealedChunk::len)
-    }
-
-    /// Record a versioned tombstone for a hop the write superseded (ADR-0551).
-    /// No sealed-stream decode: a hop that only lives in the delta records one
-    /// too, and the fold resolves it. A never-sealed chunk gets a zero-hop
-    /// sealed stream on demand — without it the delete would escape the fold
-    /// and seal its delta hop as a ghost.
-    pub(crate) fn tombstone_deleted(
-        &mut self,
-        type_id: u32,
-        rid: RelId,
-        xmax: u64,
-        supersede: Supersede,
-    ) {
-        self.chunk_or_insert(type_id)
-            .tombstone(rid, xmax, supersede);
-    }
-
-    /// `type_id`'s chunk, creating a zero-hop one when the type never sealed:
-    /// the tombstone a delete records still needs a home. The stream is the
-    /// empty encoding, not an empty `Vec`, so `chunk_len` reads its header.
-    pub(crate) fn chunk_or_insert(&mut self, type_id: u32) -> &mut SealedChunk {
-        let i = match self.chunks.iter().position(|(t, _)| *t == type_id) {
-            Some(i) => i,
-            None => {
-                let mut chunk = SealedChunk {
-                    bytes: encode_chunk(&[]),
-                    tombstones: Vec::new(),
-                };
-                chunk.fit_reserved();
-                self.chunks.push((type_id, chunk));
-                crate::memory::fit_reserved(&mut self.chunks);
-                self.chunks.len() - 1
-            }
-        };
-        &mut self.chunks[i].1
-    }
-
-    /// Store one type's sealed hop stream and tombstones, or drop the type's
-    /// chunk when both are empty (a fully reclaimed chunk keeps no slot). A
-    /// zero-hop stream with a tombstone left keeps its chunk: the tombstone
-    /// still owns the delta hop's reclaim.
-    pub(crate) fn put_chunk(&mut self, type_id: u32, hops: &[AdjHop], tombstones: Vec<Tombstone>) {
-        if hops.is_empty() && tombstones.is_empty() {
-            self.chunks.retain(|(t, _)| *t != type_id);
-            crate::memory::fit_reserved(&mut self.chunks);
-            return;
-        }
-        let mut chunk = SealedChunk {
-            bytes: encode_chunk(hops),
-            tombstones,
-        };
-        chunk.fit_reserved();
-        match self.chunk_mut(type_id) {
-            Some(slot) => *slot = chunk,
-            None => {
-                self.chunks.push((type_id, chunk));
-                crate::memory::fit_reserved(&mut self.chunks);
-            }
-        }
-    }
-
-    pub(crate) fn floor_bytes(&self) -> u64 {
-        vec_heap(self.chunks.len(), size_of::<(u32, SealedChunk)>() as u64)
-            + self
-                .chunks
-                .iter()
-                .map(|(_, c)| c.floor_bytes())
-                .sum::<u64>()
-    }
-}
-
-/// Encode one sealed chunk's hop stream. `hops` must be in `cmp_ts_desc`
-/// order.
-pub(crate) fn encode_chunk(hops: &[AdjHop]) -> Vec<u8> {
-    codec::encode_chunk(hops)
-}
-
-/// Floor bytes a never-sealed type's on-demand sealed region adds when its
-/// first tombstone lands: one chunk entry, the empty encoded stream, and the
-/// tombstone. The node's sealed side-table entry grows by this much on the
-/// delete that creates the region ([`SealedAdj::floor_bytes`]), so the
+/// Floor bytes one fresh joining chunk brings besides the entry-column growth:
+/// its tombstone slots (the zero-hop stream appends no arena bytes, ADR-0599).
+/// The apply path is `tombstone_deleted` on a never-sealed type, so the
 /// admission estimate needs the same term.
-pub(crate) fn fresh_sealed_region_bytes() -> u64 {
-    let empty = SealedChunk {
-        bytes: encode_chunk(&[]),
-        tombstones: Vec::new(),
-    };
-    vec_heap(1, size_of::<(u32, SealedChunk)>() as u64)
-        + empty.floor_bytes()
-        + vec_heap(1, size_of::<Tombstone>() as u64)
+pub(crate) fn fresh_sealed_chunk_floor_bytes(tombstone_count: usize) -> u64 {
+    crate::memory::id_map_heap(tombstone_count, tombstone_bucket_stride())
 }
 
-/// Merge a delta chunk and a decoded sealed chunk in `cmp_ts_desc` order.
-/// Both inputs are already sorted; on a tie the delta hop goes first.
-pub(crate) fn merge_chunk(delta: &[AdjHop], sealed: &[AdjHop], mut f: impl FnMut(AdjHop)) {
-    let (mut i, mut j) = (0, 0);
-    while i < delta.len() && j < sealed.len() {
-        if cmp_ts_desc(&sealed[j], &delta[i]) == Ordering::Less {
-            f(sealed[j]);
-            j += 1;
+use std::ops::ControlFlow;
+
+/// Merge a delta chunk and a decoded sealed chunk in `cmp_ts_desc` order,
+/// resuming from `(delta_idx, sealed_idx)` and stopping early if `f` returns `ControlFlow::Break(())`.
+pub(crate) fn merge_chunk_from(
+    delta: Option<&DeltaChunk>,
+    sealed: &[Hop],
+    delta_idx: &mut usize,
+    sealed_idx: &mut usize,
+    mut f: impl FnMut(Hop) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    // A missing delta chunk (a type whose hops all sealed away) is the
+    // empty hop slice: the sealed stream still reads, merged against
+    // nothing.
+    let (delta, delta_absent): (&[AdjHop], u32) =
+        delta.map_or((&[], 0), |c| (&c.hops, c.absent_len()));
+    while *delta_idx < delta.len() && *sealed_idx < sealed.len() {
+        let d_hop = resolve(delta, delta_absent, *delta_idx);
+        let s_hop = sealed[*sealed_idx];
+        if cmp_ts_desc(&s_hop, &d_hop) == Ordering::Less {
+            *sealed_idx += 1;
+            f(s_hop)?;
         } else {
-            f(delta[i]);
-            i += 1;
+            *delta_idx += 1;
+            f(d_hop)?;
         }
     }
-    for hop in &delta[i..] {
-        f(*hop);
+    while *delta_idx < delta.len() {
+        let d_hop = resolve(delta, delta_absent, *delta_idx);
+        *delta_idx += 1;
+        f(d_hop)?;
     }
-    for hop in &sealed[j..] {
-        f(*hop);
+    while *sealed_idx < sealed.len() {
+        let s_hop = sealed[*sealed_idx];
+        *sealed_idx += 1;
+        f(s_hop)?;
     }
+    ControlFlow::Continue(())
+}
+
+/// Merge a delta chunk — its raw hop slice and presence boundary derived
+/// inside, so each hop resolves through [`resolve`] and the pair never
+/// travels split — and a decoded sealed chunk in `cmp_ts_desc` order. Both
+/// inputs are already sorted; on a tie the delta hop goes first.
+pub(crate) fn merge_chunk(delta: Option<&DeltaChunk>, sealed: &[Hop], mut f: impl FnMut(Hop)) {
+    let mut delta_idx = 0;
+    let mut sealed_idx = 0;
+    let _ = merge_chunk_from(delta, sealed, &mut delta_idx, &mut sealed_idx, |hop| {
+        f(hop);
+        ControlFlow::Continue(())
+    });
 }
 
 /// Drop the hops whose tombstone stamp is at or below `horizon`, from the
@@ -297,8 +166,8 @@ pub(crate) fn merge_chunk(delta: &[AdjHop], sealed: &[AdjHop], mut f: impl FnMut
 /// it and it would be a ghost. A reposition's delta hop is the id's live
 /// position and stays.
 pub(crate) fn reclaim(
-    hops: &mut Vec<AdjHop>,
-    delta: &mut Vec<AdjHop>,
+    hops: &mut Vec<Hop>,
+    delta: &mut Vec<Hop>,
     tombstones: Vec<Tombstone>,
     horizon: u64,
 ) -> Vec<Tombstone> {

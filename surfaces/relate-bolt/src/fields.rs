@@ -62,6 +62,71 @@ pub(crate) fn extra_int_or(
     Ok(extra_int(fields, index, key)?.unwrap_or(default))
 }
 
+/// The `tx_timeout` of a RUN or BEGIN extra (Bolt 3+, ADR-0692): the
+/// request's statement budget, an Int of milliseconds. `None` when absent;
+/// `0` is carried as zero ("no bound", which the server ceiling may still
+/// cap); a negative or non-Int value is a malformed request.
+pub(crate) fn tx_timeout(
+    fields: &[Pack],
+    index: usize,
+) -> Result<Option<std::time::Duration>, String> {
+    match extra_int(fields, index, "tx_timeout")? {
+        None => Ok(None),
+        Some(ms) => u64::try_from(ms)
+            .map(|ms| Some(std::time::Duration::from_millis(ms)))
+            .map_err(|_| {
+                format!("unsupported extra value for tx_timeout: {ms} (must be a non-negative Int)")
+            }),
+    }
+}
+
+/// The `mode` of a RUN or BEGIN extra (Bolt 3+, ADR-0742): the request's
+/// access mode, the String `"r"` or `"w"`. Absent or null is the `w`
+/// default; any other shape or spelling is a malformed request — the
+/// `tx_timeout` precedent, never a silent fallback to a value the client
+/// did not send.
+pub(crate) fn access_mode(fields: &[Pack], index: usize) -> Result<relate::AccessMode, String> {
+    // The found value's one rendering — a String quoted, any other shape
+    // by its kind — so the rejection below spells the message once.
+    let shown = match extra(fields, index, "mode") {
+        None | Some(Pack::Null) => return Ok(relate::AccessMode::Write),
+        Some(Pack::String(mode)) => match mode.as_str() {
+            "r" => return Ok(relate::AccessMode::Read),
+            "w" => return Ok(relate::AccessMode::Write),
+            _ => format!("{mode:?}"),
+        },
+        Some(other) => other.kind_name().clone(),
+    };
+    Err(format!(
+        "unsupported extra value for mode: {shown} (must be the String \"r\" or \"w\")"
+    ))
+}
+
+/// The per-statement settings a RUN or BEGIN extra carries (ADR-0692,
+/// ADR-0742): the statement budget and the access mode — the pair every
+/// statement resolves together, decoded once so the handlers share one
+/// malformed exit instead of a copy of the parse-and-fail ceremony each.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StatementSettings {
+    /// The `tx_timeout`: `None` when absent, `0` the no-bound request.
+    pub(crate) timeout: Option<std::time::Duration>,
+    /// The `mode`: `Write` when absent or null.
+    pub(crate) access_mode: relate::AccessMode,
+}
+
+/// The one decode of the per-statement settings pair from the extra map
+/// at `fields[index]` — [`tx_timeout`] and [`access_mode`] composed, the
+/// one shared malformed exit both handlers fail their message with.
+pub(crate) fn statement_settings(
+    fields: &[Pack],
+    index: usize,
+) -> Result<StatementSettings, String> {
+    Ok(StatementSettings {
+        timeout: tx_timeout(fields, index)?,
+        access_mode: access_mode(fields, index)?,
+    })
+}
+
 /// The HELLO extra's `patch_bolt` list (ADR-0329): the requested patch
 /// names, in list order. A `patch_bolt` that is not a list contributes no
 /// name, and only the string entries of a list are names; a non-string
@@ -178,11 +243,16 @@ impl ConsumeRequest {
         Ok(Self { qid, cap })
     }
 
+    /// Clamp `remaining` rows to `cap` (`None` drains all remaining).
+    pub(crate) fn clamp(cap: Option<usize>, remaining: usize) -> usize {
+        cap.map_or(remaining, |n| n.min(remaining))
+    }
+
     /// The rows this request takes out of `remaining`: the cap when
     /// present, the whole remainder when absent. The one home of the
     /// clamp, shared by the session's PULL/DISCARD step and its tests.
     pub(crate) fn take(&self, remaining: usize) -> usize {
-        self.cap.map_or(remaining, |n| n.min(remaining))
+        Self::clamp(self.cap, remaining)
     }
 }
 
@@ -281,12 +351,11 @@ impl NotificationConfig {
     /// The config a statement runs under: every key the statement's extra
     /// set overrides `base`'s, every key it left unset or null falls back
     /// to it (ADR-0484 decision 8).
-    pub(crate) fn overlay(statement: &Self, base: &Self) -> Self {
+    pub(crate) fn overlay(statement: Self, base: &Self) -> Self {
         Self {
             minimum_severity: statement.minimum_severity.or(base.minimum_severity),
             disabled_categories: statement
                 .disabled_categories
-                .clone()
                 .or_else(|| base.disabled_categories.clone()),
         }
     }

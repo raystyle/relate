@@ -222,30 +222,54 @@ pub(super) const ENTRIES: &[FunctionMeta] = &[
     FunctionMeta::described(
         "coll.hasAnyOf",
         FunctionCategory::List,
-        "Returns `true` if at least one element of the first list is present in the second list.",
+        "Returns true if any element of `list1` is also in `list2`, false if none are, and null if the result cannot be determined.",
         &[
-            ProcArgMeta::described("list", "The list to search.", "LIST<ANY>"),
-            ProcArgMeta::described("values", "The values to search for.", "LIST<ANY>"),
+            ProcArgMeta::described(
+                "list1",
+                "The list to search for any element of `list2`.",
+                "LIST<ANY>",
+            ),
+            ProcArgMeta::described(
+                "list2",
+                "The elements to search for in `list1`.",
+                "LIST<ANY>",
+            ),
         ],
         "BOOLEAN",
     ),
     FunctionMeta::described(
         "coll.hasAllOf",
         FunctionCategory::List,
-        "Returns `true` if all elements of the first list are present in the second list.",
+        "Returns true if every element of `subset` is in `list`, false if any is missing, and null if the result cannot be determined.",
         &[
-            ProcArgMeta::described("list", "The list to search.", "LIST<ANY>"),
-            ProcArgMeta::described("values", "The values to search for.", "LIST<ANY>"),
+            ProcArgMeta::described(
+                "list",
+                "The list to search for the elements of `subset`.",
+                "LIST<ANY>",
+            ),
+            ProcArgMeta::described(
+                "subset",
+                "The elements that must all be present in `list`.",
+                "LIST<ANY>",
+            ),
         ],
         "BOOLEAN",
     ),
     FunctionMeta::described(
         "coll.hasNoneOf",
         FunctionCategory::List,
-        "Returns `true` if none of the elements of the first list are present in the second list.",
+        "Returns true if no element of `list1` is in `list2`, false if any is, and null if the result cannot be determined.",
         &[
-            ProcArgMeta::described("list", "The list to search.", "LIST<ANY>"),
-            ProcArgMeta::described("values", "The values to search for.", "LIST<ANY>"),
+            ProcArgMeta::described(
+                "list1",
+                "The list to search for any element of `list2`.",
+                "LIST<ANY>",
+            ),
+            ProcArgMeta::described(
+                "list2",
+                "The elements to look for in `list1`.",
+                "LIST<ANY>",
+            ),
         ],
         "BOOLEAN",
     ),

@@ -5,78 +5,29 @@ use crate::error_kinds::{
 };
 use thiserror::Error;
 
+mod capacity;
+use capacity::capacity_detail;
+pub use capacity::CapacityKind;
+
+mod detail;
+use detail::{
+    arithmetic_detail, database_not_found_detail, destination_exists_text, graph_not_found_text,
+    invalid_argument_type_display, kind_prefixed, requires_boolean_detail, store_not_found_text,
+    token_prefixed, truncation_unit_display, type_error_display, type_error_variant_display,
+    uniqueness_detail, vector_dimension_mismatch_display, CONSTRAINT_VALIDATION_FAILED,
+};
+pub use detail::{
+    expected_type_detail, invalid_argument_text, map_entity_mismatch_detail,
+    negate_mismatch_detail, negative_page_bound_text, number_out_of_range_text,
+    uniqueness_violation_detail, NEGATIVE_PAGE_BOUND_DETAIL, SUBSCRIPT_LIST_OR_MAP_DETAIL,
+};
+
+mod faults;
+pub use faults::{ArgumentFault, TruncationCondition};
+
+mod located;
+
 pub type Result<T> = std::result::Result<T, Error>;
-
-/// Which capacity contract a [`Error::Capacity`] refusal belongs to
-/// (ADR-0042/ADR-0307 vs ADR-0463 vs ADR-0494). Public so a consumer can
-/// render the class without parsing the message; the Display already
-/// differs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CapacityKind {
-    /// The live graph + index cap (`--logical-graph-size-limit`, ADR-0042).
-    Graph,
-    /// One expression-built allocation over the per-value cap (ADR-0463).
-    Expression,
-    /// The per-record WAL payload cap (ADR-0086, ADR-0494): one commit
-    /// record whose serialized payload crosses
-    /// [`Error::WAL_PAYLOAD_CAP_BYTES`], refused mid-serialization before
-    /// any frame is written. `used` is the counted byte total at which
-    /// the bounded serializer stopped — a lower bound of the record the
-    /// statement tried to commit, never its final size.
-    WalPayload,
-    /// A shortest-path endpoint pattern matched more nodes than the route
-    /// will list to pick its search side (ADR-0556, ADR-0567). `used` is
-    /// the match count at which the bounded scan stopped — a lower bound,
-    /// never the full match count — and `limit` the cap it consulted.
-    SeekCandidates,
-}
-
-/// The one rendering of the three capacity contracts: the graph line is
-/// the historical byte contract (ADR-0042/ADR-0307, byte-identical); the
-/// expression and WAL payload lines are the plain-language user messages
-/// naming what hit the limit, the bound, and the one action.
-fn capacity_detail(kind: CapacityKind, used: u64, limit: u64) -> String {
-    match kind {
-        CapacityKind::Graph => format!("capacity exceeded: used={used} limit={limit}"),
-        CapacityKind::Expression => format!(
-            "This statement tried to build a single value of {}. This is a \
-             safety limit protecting against memory exhaustion (not a \
-             database limit) — build the value in smaller pieces, or raise \
-             it with --expression-memory-limit.",
-            human_bytes(used)
-        ),
-        CapacityKind::WalPayload => format!(
-            "This statement tried to commit a single WAL record of at \
-             least {}. This is a safety limit protecting against memory \
-             exhaustion — the per-record WAL payload cap is {}; commit the \
-             data in smaller transactions.",
-            human_bytes(used),
-            human_bytes(limit)
-        ),
-        CapacityKind::SeekCandidates => format!(
-            "A shortest-path endpoint pattern matches at least {used} nodes; \
-             the search lists at most {limit} to choose its side. This is a \
-             safety limit protecting against memory exhaustion — bind the \
-             endpoint or narrow it with an indexed property."
-        ),
-    }
-}
-
-/// A user-facing byte size: MB/GB at whole units, never the raw byte count.
-fn human_bytes(bytes: u64) -> String {
-    const KB: u64 = 1024;
-    const MB: u64 = 1024 * 1024;
-    const GB: u64 = 1024 * 1024 * 1024;
-    if bytes >= GB {
-        format!("{:.0} GB", bytes as f64 / GB as f64)
-    } else if bytes >= MB {
-        format!("{:.0} MB", bytes as f64 / MB as f64)
-    } else if bytes >= KB {
-        format!("{:.0} KB", bytes as f64 / KB as f64)
-    } else {
-        format!("{bytes} bytes")
-    }
-}
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -108,17 +59,40 @@ pub enum Error {
     /// analyzer option) are not migrated here: they carry ADR-0489's
     /// `InvalidArguments` class today, and moving them would change the
     /// Neo4j code they report. They stay a separate decision (ADR-0559).
-    #[error("semantic error: {}", kind_prefixed(*kind, detail.as_str()))]
-    ArgumentValue { kind: ErrorKind, detail: String },
+    #[error("semantic error: {}", kind_prefixed(fault.kind(), detail.as_str()))]
+    ArgumentValue {
+        /// The site's fault: it fixes the detail token's kind
+        /// ([`ArgumentFault::kind`]) and the GQLSTATUS the classifier sends.
+        fault: ArgumentFault,
+        detail: String,
+    },
     /// A uniqueness-constraint violation raised by constraint validation,
-    /// carrying the violated constraint's name typed, so consumers match the
-    /// class and read the name without parsing the rendered message. The
+    /// carrying the violated constraint's name, label (the relationship type
+    /// for a relationship constraint) and property keys typed, so consumers
+    /// match the class and read them without parsing the rendered message.
+    /// The Display text keeps the pinned
+    /// `ConstraintValidationFailed: `<name>` uniqueness` prefix and appends
+    /// `(label `L`, properties `p`, …)` (ADR-0913). It never carries a
+    /// property value.
+    #[error(
+        "semantic error: {}",
+        uniqueness_violation_detail(name, label, properties)
+    )]
+    UniquenessViolation {
+        name: String,
+        label: String,
+        properties: Vec<String>,
+    },
+    /// A constraint the statement created (or re-derived) failed its data
+    /// check, carrying the wrapped rule failure's bare detail. The creation
+    /// condition is a documented GQLSTATUS (`50N11`) of its own and outranks
+    /// the rule failure's class, so it travels typed — the classifier reads
+    /// the variant, never a token recovered from the rendered text. The
     /// Display text is byte-identical to the historical
-    /// `Semantic("ConstraintValidationFailed: `<name>` uniqueness")`
-    /// rendering — stored text, bindings classification and pinned messages
-    /// do not move.
-    #[error("semantic error: {}", uniqueness_violation_detail(name))]
-    UniquenessViolation { name: String },
+    /// `Semantic("ConstraintCreationFailed: <detail>")` rendering — stored
+    /// text, bindings classification and pinned messages do not move.
+    #[error("semantic error: ConstraintCreationFailed: {detail}")]
+    ConstraintCreationFailed { detail: String },
     /// A call to a procedure the engine does not register (ADR-0138),
     /// carrying the missing procedure's name typed, so consumers match the
     /// class without a prefix check on the rendered message. The Display
@@ -127,6 +101,17 @@ pub enum Error {
     /// not move.
     #[error("syntax error: ProcedureNotFound: {name}")]
     ProcedureNotFound { name: String },
+    /// A registered function or procedure call whose argument values fail
+    /// the call's signature at runtime — Neo4j's `ProcedureCallFailed`
+    /// (42001): every runtime `Invalid call signature` rejection the
+    /// temporal family raises (the constructors' non-temporal and duration
+    /// operands, the `(value, pattern)` value side, `duration.between`/
+    /// `duration.in*`'s non-temporal operands, and the timezone STRING
+    /// reading — each live-probed on 2026.10.1). Live fails these at PULL
+    /// with the procedure class, unlike the `InvalidArgumentType`
+    /// rejections that stay the TypeError class.
+    #[error("ProcedureError: {0}")]
+    ProcedureCall(String),
     /// An argument of the wrong static or runtime type, carrying the detail
     /// text typed, so consumers match the class without scanning the
     /// rendered message. The Display text is byte-identical to the
@@ -139,6 +124,23 @@ pub enum Error {
     /// rendering.
     #[error("{}", type_error_variant_display(.0))]
     TypeError(String),
+    /// A temporal truncation unit the kind cannot truncate to — the
+    /// reference engine's per-condition rejections: the typed
+    /// [`TruncationCondition`] (the [`Error::ArgumentValue`]/
+    /// [`ArgumentFault`] shape) selects the pinned detail token
+    /// ([`TruncationCondition::kind`]) and the live GQLSTATUS the
+    /// engine's one classification maps (`22G05`/`22000`, live's
+    /// `UnsupportedTemporalUnitException` family, probed 2026-12-04 on
+    /// 2026.10.1), the detail carrying the reference message. The
+    /// condition travels as data so the classification reads it by
+    /// variant, never a token recovered from the rendered text; Display
+    /// keeps the `type error: <Token>: <detail>` rendering, the class,
+    /// the code and the stage staying the type family's.
+    #[error("{}", truncation_unit_display(*condition, detail))]
+    TruncationUnit {
+        condition: TruncationCondition,
+        detail: String,
+    },
     /// A reference to a query parameter that was not supplied, carrying the
     /// detail text typed. The Display text is byte-identical to the
     /// historical `Semantic("ParameterMissing: <detail>")` rendering.
@@ -152,6 +154,18 @@ pub enum Error {
     DatabaseNotFound { name: String },
     #[error("{}", type_error_display(.0))]
     Type(String),
+    /// A vector search whose query vector has a different dimension from
+    /// the index's configured one, carrying the index name and both
+    /// dimensions typed. Display is live's
+    /// `Vector index '<name>' has a configured dimensionality of <n>, but
+    /// the provided vector has dimension <m>.` under the type family's
+    /// prefix; the class, code and stage stay the type family's.
+    #[error("{}", vector_dimension_mismatch_display(index, *configured, *query))]
+    VectorDimensionMismatch {
+        index: String,
+        configured: usize,
+        query: usize,
+    },
     /// An arithmetic failure raised while evaluating an expression
     /// (ADR-0307). The Display text is the historical rendering of each
     /// [`ArithmeticFailure`], composed here from the shared Type-class
@@ -162,15 +176,40 @@ pub enum Error {
     /// The wrapped text preserves the executor's typed detail.
     #[error("{0}")]
     Execution(String),
+    /// A `SEARCH` (or fulltext/vector scan) named an index of the wrong
+    /// kind (ADR-0878). The index's kind, the kind the statement needed and
+    /// the constraint that owns the index (an index-backed constraint owns the
+    /// index under its own name) travel as data, so no consumer reads them
+    /// back out of the message. Display is byte-identical to the historical
+    /// `Execution("WrongIndexType: <index>")` rendering.
+    #[error("WrongIndexType: {index}")]
+    WrongIndexType {
+        index: String,
+        /// The existing index's kind, as `SHOW INDEXES` spells it.
+        existing_kind: &'static str,
+        /// The kind the statement needed, in the same spelling.
+        expected_kind: &'static str,
+        /// Whether an index-backed constraint owns the index (it does so
+        /// under its own name, which is `index`).
+        owned_by_constraint: bool,
+    },
     /// A statement stopped through its [`crate::CancelToken`] (ADR-0111,
     /// ADR-0307). The Display text is byte-identical to the historical
     /// `Execution("query cancelled")` rendering.
     #[error("query cancelled")]
     Cancelled,
+    /// A statement stopped because its deadline passed (the statement
+    /// timeout, ADR-0692). `requested` is true when the limit came from
+    /// the request (a driver's `tx_timeout`, an HTTP `maxExecutionTime`)
+    /// rather than the server default; surfaces map it to
+    /// `TransactionTimedOutClientConfiguration` against
+    /// `TransactionTimedOut`.
+    #[error("query timed out after {}", crate::deadline::format_limit(*.limit_ms))]
+    TimedOut { limit_ms: u64, requested: bool },
     #[error("write-write conflict")]
     Conflict,
     /// A capacity refusal. `kind` selects the user-facing detail: the
-    /// graph-cap contract line (`capacity exceeded: used=… limit=…`,
+    /// graph-cap contract line (`capacity exceeded: used=… limit=… requested=…`,
     /// ADR-0042/ADR-0307), the ADR-0463 expression-allocation line, or
     /// the ADR-0494 per-record WAL payload cap line, the last two in
     /// plain language. All three keep this variant so every surface's
@@ -194,6 +233,54 @@ pub enum Error {
     },
     #[error("storage error: {0}")]
     Storage(String),
+    /// The exclusive-create refusal (ADR-0161, ADR-0836): the destination
+    /// a publish was about to create already exists. The class travels
+    /// as data so the publish layers frame it with their verb without
+    /// scanning the rendered text for a prefix; the verb itself is data
+    /// too (ADR-0890 decision 3: the refusal stays typed where a
+    /// publish re-frames it, so its kind is the one
+    /// [`Self::StoreNotFound`]-tier token the bindings report).
+    /// Display keeps the historical [`Self::Storage`] rendering of the
+    /// same refusal — verb or no verb — so stored text and pinned
+    /// messages do not move. The payload names the existing
+    /// destination where one is addressable — a host path — and is
+    /// `None` for a caller-supplied pool.
+    #[error("storage error: {}", destination_exists_text(*verb, detail.as_deref()))]
+    DestinationExists {
+        /// The publish verb that framed this refusal — `clone`,
+        /// `snapshot`, `restore` — where one did; `None` for the bare
+        /// exclusive create.
+        verb: Option<&'static str>,
+        /// The existing destination, where addressable.
+        detail: Option<String>,
+    },
+    /// The store-not-found refusal (ADR-0890): a `MustExist` open of a
+    /// store that is not there — never created by the refusal, unlike
+    /// the adopt-or-create open. The payload names the missing store
+    /// where one is addressable — a host path — and is `None` for a
+    /// caller-supplied pool. Display mirrors the
+    /// [`Self::DestinationExists`] shape: the historical `Storage`
+    /// rendering with the one body spelling
+    /// ([`store_not_found_text`]).
+    #[error("storage error: {}", store_not_found_text(detail.as_deref()))]
+    StoreNotFound {
+        /// The missing store's path, where addressable.
+        detail: Option<String>,
+    },
+    /// A folder codec's refusal (ADR-0834, ADR-0837): the codec cannot read
+    /// the folder, or cannot express the graph state a commit would leave
+    /// in its files. The codec's kind travels typed.
+    #[error("folder codec '{codec}': {error}")]
+    CodecRefused {
+        codec: String,
+        error: relate_model::folder_codec::CodecError,
+    },
+    /// The folder codec a store names could not be resolved for the open
+    /// (ADR-0834): no provider, an unknown name, a codec the open supplies
+    /// or the sidecar records under another name, or a codec outside the
+    /// store's pin. The reason travels typed and names the codec.
+    #[error("{0}")]
+    CodecUnresolved(relate_model::folder_codec::CodecResolveError),
     /// A persistent database is already owned by another independent opener.
     #[error("storage locked: {0}")]
     Locked(String),
@@ -204,6 +291,20 @@ pub enum Error {
     /// Always recoverable by the caller; never an abort.
     #[error("internal error: {0}")]
     Internal(String),
+    /// An error with the source span it was raised at (ADR-0800). The span
+    /// is structured data only: `Display` is the inner error's, byte for
+    /// byte, and every classification reads through to the inner error
+    /// ([`Error::unlocated`]). A renderer — never this type — turns the span
+    /// into the `(line, column (offset))` text and caret display.
+    #[error("{error}")]
+    Located {
+        error: Box<Error>,
+        span: relate_model::Span,
+        /// The span start resolved against the statement, filled once at
+        /// the connection boundary by [`Error::resolve_position`]
+        /// (ADR-0824); `None` until then, and when the span does not fit.
+        position: Option<relate_model::Position>,
+    },
 }
 
 impl Error {
@@ -211,6 +312,15 @@ impl Error {
     /// control. `limit` is the pool capacity in logical bytes.
     pub const CONCURRENT_LOGICAL_WORKSPACE_LIMIT: &'static str =
         "concurrent-logical-workspace-limit";
+
+    /// `ResourceLimit::name` for the WebAssembly 32-bit linear-memory ceiling
+    /// backstop (ADR-0975). `limit` is the linear-memory ceiling in bytes.
+    pub const WASM_LINEAR_MEMORY_LIMIT: &'static str = "wasm-linear-memory-limit";
+
+    /// `ResourceLimit::name` for the WebAssembly 32-bit unconfigured default
+    /// live-allocation delta backstop (ADR-0975). `limit` is the default delta
+    /// ceiling in bytes (512 MiB).
+    pub const WASM_DEFAULT_MEMORY_LIMIT: &'static str = "wasm-default-memory-limit";
 
     /// `ResourceLimit::name` for a writer mid-`demote` (ADR-0440): new
     /// writes are refused while commits already past admission finish and
@@ -224,18 +334,32 @@ impl Error {
     /// and opens a new one; this process does not load a second graph.
     pub const FOLLOW_GAP: &'static str = "follow-gap";
 
-    /// The per-record WAL payload cap (ADR-0086): one commit record whose
-    /// serialized JSON crosses this many bytes is refused with
+    /// The **default** per-record WAL payload cap (ADR-0650): one commit
+    /// record whose serialized JSON crosses this many bytes is refused with
     /// [`Self::Capacity`] in the [`CapacityKind::WalPayload`] kind
-    /// (ADR-0494) before any frame is written. The one source of the
-    /// number — the refusal carries it as `limit`, and the storage
-    /// crate's WAL encoder and scanner both consume it, so the rendered
-    /// message, the write refusal and the recovery bound cannot drift
-    /// apart (ADR-0492).
-    pub const WAL_PAYLOAD_CAP_BYTES: u64 = 64 * 1024 * 1024;
+    /// (ADR-0494) before any frame is written. The *resolved* cap is an
+    /// open-time knob (`OpenOptions::wal_payload_limit`,
+    /// `RELATE_WAL_PAYLOAD_LIMIT`) — this constant is its unset default,
+    /// and the resolved value is the one source the refusal carries as
+    /// `limit` and the storage crate's WAL encoder consumes, so the
+    /// rendered message and the write refusal cannot drift apart
+    /// (ADR-0492; the replay scanner's frame bound is the segment
+    /// format's own, ADR-0650).
+    pub const WAL_PAYLOAD_CAP_BYTES: u64 = 256 * 1024 * 1024;
 
     pub fn syntax(msg: impl Into<String>) -> Self {
         Self::Syntax(msg.into())
+    }
+
+    /// The rejection of a non-map `point()` argument — one spelling for the
+    /// planner's compile-time shape rule and the executor's runtime backstop
+    /// (`spatial::point_construct`), which report the same SyntaxError class
+    /// with the same text, so the two layers cannot drift.
+    pub fn point_requires_a_map() -> Self {
+        Self::syntax(kind_prefixed(
+            ErrorKind::InvalidArgumentType,
+            "point() requires a map, node, or relationship",
+        ))
     }
 
     pub fn semantic(msg: impl Into<String>) -> Self {
@@ -263,16 +387,51 @@ impl Error {
     /// with. Distinct from [`Self::argument_error`] by *stage*: this one is
     /// discovered while producing rows.
     pub fn argument_value_kind(kind: ErrorKind, detail: impl Into<String>) -> Self {
+        Self::argument_value_fault(ArgumentFault::General(kind), detail)
+    }
+
+    /// A run-time argument rejection at a site with its own live GQLSTATUS
+    /// (`point()`'s in-map rejections): the `fault` names the site and
+    /// fixes the kind token ([`ArgumentFault::kind`]), so the classifier
+    /// sends the site's code while the class, code and stage stay those of
+    /// [`Self::argument_value_kind`].
+    pub fn argument_value_fault(fault: ArgumentFault, detail: impl Into<String>) -> Self {
         Self::ArgumentValue {
-            kind,
+            fault,
             detail: detail.into(),
         }
     }
 
-    /// A uniqueness violation naming the violated constraint — the typed
-    /// counterpart of the pinned `ConstraintValidationFailed` message text.
-    pub fn uniqueness_violation(name: impl Into<String>) -> Self {
-        Self::UniquenessViolation { name: name.into() }
+    /// A run-time overflow rejection in the `ArgumentError` class
+    /// ([`ArgumentFault::Overflow`]): the reference reports a duration
+    /// that cannot be stored, and an add/subtract/scale past `long`, as
+    /// one `ArgumentError` under 22N28.
+    pub fn argument_overflow(detail: impl Into<String>) -> Self {
+        Self::argument_value_fault(ArgumentFault::Overflow, detail)
+    }
+
+    /// A uniqueness violation naming the violated constraint, its label and
+    /// its property keys — the typed counterpart of the pinned
+    /// `ConstraintValidationFailed` message text (ADR-0913).
+    pub fn uniqueness_violation(
+        name: impl Into<String>,
+        label: impl Into<String>,
+        properties: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        Self::UniquenessViolation {
+            name: name.into(),
+            label: label.into(),
+            properties: properties.into_iter().map(Into::into).collect(),
+        }
+    }
+
+    /// A constraint a statement created failed its data check, carrying the
+    /// wrapped rule failure's bare detail — the typed counterpart of the
+    /// pinned `ConstraintCreationFailed: <detail>` message text.
+    pub fn constraint_creation_failed(detail: impl Into<String>) -> Self {
+        Self::ConstraintCreationFailed {
+            detail: detail.into(),
+        }
     }
 
     /// A call to an unregistered procedure, naming it — the typed
@@ -280,6 +439,13 @@ impl Error {
     /// (ADR-0138).
     pub fn procedure_not_found(name: impl Into<String>) -> Self {
         Self::ProcedureNotFound { name: name.into() }
+    }
+
+    /// A registered call failing its own signature at runtime — the typed
+    /// counterpart of the temporal family's `Invalid call signature`
+    /// rejections, carrying live's `ProcedureCallFailed` class.
+    pub fn procedure_call(detail: impl Into<String>) -> Self {
+        Self::ProcedureCall(detail.into())
     }
 
     /// A call to a function the engine does not register, naming it — the
@@ -301,11 +467,38 @@ impl Error {
         Self::InvalidArgumentType(detail.into())
     }
 
+    /// A runtime reference to an entity an earlier clause of the same
+    /// statement already deleted — live's `EntityNotFound` class
+    /// (`ErrorKind::DeletedEntityAccess`, `error_kinds.rs`), composing the
+    /// pinned `DeletedEntityAccess:` token once so every deleted-entity
+    /// rejection site (a deleted property read, a label SET/REMOVE on a
+    /// deleted node) answers the same token instead of hand-formatting it.
+    pub fn deleted_entity_access(detail: impl Into<String>) -> Self {
+        Self::execution(kind_prefixed(ErrorKind::DeletedEntityAccess, detail))
+    }
+
     /// A wrong-typed argument whose detail is the shared 22N01 sentence
     /// ([`expected_type_detail`]) — the one constructor of that family, so
     /// callers stop hand-spelling it.
     pub fn invalid_argument_type_expected(expected: &str, actual: &str) -> Self {
         Self::invalid_argument_type(expected_type_detail(expected, actual))
+    }
+
+    /// A map-entity operand of another type — the shared
+    /// [`map_entity_mismatch_detail`] sentence under the
+    /// `InvalidArgumentType:` token, the one constructor of that runtime
+    /// rejection (`keys()`, the map projection's target).
+    pub fn map_entity_mismatch(actual: &str) -> Self {
+        Self::invalid_argument_type(map_entity_mismatch_detail(actual))
+    }
+
+    /// A duration operand of unary minus — the shared
+    /// [`negate_mismatch_detail`] sentence under the `InvalidArgumentType:`
+    /// token, the one constructor of that runtime rejection (the
+    /// executor's negation arm). Binary `duration - duration` keeps its
+    /// arithmetic answer; this constructor names only the unary operator.
+    pub fn negate_mismatch(actual: &str) -> Self {
+        Self::invalid_argument_type(negate_mismatch_detail(actual))
     }
 
     /// A value outside an argument's domain, with the detail text after the
@@ -318,7 +511,7 @@ impl Error {
 
     /// A call outside its arity requirement, with the detail text after the
     /// pinned `InvalidNumberOfArguments:` token — the one composer of that
-    /// class, so an [`ArityContract`] detail is never token-prefixed twice.
+    /// class, so a [`crate::ArityContract`] detail is never token-prefixed twice.
     pub fn invalid_number_of_arguments(detail: impl Into<String>) -> Self {
         Self::syntax(kind_prefixed(ErrorKind::InvalidNumberOfArguments, detail))
     }
@@ -356,6 +549,17 @@ impl Error {
     /// helper can re-home.
     pub fn into_syntax(self) -> Self {
         match self {
+            // The re-class keeps the position (ADR-0800).
+            Error::Located {
+                error,
+                span,
+                position,
+            } => Error::Located {
+                // `at` never nests, so the inner error is not located.
+                error: Box::new(error.into_syntax()),
+                span,
+                position,
+            },
             Error::Type(detail) | Error::Semantic(detail) => Self::syntax(detail),
             other => match other.typed_detail_text() {
                 Some(text) => Self::syntax(text),
@@ -426,8 +630,58 @@ impl Error {
         ))
     }
 
+    /// Indexing a map with a non-string key — the runtime twin the
+    /// `MapElementAccessByNonString` kind classifies as `TypeError` (the
+    /// status-code reference's Map2). Renders `type error:
+    /// MapElementAccessByNonString: map index must be a string` from the
+    /// one detail helper the kind's token composes, so the token cannot
+    /// drift from the kind table.
+    pub fn map_element_access_by_non_string() -> Self {
+        Self::ty(kind_prefixed(
+            ErrorKind::MapElementAccessByNonString,
+            "map index must be a string",
+        ))
+    }
+
     pub fn ty(msg: impl Into<String>) -> Self {
         Self::Type(msg.into())
+    }
+
+    /// The one constructor of the vector-search dimension rejection: the
+    /// index name, its configured dimension and the query vector's.
+    pub fn vector_dimension_mismatch(
+        index: impl Into<String>,
+        configured: usize,
+        query: usize,
+    ) -> Self {
+        Self::VectorDimensionMismatch {
+            index: index.into(),
+            configured,
+            query,
+        }
+    }
+
+    /// A temporal truncation unit finer than the truncated kind carries
+    /// ([`Self::TruncationUnit`] under [`TruncationCondition::TooSmall`]):
+    /// the detail is the reference too-small message (live's `Unit too
+    /// small for truncation: <Unit>` or `Cannot truncate <value> to date
+    /// time with a time based unit.`).
+    pub fn truncation_unit_too_small(detail: impl Into<String>) -> Self {
+        Self::TruncationUnit {
+            condition: TruncationCondition::TooSmall,
+            detail: detail.into(),
+        }
+    }
+
+    /// A temporal truncation unit coarser than a time-of-day kind carries
+    /// ([`Self::TruncationUnit`] under [`TruncationCondition::TooLarge`]):
+    /// the detail is live's `Unit is too large to be used for
+    /// truncation`.
+    pub fn truncation_unit_too_large(detail: impl Into<String>) -> Self {
+        Self::TruncationUnit {
+            condition: TruncationCondition::TooLarge,
+            detail: detail.into(),
+        }
     }
 
     pub fn arithmetic(failure: ArithmeticFailure) -> Self {
@@ -445,51 +699,17 @@ impl Error {
         Self::Cancelled
     }
 
+    /// The statement-deadline error (see [`crate::deadline`]).
+    pub fn timed_out(limit: std::time::Duration, requested: bool) -> Self {
+        Self::TimedOut {
+            // Rounded up, so a sub-millisecond budget reads `1ms`, never `0s`.
+            limit_ms: u64::try_from(limit.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX),
+            requested,
+        }
+    }
+
     pub fn conflict() -> Self {
         Self::Conflict
-    }
-
-    pub fn capacity(used: u64, limit: u64) -> Self {
-        Self::Capacity {
-            used,
-            limit,
-            kind: CapacityKind::Graph,
-        }
-    }
-
-    /// The ADR-0463 expression refusal: one allocation of `bytes` exceeds
-    /// `limit`. The Display is the plain-language line the user sees — what
-    /// was built, in MB/GB, and the one action — never the internal
-    /// bytes/slots vocabulary.
-    pub fn capacity_expression(bytes: u64, limit: u64) -> Self {
-        Self::Capacity {
-            used: bytes,
-            limit,
-            kind: CapacityKind::Expression,
-        }
-    }
-
-    /// The ADR-0494 per-record WAL payload cap refusal: the bounded
-    /// serializer stopped at `counted` bytes — a lower bound of the record
-    /// the statement tried to commit — against the `limit` the check
-    /// consulted (`WAL_PAYLOAD_CAP_BYTES` at both refusal sites).
-    pub fn capacity_wal_payload(counted: u64, limit: u64) -> Self {
-        Self::Capacity {
-            used: counted,
-            limit,
-            kind: CapacityKind::WalPayload,
-        }
-    }
-
-    /// The shortest-path endpoint refusal: the bounded candidate scan
-    /// stopped at `counted` matches (a lower bound) against the `limit` it
-    /// consulted.
-    pub fn capacity_seek_candidates(counted: u64, limit: u64) -> Self {
-        Self::Capacity {
-            used: counted,
-            limit,
-            kind: CapacityKind::SeekCandidates,
-        }
     }
 
     /// A processing control refused work. The display text names the
@@ -521,7 +741,7 @@ impl Error {
     /// The token receipt attached to a resource-limit error, when the
     /// refusal came from token admission.
     pub fn receipt(&self) -> Option<&crate::tokens::ExecutionReceipt> {
-        match self {
+        match self.unlocated() {
             Self::ResourceLimit { receipt, .. } => receipt.as_ref(),
             _ => None,
         }
@@ -529,6 +749,17 @@ impl Error {
 
     pub fn storage(msg: impl Into<String>) -> Self {
         Self::Storage(msg.into())
+    }
+
+    /// A folder codec's refusal, naming the codec's format.
+    pub fn codec_refused(
+        codec: impl Into<String>,
+        error: relate_model::folder_codec::CodecError,
+    ) -> Self {
+        Self::CodecRefused {
+            codec: codec.into(),
+            error,
+        }
     }
 
     pub fn io(msg: impl Into<String>) -> Self {
@@ -539,29 +770,41 @@ impl Error {
         Self::Internal(msg.into())
     }
 
-    /// The pinned class token and detail payload of the seven typed detail
-    /// variants ([`Error::UniquenessViolation`],
+    /// The pinned class token and detail payload of the eight typed
+    /// detail variants ([`Error::UniquenessViolation`],
     /// [`Error::ProcedureNotFound`], [`Error::InvalidArgumentType`],
     /// [`Error::TypeError`], [`Error::ParameterMissing`],
-    /// [`Error::DatabaseNotFound`], [`Error::ArgumentValue`]), single-sourced
+    /// [`Error::DatabaseNotFound`], [`Error::ArgumentValue`],
+    /// [`Error::TruncationUnit`]), single-sourced
     /// beside the Display attributes that own the same tokens so consumers
     /// classify and re-render the legacy bare text without re-spelling
     /// them. The detail borrows where the variant stores it verbatim and is
     /// owned where Display composes it (the uniqueness violation's
-    /// `` `<name>` uniqueness ``, the CE `Graph not found: <name>`).
-    /// [`Error::ArgumentValue`] is the one exception to the first element
-    /// being a class: its token is the argument-fault *kind* the variant
-    /// carries, so a consumer that wants that variant's class reads the
+    /// `` `<name>` uniqueness (label …, properties …) ``, the CE `Graph not found: <name>`).
+    /// [`Error::ArgumentValue`] and [`Error::TruncationUnit`] are the two
+    /// exceptions to the first element being a class: their token is the
+    /// *kind* the variant's typed condition carries (the argument
+    /// fault's, the truncation condition's), so a consumer that wants
+    /// those variants' class reads the
     /// engine's error classification instead.
     /// `None` for every other class.
     pub fn typed_detail(&self) -> Option<(&'static str, Cow<'_, str>)> {
-        match self {
-            Error::UniquenessViolation { name } => Some((
+        match self.unlocated() {
+            Error::UniquenessViolation {
+                name,
+                label,
+                properties,
+            } => Some((
                 CONSTRAINT_VALIDATION_FAILED,
-                Cow::Owned(uniqueness_detail(name)),
+                Cow::Owned(uniqueness_detail(name, label, properties)),
             )),
-            Error::ArgumentValue { kind, detail } => {
-                Some((kind.as_str(), Cow::Borrowed(detail.as_str())))
+            Error::ArgumentValue { fault, detail } => {
+                Some((fault.kind().as_str(), Cow::Borrowed(detail.as_str())))
+            }
+            // The truncation condition's kind row is the token — the same
+            // condition-carrying answer as [`Error::ArgumentValue`].
+            Error::TruncationUnit { condition, detail } => {
+                Some((condition.kind().as_str(), Cow::Borrowed(detail.as_str())))
             }
             Error::DatabaseNotFound { name } => Some((
                 ErrorKind::DatabaseNotFound.as_str(),
@@ -583,11 +826,11 @@ impl Error {
 
     /// The legacy bare detail text — `<Token>: <detail>` — of the typed
     /// detail variants, exactly as the stringly `Type`/`Semantic` payloads
-    /// spelled it. Built on [`Error::typed_detail`]; `None` for every
-    /// other class.
+    /// spelled it, composed through the one `token_prefixed` join.
+    /// Built on [`Error::typed_detail`]; `None` for every other class.
     pub fn typed_detail_text(&self) -> Option<String> {
         let (token, detail) = self.typed_detail()?;
-        Some(format!("{token}: {detail}"))
+        Some(token_prefixed(token, detail))
     }
 }
 
@@ -606,229 +849,6 @@ impl<T> From<std::sync::PoisonError<T>> for Error {
     fn from(err: std::sync::PoisonError<T>) -> Self {
         Self::internal(err.to_string())
     }
-}
-
-/// The pinned class token of a uniqueness-constraint violation, shared by
-/// [`Error::UniquenessViolation`]'s Display composition and
-/// [`Error::typed_detail`] so both spell it from one place.
-const CONSTRAINT_VALIDATION_FAILED: &str = "ConstraintValidationFailed";
-
-/// The Type-class Display prefix, shared by [`Error::Type`]'s attribute and
-/// the other Type-class details composed beside it (ADR-0338), so none of
-/// them can spell the class differently.
-const TYPE_ERROR_PREFIX: &str = "type error";
-
-/// The one spelling of the one-argument arity requirement shared by the
-/// planner's `FIXED_ARITY_FUNCTIONS` row and the executor's list-builtin
-/// backstop — the bare detail, without the `InvalidNumberOfArguments`
-/// class token, which each layer composes exactly once
-/// ([`Error::invalid_number_of_arguments`], or the typed channel).
-pub const FUNCTION_REQUIRES_ONE_ARGUMENT: &str = "function requires one argument";
-
-/// The one spelling of `length()`'s non-path argument rejection, shared by
-/// the planner's static rules and the executor's runtime backstop — the
-/// bare detail, without the `InvalidArgumentType` class token, which each
-/// layer composes (the [`FUNCTION_REQUIRES_ONE_ARGUMENT`] precedent).
-pub const LENGTH_REQUIRES_A_PATH: &str = "length() needs a path";
-
-/// The one spelling of `nullif()`'s two-argument arity requirement: the
-/// front-end static-argument check and the executor's implementation both
-/// state it from here, so the compile-time and runtime halves cannot drift
-/// (the [`FUNCTION_REQUIRES_ONE_ARGUMENT`] precedent).
-pub const NULLIF_REQUIRES_TWO_ARGUMENTS: &str = "nullif() requires two arguments";
-
-/// The one spelling of `format()`'s one-or-two-argument arity requirement,
-/// shared by the front-end check and the executor's implementation.
-pub const FORMAT_REQUIRES_ONE_OR_TWO_ARGUMENTS: &str = "format() requires one or two arguments";
-
-/// The one spelling of `vector()`'s three-argument arity requirement, shared
-/// by the front-end check and the executor's implementation.
-pub const VECTOR_REQUIRES_THREE_ARGUMENTS: &str = "vector() requires three arguments";
-
-/// One builtin's compile-phase arity contract: the accepted argument-count
-/// range together with the authored rejection *detail* (bare, without the
-/// class token). Declared in the shared contract layer so the front-end
-/// check, the planner's rule table and the executor's dispatch read one
-/// fact instead of a count and a message each.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ArityContract {
-    min: usize,
-    max: usize,
-    detail: &'static str,
-}
-
-impl ArityContract {
-    /// Exactly `count` arguments.
-    pub const fn exact(count: usize, detail: &'static str) -> Self {
-        Self {
-            min: count,
-            max: count,
-            detail,
-        }
-    }
-
-    /// Between `min` and `max` arguments, inclusive.
-    pub const fn range(min: usize, max: usize, detail: &'static str) -> Self {
-        Self { min, max, detail }
-    }
-
-    /// The least accepted argument count — the executor's dispatch gate
-    /// derives its row bounds from here, so the count has one home.
-    pub const fn min(self) -> usize {
-        self.min
-    }
-
-    /// The greatest accepted argument count (see [`Self::min`]).
-    pub const fn max(self) -> usize {
-        self.max
-    }
-
-    /// The authored rejection detail a call supplying `count` arguments
-    /// violates, or `None` when it satisfies the contract. The accept test
-    /// and the rejection travel together, so no consumer can pair them
-    /// wrongly; each layer composes the class token once around the detail.
-    pub fn violation(self, count: usize) -> Option<&'static str> {
-        if (self.min..=self.max).contains(&count) {
-            None
-        } else {
-            Some(self.detail)
-        }
-    }
-}
-
-/// `char_length()`/`character_length()`'s one-argument contract.
-pub const CHAR_LENGTH_ARITY: ArityContract =
-    ArityContract::exact(1, FUNCTION_REQUIRES_ONE_ARGUMENT);
-
-/// `nullif()`'s two-argument contract.
-pub const NULLIF_ARITY: ArityContract = ArityContract::exact(2, NULLIF_REQUIRES_TWO_ARGUMENTS);
-
-/// `format()`'s one-or-two-argument contract.
-pub const FORMAT_ARITY: ArityContract =
-    ArityContract::range(1, 2, FORMAT_REQUIRES_ONE_OR_TWO_ARGUMENTS);
-
-/// `vector()`'s three-argument contract.
-pub const VECTOR_ARITY: ArityContract = ArityContract::exact(3, VECTOR_REQUIRES_THREE_ARGUMENTS);
-
-/// The one negative-`SKIP`/`LIMIT` detail, shared by the front end's
-/// compile-time rule, the planner's rule and the executor's runtime guard:
-/// the layer that fires decides the class, never the wording.
-pub const NEGATIVE_PAGE_BOUND_DETAIL: &str = "SKIP/LIMIT must be non-negative";
-
-/// [`NEGATIVE_PAGE_BOUND_DETAIL`] under its pinned `NegativeIntegerArgument`
-/// token — the one composition both stringly layers use: the planner wraps
-/// it in the compile-time `Syntax` class, the executor's runtime guard in its
-/// `Execution` class.
-pub fn negative_page_bound_text() -> String {
-    kind_prefixed(
-        ErrorKind::NegativeIntegerArgument,
-        NEGATIVE_PAGE_BOUND_DETAIL,
-    )
-}
-
-/// The arity contract shared across the front-end check, the planner's rule
-/// table and the executor's dispatch, by lowercased builtin name. `None` for
-/// a name with no cross-layer contract (its arity, if any, is owned by one
-/// layer alone).
-pub fn builtin_arity(name: &str) -> Option<ArityContract> {
-    Some(match name {
-        "char_length" | "character_length" => CHAR_LENGTH_ARITY,
-        "nullif" => NULLIF_ARITY,
-        "format" => FORMAT_ARITY,
-        "vector" => VECTOR_ARITY,
-        _ => return None,
-    })
-}
-
-/// The one spelling of the wrong-type sentence the 22N01 argument errors
-/// and the SEARCH validators share. The expected set is the caller's own
-/// signature; the actual type name is the caller's vocabulary
-/// ([`crate::value_type_name`], or a SEARCH source-kind display name).
-pub fn expected_type_detail(expected: &str, actual: &str) -> String {
-    format!("Expected the value to be of type {expected}, but was of type {actual}")
-}
-
-/// [`Error::Type`]'s Display: the shared Type-class prefix and the detail.
-fn type_error_display(detail: &str) -> String {
-    format!("{TYPE_ERROR_PREFIX}: {detail}")
-}
-
-/// [`Error::InvalidArgumentType`]'s Display: [`type_error_display`] with the
-/// variant's pinned detail token, so the class prefix comes from the one
-/// [`TYPE_ERROR_PREFIX`].
-fn invalid_argument_type_display(detail: &str) -> String {
-    format!(
-        "{}: {detail}",
-        type_error_display(ErrorKind::InvalidArgumentType.as_str())
-    )
-}
-
-/// [`Error::TypeError`]'s Display: [`type_error_display`] with the
-/// variant's pinned detail token, on the same one [`TYPE_ERROR_PREFIX`].
-fn type_error_variant_display(detail: &str) -> String {
-    format!(
-        "{}: {detail}",
-        type_error_display(ErrorKind::TypeError.as_str())
-    )
-}
-
-/// [`Error::Arithmetic`]'s Display: the historical rendering of each
-/// [`ArithmeticFailure`] — [`type_error_display`] for the two division
-/// failures, the bare `ArithmeticError: …` payload for rounding (ADR-0307,
-/// ADR-0338).
-fn arithmetic_detail(failure: &ArithmeticFailure) -> String {
-    match failure {
-        ArithmeticFailure::DivisionByZero | ArithmeticFailure::ModuloByZero => {
-            type_error_display(failure.detail())
-        }
-        ArithmeticFailure::RoundingNecessary => failure.detail().to_string(),
-    }
-}
-
-/// The pinned `` `<name>` uniqueness `` detail of a uniqueness violation,
-/// shared by the Display composition and [`Error::typed_detail`].
-fn uniqueness_detail(name: &str) -> String {
-    format!("`{name}` uniqueness")
-}
-
-/// The bare `ConstraintValidationFailed` detail of a uniqueness violation —
-/// [`Error::UniquenessViolation`]'s Display without the `semantic error: `
-/// prefix, for error composition that embeds the violation's message.
-pub fn uniqueness_violation_detail(name: &str) -> String {
-    format!(
-        "{CONSTRAINT_VALIDATION_FAILED}: {}",
-        uniqueness_detail(name)
-    )
-}
-
-/// The CE text of an unknown graph, `Graph not found: <name>` — the one
-/// place it lives; [`Error::DatabaseNotFound`]'s Display and typed detail
-/// compose it (moved here from `ce_messages` so the dependency stays
-/// one-way `ce_messages -> error.rs`).
-fn graph_not_found_text(name: &str) -> String {
-    format!("Graph not found: {name}")
-}
-
-/// [`Error::DatabaseNotFound`]'s Display without the `semantic error: `
-/// prefix — its [`Error::typed_detail_text`], composed from the typed
-/// kind token and the CE text (ADR-0149).
-fn database_not_found_detail(name: &str) -> String {
-    kind_prefixed(ErrorKind::DatabaseNotFound, graph_not_found_text(name))
-}
-
-/// The one composition of a kind token and its detail —
-/// `"<Kind>: <detail>"` — used by every kind-carrying constructor in this
-/// module.
-fn kind_prefixed(kind: ErrorKind, detail: impl Into<String>) -> String {
-    format!("{}: {}", kind.as_str(), detail.into())
-}
-
-/// The one `<ctx> requires a boolean` detail, shared by the runtime
-/// ([`Error::requires_boolean`]) and compile-time
-/// ([`Error::static_requires_boolean`]) constructors so the wording cannot
-/// drift between the planner's and the executor's requiring sites.
-fn requires_boolean_detail(ctx: &str) -> String {
-    format!("{ctx} requires a boolean")
 }
 
 /// The arithmetic failures the executor raises (ADR-0307), typed so a

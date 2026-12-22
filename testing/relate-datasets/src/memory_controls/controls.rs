@@ -13,13 +13,18 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::bolt::Session;
 use crate::memory_controls::harness::{
-    connect_addr, finish, CaseReport, Config, Sample, ServeLimits, Server,
+    connect_addr, finish, CaseKind, CaseMeasures, CaseReport, Config, ControlCase, Sample,
+    ServeLimits, Server,
 };
 use crate::processing_graph;
+use relate_test_support::bolt::client::Session;
 
-const REPEATS: usize = 3;
+pub(crate) const REPEATS: usize = 3;
+pub(crate) const MIXED_CAP: u64 = 2;
+pub(crate) const UNLIMITED_REPEATS: usize = 2;
+pub(crate) const UNLIMITED_SESSIONS: usize = 129;
+pub(crate) const ACTIVE_QUERY_CAP: u64 = 4;
 const HOLD_MS: u64 = 400;
 /// The holder keeps its reservation for this long so the review write
 /// arrives while that reservation is still charged, including when the
@@ -32,15 +37,16 @@ pub(crate) fn case_connections(cfg: &Config) -> Result<CaseReport, String> {
         &cfg.serve_bin,
         &store,
         ServeLimits {
-            max_connections: Some(2),
+            max_connections: Some(MIXED_CAP),
             http: true,
             hold_ms: Some(HOLD_MS),
             ..ServeLimits::default()
         },
     )?;
-    let (baseline, cold, logical) = load_ledger(&server, cfg.controls.ledger(), true, u64::MAX)?;
+    let (baseline, cold, logical) = load_ledger(&server, cfg.controls.ledger())?;
     let session_cost = server.session_cost(cold.rss)?;
     let mut idles = Vec::new();
+    let cap_log = format!("bolt: --max-connections {MIXED_CAP} reached");
     for _ in 0..REPEATS {
         let mut held = connect_addr(server.bolt()).map_err(|err| {
             format!(
@@ -60,8 +66,6 @@ pub(crate) fn case_connections(cfg: &Config) -> Result<CaseReport, String> {
         started_rx
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| format!("http query did not connect\n{}", server.log_text()))?;
-        // The Bolt write already logged one admit hold. The HTTP read logs
-        // the second while it holds the remaining connection slot.
         server.expect_log_count("query admit hold:", 2)?;
         if Session::connect(server.bolt()).is_ok() {
             drop(held);
@@ -73,25 +77,28 @@ pub(crate) fn case_connections(cfg: &Config) -> Result<CaseReport, String> {
                 server.log_text()
             ));
         }
-        server.expect_log("bolt: --max-connections 2 reached")?;
+        server.expect_log(&cap_log)?;
         drop(held);
-        let _reopened = connect_when_admitted(server.bolt())?;
+        let reopened = connect_when_admitted(server.bolt())?;
         request
             .join()
             .map_err(|_| "http query thread panicked".to_string())?
             .map_err(|err| format!("held http query failed: {err}"))?;
-        drop(_reopened);
+        drop(reopened);
         idles.push(server.sample()?.rss);
     }
     finish(
-        "connection-cap",
+        ControlCase::ConnectionCap.as_str(),
+        CaseKind::Control,
         &server,
-        baseline,
-        cold,
-        logical,
-        session_cost,
-        2,
-        idles,
+        CaseMeasures {
+            baseline,
+            cold,
+            graph_logical_bytes: logical,
+            session_cost,
+            max_connections: MIXED_CAP,
+            idle_rss_bytes: idles,
+        },
         "accept-then-close",
     )
 }
@@ -102,16 +109,15 @@ pub(crate) fn case_unlimited(cfg: &Config) -> Result<CaseReport, String> {
         &cfg.serve_bin,
         &store,
         ServeLimits {
-            // Pass 0 through. An absent flag is the server default of 128.
             max_connections: Some(0),
             ..ServeLimits::default()
         },
     )?;
-    let (baseline, cold, logical) = load_ledger(&server, cfg.controls.ledger(), true, u64::MAX)?;
+    let (baseline, cold, logical) = load_ledger(&server, cfg.controls.ledger())?;
     let mut idles = Vec::new();
-    for _ in 0..2 {
-        let mut open = Vec::with_capacity(129);
-        for n in 1..=129 {
+    for _ in 0..UNLIMITED_REPEATS {
+        let mut open = Vec::with_capacity(UNLIMITED_SESSIONS);
+        for n in 1..=UNLIMITED_SESSIONS {
             open.push(connect_addr(server.bolt()).map_err(|err| {
                 format!(
                     "connection {n} was refused without a cap: {err}\n{}",
@@ -125,15 +131,18 @@ pub(crate) fn case_unlimited(cfg: &Config) -> Result<CaseReport, String> {
         idles.push(server.sample()?.rss);
     }
     finish(
-        "unlimited-connections",
+        ControlCase::UnlimitedConnections.as_str(),
+        CaseKind::Control,
         &server,
-        baseline,
-        cold,
-        logical,
-        0,
-        0,
-        idles,
-        "connection 129 accepted",
+        CaseMeasures {
+            baseline,
+            cold,
+            graph_logical_bytes: logical,
+            session_cost: 0,
+            max_connections: 0,
+            idle_rss_bytes: idles,
+        },
+        &format!("connection {UNLIMITED_SESSIONS} accepted"),
     )
 }
 
@@ -153,19 +162,15 @@ fn pool_for_the_overlap() -> u64 {
 pub(crate) fn case_active_queries(cfg: &Config) -> Result<CaseReport, String> {
     let store = cfg.store.join("active");
     let limits = ServeLimits {
-        max_connections: Some(4),
+        max_connections: Some(ACTIVE_QUERY_CAP),
         concurrent_logical_workspace_limit: Some(pool_for_the_overlap()),
         hold_ms: Some(OVERLAP_HOLD_MS),
         ..ServeLimits::default()
     };
-    // The ledger load retains far more than the overlap pool. Load with
-    // admission off, then reopen under the pool the overlap probes.
     let logical = {
         let server = Server::start(&cfg.serve_bin, &store, ServeLimits::default())?;
-        let mut session = connect_addr(server.bolt())?;
-        processing_graph::load(&mut session, cfg.controls.ledger(), true, u64::MAX)?;
-        drop(session);
-        crate::processing_logical::logical_bytes(&server)?
+        let (_, _, logical) = load_ledger(&server, cfg.controls.ledger())?;
+        logical
     };
     let baseline = {
         let empty = cfg.store.join("active-empty");
@@ -178,9 +183,6 @@ pub(crate) fn case_active_queries(cfg: &Config) -> Result<CaseReport, String> {
     let mut idles = Vec::new();
     let mut failure = String::new();
     for _ in 0..REPEATS {
-        // Each repeat waits for its own hold line. A count of one matches
-        // the previous repeat's line and lets the write run with the pool
-        // already free.
         let seen = server.log_text().matches("query admit hold:").count();
         let addr = server.bolt().to_string();
         let holder = thread::spawn(move || {
@@ -218,14 +220,17 @@ pub(crate) fn case_active_queries(cfg: &Config) -> Result<CaseReport, String> {
         idles.push(server.sample()?.rss);
     }
     finish(
-        "concurrent-logical-workspace-limit",
+        ControlCase::ConcurrentLogicalWorkspaceLimit.as_str(),
+        CaseKind::Control,
         &server,
-        baseline,
-        cold,
-        logical,
-        session_cost,
-        4,
-        idles,
+        CaseMeasures {
+            baseline,
+            cold,
+            graph_logical_bytes: logical,
+            session_cost,
+            max_connections: ACTIVE_QUERY_CAP,
+            idle_rss_bytes: idles,
+        },
         &failure,
     )
 }
@@ -236,9 +241,8 @@ fn connect_when_admitted(addr: &str) -> Result<Session, String> {
     loop {
         match connect_addr(addr) {
             Ok(session) => return Ok(session),
-            Err(err) if Instant::now() < deadline => {
+            Err(_) if Instant::now() < deadline => {
                 thread::sleep(Duration::from_millis(20));
-                let _ = err;
             }
             Err(err) => return Err(err),
         }
@@ -248,13 +252,11 @@ fn connect_when_admitted(addr: &str) -> Result<Session, String> {
 fn load_ledger(
     server: &Server,
     ledger: crate::processing_graph::Ledger,
-    indexes: bool,
-    max_entities: u64,
 ) -> Result<(Sample, Sample, u64), String> {
     let baseline = server.sample()?;
     let mut session = connect_addr(server.bolt())?;
-    processing_graph::load(&mut session, ledger, indexes, max_entities)?;
-    let logical = crate::processing_logical::logical_bytes(server)?;
+    processing_graph::load(&mut session, ledger, true, u64::MAX)?;
+    let logical = super::logical::logical_bytes(server)?;
     drop(session);
     Ok((baseline, server.sample()?, logical))
 }

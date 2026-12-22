@@ -11,32 +11,70 @@ use relate_ir::PathPattern;
 use crate::ctx::ExecCtx;
 use crate::overlay::ExecGraph;
 use crate::pattern_walk::{
-    bind_reconstructed_path, bind_rung_name, binding, pattern_node_ok, rel_list_binding, Binding,
-    PathRow, RelFilter, RelHop, UsedRels, VarWalk, WalkLadder,
+    bind_reconstructed_path, bind_rung_name, binding, pattern_node_ok, rel_pattern_binding,
+    Binding, LadderArm, PathRow, RelFilter, RelHop, RelPatternBinding, UsedRels, VarWalk,
+    WalkLadder,
 };
 use crate::row::{Row, RowRung};
 
 use crate::pattern_walk::resolved_endpoints_exist;
 
-/// The row sink `walk_pattern`/`walk_rel` share: the collected rows plus
-/// an optional cap. `full()` gates every recursion level, so a cap of 1
-/// is LABS-246's limit-1 existence walk — it stops at the first full
-/// match; `None` collects all matches. (Bundled to stay under
+/// The row sink `walk_pattern`/`walk_rel` share. `full()` gates every
+/// recursion level: a kept sink with a cap of 1 is LABS-246's limit-1
+/// existence walk — it stops at the first full match; no cap collects all
+/// matches, and a fold sink never fills. (Bundled to stay under
 /// `clippy::too_many_arguments`.)
 pub(crate) struct Collect<'a> {
-    limit: Option<usize>,
-    out: &'a mut Vec<Row>,
+    out: RowSink<'a>,
+}
+
+/// Where a complete match goes: kept in a vector, or folded into the
+/// caller's accumulator as it emerges (ADR-0555) so the walk retains no row.
+enum RowSink<'a> {
+    /// Rows kept in `out`, the walk stopping at `limit` when set.
+    Keep {
+        out: &'a mut Vec<Row>,
+        limit: Option<usize>,
+    },
+    Fold(&'a mut dyn FnMut(Row) -> Result<()>),
 }
 
 impl Collect<'_> {
     fn full(&self) -> bool {
-        self.limit.is_some_and(|l| self.out.len() >= l)
+        match &self.out {
+            RowSink::Keep { out, limit } => limit.is_some_and(|l| out.len() >= l),
+            RowSink::Fold(_) => false,
+        }
+    }
+
+    fn push(&mut self, row: Row) -> Result<()> {
+        match &mut self.out {
+            RowSink::Keep { out, .. } => {
+                out.push(row);
+                Ok(())
+            }
+            RowSink::Fold(fold) => fold(row),
+        }
     }
 }
 
-/// The walk setup `collect_pattern_rows` and `pattern_exists` share:
-/// `limit` is the only difference — `None` collects every match, `Some(n)`
-/// stops at the first n (LABS-246's existence walk passes `Some(1)`).
+fn path_binding_mismatch(path: &PathPattern, row: &Row) -> bool {
+    path.nodes
+        .iter()
+        .any(|np| matches!(binding(np, row), Binding::Mismatch))
+        || path.rels.iter().any(|rp| {
+            matches!(
+                rel_pattern_binding(rp, row),
+                RelPatternBinding::One(Binding::Mismatch)
+                    | RelPatternBinding::Trail(Binding::Mismatch)
+            )
+        })
+}
+
+/// The walk setup `fold_pattern_rows` and `pattern_exists` share: the
+/// [`RowSink`] is the only difference — a kept sink collects every match
+/// (or stops at its `limit`, LABS-246's existence walk passes `Some(1)`), a
+/// fold sink streams each match to the caller.
 /// The walk's binding-schema ladder is precomputed here, once per walk,
 /// before the candidate loop; every per-candidate bind stamps a rung
 /// instead of rebuilding a schema. The ladder is total over every
@@ -48,16 +86,25 @@ fn walk_collect(
     row: &Row,
     path: &PathPattern,
     params: &BTreeMap<String, Value>,
-    cypher_version: Option<u32>,
-    limit: Option<usize>,
-) -> Result<Vec<Row>> {
+    out: RowSink<'_>,
+) -> Result<()> {
+    let mut collect = Collect { out };
     if path.nodes.is_empty() {
-        return Ok(vec![row.clone()]);
+        return collect.push(row.clone());
+    }
+    if path_binding_mismatch(path, row) {
+        return Ok(());
     }
     // The eval walk's ladder: the forward (k=0) arm of the one ladder
     // build (pattern_walk), node-named false — the eval walk binds no
     // anonymous `__node{idx}` stubs.
-    let ladder = WalkLadder::new(row, path, None, false);
+    let ladder = WalkLadder::new(
+        &graph.seat_prefixes(),
+        row,
+        path,
+        LadderArm::Cheapest(0),
+        false,
+    );
     // LABS-801: the path's rel filters resolve once per walk, beside the
     // ladder — the frames below index them by rel position, never
     // re-resolve per arrival.
@@ -66,9 +113,8 @@ fn walk_collect(
         .iter()
         .map(|rp| RelFilter::resolve(graph, rp))
         .collect();
-    let mut out = Vec::new();
     walk_pattern(
-        ExecCtx::new(graph, params, cypher_version),
+        ExecCtx::new(graph, params),
         path,
         &ladder,
         &rel_filters,
@@ -76,22 +122,21 @@ fn walk_collect(
         row.clone(),
         UsedRels::new(),
         None,
-        &mut Collect {
-            limit,
-            out: &mut out,
-        },
-    )?;
-    Ok(out)
+        &mut collect,
+    )
 }
 
-pub(crate) fn collect_pattern_rows(
+/// The walk's one spelling (ADR-0555): each complete match is handed to
+/// `fold` as the walk reaches it, so the consumer keeps what it needs and
+/// the walk retains no row.
+pub(crate) fn fold_pattern_rows(
     graph: &ExecGraph<'_>,
     row: &Row,
     path: &PathPattern,
     params: &BTreeMap<String, Value>,
-    cypher_version: Option<u32>,
-) -> Result<Vec<Row>> {
-    walk_collect(graph, row, path, params, cypher_version, None)
+    fold: &mut dyn FnMut(Row) -> Result<()>,
+) -> Result<()> {
+    walk_collect(graph, row, path, params, RowSink::Fold(fold))
 }
 
 /// LABS-246: boolean existence for a pattern predicate — the anchored
@@ -99,22 +144,32 @@ pub(crate) fn collect_pattern_rows(
 /// limit-1 walk that stops at the first full match for every shape the
 /// probe rejects (multi-hop, var-length, named path, GPM-free or not,
 /// pre-bound rel, no row-bound endpoint). Existence never materializes
-/// more than one row; [`collect_pattern_rows`] is for consumers that
-/// need the matches themselves.
+/// more than one row; [`fold_pattern_rows`] is for consumers that need
+/// the matches themselves.
 pub(crate) fn pattern_exists(
     graph: &ExecGraph<'_>,
     row: &Row,
     path: &PathPattern,
     params: &BTreeMap<String, Value>,
-    cypher_version: Option<u32>,
 ) -> Result<bool> {
-    if let Some(hit) = resolved_endpoints_exist(graph, row, path, params, cypher_version)? {
+    if let Some(hit) = resolved_endpoints_exist(graph, row, path, params)? {
         return Ok(hit);
     }
     if path.nodes.is_empty() {
         return Ok(true);
     }
-    Ok(!walk_collect(graph, row, path, params, cypher_version, Some(1))?.is_empty())
+    let mut out = Vec::new();
+    walk_collect(
+        graph,
+        row,
+        path,
+        params,
+        RowSink::Keep {
+            out: &mut out,
+            limit: Some(1),
+        },
+    )?;
+    Ok(!out.is_empty())
 }
 
 /// `collect` carries the row sink and its cap: once `collect.full()`
@@ -134,12 +189,7 @@ fn walk_pattern(
     forced: Option<NodeId>,
     collect: &mut Collect<'_>,
 ) -> Result<()> {
-    let ExecCtx {
-        graph,
-        params,
-        cypher_version,
-        ..
-    } = ctx;
+    let ExecCtx { graph, params, .. } = ctx;
     let np = &path.nodes[node_idx];
     // The one boundary spelling of "a rel follows this node" (F-1-10's
     // third-spelling fix): hoisted once, read by the prune below, the
@@ -154,47 +204,22 @@ fn walk_pattern(
         hop_bounds: crate::pattern_walk::hop_bounds(rp),
         filter: &filters[node_idx],
     });
-    // The var-length rel's row binding, hoisted with the boundary it
-    // rides on (loop-invariant: the node binding the loop computes
-    // cannot touch the rel variable) — the same classification the exec
-    // dispatch reads, dispatched the same way (LABS-811): `Mismatch` (a
-    // null or malformed list) prunes before the walk enumerates a space
-    // whose every offer would reject; `Bound` walks exactly the
-    // pre-bound trail instead of enumerating every trail to reconcile
-    // one; every other arm takes the free enumeration.
-    let bound_trail = match &step {
-        Some(step) if step.rp.var_length => match rel_list_binding(step.rp, &row) {
-            Binding::Bound(ids) => Some(ids),
-            Binding::Mismatch => return Ok(()),
-            _ => None,
+    let descent = match &step {
+        None => Descent::Terminal,
+        Some(step) => match rel_pattern_binding(step.rp, &row) {
+            RelPatternBinding::Trail(Binding::Bound(ids)) => Descent::Trail { step, ids },
+            RelPatternBinding::One(Binding::Bound(id)) => Descent::Trail {
+                step,
+                ids: vec![id],
+            },
+            RelPatternBinding::Trail(Binding::Mismatch)
+            | RelPatternBinding::One(Binding::Mismatch) => return Ok(()),
+            RelPatternBinding::Trail(Binding::Unbound(_) | Binding::Anonymous)
+            | RelPatternBinding::One(Binding::Unbound(_) | Binding::Anonymous) => {
+                Descent::Rel { step }
+            }
         },
-        _ => None,
     };
-    // The descent's one state (F-1-7), derived once per frame from the
-    // step and its trail: `descend_candidate` matches it exhaustively,
-    // and the former Option pair's unreachable `(None, Some)` corner
-    // cannot be constructed.
-    let descent = match (&step, bound_trail.as_ref()) {
-        (Some(step), Some(ids)) => Descent::Trail {
-            step,
-            ids: ids.as_slice(),
-        },
-        (Some(step), None) => Descent::Rel { step },
-        (None, _) => Descent::Terminal,
-    };
-    // The one node-binding classification (`pattern_walk::binding`,
-    // LABS-668's vocabulary), hoisted out of the candidate loop — it
-    // reads only the pattern and the pre-walk row, and every candidate
-    // is decided through the ONE admission table
-    // ([`Binding::accepts`], spelled once in the vocabulary) plus the
-    // unbound bind below: a row-bound variable accepts only its own id
-    // and keeps its row binding, a null or non-node binding accepts
-    // nothing, an absent or nameless variable accepts every candidate,
-    // and only an unbound variable binds — so a future `Binding`
-    // variant forces its decision in the one table, not implicitly
-    // through a partial read. A `Mismatch` is dead — one spelling of
-    // the rel-side prune's rule: return before the seek, the walk
-    // would reject every candidate anyway.
     let node_binding = binding(np, &row);
     if matches!(node_binding, Binding::Mismatch) {
         return Ok(());
@@ -206,7 +231,7 @@ fn walk_pattern(
     let candidates = if let Some(id) = forced {
         vec![id]
     } else {
-        pattern_node_candidates(graph, np, &row, params, cypher_version)?
+        pattern_node_candidates(graph, np, &row, params)?
     };
     // The node bind's rung, resolved once for the whole candidate loop.
     let node_rung = &ladder.node[node_idx];
@@ -215,7 +240,7 @@ fn walk_pattern(
             return Ok(());
         }
         graph.cancel_tick()?;
-        if !pattern_node_ok(graph, id, np, &row, params, cypher_version)? {
+        if !pattern_node_ok(graph, id, np, &row, params)? {
             continue;
         }
         let mut row2 = row.clone();
@@ -238,7 +263,7 @@ fn walk_pattern(
             v.with_str(|name| bind_rung_name(&mut row2, name, graph.node_value(id), node_rung));
         }
         descend_candidate(
-            ctx, path, ladder, filters, node_idx, descent, id, row2, &used, collect,
+            ctx, path, ladder, filters, node_idx, &descent, id, row2, &used, collect,
         )?;
     }
     Ok(())
@@ -254,11 +279,6 @@ struct RelStep<'a> {
     filter: &'a RelFilter,
 }
 
-/// The descent's one step state (F-1-7): the terminal path-bind, the rel
-/// walk, or the pre-bound trail walk — one enum where an `Option` pair
-/// with an unreachable `(None, Some)` corner used to sit, so the
-/// three-way state cannot be spelled any other way.
-#[derive(Clone, Copy)]
 enum Descent<'a> {
     Terminal,
     Rel {
@@ -266,7 +286,7 @@ enum Descent<'a> {
     },
     Trail {
         step: &'a RelStep<'a>,
-        ids: &'a [RelId],
+        ids: Vec<RelId>,
     },
 }
 
@@ -282,18 +302,13 @@ fn descend_candidate(
     ladder: &WalkLadder,
     filters: &[RelFilter],
     node_idx: usize,
-    descent: Descent<'_>,
+    descent: &Descent<'_>,
     id: NodeId,
     mut row2: Row,
     used: &UsedRels,
     collect: &mut Collect<'_>,
 ) -> Result<()> {
-    let ExecCtx {
-        graph,
-        params,
-        cypher_version,
-        ..
-    } = ctx;
+    let ExecCtx { graph, params, .. } = ctx;
     match descent {
         // A pre-bound trail is the only trail this rel can bind: walk exactly
         // it, never the enumeration that would reconcile one trail out of the
@@ -312,7 +327,7 @@ fn descend_candidate(
                     used: used.clone(),
                 },
                 step.filter,
-                ids,
+                ids.as_slice(),
                 collect,
             )
         }),
@@ -323,17 +338,11 @@ fn descend_candidate(
             // later in the same pattern (CIP-17/CIP-18 5.2.1). The shared
             // inline-predicate checker (`eval::predicates::inline_predicates_ok`)
             // applies every element's `WHERE` and the path's own.
-            if !crate::eval::inline_predicates_ok(
-                graph,
-                std::slice::from_ref(path),
-                &row2,
-                params,
-                cypher_version,
-            )? {
+            if !crate::eval::inline_predicates_ok(graph, std::slice::from_ref(path), &row2, params)?
+            {
                 return Ok(());
             }
-            collect.out.push(row2);
-            Ok(())
+            collect.push(row2)
         }
         // LABS-448: the walk phase — following relationships, the store
         // work behind the `Rels`/`Degree` kinds — through the one wrapper,
@@ -377,18 +386,12 @@ fn admit_for<'a>(
     ctx: ExecCtx<'a>,
     hop: RelHop<'a>,
 ) -> impl Fn(&Row, &UsedRels, &[RelId], NodeId, RelId) -> Result<Option<NodeId>> + 'a {
-    let ExecCtx {
-        graph,
-        params,
-        cypher_version,
-        ..
-    } = ctx;
+    let ExecCtx { graph, params, .. } = ctx;
     move |row, used, trail, current, rid| {
         crate::pattern_walk::admit_hop(
             graph,
             row,
             params,
-            cypher_version,
             hop,
             hop.pattern.direction,
             used,
@@ -491,7 +494,7 @@ fn walk_rel(
             filter,
         },
     );
-    let mut descend = |row: Row, used: UsedRels, current: NodeId| {
+    let mut descend = |row: Row, used: UsedRels, current: NodeId, _hops: u32| {
         walk_pattern(
             ctx,
             path,
@@ -547,10 +550,16 @@ pub(crate) fn bind_eval_path(
         row,
         rung,
         |row, nodes| {
-            if let Some(name) = crate::pattern_walk::node_bind_name(&path.nodes[0], 0, false) {
-                if let Some(Value::Node(n)) = row.get(&name) {
-                    nodes.push(graph.node(n.id).unwrap_or_else(|| (**n).clone()));
-                }
+            let first = crate::pattern_walk::node_bind_name(
+                &graph.seat_prefixes(),
+                &path.nodes[0],
+                0,
+                false,
+                |name| row.get(name),
+            )
+            .flatten();
+            if let Some(Value::Node(n)) = first {
+                nodes.push(graph.node(n.id).unwrap_or_else(|| (**n).clone()));
             }
         },
         |_, _, _| {},
@@ -573,7 +582,6 @@ pub(crate) fn pattern_node_candidates(
     np: &relate_ir::NodePattern,
     row: &Row,
     params: &BTreeMap<String, Value>,
-    cypher_version: Option<u32>,
 ) -> Result<Vec<NodeId>> {
-    crate::pattern_walk::node_candidates(graph, np, row, params, cypher_version, &[])
+    crate::pattern_walk::node_candidates(graph, np, row, params, &[])
 }

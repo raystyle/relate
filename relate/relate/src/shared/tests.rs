@@ -63,7 +63,9 @@ fn check_healthy_fails_closed_when_poisoned_while_recording_the_error() {
     let db = Database::open(":memory:").unwrap();
     let shared = db.shared();
     poison_with(&shared.follow_health, |slot| {
-        *slot = FollowHealth::Transient(Error::storage("injected follow error"));
+        *slot = FollowHealth::Live(LiveHealth::Transient(Error::storage(
+            "injected follow error",
+        )));
     });
     let err = shared.check_healthy().unwrap_err();
     assert!(matches!(err, Error::Internal(_)), "{err}");
@@ -76,7 +78,10 @@ fn failed_health_refuses_clear_and_transient_overwrites() {
     let db = Database::open(":memory:").unwrap();
     let shared = db.shared();
     shared.record_failure(Error::storage("transient"));
-    shared.record_permanent_failure(Error::storage("permanent follow failure"));
+    shared.record_recovery_failure(RecoveryFailure {
+        reload: Error::storage("permanent follow failure"),
+        apply: ApplyFailure::Apply(Error::storage("apply failure")),
+    });
     shared.clear_transient_failure();
     shared.record_failure(Error::storage("late transient"));
     let stored = stored_follow_error_text(&shared);
@@ -158,4 +163,63 @@ fn install_reloaded_with_a_poisoned_wal_lock_mutates_nothing() {
     // The WAL itself kept its LSN: the loaded WAL was not assigned.
     let wal = shared.wal.lock().unwrap_or_else(|err| err.into_inner());
     assert_eq!(wal.lsn, live_lsn);
+}
+
+/// ADR-0687: a graph replacement is the wholesale change no token footprint
+/// describes. The reload moves the full-invalidation epoch past every entry
+/// and re-bases the per-token table whole — the replacement graph's interner
+/// ids are unrelated to the installed graph's, so no stamp may cross the
+/// swap.
+#[test]
+fn install_reloaded_rebases_the_token_table_and_advances_the_epoch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let uri = path.to_str().unwrap();
+    let db = Database::open_with(uri, writable()).unwrap();
+    db.connect().unwrap().execute("CREATE (:Seed)").unwrap();
+    db.checkpoint().unwrap();
+    let shared = db.shared();
+    // The pair a reload would install, loaded beside the live store.
+    let (graph, wal) = open_store_readonly(&shared.store).unwrap();
+    // A later commit stamps its own token on the live table.
+    db.connect().unwrap().execute("CREATE (:Live)").unwrap();
+    let seed = crate::tests::label_id(&shared, "Seed");
+    let epoch_before = shared.lock_token_changes().epoch();
+    assert!(
+        shared.lock_token_changes().last_changed_label(seed) != 0,
+        "the seed commit stamped its label"
+    );
+
+    let publication = begin_reload_swap(&shared).unwrap();
+    shared
+        .install_reloaded(&publication, graph, wal, None)
+        .unwrap();
+    drop(publication);
+
+    let table = shared.lock_token_changes();
+    assert_eq!(table.epoch(), epoch_before + 1, "the swap moves the epoch");
+    assert_eq!(
+        table.last_changed_label(seed),
+        0,
+        "the replacement drops every slot"
+    );
+    assert!(table.stamped_labels().is_empty());
+    assert!(table.stamped_keys().is_empty());
+}
+
+/// A negative graph counter refuses the allocator advance with the typed
+/// error the open's counter read raises, never wrapping into a near-
+/// `u64::MAX` allocator.
+#[test]
+fn a_negative_graph_counter_refuses_the_allocator_advance() {
+    let db = Database::open(":memory:").unwrap();
+    let shared = db.shared();
+    let next_node_id = shared.next_node_id.load(Ordering::Relaxed);
+    let next = shared.graph.next_node_id();
+    shared.graph.set_next_node_id(-1);
+    let err = shared.advance_allocators().unwrap_err();
+    shared.graph.set_next_node_id(next);
+    assert!(matches!(err, Error::Internal(_)), "{err}");
+    assert_eq!(shared.next_node_id.load(Ordering::Relaxed), next_node_id);
+    assert!(shared.advance_allocators().is_ok());
 }

@@ -1,0 +1,52 @@
+{
+ "_source": {
+  "what": "Oracle answers for the nested-bodies workload at SF0.1. The five queries are IN-HOUSE shapes (no upstream query of this form exists) that compute one sum over the pinned store's 151,043 Comment rows through five call shapes, so every entry records the same single row: the answer this build returns, verified by execution 2026-12-08 (release build, reused store). Rows compare with the graph-benchmark-ldbc lane's no-coercion rules (answers::compare).",
+  "data": "the pinned graph-benchmark-ldbc store at SF0.1 (graph-benchmark-ldbc CsvBasic-StringDateFormatter, CC BY 4.0 \u2014 the same data the graph-benchmark-ldbc, pathdb, snb-bi and agg-stress lanes run; workloads/graph-benchmark-ldbc/data.sha256)",
+  "why": "an engine-self oracle, recorded so the ratchet catches an answer regression in any of the five call shapes (an inlined function, a CALL subquery, a local function or procedure) and so five entries that must agree cannot silently diverge; it is NOT an upstream answer and never stands in for one."
+ },
+ "n01-inline-expression": {
+  "rows": [
+   {
+    "s": 10205169
+   }
+  ],
+  "order_sensitive": false,
+  "query_sha256": "991bc8aff233507df56a41dec14f38f1efe9a66fc07992e92a213a83471d4fca"
+ },
+ "n02-expression-function": {
+  "rows": [
+   {
+    "s": 10205169
+   }
+  ],
+  "order_sensitive": false,
+  "query_sha256": "103515310f9307f2311b723606b59f1cd836dba40651ce4631cec5bbeffbe3f1"
+ },
+ "n03-call-subquery": {
+  "rows": [
+   {
+    "s": 10205169
+   }
+  ],
+  "order_sensitive": false,
+  "query_sha256": "66d531a1bac7b6977a5cac5809c43ed0922c7ef88373de1c88493f6c034693c1"
+ },
+ "n04-query-function": {
+  "rows": [
+   {
+    "s": 10205169
+   }
+  ],
+  "order_sensitive": false,
+  "query_sha256": "e8aee808693d058428d41793b32ffade13bed358855e03d50171fcf4c4ec53ba"
+ },
+ "n05-procedure": {
+  "rows": [
+   {
+    "s": 10205169
+   }
+  ],
+  "order_sensitive": false,
+  "query_sha256": "7b9c280ee54972d2cf3e447f9d8de410be7d7f9bd950a34e1271086995e7508a"
+ }
+}

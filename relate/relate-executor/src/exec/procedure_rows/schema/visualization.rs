@@ -43,19 +43,13 @@ pub(crate) fn schema_visualization_rows(
     if options.is_some_and(Value::is_null) {
         return Vec::new();
     }
-    // The CALL contract (`value_matches_proc_type` over the signature's
-    // `BOOLEAN|MAP`) admits exactly these shapes. `true` (and the omitted
-    // argument, and the legacy options MAP whose contents are ignored,
-    // ADR-0166) reports the full synthesized schema; `false` reports only
-    // the label combinations that exist in the data.
-    let include_synthesized = match options {
-        Some(Value::Bool(include)) => *include,
-        Some(Value::Map(_)) | None => true,
-        // Not reachable through `CALL`: `exec_registry_call` checks every
-        // argument against the signature's `BOOLEAN|MAP` before rows are
-        // produced. Fail closed on the reduced (non-synthesized) schema
-        // rather than guessing the whole one.
-        Some(_) => false,
+    // The CALL contract (`matches_normalized_type` over `BOOLEAN|MAP`) checks
+    // every argument before this producer runs; any non-matching value fails
+    // closed on the reduced (observed) schema.
+    let acc = match options {
+        Some(Value::Bool(true)) | Some(Value::Map(_)) | None => TripleAcc::synthesized(),
+        Some(Value::Bool(false)) => TripleAcc::observed(),
+        Some(_) => TripleAcc::observed(),
     };
     let mut labels = BTreeSet::new();
     for id in graph.all_node_ids() {
@@ -65,53 +59,120 @@ pub(crate) fn schema_visualization_rows(
         return Vec::new();
     }
 
-    // One virtual node per label. Neo4j's virtual nodes carry
-    // `{name, indexes, constraints}`: `name` is the honest label and
-    // `indexes`/`constraints` are read from the catalog at call time via
-    // the same overlay-aware accessors SHOW INDEXES/SHOW CONSTRAINTS
-    // render from (ADR-0166), so in-transaction DDL is visible here too.
-    // Relationship constraints render on no virtual node (Neo4j parity).
+    let mut counter: i64 = -1;
+    let (nodes, label_node_id) = label_nodes(graph, &labels, &mut counter);
+    let relationships = relationship_values(
+        &label_node_id,
+        relationship_triples(graph, acc),
+        &mut counter,
+    );
+
+    vec![BTreeMap::from([
+        ("nodes".into(), Value::List(nodes.into())),
+        ("relationships".into(), Value::List(relationships.into())),
+    ])]
+}
+
+type Triple = (String, String, String);
+
+/// One virtual node per label, ids allocated from `counter` downward, and
+/// the label-to-id map the relationship phase resolves its endpoints
+/// through. Neo4j's virtual nodes carry `{name, indexes, constraints}`:
+/// `name` is the honest label and `indexes`/`constraints` are read from the
+/// catalog at call time via the same overlay-aware accessors SHOW
+/// INDEXES/SHOW CONSTRAINTS render from (ADR-0166), so in-transaction DDL
+/// is visible here too. Relationship constraints render on no virtual node
+/// (Neo4j parity).
+fn label_nodes(
+    graph: &ExecGraph<'_>,
+    labels: &BTreeSet<String>,
+    counter: &mut i64,
+) -> (Vec<Value>, BTreeMap<String, i64>) {
     let catalog_indexes = graph.named_indexes();
     let catalog_constraints = graph.named_constraints();
-    let mut counter: i64 = -1;
     let mut label_node_id: BTreeMap<String, i64> = BTreeMap::new();
     let mut nodes: Vec<Value> = Vec::with_capacity(labels.len());
-    for label in &labels {
-        let id = counter;
-        counter -= 1;
+    for label in labels {
+        let id = *counter;
+        *counter -= 1;
         label_node_id.insert(label.clone(), id);
 
         let (indexes, constraints) =
             label_catalog_details(label, &catalog_indexes, &catalog_constraints);
-        let node = Value::from_node(Node {
+        let node = Value::from_node(Node::new(
             id,
-            labels: Arc::new(vec![label.clone()]),
-            properties: relate_core::PropertyMap::share(BTreeMap::from([
+            Arc::new(vec![label.clone()]),
+            relate_core::PropertyMap::share(BTreeMap::from([
                 ("name".into(), Value::String(label.as_str().into())),
                 ("indexes".into(), string_list(indexes)),
                 ("constraints".into(), string_list(constraints)),
             ])),
-        });
+        ));
         crate::overlay::register_virtual_node(id, value_to_cypher(&node));
         nodes.push(node);
     }
+    (nodes, label_node_id)
+}
 
-    // One virtual relationship per (startLabel, relType, endLabel) triple —
-    // where the triple set is the per-type CARTESIAN PRODUCT of every label
-    // starting a rel of the type and every label ending one, not just the
-    // pairs present in data (LABS-257 follow-up; verified empirically
-    // against the 2026.09 reference: a chain `(:A)-[:NEXT]->(:B)-[:NEXT]->(:C)`
-    // yields A→B, B→B, B→C, and A→C, and contact-tracing's PART_OF chain
-    // over {Place, Region, Country} × {Region, Country, Continent} yields
-    // all 9). A multi-label endpoint contributes every label of its node.
-    // Each rel carries exactly `{name: <relType>}` (ADR-0187).
-    let mut start_labels: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut end_labels: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    // The combinations that exist in the data: every stored relationship
-    // contributes the product of its start node's labels with its end
-    // node's labels, so a multi-label endpoint still expands to each of its
-    // labels (Neo4j's `db.schema.visualization(false)` source).
-    let mut observed: BTreeSet<(String, String, String)> = BTreeSet::new();
+enum TripleAcc {
+    Synthesized(BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)>),
+    Observed(BTreeSet<Triple>),
+}
+
+impl TripleAcc {
+    fn synthesized() -> Self {
+        Self::Synthesized(BTreeMap::new())
+    }
+
+    fn observed() -> Self {
+        Self::Observed(BTreeSet::new())
+    }
+
+    fn record(
+        &mut self,
+        rel_type: String,
+        start_node_labels: Vec<String>,
+        end_node_labels: Vec<String>,
+    ) {
+        match self {
+            Self::Synthesized(by_type) => {
+                let (starts, ends) = by_type.entry(rel_type).or_default();
+                starts.extend(start_node_labels);
+                ends.extend(end_node_labels);
+            }
+            Self::Observed(observed) => {
+                for label in &start_node_labels {
+                    for end_label in &end_node_labels {
+                        observed.insert((label.clone(), rel_type.clone(), end_label.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    fn into_triples(self) -> BTreeSet<Triple> {
+        match self {
+            Self::Observed(observed) => observed,
+            Self::Synthesized(by_type) => {
+                let mut triples = BTreeSet::new();
+                for (rel_type, (starts, ends)) in &by_type {
+                    for start_label in starts {
+                        for end_label in ends {
+                            triples.insert((
+                                start_label.clone(),
+                                rel_type.clone(),
+                                end_label.clone(),
+                            ));
+                        }
+                    }
+                }
+                triples
+            }
+        }
+    }
+}
+
+fn relationship_triples(graph: &ExecGraph<'_>, mut acc: TripleAcc) -> BTreeSet<Triple> {
     for id in graph.all_rel_ids() {
         let Some(rel_type) = graph.rel_type(id) else {
             continue;
@@ -121,63 +182,38 @@ pub(crate) fn schema_visualization_rows(
         };
         let start_node_labels = graph.node_labels(start).unwrap_or_default();
         let end_node_labels = graph.node_labels(end).unwrap_or_default();
-        for label in &start_node_labels {
-            start_labels
-                .entry(rel_type.clone())
-                .or_default()
-                .insert(label.clone());
-            for end_label in &end_node_labels {
-                observed.insert((label.clone(), rel_type.clone(), end_label.clone()));
-            }
-        }
-        for label in &end_node_labels {
-            end_labels
-                .entry(rel_type.clone())
-                .or_default()
-                .insert(label.clone());
-        }
+        acc.record(rel_type, start_node_labels, end_node_labels);
     }
-    let mut triples: BTreeSet<(String, String, String)> = BTreeSet::new();
-    if include_synthesized {
-        for (rel_type, starts) in &start_labels {
-            for start_label in starts {
-                for end_label in end_labels
-                    .get(rel_type)
-                    .into_iter()
-                    .flat_map(|ends| ends.iter())
-                {
-                    triples.insert((start_label.clone(), rel_type.clone(), end_label.clone()));
-                }
-            }
-        }
-    } else {
-        triples = observed;
-    }
+    acc.into_triples()
+}
+
+/// One virtual relationship per triple, ids continuing from `counter`.
+/// Each rel carries exactly `{name: <relType>}` (ADR-0187), the type read
+/// back as `r.name` (Neo4j parity).
+fn relationship_values(
+    label_node_id: &BTreeMap<String, i64>,
+    triples: BTreeSet<Triple>,
+    counter: &mut i64,
+) -> Vec<Value> {
     let mut relationships: Vec<Value> = Vec::with_capacity(triples.len());
     for (start_label, rel_type, end_label) in triples {
         // By construction both lookups hit: triple labels were collected
-        // from `labels`, which populated `label_node_id`.
+        // from the stored labels, which populated `label_node_id`.
         let start = label_node_id[&start_label];
         let end = label_node_id[&end_label];
-        let id = counter;
-        counter -= 1;
-        // ADR-0187: the virtual relationship's property map is exactly
-        // `{name: <relType>}`, the type read back as `r.name` (Neo4j
-        // parity). Build the value before `rel_type` moves into the struct.
+        let id = *counter;
+        *counter -= 1;
+        // Build the value before `rel_type` moves into the struct.
         let name = Value::String(rel_type.as_str().into());
-        relationships.push(Value::from_relationship(Relationship {
+        relationships.push(Value::from_relationship(Relationship::new(
             id,
             start,
             end,
             rel_type,
-            properties: relate_core::PropertyMap::share(BTreeMap::from([("name".into(), name)])),
-        }));
+            relate_core::PropertyMap::share(BTreeMap::from([("name".into(), name)])),
+        )));
     }
-
-    vec![BTreeMap::from([
-        ("nodes".into(), Value::List(nodes.into())),
-        ("relationships".into(), Value::List(relationships.into())),
-    ])]
+    relationships
 }
 
 /// Per-label catalog decoration for one `db.schema.visualization()` virtual
@@ -285,7 +321,7 @@ mod tests {
         let nullable = map(&[("options", Value::Null)]);
         assert!(rows_with_args(&graph, "db.schema.visualization", None, &nullable).is_empty());
         // A non-null options map keeps the whole-schema output.
-        let present = map(&[("options", Value::Map(BTreeMap::new().into()))]);
+        let present = map(&[("options", Value::map(BTreeMap::new()))]);
         assert_eq!(
             rows_with_args(&graph, "db.schema.visualization", None, &present).len(),
             1
@@ -339,19 +375,16 @@ mod tests {
             let Value::Node(node) = &nodes[index] else {
                 panic!("virtual node, got {:?}", nodes[index]);
             };
-            assert_eq!(
-                node.labels.as_slice(),
-                [expected_label.to_string()].as_slice()
-            );
+            assert_eq!(node.labels(), [expected_label.to_string()].as_slice());
             assert_eq!(node.id, -(index as i64) - 1);
             assert_eq!(
-                node.properties["name"],
+                node.properties()["name"],
                 Value::String((*expected_label).into())
             );
             // ADR-0166: with an empty catalog the populated lists stay empty.
-            assert_eq!(node.properties["indexes"], Value::List(Vec::new().into()));
+            assert_eq!(node.properties()["indexes"], Value::List(Vec::new().into()));
             assert_eq!(
-                node.properties["constraints"],
+                node.properties()["constraints"],
                 Value::List(Vec::new().into())
             );
             node_ids.insert(expected_label.to_string(), node.id);
@@ -371,13 +404,13 @@ mod tests {
             let Value::Relationship(rel) = &rels[index] else {
                 panic!("virtual relationship, got {:?}", rels[index]);
             };
-            assert_eq!(rel.rel_type, *rel_type);
+            assert_eq!(rel.rel_type(), *rel_type);
             assert_eq!(rel.start, node_ids[*start_label]);
             assert_eq!(rel.end, node_ids[*end_label]);
             assert!(rel.id < 0, "virtual relationship id, got {}", rel.id);
             // ADR-0187: the property map is exactly `{name: <relType>}`.
             assert_eq!(
-                rel.properties.as_ref(),
+                rel.properties(),
                 &BTreeMap::from([("name".into(), string(rel_type))])
             );
             // Registered for startNode()/endNode() fallback resolution:
@@ -456,13 +489,13 @@ mod tests {
         let Value::Node(node) = &nodes[0] else {
             panic!("virtual node, got {:?}", nodes[0]);
         };
-        assert_eq!(node.labels.as_slice(), ["Client".to_string()].as_slice());
+        assert_eq!(node.labels(), ["Client".to_string()].as_slice());
         assert_eq!(
-            node.properties["indexes"],
+            node.properties()["indexes"],
             Value::List(vec![string("name")].into())
         );
         assert_eq!(
-            node.properties["constraints"],
+            node.properties()["constraints"],
             Value::List(
                 vec![
                     string(
@@ -521,10 +554,10 @@ mod tests {
         let Value::Node(node) = &nodes[0] else {
             panic!("virtual node, got {:?}", nodes[0]);
         };
-        assert_eq!(node.labels.as_slice(), ["Client".to_string()].as_slice());
-        assert_eq!(node.properties["indexes"], Value::List(Vec::new().into()));
+        assert_eq!(node.labels(), ["Client".to_string()].as_slice());
+        assert_eq!(node.properties()["indexes"], Value::List(Vec::new().into()));
         assert_eq!(
-            node.properties["constraints"],
+            node.properties()["constraints"],
             Value::List(
                 vec![string(
                     "Constraint( name='client_id_unique', \
@@ -567,7 +600,7 @@ mod tests {
             panic!("virtual node, got {:?}", nodes[0]);
         };
         assert_eq!(
-            node.properties["constraints"],
+            node.properties()["constraints"],
             Value::List(
                 vec![string(
                     "Constraint( name='weird'} {name', \
@@ -615,9 +648,9 @@ mod tests {
         let Value::Node(node) = &nodes[0] else {
             panic!("virtual node, got {:?}", nodes[0]);
         };
-        assert_eq!(node.properties["indexes"], Value::List(Vec::new().into()));
+        assert_eq!(node.properties()["indexes"], Value::List(Vec::new().into()));
         assert_eq!(
-            node.properties["constraints"],
+            node.properties()["constraints"],
             Value::List(Vec::new().into())
         );
         let Value::List(rels) = &rows[0]["relationships"] else {
@@ -630,10 +663,10 @@ mod tests {
         let Value::Relationship(rel) = &rels[0] else {
             panic!("virtual relationship, got {:?}", rels[0]);
         };
-        assert_eq!(rel.rel_type, "TRANSFER_TO");
+        assert_eq!(rel.rel_type(), "TRANSFER_TO");
         // ADR-0187: the property map is exactly `{name: <relType>}`.
         assert_eq!(
-            rel.properties.as_ref(),
+            rel.properties(),
             &BTreeMap::from([("name".into(), string("TRANSFER_TO"))])
         );
     }
@@ -643,7 +676,7 @@ mod tests {
         let signature =
             crate::procedure_registry::builtin_procedure_signature("db.schema.visualization")
                 .expect("db.schema.visualization is registered");
-        assert!(signature.executable);
+        assert!(signature.is_executable());
         assert!(signature.listed);
         let outputs: Vec<(&str, &str)> = signature
             .returns
@@ -708,6 +741,26 @@ mod tests {
                 ("B".to_string(), "C".to_string()),
             ],
             "the cartesian product of start labels × end labels"
+        );
+    }
+
+    #[test]
+    fn triple_acc_observed_emits_only_data_pairs_not_cartesian_product() {
+        let mut synth = TripleAcc::synthesized();
+        synth.record("NEXT".into(), vec!["A".into()], vec!["B".into()]);
+        synth.record("NEXT".into(), vec!["B".into()], vec!["C".into()]);
+        assert_eq!(synth.into_triples().len(), 4);
+
+        let mut observed = TripleAcc::observed();
+        observed.record("NEXT".into(), vec!["A".into()], vec!["B".into()]);
+        observed.record("NEXT".into(), vec!["B".into()], vec!["C".into()]);
+        let triples = observed.into_triples();
+        assert_eq!(
+            triples,
+            BTreeSet::from([
+                ("A".to_string(), "NEXT".to_string(), "B".to_string()),
+                ("B".to_string(), "NEXT".to_string(), "C".to_string()),
+            ])
         );
     }
 }

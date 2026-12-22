@@ -8,7 +8,9 @@
 //! that is lossless, so DB-API consumers are unaffected. [`Temporal`] appears
 //! only for the two losses stdlib types cannot avoid: sub-microsecond
 //! nanoseconds (stdlib temporals hold whole microseconds) and an IANA zone
-//! name (stdlib holds a fixed offset only).
+//! name (stdlib holds a fixed offset only). A date, local datetime or datetime
+//! whose year lies outside the stdlib's `1..=9999` crosses as the engine's ISO
+//! string instead (see `convert::temporal_to_py`).
 //!
 //! A duration is always a [`Duration`] (ADR-0502 §1): `datetime.timedelta`
 //! normalizes hours into days (`PT36H` would equal `P1DT12H`, which Cypher
@@ -16,9 +18,10 @@
 //! duration crosses as a `timedelta` — [`Duration::to_timedelta`] is the
 //! explicit, checked projection.
 
-use chrono::{DateTime, FixedOffset, NaiveDateTime, NaiveTime, Timelike};
+use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::PyModule;
 use relate_model::value::IsoDuration;
 
 /// The payload of a [`Temporal`]: exactly the temporal kinds whose stdlib
@@ -102,10 +105,10 @@ impl Temporal {
         }
     }
 
-    /// The IANA zone name the engine kept (e.g. `"Europe/Stockholm"`), or
-    /// `None` when the value has only an offset. The engine's classifier
-    /// answers, so an offset-only spelling (`Z`, `UTC`) never surfaces here as
-    /// a name.
+    /// The named-zone id the engine kept (e.g. `"Europe/Stockholm"`,
+    /// `"UTC"`), or `None` when the value has only an offset. The engine's
+    /// classifier answers, so an offset-only spelling (`Z`, `+00:00`)
+    /// never surfaces here as a name.
     #[getter]
     fn zone_name(&self) -> Option<&str> {
         match &self.parts {
@@ -120,11 +123,11 @@ impl Temporal {
     /// — reduced to its fixed UTC offset. This is exactly the lossy projection
     /// [`Temporal`] exists to avoid; it is here so the value still interoperates
     /// with code that expects stdlib temporals.
-    fn to_native(&self, py: Python<'_>) -> PyResult<PyObject> {
+    fn to_native(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         match &self.parts {
-            TemporalParts::DateTime { local, .. } => crate::convert::datetime_to_py(py, local),
-            TemporalParts::LocalDateTime(dt) => crate::convert::localdatetime_to_py(py, dt),
-            TemporalParts::Time { time, offset } => crate::convert::time_to_py(py, time, offset),
+            TemporalParts::DateTime { local, .. } => datetime_to_py(py, local),
+            TemporalParts::LocalDateTime(dt) => localdatetime_to_py(py, dt),
+            TemporalParts::Time { time, offset } => time_to_py(py, time, offset),
         }
     }
 
@@ -141,10 +144,9 @@ impl Temporal {
     /// these kinds (a named zone never equals the offset it denotes, while
     /// `Z` equals `+00:00` — both render `Z`).
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
-        match other.downcast::<Temporal>() {
-            Ok(o) => o.borrow().text == self.text,
-            Err(_) => false,
-        }
+        other
+            .cast::<Temporal>()
+            .is_ok_and(|o| o.borrow().text == self.text)
     }
 
     fn __hash__(&self) -> u64 {
@@ -259,7 +261,7 @@ impl Duration {
     /// sub-microsecond nanoseconds, or lies outside `timedelta`'s range;
     /// note that `timedelta` normalizes seconds into days, so two different
     /// durations (`PT36H`, `P1DT12H`) can project to equal `timedelta`s.
-    fn to_timedelta(&self, py: Python<'_>) -> PyResult<PyObject> {
+    fn to_timedelta(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let (days, seconds, micros) = self.timedelta_parts().ok_or_else(|| {
             PyValueError::new_err(format!(
                 "duration {} has no lossless datetime.timedelta: it has months, \
@@ -285,10 +287,9 @@ impl Duration {
     }
 
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
-        match other.downcast::<Duration>() {
-            Ok(o) => o.get().identity() == self.identity(),
-            Err(_) => false,
-        }
+        other
+            .cast::<Duration>()
+            .is_ok_and(|o| o.get().identity() == self.identity())
     }
 
     fn __hash__(&self) -> u64 {
@@ -297,4 +298,96 @@ impl Duration {
         self.identity().hash(&mut hasher);
         hasher.finish()
     }
+}
+
+// ============================================================
+// stdlib temporal builders
+// ============================================================
+
+/// Build a fixed-offset `datetime.timezone` (abi3-safe: goes through the Python
+/// `datetime` module rather than the datetime C API).
+pub(super) fn py_fixed_tz<'py>(
+    dtmod: &Bound<'py, PyModule>,
+    offset_secs: i32,
+) -> PyResult<Bound<'py, PyAny>> {
+    let td = dtmod.call_method1("timedelta", (0i32, offset_secs))?;
+    dtmod.call_method1("timezone", (td,))
+}
+
+pub(super) fn date_to_py(py: Python<'_>, d: &NaiveDate) -> PyResult<Py<PyAny>> {
+    let dtmod = py.import("datetime")?;
+    Ok(dtmod
+        .call_method1("date", (d.year(), d.month(), d.day()))?
+        .unbind())
+}
+
+pub(super) fn time_to_py(
+    py: Python<'_>,
+    t: &NaiveTime,
+    off: &Option<FixedOffset>,
+) -> PyResult<Py<PyAny>> {
+    let dtmod = py.import("datetime")?;
+    let micro = (t.nanosecond() / 1000).min(999_999);
+    let tzinfo: Py<PyAny> = match off {
+        Some(o) => py_fixed_tz(&dtmod, o.local_minus_utc())?.unbind(),
+        None => py.None(),
+    };
+    Ok(dtmod
+        .call_method1("time", (t.hour(), t.minute(), t.second(), micro, tzinfo))?
+        .unbind())
+}
+
+pub(super) fn datetime_to_py(py: Python<'_>, dt: &DateTime<FixedOffset>) -> PyResult<Py<PyAny>> {
+    let dtmod = py.import("datetime")?;
+    let tz = py_fixed_tz(&dtmod, dt.offset().local_minus_utc())?.unbind();
+    let micro = (dt.nanosecond() / 1000).min(999_999);
+    Ok(dtmod
+        .call_method1(
+            "datetime",
+            (
+                dt.year(),
+                dt.month(),
+                dt.day(),
+                dt.hour(),
+                dt.minute(),
+                dt.second(),
+                micro,
+                tz,
+            ),
+        )?
+        .unbind())
+}
+
+pub(super) fn localdatetime_to_py(
+    py: Python<'_>,
+    ndt: &chrono::NaiveDateTime,
+) -> PyResult<Py<PyAny>> {
+    let dtmod = py.import("datetime")?;
+    let micro = (ndt.nanosecond() / 1000).min(999_999);
+    Ok(dtmod
+        .call_method1(
+            "datetime",
+            (
+                ndt.year(),
+                ndt.month(),
+                ndt.day(),
+                ndt.hour(),
+                ndt.minute(),
+                ndt.second(),
+                micro,
+            ),
+        )?
+        .unbind())
+}
+
+/// Whether a stdlib `datetime.date` / `datetime.datetime` holds `year`
+/// (`datetime.MINYEAR..=datetime.MAXYEAR`).
+pub(super) fn stdlib_year(year: i32) -> bool {
+    (1..=9999).contains(&year)
+}
+
+/// Whether a stdlib temporal carries the value without loss on the
+/// sub-second axis: `datetime` and `time` hold whole microseconds.
+pub(super) fn stdlib_lossless(nanos: u32) -> bool {
+    nanos.is_multiple_of(1_000)
 }

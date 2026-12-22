@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use crate::parse_error::ParseError;
-use relate::Database;
+use relate::OpenOptions;
 use relate_load::{load_streaming, resolve_shape_query, Credentials, LoadError, LoadOpts};
 use serde_json::Value as Json;
 
@@ -94,7 +94,8 @@ fn run_inner(cmd: PullCmd) -> Result<(), LoadError> {
         Some(path) => Credentials::from_env_file(path)?,
         None => Credentials::from_process_env()?,
     };
-    let db = Database::open(&cmd.database).map_err(|e| LoadError::Engine(e.to_string()))?;
+    let db = crate::open_cli_database(&cmd.database, OpenOptions::default(), None)
+        .map_err(|e| LoadError::Engine(e.to_string()))?;
     let stats = load_streaming(
         &LoadOpts {
             credentials,

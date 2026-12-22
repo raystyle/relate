@@ -3,11 +3,10 @@
 //! result-owned string and the explicit commit's caller-owned
 //! `bookmark_out` out-param.
 
-use super::tabular_tests::{open_memory, run};
-use super::tests::take_error_json;
 use crate::abi::relate_status;
 use crate::relate_free_string;
 use crate::result::*;
+use crate::support::{run, take_error_json, Session};
 use crate::tabular::*;
 use relate::{error_info, Error};
 use std::ffi::CStr;
@@ -19,6 +18,7 @@ use std::ptr;
 ///
 /// # Safety
 /// `result` must be a live result from `run`.
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
 unsafe fn result_bookmark(result: *mut relate_query_result) -> Option<String> {
     // SAFETY: the caller guarantees a live result; the accessor returns a
     // result-owned NUL-terminated string, or NULL when the statement
@@ -44,6 +44,7 @@ unsafe fn result_bookmark(result: *mut relate_query_result) -> Option<String> {
 /// # Safety
 /// `bookmark` must be null or the string `relate_conn_commit`'s
 /// `bookmark_out` out-param handed over.
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
 unsafe fn take_commit_bookmark(bookmark: *mut c_char) -> Option<String> {
     // SAFETY: the caller guarantees a returned string, taken back exactly
     // once through `relate_free_string`.
@@ -81,11 +82,13 @@ fn sequence(bookmark: Option<String>, label: &str) -> u64 {
 /// through the result accessor, and everything that commits nothing
 /// returns the absent form: a read, an EXPLAIN, and an error result.
 #[test]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
 fn ffi_auto_commit_bookmarks_increase_and_reads_are_absent() {
     // SAFETY: test drives the FFI with handles, strings and out-params it
     // owns.
     unsafe {
-        let (db, conn) = open_memory();
+        let session = Session::open();
+        let (_, conn) = session.handles();
 
         let first = run(conn, "CREATE (:Kept)");
         let second = run(conn, "CREATE (:Kept)");
@@ -133,9 +136,6 @@ fn ffi_auto_commit_bookmarks_increase_and_reads_are_absent() {
 
         // A NULL result yields the absent form too.
         assert!(relate_result_bookmark(ptr::null_mut()).is_null());
-
-        relate_disconnect(conn);
-        relate_database_close(db);
     }
 }
 
@@ -145,11 +145,13 @@ fn ffi_auto_commit_bookmarks_increase_and_reads_are_absent() {
 /// empty transaction commits nothing (RELATE_OK with a NULL
 /// bookmark, error channel untouched).
 #[test]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
 fn ffi_explicit_commit_hands_over_the_bookmark() {
     // SAFETY: test drives the FFI with handles, strings and out-params it
     // owns.
     unsafe {
-        let (db, conn) = open_memory();
+        let session = Session::open();
+        let (_, conn) = session.handles();
 
         let auto = run(conn, "CREATE (:Kept)");
         let auto_seq = sequence(result_bookmark(auto), "auto-commit write");
@@ -205,9 +207,6 @@ fn ffi_explicit_commit_hands_over_the_bookmark() {
         let after_seq = sequence(result_bookmark(after), "write after the commits");
         relate_destroy_result(after);
         assert!(after_seq > committed_seq);
-
-        relate_disconnect(conn);
-        relate_database_close(db);
     }
 }
 
@@ -216,10 +215,12 @@ fn ffi_explicit_commit_hands_over_the_bookmark() {
 /// engine's own classification for the refusal (`error_info`, not
 /// re-derived here) beside the engine message.
 #[test]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
 fn ffi_commit_without_a_transaction_is_a_status_error() {
     // SAFETY: test drives the FFI with handles and out-params it owns.
     unsafe {
-        let (db, conn) = open_memory();
+        let session = Session::open();
+        let (_, conn) = session.handles();
         let mut bookmark: *mut c_char = ptr::null_mut();
         let mut error_json: *mut c_char = ptr::null_mut();
         assert!(matches!(
@@ -240,19 +241,18 @@ fn ffi_commit_without_a_transaction_is_a_status_error() {
                 .is_some_and(|m| m.contains("no transaction")),
             "the engine message rides the shape: {shape}"
         );
-
-        relate_disconnect(conn);
-        relate_database_close(db);
     }
 }
 
 /// Opting out of the error detail loses nothing on commit: the status
 /// alone distinguishes a failed commit from one that committed nothing.
 #[test]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
 fn ffi_commit_opting_out_of_error_json_keeps_the_discrimination() {
     // SAFETY: test drives the FFI with handles and out-params it owns.
     unsafe {
-        let (db, conn) = open_memory();
+        let session = Session::open();
+        let (_, conn) = session.handles();
 
         // A failing commit (no transaction open) with the detail opted
         // out: the status reports it.
@@ -279,9 +279,6 @@ fn ffi_commit_opting_out_of_error_json_keeps_the_discrimination() {
             None,
             "the empty commit committed nothing"
         );
-
-        relate_disconnect(conn);
-        relate_database_close(db);
     }
 }
 
@@ -290,11 +287,13 @@ fn ffi_commit_opting_out_of_error_json_keeps_the_discrimination() {
 /// follow-up commit with a real out-param still finds it open and hands
 /// over the written transaction's bookmark.
 #[test]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
 fn ffi_commit_null_bookmark_out_is_refused_without_committing() {
     // SAFETY: test drives the FFI with handles, strings and out-params it
     // owns.
     unsafe {
-        let (db, conn) = open_memory();
+        let session = Session::open();
+        let (_, conn) = session.handles();
         assert!(matches!(
             relate_conn_begin(conn, ptr::null_mut()),
             relate_status::RELATE_OK
@@ -338,8 +337,5 @@ fn ffi_commit_null_bookmark_out_is_refused_without_committing() {
         let after_seq = sequence(result_bookmark(after), "write after the commit");
         relate_destroy_result(after);
         assert!(after_seq > committed_seq);
-
-        relate_disconnect(conn);
-        relate_database_close(db);
     }
 }

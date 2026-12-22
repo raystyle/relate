@@ -69,8 +69,8 @@ fn assert_one_winner(outcomes: [Result<()>; SIDES]) {
 /// the same text through its `uniqueness` helper
 /// (`relate/tests/common/mod.rs`); both sides must move together with
 /// [`Error::uniqueness_violation`].
-fn uniqueness_text(name: &str) -> String {
-    Error::uniqueness_violation(name).to_string()
+fn uniqueness_text(name: &str, label: &str, property: &str) -> String {
+    Error::uniqueness_violation(name, label, [property]).to_string()
 }
 
 /// The ADR-0439 contract in the auto-commit form: two connections each
@@ -138,7 +138,7 @@ fn auto_commit_duplicate_creates_admit_exactly_one() {
                         .query("CREATE (:P {id: 77})")
                         .unwrap_err()
                         .to_string(),
-                    uniqueness_text("p_id"),
+                    uniqueness_text("p_id", "P", "id"),
                     "the retry sees the winner and reports the precise violation"
                 );
                 return;
@@ -230,7 +230,10 @@ fn create_then_label_races_a_duplicate_person_admit_exactly_one() {
         .unwrap()
         .query("CREATE (:Person {email: 1})")
         .unwrap_err();
-    assert_eq!(error.to_string(), uniqueness_text("person_email"));
+    assert_eq!(
+        error.to_string(),
+        uniqueness_text("person_email", "Person", "email")
+    );
 }
 
 /// Two transactions create and then label a node into the same constrained

@@ -6,12 +6,20 @@ license.workspace = true
 repository.workspace = true
 description = "Ontology document parsing, validation, and serialization for the Relate graph database"
 
+[lints]
+workspace = true
+
 [dependencies]
 # ADR-0509 §4: the converter builds SmallName graph-type AST fields.
 relate-names = { workspace = true }
 relate-core = { workspace = true }
+relate-model = { workspace = true }
 relate-parser = { workspace = true }
 indexmap = { workspace = true }
+# The published spec's document engine: decode/validate/encode (ADR-0744
+# §4). Relate's syntax layer (parse/value/serialize) and envelopes stay
+# on top of it.
+ontology-graph-spec = { workspace = true }
 saphyr = { workspace = true }
 saphyr-parser = { workspace = true }
 serde = { workspace = true }

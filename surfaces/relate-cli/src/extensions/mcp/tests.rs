@@ -22,8 +22,7 @@ fn command(commit: &str, fresh: bool) -> CommandManifest {
         r#"{{"kind":"command","name":"mcp-fixture","version":"0.1.0","protocol":"2025-06-18","flags":[],"commit":"{commit}","requires-fresh-store":{fresh},"executable":"run.sh"}}"#
     );
     let manifest: Manifest = serde_json::from_str(&text).unwrap();
-    let Manifest::Command(command) = manifest;
-    command
+    manifest.expect_command().clone()
 }
 
 fn request(id: u64, method: &str, params: Value) -> Value {
@@ -82,14 +81,13 @@ fn run_raw_against(db: Database, lines: Vec<String>, commit: &str, caps: Caps) -
         script.push('\n');
     }
     let mut conn = db.connect_typed(Namespace::Neo4j).unwrap();
-    let mut session = Session::new(
+    let session = Session::new(
         BufReader::new(Cursor::new(script.into_bytes())),
         Vec::new(),
         caps,
         &command(commit, false),
     );
-    let result = session.drive(&db, &mut conn);
-    let out = session.into_out();
+    let (result, out) = session.drive_capturing(&db, &mut conn);
     let responses = String::from_utf8(out)
         .unwrap()
         .lines()
@@ -146,5 +144,6 @@ fn opened() -> Vec<Value> {
 // refusals and caps, and `framing` the deadline and the commit policy.
 // The helpers above are the one kit they share.
 mod framing;
+mod fsm_model;
 mod handshake;
 mod tools;

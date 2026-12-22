@@ -1,5 +1,16 @@
 use std::fmt;
 
+/// A resource limit a parse refused at, as opposed to a grammar mismatch
+/// (ADR-0982): a speculative probe that meets one must raise it, never read
+/// it as "the other reading". Crate-internal; a limit renders as the same
+/// syntax error as any other, so no consumer sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParseLimit {
+    /// The host-stack budget of a build that sets one
+    /// ([`crate::stack_budget`]).
+    StackBudget,
+}
+
 /// A parser error with source position information.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParseError {
@@ -20,6 +31,13 @@ pub struct ParseError {
     /// It is **never** rendered by `Display`, so tagging a `ParseError`
     /// preserves the byte-for-byte error string (the prime invariant).
     pub detail: Option<&'static str>,
+    /// The byte range of the offending token in the statement text (ADR-0800),
+    /// for a token at a real position; at end of input, the empty range just
+    /// past the last token. `None` when the parser was not over statement
+    /// text (an interpolation fragment) or the error names no token.
+    pub span: Option<relate_model::Span>,
+    /// The resource limit this error is, when it is one (never rendered).
+    pub(crate) limit: Option<ParseLimit>,
 }
 
 impl ParseError {
@@ -30,7 +48,34 @@ impl ParseError {
             col,
             source_line: None,
             detail: None,
+            span: None,
+            limit: None,
         }
+    }
+
+    /// Whether this error is a resource-limit refusal rather than a grammar
+    /// mismatch: the one test a probe and the pipe disambiguation share.
+    pub(crate) fn is_limit(&self) -> bool {
+        self.limit.is_some()
+    }
+
+    /// Carries `source`'s resource-limit marker, if any, onto this error: the
+    /// one way a re-worded or re-located error keeps its limit.
+    pub(crate) fn with_limit_of(mut self, source: &ParseError) -> Self {
+        self.limit = source.limit;
+        self
+    }
+
+    /// Marks this error as a resource-limit refusal (see [`ParseLimit`]).
+    pub(crate) fn with_limit(mut self, limit: ParseLimit) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+
+    /// Locates this error at `span` (see [`ParseError::span`]).
+    pub(crate) fn with_span(mut self, span: Option<relate_model::Span>) -> Self {
+        self.span = span;
+        self
     }
 
     pub fn with_source(mut self, source: &str) -> Self {
@@ -88,7 +133,10 @@ fn window_source_excerpt(line: &str, col: usize) -> (String, usize) {
         // raw column for out-of-range columns (historical fallback), the
         // char column otherwise (identical to the raw column on ASCII).
         let caret_col = if col.saturating_sub(1) >= line.len() {
-            col
+            // Past the end: keep the column's distance beyond the last byte,
+            // but count the line itself in characters, so a multi-byte line
+            // puts an end-of-input caret one past its last character.
+            col - (line.len() - len)
         } else {
             char_idx + 1
         };
@@ -131,6 +179,57 @@ impl fmt::Display for ParseError {
 impl std::error::Error for ParseError {}
 
 pub type ParseResult<T> = Result<T, ParseError>;
+
+/// ADR-0584: the one admitted Cypher version — the value the statement
+/// preamble accepts as a no-op and `ALTER DATABASE … SET DEFAULT LANGUAGE`
+/// admits, and the one spelling [`unsupported_cypher_version_message`]
+/// names. Every version decision consults this constant. The type is the
+/// admin command's `default_language`; the preamble compares the version
+/// token's canonical decimal text against it, so a radix spelling
+/// (`CYPHER 0x19`) stays the unsupported-version rejection.
+pub const SUPPORTED_CYPHER_VERSION: u32 = 25;
+
+/// ADR-0584: the one authored unsupported-version rejection — the settled
+/// text both version-bearing surfaces raise, `requested` the integer the
+/// statement asked for. The statement preamble raises it at parse
+/// (`Parser::parse_preamble`); `ALTER DATABASE … SET DEFAULT LANGUAGE`
+/// raises it at command execution (`catalog_alter_database`), so the two
+/// spellings cannot drift apart.
+///
+/// The wording mirrors the server's own version-option rejection, which
+/// names the options it accepts (`4 is not a valid option for cypher
+/// version. Valid options are: 25, 5`). That sentence is the remedy, and it
+/// reads correctly on both surfaces — unlike advice phrased around the
+/// preamble (`omit the CYPHER clause`), for which the `ALTER DATABASE`
+/// spelling has no equivalent.
+pub fn unsupported_cypher_version_message(requested: impl fmt::Display) -> String {
+    format!(
+        "UnsupportedCypherVersion: {requested} is not a valid option for cypher \
+         version. Valid options are: {SUPPORTED_CYPHER_VERSION}"
+    )
+}
+
+/// REL8-2678: the 42N71 allowed-conclusion refusal's message body — the
+/// live reference engine's wording (live 2026.10.2), naming the
+/// offending clause's keyword. The one spelling of the message: the
+/// parser's COUNT-site screen raises it under its parse-error kind
+/// prefix, the front's validate battery under `ErrorKind::IncompleteQuery`,
+/// and the executor's defense-in-depth scan under the same kind — so the
+/// three layers refuse byte-identically (the COUNT-UNION mix rule's
+/// established pattern). Authored here — this module is the parser's
+/// error-wording home (`unsupported_cypher_version_message`'s) — because
+/// the parser cannot see `relate-error` (which depends on this crate)
+/// while both other layers see this crate; the classification the
+/// judgment reads stays with the clause-shape table
+/// (`first_refused_arm_conclusion`'s private per-clause verdict, in the
+/// parser's ast module).
+pub fn conclusion_refusal_message(keyword: &str) -> String {
+    format!(
+        "Query cannot conclude with {keyword} (must be a RETURN clause, a FINISH \
+         clause, an update clause, a unit subquery call, or a procedure call with \
+         no YIELD)"
+    )
+}
 
 #[cfg(test)]
 mod tests {
@@ -302,5 +401,36 @@ mod tests {
         // 2 chars before the caret char + caret char + 120 window chars
         // after + 1 trailing ellipsis.
         assert_eq!(excerpt.chars().count(), 2 + 1 + ECHO_SIDE_CHARS + 1);
+    }
+}
+
+#[cfg(test)]
+mod span_tests {
+    use crate::parser::parse;
+
+    #[test]
+    fn an_error_carries_its_tokens_byte_range() {
+        let err = parse("MATCH (é RETURN é").unwrap_err();
+        let span = err.span.expect("a span");
+        // `é` is two bytes: RETURN starts at byte 10, not char 9.
+        assert_eq!((span.start(), span.end()), (10, 16));
+    }
+
+    #[test]
+    fn end_of_input_is_located_past_the_last_token_with_its_line_and_column() {
+        let err = parse("RETURN 1,\n  2 +").unwrap_err();
+        let span = err.span.expect("a span");
+        assert_eq!((span.start(), span.end()), (15, 15));
+        assert_eq!((err.line, err.col), (2, 6));
+        assert!(err.source_line.is_some());
+    }
+
+    #[test]
+    fn an_end_of_input_error_on_a_multi_byte_line_puts_the_caret_past_the_last_character() {
+        let err = parse("RETURN 'é' +").unwrap_err();
+        let shown = err.to_string();
+        let caret = shown.lines().last().unwrap();
+        // 12 characters: the caret sits at character column 13.
+        assert_eq!(caret, format!("  {}^", " ".repeat(12)), "{shown}");
     }
 }

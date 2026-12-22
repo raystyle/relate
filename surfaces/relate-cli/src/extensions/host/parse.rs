@@ -2,12 +2,12 @@
 //! manifest flag table (ADR-0429 §5), the manifest well-formedness checks the
 //! parse discovers, and the did-you-mean candidate list the verb renders.
 
+use relate_codec_host::manifest::PackagePayload;
 use serde_json::{Map, Value};
 
 use crate::extensions::manifest::{CommandManifest, FlagSpec};
 use crate::extensions::registry::ExtensionEntry;
 use crate::parse_error::{database_flag, flag_value, ParseError, REMOVED_DB_SPELLING};
-use relate_wire::mcp::MCP_PROTOCOL_VERSION;
 
 /// The host's own store-flag spellings, stated once and consulted at
 /// every use site: the argv arms the host parses itself (never a
@@ -79,9 +79,9 @@ pub(crate) fn parse_action_args(
     entry: &ExtensionEntry,
     rest: &[String],
 ) -> Result<ExtensionRun, ParseError> {
-    let command = entry.command();
-    let name = entry.mount_name();
-    check_manifest(name, command)?;
+    let command = &entry.manifest;
+    let name = entry.manifest.name.as_str();
+    check_manifest(command)?;
 
     // The envelope starts as the flag table's resolved defaults; every
     // given occurrence overwrites (or appends, for a repeatable) its
@@ -136,13 +136,15 @@ fn scope(name: &str) -> String {
 /// Every manifest problem the mount refuses before anything runs
 /// (ADR-0430 §5's usage class): the declared protocol must be the MCP
 /// revision this host serves, and the flag table must be a grammar the
-/// host can parse. One helper for the two consumers — the `run` grammar
-/// (which parses argv against the table) and the `extension check` verb
-/// (which reports the same refusal as its first stage) — so a package the
-/// check passes is a package `run` accepts.
-pub(crate) fn check_manifest(name: &str, command: &CommandManifest) -> Result<(), ParseError> {
-    check_protocol(name, command)?;
-    check_grammar(name, command)
+/// host can parse. The `extension check` verb runs the same two
+/// predicates as its first stage (the one served-protocol check,
+/// [`PackagePayload::check_protocol`], and [`check_grammar`]), so a
+/// package the check passes is a package `run` accepts.
+fn check_manifest(command: &CommandManifest) -> Result<(), ParseError> {
+    command
+        .check_protocol()
+        .map_err(|mismatch| ParseError::from(mismatch.to_string()))?;
+    check_grammar(command)
 }
 
 /// The request envelope's initial state: every flag's typed default
@@ -158,22 +160,6 @@ pub(crate) fn default_envelope(command: &CommandManifest) -> Map<String, Value> 
     envelope
 }
 
-/// The manifest's declared protocol must be the MCP revision this host
-/// serves (ADR-0447): the manifest declares, the host enforces — a manifest
-/// naming another revision is a usage refusal naming both, never an
-/// attempted run (the handshake would fail anyway; refusing before the
-/// spawn is the exit-2 class ADR-0430 §5 gives manifest problems).
-fn check_protocol(name: &str, command: &CommandManifest) -> Result<(), ParseError> {
-    if command.protocol != MCP_PROTOCOL_VERSION {
-        return Err(format!(
-            "extension '{name}' declares protocol '{}'; this host speaks '{MCP_PROTOCOL_VERSION}'",
-            command.protocol
-        )
-        .into());
-    }
-    Ok(())
-}
-
 /// The grammar's well-formedness as a grammar the host can parse
 /// (ADR-0429 §5): no duplicate flag names — the first would silently
 /// shadow the second — no name that spells the host's own store flag,
@@ -181,7 +167,8 @@ fn check_protocol(name: &str, command: &CommandManifest) -> Result<(), ParseErro
 /// nothing accepts (ADR-0383), and no positional name colliding with a
 /// flag name — the envelope keys the positional and the flags by name,
 /// so a shared name would shadow one with the other.
-fn check_grammar(name: &str, command: &CommandManifest) -> Result<(), ParseError> {
+pub(crate) fn check_grammar(command: &CommandManifest) -> Result<(), ParseError> {
+    let name = &command.name;
     let mut seen: Vec<&str> = Vec::new();
     for spec in &command.flags {
         let flag_name = spec.name();
@@ -282,7 +269,7 @@ fn default_value(spec: &FlagSpec) -> Value {
 /// here through the sanitizer like every other manifest-authored
 /// fragment.
 pub(crate) fn flag_candidates(entry: &ExtensionEntry) -> Vec<String> {
-    let command = entry.command();
+    let command = &entry.manifest;
     let mut candidates = Vec::new();
     if !command.hidden {
         for spec in &command.flags {

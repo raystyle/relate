@@ -9,11 +9,11 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use relate_executor::{ClauseMetricsRecord, PlanMetricsSink};
+use relate_executor::{ClauseMetricsRecord, PlanMetricsSink, StatementMemoRecord};
 
-/// The collected per-clause metric and its map type, re-exported from
-/// the plan tree (its node type owns the metric shape).
-use crate::plan_node::{ClauseMetrics, ClauseMetricsMap};
+/// The collected per-clause metric map type, owned by the plan tree (its
+/// node type owns the metric shape and the record conversion).
+use crate::plan_node::ClauseMetricsMap;
 
 /// The PROFILE sink: one collected entry per statement-level clause.
 /// Interior mutability (a `RefCell`) because the sink crosses the
@@ -21,13 +21,23 @@ use crate::plan_node::{ClauseMetrics, ClauseMetricsMap};
 /// single-threaded per statement, so the borrow is uncontended.
 pub(crate) struct ProfileMetrics {
     collected: RefCell<ClauseMetricsMap>,
+    /// The statement's constructor-memo facts (ADR-0654 §3), reported once
+    /// at the statement's end and attached at the plan root.
+    statement_memos: RefCell<StatementMemoRecord>,
 }
 
 impl ProfileMetrics {
     pub(crate) fn new() -> Self {
         Self {
             collected: RefCell::new(BTreeMap::new()),
+            statement_memos: RefCell::new(StatementMemoRecord::default()),
         }
+    }
+
+    /// The statement-level memo facts the executor reported (ADR-0654 §3);
+    /// all zeros when no constructor memo was probed.
+    pub(crate) fn statement_memos(&self) -> StatementMemoRecord {
+        *self.statement_memos.borrow()
     }
 
     /// The collected entries, `(stage, part, clause)` keyed — the
@@ -39,23 +49,11 @@ impl ProfileMetrics {
 
 impl PlanMetricsSink for ProfileMetrics {
     fn record_clause(&self, record: ClauseMetricsRecord) {
-        self.collected.borrow_mut().insert(
-            (record.stage, record.part, record.clause),
-            ClauseMetrics {
-                rows: record.rows,
-                db_hits: record.reads.total(),
-                memory_bytes: record.memory_bytes,
-                expression_built_bytes: record.expression_built_bytes,
-                time_ns: record.time_ns,
-                reads: record.reads,
-                start: record.start,
-                kernel: record.kernel,
-                phases: record.phases,
-                batched: record.batched,
-                zone_skips: record.zone_skips,
-                frontier: record.frontier,
-                frontier_decline: record.frontier_decline,
-            },
-        );
+        let key = (record.stage, record.part, record.clause);
+        self.collected.borrow_mut().insert(key, record.into());
+    }
+
+    fn record_statement_memos(&self, record: StatementMemoRecord) {
+        *self.statement_memos.borrow_mut() = record;
     }
 }

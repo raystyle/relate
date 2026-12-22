@@ -1,0 +1,47 @@
+name: gitleaks
+
+# Secret scan of a pull request's own commits (ADR-0981). gitleaks 8.30.1,
+# installed from a digest-pinned release, scans the commits the PR adds
+# (base..head) with the repository's .gitleaks.toml; findings are printed
+# redacted. About ten seconds, no build. The whole history is scanned on
+# demand with `scripts/gitleaks-scan.sh --full`.
+
+on:
+  pull_request:
+
+# Read-only: the scan reads the checkout and reports.
+permissions:
+  contents: read
+
+concurrency:
+  group: gitleaks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  gitleaks:
+    name: gitleaks (PR commits)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      # scripts/github-download.sh refuses an anonymous release download in
+      # Actions; the job token is not in the environment unless named here.
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install the pinned gitleaks
+        run: bash scripts/install-gitleaks.sh
+      # The scanner's own test: a planted token must be found and a clean range
+      # must pass. GITLEAKS_REQUIRED makes a missing binary a failure here, so
+      # the one lane that installs gitleaks cannot skip the proof it can fail.
+      - name: Prove the scanner can fail (planted token)
+        env:
+          GITLEAKS_REQUIRED: "1"
+        run: bash scripts/tests/test_gitleaks_scan.sh
+      - name: Scan the pull request's commits
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: scripts/gitleaks-scan.sh "$BASE_SHA" "$HEAD_SHA"

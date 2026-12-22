@@ -2,7 +2,15 @@ import subprocess
 import unittest
 
 from comparator_runner import render, run_pair
-from loadtest_fixtures import ENV, checkpoint_report, memory_report, report
+from loadtest_fixtures import (
+    ENV,
+    EPYC_7763_ENV,
+    EPYC_9V74_ENV,
+    LOCAL_ENV,
+    checkpoint_report,
+    memory_report,
+    report,
+)
 
 
 class CompareLoadtestTests(unittest.TestCase):
@@ -12,7 +20,7 @@ class CompareLoadtestTests(unittest.TestCase):
         current: dict,
         extra_env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        result, _, _ = run_pair(baseline, current, extra_env=extra_env)
+        result, _ = run_pair(baseline, current, extra_env=extra_env)
         return result
 
     def test_allows_submillisecond_p99_jitter(self) -> None:
@@ -49,7 +57,7 @@ class CompareLoadtestTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_ci_hard_fails_environment_mismatch(self) -> None:
-        other = dict(ENV, runner="local")
+        other = LOCAL_ENV
         result = self.compare(
             report(p99=1_000_000),
             report(p99=1_000_000, env=other, ops_per_sec=1.0),
@@ -60,7 +68,7 @@ class CompareLoadtestTests(unittest.TestCase):
         self.assertNotIn("ops_per_sec", result.stderr)
 
     def test_local_skips_perf_on_mismatch_but_keeps_errors(self) -> None:
-        other = dict(ENV, runner="local")
+        other = LOCAL_ENV
         ok = self.compare(
             report(p99=1_000_000),
             report(p99=50_000_000, env=other, ops_per_sec=1.0),
@@ -106,7 +114,7 @@ class CompareLoadtestTests(unittest.TestCase):
         self.assertIn("rss ratio", ratio_breach.stderr)
 
     def test_memory_shape_skips_ratio_on_environment_mismatch(self) -> None:
-        other = dict(ENV, runner="local")
+        other = LOCAL_ENV
         result = self.compare(
             memory_report(logical=1000, ratio=2.0),
             memory_report(logical=1000, ratio=9.0, env=other),
@@ -119,6 +127,72 @@ class CompareLoadtestTests(unittest.TestCase):
         )
         self.assertEqual(logical.returncode, 1)
         self.assertIn("logical_bytes", logical.stderr)
+
+    def test_same_cpu_model_gating_preserved(self) -> None:
+        env_epyc = EPYC_7763_ENV
+        result = self.compare(
+            report(p99=1_000_000, env=env_epyc),
+            report(p99=1_300_000, env=env_epyc),
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("p99", result.stderr)
+
+    def test_different_cpu_model_fails_closed_by_default(self) -> None:
+        base_env = EPYC_7763_ENV
+        cur_env = EPYC_9V74_ENV
+        result = self.compare(
+            report(p99=1_000_000, env=base_env),
+            report(p99=1_300_000, env=cur_env),
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("different CPUs", result.stderr)
+        self.assertIn("p99", result.stderr)
+
+    def test_different_cpu_model_with_warn_on_different_cpu_demotes_to_warning(self) -> None:
+        base_env = EPYC_7763_ENV
+        cur_env = EPYC_9V74_ENV
+        result, _ = run_pair(
+            report(p99=1_000_000, env=base_env),
+            report(p99=1_300_000, env=cur_env),
+            flags=("--warn-on-different-cpu",),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("different CPUs", result.stderr)
+        self.assertIn("compare-loadtest: ok", result.stdout)
+
+    def test_different_cpu_model_env_var_demotes_to_warning(self) -> None:
+        # The lane wiring (ADR-0831): CI sets LOADTEST_WARN_ON_DIFFERENT_CPU
+        # rather than passing the flag — the env default is the contract
+        # the loadtest-baselines job relies on.
+        result = self.compare(
+            report(p99=1_000_000, env=EPYC_7763_ENV),
+            report(p99=1_300_000, env=EPYC_9V74_ENV),
+            extra_env={"LOADTEST_WARN_ON_DIFFERENT_CPU": "1"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("different CPUs", result.stderr)
+        self.assertIn("compare-loadtest: ok", result.stdout)
+
+    def test_different_cpu_model_correctness_breach_still_fails(self) -> None:
+        base_env = EPYC_7763_ENV
+        cur_env = EPYC_9V74_ENV
+        result, _ = run_pair(
+            report(p99=1_000_000, env=base_env),
+            report(p99=1_300_000, env=cur_env, errors=1),
+            flags=("--warn-on-different-cpu",),
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("errors=1", result.stderr)
+
+    def test_legacy_baseline_missing_cpu_model_preserves_gating(self) -> None:
+        cur_env = EPYC_9V74_ENV
+        # ENV has no cpu_model, representing a legacy frozen baseline
+        result = self.compare(
+            report(p99=1_000_000, env=ENV),
+            report(p99=1_300_000, env=cur_env),
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("p99", result.stderr)
 
 
 class RenderMarkdownTests(unittest.TestCase):
@@ -170,12 +244,12 @@ class RenderMarkdownTests(unittest.TestCase):
             table,
         )
         # the same pair still fails the default gate
-        gate, _, _ = run_pair(base, cur)
+        gate, _ = run_pair(base, cur)
         self.assertEqual(gate.returncode, 1)
         self.assertIn("ops_per_sec", gate.stderr)
 
     def test_render_only_skips_ops_and_p99_on_environment_mismatch(self) -> None:
-        other = dict(ENV, runner="local")
+        other = LOCAL_ENV
         base = report(p99=1_000_000)
         cur = report(p99=1_000_000, env=other, ops_per_sec=1.0, logical_used_bytes=1001)
         # render-only exits 0 even inside GitHub Actions
@@ -198,7 +272,7 @@ class RenderMarkdownTests(unittest.TestCase):
         self.assertIn("| query | 100 | 1.00 ms | 1.00 ms | — | skipped |", table)
 
     def test_mismatch_renders_explainer_line_render_mode_only(self) -> None:
-        other = dict(ENV, runner="local")
+        other = LOCAL_ENV
         base = report(p99=1_000_000)
         cur = report(p99=1_000_000, env=other, ops_per_sec=1.0)
         result, table = render(base, cur)
@@ -219,15 +293,15 @@ class RenderMarkdownTests(unittest.TestCase):
         self.assertNotIn("Wall-clock metrics", table)
         self.assertNotIn("Re-freeze", table)
         # gate mode never emits it, locally or in GitHub Actions
-        local, _, _ = run_pair(base, cur)
+        local, _ = run_pair(base, cur)
         self.assertEqual(local.returncode, 0, local.stderr)
         self.assertNotIn("Wall-clock metrics", local.stdout + local.stderr)
-        ci, _, _ = run_pair(base, cur, extra_env={"GITHUB_ACTIONS": "true"})
+        ci, _ = run_pair(base, cur, extra_env={"GITHUB_ACTIONS": "true"})
         self.assertEqual(ci.returncode, 1)
         self.assertNotIn("Wall-clock metrics", ci.stdout + ci.stderr)
 
     def test_mismatch_explainer_names_the_pair_kind_s_devalued_rows(self) -> None:
-        other = dict(ENV, runner="local")
+        other = LOCAL_ENV
         result, table = render(
             memory_report(logical=1000, ratio=2.0),
             memory_report(logical=1000, ratio=9.0, env=other),
@@ -280,7 +354,7 @@ class RenderMarkdownTests(unittest.TestCase):
             table,
         )
         # environment mismatch: logical bytes stay exact, rss ratios skip
-        other = dict(ENV, runner="local")
+        other = LOCAL_ENV
         result, table = render(base, memory_report(logical=1000, ratio=9.0, env=other))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(
@@ -302,7 +376,7 @@ class RenderMarkdownTests(unittest.TestCase):
         self.assertIn("| data_file_bytes | 678,934 | 678,934 | +0 (+0.0%) | info |", table)
 
     def test_render_only_writes_table_to_stdout_without_markdown_out(self) -> None:
-        result, _, _ = run_pair(
+        result, _ = run_pair(
             report(p99=1_000_000), report(p99=1_000_000), flags=("--render-only",)
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -314,20 +388,21 @@ class RenderMarkdownTests(unittest.TestCase):
     def test_markdown_out_sidecar_leaves_gate_untouched(self) -> None:
         base = report(p99=1_000_000)
         cur = report(p99=1_300_000, ops_per_sec=50.0, logical_used_bytes=2000, errors=1)
-        plain, _, _ = run_pair(base, cur)
-        sidecar, table, _ = run_pair(base, cur, markdown=True)
+        plain, _ = run_pair(base, cur)
+        sidecar, written = run_pair(base, cur, sidecars=("--markdown-out",))
+        table = written["--markdown-out"]
         self.assertEqual(sidecar.returncode, plain.returncode)
         self.assertEqual(sidecar.stdout, plain.stdout)
         self.assertEqual(sidecar.stderr, plain.stderr)
         self.assertIn(
             "| ops/s | 100.00 | 50.00 | -50.00 (-50.0%) | fail (< 0.9× baseline) |", table
         )
-        ok, ok_table, _ = run_pair(
-            report(p99=1_000_000), report(p99=1_000_000), markdown=True
+        ok, written = run_pair(
+            report(p99=1_000_000), report(p99=1_000_000), sidecars=("--markdown-out",)
         )
         self.assertEqual(ok.returncode, 0, ok.stderr)
         self.assertIn("compare-loadtest: ok", ok.stdout)
-        self.assertIn("| errors | 0 | 0 | +0 | ok |", ok_table)
+        self.assertIn("| errors | 0 | 0 | +0 | ok |", written["--markdown-out"])
 
     def test_details_block_lists_every_usecase(self) -> None:
         base_ucs = [
@@ -356,6 +431,98 @@ class RenderMarkdownTests(unittest.TestCase):
         result, table = render(base, report(p99=1_000_000, usecases=base_ucs[:1]))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("| b | — | 2.00 ms | — | — | fail (missing in PR) |", table)
+
+    def test_markdown_renders_cpu_model_and_hardware_mismatch_banner(self) -> None:
+        base_env = EPYC_7763_ENV
+        cur_env = EPYC_9V74_ENV
+        result, table = render(
+            report(p99=1_000_000, env=base_env),
+            report(p99=1_300_000, env=cur_env),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(
+            "| cpu_model | AMD EPYC 7763 64-Core Processor | AMD EPYC 9V74 80-Core Processor | — | — | mismatch |",
+            table,
+        )
+        self.assertIn(
+            "> **Warning (hardware mismatch):** different CPUs (AMD EPYC 7763 64-Core Processor vs AMD EPYC 9V74 80-Core Processor) — raw wall-clock/ops/s comparison is not comparable.",
+            table,
+        )
+        self.assertIn("fail (above limit; different CPU)", table)
+
+        # With --warn-on-different-cpu, failure is demoted to warning
+        res_warn, table_warn = render(
+            report(p99=1_000_000, env=base_env),
+            report(p99=1_300_000, env=cur_env),
+            flags=("--warn-on-different-cpu",),
+        )
+        self.assertEqual(res_warn.returncode, 0, res_warn.stderr)
+        self.assertIn("warn (above limit; different CPU)", table_warn)
+
+    def test_markdown_renders_legacy_baseline_unrecorded_cpu_model(self) -> None:
+        cur_env = EPYC_9V74_ENV
+        result, table = render(
+            report(p99=1_000_000, env=ENV),
+            report(p99=1_000_000, env=cur_env),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(
+            "| cpu_model | (unrecorded) | AMD EPYC 9V74 80-Core Processor | — | baseline cpu_model unrecorded |",
+            table,
+        )
+
+    def test_same_cpu_renders_without_normalized_column(self) -> None:
+        env_epyc = EPYC_7763_ENV
+        result, table = render(
+            report(p99=1_000_000, env=env_epyc),
+            report(p99=1_000_000, env=env_epyc),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("| Metric | Baseline | PR | Δ | Status |", table)
+        self.assertNotIn("CPU-norm Δ", table)
+        self.assertNotIn("Raw Δ", table)
+
+    def test_mismatched_cpu_renders_raw_and_cpu_norm_deltas(self) -> None:
+        base_env = EPYC_7763_ENV
+        cur_env = EPYC_9V74_ENV
+        # Baseline: 100 ops/s, 1.00 ms p99
+        # Current: 200 ops/s, 0.50 ms p99
+        # cpu_factor = 100 / 200 = 0.5
+        # Normalized p99 = 0.50 ms / 0.5 = 1.00 ms
+        # Raw delta for p99: -0.50 ms (-50.0%)
+        # CPU-norm delta for p99: +0.00 ms (+0.0%)
+        result, table = render(
+            report(p99=1_000_000, env=base_env, ops_per_sec=100.0),
+            report(p99=500_000, env=cur_env, ops_per_sec=200.0),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("| Metric | Baseline | PR | Raw Δ | CPU-norm Δ | Status |", table)
+        self.assertIn("CPU-normalized deltas scaled by ops/s throughput factor", table)
+        self.assertIn("-0.50 ms (-50.0%)", table)
+        self.assertIn("+0.00 ms (+0.0%)", table)
+
+    def test_mismatched_cpu_zero_or_missing_ops_per_sec_handled_gracefully(self) -> None:
+        base_env = EPYC_7763_ENV
+        cur_env = EPYC_9V74_ENV
+        # Current ops_per_sec is 0.0
+        result, table = render(
+            report(p99=1_000_000, env=base_env, ops_per_sec=100.0),
+            report(p99=1_000_000, env=cur_env, ops_per_sec=0.0),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("| Metric | Baseline | PR | Raw Δ | CPU-norm Δ | Status |", table)
+        self.assertIn("normalization unavailable", table)
+
+        # Baseline ops_per_sec is None
+        base_rep = report(p99=1_000_000, env=base_env)
+        base_rep["throughput"]["ops_per_sec"] = None
+        result2, table2 = render(
+            base_rep,
+            report(p99=1_000_000, env=cur_env, ops_per_sec=100.0),
+        )
+        self.assertEqual(result2.returncode, 0, result2.stderr)
+        self.assertIn("| Metric | Baseline | PR | Raw Δ | CPU-norm Δ | Status |", table2)
+        self.assertIn("normalization unavailable", table2)
 
 
 if __name__ == "__main__":

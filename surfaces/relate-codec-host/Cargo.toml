@@ -1,0 +1,26 @@
+[package]
+name = "relate-codec-host"
+description = "The native hosts' folder codec provider (ADR-0834): installed codec extensions resolved for the store that names them"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+relate = { workspace = true }
+relate-formatter = { workspace = true }
+relate-wire = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

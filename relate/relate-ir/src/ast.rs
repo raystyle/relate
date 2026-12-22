@@ -1,55 +1,120 @@
 //! OpenCypher AST (ADR-0007): the statement and clause model, with the pure
 //! `Expr`-shape recognizers beside it. The expression model itself
 //! ([`Expr`] and its two carried types) lives in [`expr`], the pattern
-//! model ([`PathPattern`] and its element, label and type vocabularies) in
-//! [`pattern`], and both are re-exported here, so the public path stays
-//! `ast::*`.
+//! model ([`PathPattern`] and its element vocabulary) in [`pattern`],
+//! the relationship quantification state machine ([`RelQuantification`])
+//! in [`quantification`], the label and type expression vocabulary
+//! ([`LabelExpr`] and kin) in [`label_expr`], the shared body-descent
+//! classification fold ([`ConcludingVerdict`] and its two entries) in
+//! [`body_descent`], and all five are re-exported here, so the public
+//! path stays `ast::*`.
 
-use relate_names::SmallName;
+use relate_names::{FunctionName, PropKeyId, SmallName, Token};
 
 use crate::search::SearchSpec;
 
+mod body_descent;
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub mod body_descent_fixtures;
+#[cfg(test)]
+mod body_descent_tests;
 mod call;
+mod clause;
 mod expr;
+mod label_expr;
+#[cfg(test)]
+mod label_expr_fixtures;
 mod pattern;
+mod quantification;
+#[cfg(test)]
+mod quantification_test;
+mod type_admit;
+pub use body_descent::*;
 pub use call::*;
+pub use clause::*;
 pub use expr::*;
+pub use label_expr::*;
 pub use pattern::*;
+pub use quantification::*;
+pub use type_admit::*;
+
+/// One `<value initializer>` (`<binding variable> = <value expression>`) inside
+/// a GQL `VALUE` definition.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValueBinding {
+    pub name: SmallName,
+    pub expr: Expr,
+}
+
+/// One `VALUE <binding> = <expr> [, <binding> = <expr> ...]` definition clause.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValueClause {
+    pub bindings: Vec<ValueBinding>,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Query {
+    pub value_defs: Vec<ValueClause>,
     pub parts: Vec<SingleQuery>,
     /// `union_all[i]` applies between `parts[i]` and `parts[i+1]`.
     pub union_all: Vec<bool>,
     /// CIP-213 sequential statement composition.
     pub next: Option<Box<Query>>,
-    /// CIP-150: the statement's `CYPHER <version>` preamble, lowered from
-    /// `relate_parser::Statement::cypher_version`. Set on the top-level
-    /// query (and inherited by `NEXT` stages); nested subquery bodies
-    /// (`CALL { }`, EXISTS/COUNT/COLLECT expression subqueries) keep `None`
-    /// here and inherit the enclosing statement's version at evaluation
-    /// time: the executor threads it through `QueryCtx`/`ExecCtx`/`EvalCtx`
-    /// into `subquery_qctx` (`Query::cypher_version.or(enclosing)`).
-    pub cypher_version: Option<u32>,
+    /// The authored spellings of this statement's alias-resolved function
+    /// calls, one entry per call site, in statement-walk order. The
+    /// lowering rewrites each such call's name to the alias table's
+    /// display spelling, erasing the authored text from the clauses; this
+    /// list is where the boundary records it, because the statement-scoped
+    /// query notifications' deprecation lookup reads the authored
+    /// spelling against the function registry. The lowering fills it only
+    /// on a top-level statement — a nested body's occurrences are
+    /// recorded on the statement that contains it, so every nested
+    /// `Query` (a `CALL { … }` body, a `WHEN` branch, an expression
+    /// subquery, a `NEXT` stage) carries an empty list.
+    pub authored_alias_calls: Vec<FunctionName>,
 }
 
 impl Query {
+    /// Every stage of this query's `NEXT` chain, this query first — the
+    /// one stage cursor the chain walks ride: [`Self::final_stage`] here
+    /// and the clause-tree walk's per-stage descent (`walk_query_at`), so
+    /// neither re-spells the `while let Some(next)` loop by hand. UNION
+    /// arms are `parts` *inside* one `Query`, so the chain walk needs no
+    /// union guard.
+    pub fn stages(&self) -> impl Iterator<Item = &Query> {
+        std::iter::successors(Some(self), |stage| stage.next.as_deref())
+    }
+
     /// The end of this query's `NEXT` chain — its true terminal stage
     /// (CIP-213), not its own first stage. UNION arms are `parts` *inside*
     /// one `Query`, so the chain walk needs no union guard. The one
     /// IR-level spelling of the cursor the planner's projection checks and
     /// the executor's stage handling mirror.
     pub fn final_stage(&self) -> &Query {
-        let mut tail = self;
-        while let Some(next) = tail.next.as_deref() {
-            tail = next;
+        let mut stage = self;
+        while let Some(next) = stage.next.as_deref() {
+            stage = next;
         }
-        tail
+        stage
+    }
+
+    /// Whether this query is one flat part with no `NEXT` stage and no `VALUE`
+    /// definitions — no UNION arms, no stage chain, no scope-constant prelude.
+    /// The one IR spelling of the fact, read by the subquery fast paths that
+    /// need a single clause list (the import-invariant shared execution, the
+    /// `IN TRANSACTIONS` batch pass, ADR-0669), so none re-spells the conjuncts.
+    pub fn is_single_flat_part(&self) -> bool {
+        self.value_defs.is_empty()
+            && self.next.is_none()
+            && self.parts.len() == 1
+            && self.parts[0].value_defs.is_empty()
     }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SingleQuery {
+    pub value_defs: Vec<ValueClause>,
     pub clauses: Vec<Clause>,
 }
 
@@ -89,31 +154,89 @@ impl SingleQuery {
         })
     }
 
-    /// The names this part's importing WITH pulls in from `outer`. The one
-    /// home for the import policy: a bare item imports its variable
-    /// ([`Projection::imported_name`]), a `*` imports the whole outer
-    /// scope, and anything else (the aliased forms 42I28 rejects) imports
-    /// nothing. Returns an empty set when the part has no importing WITH.
+    /// The names this part's importing WITH pulls in from `outer` — the
+    /// plain-`WITH` half of [`LeadingWith::imports`], `BTreeSet::new` when
+    /// the part has none. One import policy ([`LeadingWith::imports`]), one
+    /// spelling of "this part has an importing WITH at all".
     pub fn leading_imports(
         &self,
         outer: &std::collections::BTreeSet<String>,
     ) -> std::collections::BTreeSet<String> {
-        use std::collections::BTreeSet;
-        let Some(with) = self.leading_importing_with() else {
-            return BTreeSet::new();
-        };
-        let mut imports = BTreeSet::new();
-        for item in with.items {
+        self.leading_importing_with()
+            .map_or_else(Default::default, |with| with.imports(outer))
+    }
+}
+
+/// Append `name` to `dst` if it is not already present, preserving
+/// first-seen order — the one spelling of order-preserving name dedup,
+/// shared by the IR's naked-import collector, the executor's star-column
+/// and pre-call scope collectors, and the planner's name folds.
+pub fn push_unique<T: PartialEq>(dst: &mut Vec<T>, name: T) {
+    if !dst.contains(&name) {
+        dst.push(name);
+    }
+}
+
+/// The ordered, deduplicated names that naked `CALL { … }` arms pull in
+/// from `visible` through their leading importing `WITH` clauses — the
+/// union-over-arms spelling over [`SingleQuery::leading_imports`], the
+/// one per-arm import policy. Read by both consumers of the fact: the
+/// executor's naked-body seed row and the planner's export fold
+/// ([`CallScope::body_incoming_names`]), so a naked body's derived scope
+/// is the same names at both layers by construction.
+pub fn naked_leading_import_names<'q>(
+    parts: impl IntoIterator<Item = &'q SingleQuery>,
+    visible: &[String],
+) -> Vec<String> {
+    let outer: std::collections::BTreeSet<String> = visible.iter().cloned().collect();
+    let mut imported = Vec::new();
+    for name in parts
+        .into_iter()
+        .flat_map(|part| part.leading_imports(&outer))
+    {
+        push_unique(&mut imported, name);
+    }
+    imported
+}
+
+impl<'a> LeadingWith<'a> {
+    /// Visit each explicit imported variable name in item order and report
+    /// whether this importing `WITH` also carries a `*` wildcard — the one
+    /// home for the import policy shared by [`Self::imports`] and the
+    /// executor's naked-`CALL` seed builder.
+    pub fn visit_imports(&self, mut on_name: impl FnMut(&'a SmallName)) -> bool {
+        let mut has_star = false;
+        for item in self.items {
             if matches!(item.expr, Expr::Star) {
-                imports.extend(outer.iter().cloned());
+                has_star = true;
             } else if let Some(name) = item.imported_name() {
-                // Map-bridge: the import sets stay String-keyed because
-                // their consumer, the notification layer's import-set
-                // analysis (`statement_notifications/shape.rs`), is a
-                // String scope-domain sink; the typed sink switch is
-                // tracked as LABS-936.
-                imports.insert(name.to_string());
+                on_name(name);
             }
+        }
+        has_star
+    }
+
+    /// The names this importing `WITH` pulls in from `outer` — the one home
+    /// for the import policy: a bare or identity-aliased variable imports
+    /// itself ([`Projection::imported_name`]), a `*` imports the whole outer
+    /// scope, and anything else (the renaming-alias and expression forms
+    /// 42I28 rejects) imports nothing. A consumer already holding the payload
+    /// ([`SingleQuery::leading_importing_with`]) reads the names off it
+    /// instead of classifying the clause twice.
+    pub fn imports(
+        &self,
+        outer: &std::collections::BTreeSet<String>,
+    ) -> std::collections::BTreeSet<String> {
+        use std::collections::BTreeSet;
+        let mut imports = BTreeSet::new();
+        // Map-bridge: the import sets stay String-keyed because their consumer,
+        // the notification layer's import-set analysis
+        // (`statement_notifications/shape.rs`), is a String scope-domain sink;
+        // the typed sink switch is tracked as LABS-936.
+        if self.visit_imports(|name| {
+            imports.insert(name.to_string());
+        }) {
+            imports.extend(outer.iter().cloned());
         }
         imports
     }
@@ -205,152 +328,6 @@ impl YieldItems {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum Clause {
-    /// Relate's rich catalog/admin AST, retained losslessly by the
-    /// Relate front-end and executed against Relate metadata.
-    Catalog(Box<relate_parser::Clause>),
-    Match {
-        optional: bool,
-        match_mode: MatchMode,
-        patterns: Vec<PathPattern>,
-        where_clause: Option<Expr>,
-        /// CIP-79 `USING INDEX [SEEK]` hints, carried for the plan-time
-        /// notification that reports a hint no catalog index can serve
-        /// (`01N31`, ADR-0363); the planner itself steers nothing by them.
-        using_index: Vec<relate_parser::IndexHint>,
-        /// CIP-79 `USING JOIN ON` hints, carried for the same purpose: the
-        /// planner never fulfils one, so the `01N30` notification reports
-        /// each.
-        using_join: Vec<relate_parser::JoinHint>,
-        /// CIP-224/CIP-240 vector index search attached to this MATCH.
-        search: Option<Box<SearchClause>>,
-    },
-    Create {
-        patterns: Vec<PathPattern>,
-    },
-    Merge {
-        pattern: PathPattern,
-        on_create: Vec<SetItem>,
-        on_match: Vec<SetItem>,
-    },
-    Call {
-        name: SmallName,
-        args: Vec<Expr>,
-        explicit: bool,
-        yield_items: YieldItems,
-        optional: bool,
-        where_clause: Option<Expr>,
-    },
-    Delete {
-        detach: bool,
-        expressions: Vec<Expr>,
-    },
-    Set {
-        items: Vec<SetItem>,
-    },
-    Remove {
-        items: Vec<RemoveItem>,
-    },
-    With {
-        distinct: bool,
-        /// CIP-236: explicit grouping keys (Some(vec![]) = `GROUP BY ()`
-        /// empty set; None = infer from the non-aggregating items).
-        group_by: Option<Vec<Expr>>,
-        items: Vec<Projection>,
-        order: Vec<OrderItem>,
-        skip: Option<Expr>,
-        limit: Option<Expr>,
-        where_clause: Option<Expr>,
-        origin: WithOrigin,
-    },
-    Unwind {
-        expression: Expr,
-        alias: SmallName,
-    },
-    Return {
-        distinct: bool,
-        /// CIP-236 explicit grouping keys (same encoding as `With`).
-        group_by: Option<Vec<Expr>>,
-        items: Vec<Projection>,
-        order: Vec<OrderItem>,
-        skip: Option<Expr>,
-        limit: Option<Expr>,
-    },
-    /// Named `(label, property)` catalog entry (ADR-0040).
-    CreateIndex {
-        name: Option<String>,
-        if_not_exists: bool,
-        label: SmallName,
-        property: SmallName,
-    },
-    DropIndex {
-        if_exists: bool,
-        target: DropIndexTarget,
-    },
-    ShowIndexes,
-    /// CIP-140: terminal empty projection (0 columns).
-    Finish,
-    /// `LOAD CSV [WITH HEADERS] FROM … AS …`.
-    LoadCsv {
-        with_headers: bool,
-        url: Expr,
-        variable: SmallName,
-        field_terminator: Option<String>,
-    },
-    /// `CALL { … }` / `OPTIONAL CALL { … }` (CIP-141 / CIP-32).
-    CallSubquery {
-        query: Box<Query>,
-        optional: bool,
-        scope: CallScope,
-        in_transactions: Option<InTransactions>,
-    },
-    /// CIP-135 top-level WHEN/THEN/ELSE.
-    Conditional {
-        branches: Vec<(Expr, Query)>,
-        else_query: Option<Box<Query>>,
-    },
-    /// Updating FOREACH loop.
-    Foreach {
-        variable: SmallName,
-        list: Expr,
-        clauses: Vec<Clause>,
-    },
-    /// Single-graph runtime: validates scope, then acts as a no-op.
-    Use {
-        graph: Expr,
-    },
-}
-
-/// Native Relate representation of a SEARCH subclause (CIP-224, the
-/// CIP-278 `<source specification clause>` extension).
-#[derive(Debug, Clone, PartialEq)]
-pub struct SearchClause {
-    pub binding_var: SmallName,
-    /// CIP-278 `<source specification clause>`: one index search, or a
-    /// `COMBINE` of two or more weighted sources fused with WRRF.
-    pub spec: SearchSpec,
-    pub score_var: Option<SmallName>,
-    /// The MATCH's pattern goes beyond CIP-225 Rule 0's plain shape (the
-    /// `complex-search-patterns` family) -- classified once at lowering by
-    /// the same shape test the preview gate rejects. The executor's top-K
-    /// rule keys on it: a plain pattern's `LIMIT` is a hard candidate
-    /// window, with the MATCH's outer `WHERE`, label or score predicate
-    /// post-filtering, while a complex pattern's `LIMIT` counts the
-    /// candidates the whole MATCH keeps.
-    pub complex_pattern: bool,
-}
-
-/// `DROP INDEX name` or `DROP INDEX ON :Label(prop)` (ADR-0040).
-#[derive(Debug, Clone, PartialEq)]
-pub enum DropIndexTarget {
-    Name(String),
-    Schema {
-        label: SmallName,
-        property: SmallName,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq)]
 pub struct Projection {
     pub expr: Expr,
     pub alias: Option<SmallName>,
@@ -368,6 +345,18 @@ pub enum WithOrigin {
     Explicit,
     Let,
     Filter,
+    /// The horizon a standalone `<order by and page statement>` lowers to:
+    /// a `WITH *` carrying the clause's `ORDER BY`/`SKIP`/`LIMIT`.
+    ///
+    /// Distinct from [`WithOrigin::Explicit`] because the two are not the
+    /// same clause to a reader of the plan — a body opening with a page
+    /// statement imports nothing *by name*, while a user-written `WITH *`
+    /// does pull the enclosing scope in. Live keeps them apart
+    /// (`CALL { ORDER BY 1 RETURN 1 AS x }` is accepted, with the
+    /// scopeless-subquery deprecation; `CALL { WITH * ORDER BY 1 RETURN 1
+    /// AS x }` is the importing-`WITH` rejection), and this origin is what
+    /// lets the rules see that difference after lowering.
+    Page,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -433,14 +422,21 @@ pub fn var_prop(expr: &Expr) -> Option<(&SmallName, &SmallName)> {
     Some((v, key))
 }
 
-/// [`var_prop`] with the key as the shared [`relate_names::NamedToken`]:
-/// the written name beside its plan-resolved token, for the executor reads
-/// that skip the by-name interner lookup.
-pub fn var_prop_named(expr: &Expr) -> Option<(&SmallName, relate_names::NamedToken)> {
+/// [`var_prop`] with the key's plan-resolved token beside the borrowed
+/// names: the one recognizer of a token-carrying `<var>.<key>`; the owned
+/// [`var_prop_named`] and the planner's order module derive from it.
+pub fn var_prop_token(expr: &Expr) -> Option<(&SmallName, &SmallName, Token<PropKeyId>)> {
     let Expr::Property { key_id, .. } = expr else {
         return None;
     };
-    var_prop(expr).map(|(var, key)| (var, (key.clone(), *key_id)))
+    var_prop(expr).map(|(var, key)| (var, key, *key_id))
+}
+
+/// [`var_prop`] with the key as the shared [`relate_names::NamedToken`]:
+/// the written name beside its plan-resolved token, for the executor reads
+/// that skip the by-name interner lookup.
+pub fn var_prop_named(expr: &Expr) -> Option<(&SmallName, relate_names::NamedToken<PropKeyId>)> {
+    var_prop_token(expr).map(|(var, key, token)| (var, (key.clone(), token)))
 }
 
 /// The owned spelling of the `<var>.<key>` pair (filters and plan
@@ -458,13 +454,10 @@ pub fn var_prop_owned(expr: &Expr) -> Option<(String, String)> {
 
 /// The four Cypher 25 chronological comparison operators, the one
 /// vocabulary shared by the lowering and the executor's evaluation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChronoOp {
-    Before,
-    After,
-    SameInstant,
-    SameRepresentation,
-}
+/// Chronological comparison operator — the parser's [`relate_parser::ChronologicalOp`]
+/// re-exported as the single IR vocabulary so lowering and text rendering never
+/// mirror a second enum.
+pub use relate_parser::ChronologicalOp as ChronoOp;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnaryOp {
@@ -500,20 +493,50 @@ pub enum BinaryOp {
     Regex,
 }
 
+/// The comparison-operator vocabulary every predicate consumer shares —
+/// aggregate folds, the batch scan-filter chain, the contracted kernel
+/// programs, the scan-predicate specialization, and the flat node-predicate
+/// bytecode evaluator — one table, every consumer, never a second list.
+pub fn is_pred_op(op: BinaryOp) -> bool {
+    matches!(
+        op,
+        BinaryOp::Eq
+            | BinaryOp::Neq
+            | BinaryOp::Lt
+            | BinaryOp::Gt
+            | BinaryOp::Lte
+            | BinaryOp::Gte
+            | BinaryOp::In
+            | BinaryOp::StartsWith
+            | BinaryOp::EndsWith
+            | BinaryOp::Contains
+            | BinaryOp::Regex
+    )
+}
+
+/// What a pass-through projection item carries ([`Projection::pass_through`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassThrough<'a> {
+    /// `*`: the whole scope.
+    Star,
+    /// A variable kept under its own name.
+    Variable(&'a SmallName),
+}
+
 impl Projection {
     /// Column name of this projection item.
     ///
     /// Resolution order (matches Neo4j):
     /// 1. explicit `AS alias`
-    /// 2. [`canonical_name`] — a bare variable (`RETURN n` → `n`), a
-    ///    `v.key` property access (`RETURN n.name` → `n.name`), or a map
-    ///    projection on a variable (`RETURN n {.name}` → `n`; the map is a
-    ///    view of that variable, and a CALL subquery exports it under the
-    ///    variable's name), the shapes Neo4j names regardless of source
+    /// 2. [`canonical_name`] — `*`, a bare variable (`RETURN n` → `n`), or
+    ///    a map projection on a variable (`RETURN n {.name}` → `n`; the map
+    ///    is a view of that variable, and a CALL subquery exports it under
+    ///    the variable's name), the shapes Neo4j names regardless of source
     ///    formatting
-    /// 3. the verbatim source text captured by the parser (`RETURN 1+2`
-    ///    → `1+2`, `RETURN count{()}` → `count{()}`); covers every other
-    ///    expression shape without a parser-synthesized name
+    /// 3. the verbatim source text captured by the parser — a property
+    ///    access (`RETURN n.name` → `n.name`) and every other expression
+    ///    shape (`RETURN 1+2` → `1+2`, `RETURN count{()}` → `count{()}`)
+    ///    without a parser-synthesized name
     /// 4. `column_<idx>` for synthetic post-parse projections that have
     ///    no `source_text`
     pub fn output_name(&self, idx: usize) -> String {
@@ -531,25 +554,70 @@ impl Projection {
         format!("column_{idx}")
     }
 
-    /// The name this item imports from the enclosing scope, when it is a
-    /// legal *importing-WITH* item: a bare, unaliased variable reference.
-    /// `None` for an aliased item — a shape 42I28 rejects, never an import
-    /// under a silently different name. The one home for that policy: the
-    /// planner's 42I28 classifier and the notification layer's import-set
-    /// analysis both read it.
-    pub fn imported_name(&self) -> Option<&SmallName> {
+    /// How the item passes its scope entry through unchanged, or `None`
+    /// when it computes, renames or aliases something: `*`, or a bare
+    /// variable kept under its own name (no alias, or an alias equal to
+    /// the variable).
+    pub fn pass_through(&self) -> Option<PassThrough<'_>> {
         match (&self.expr, &self.alias) {
-            (Expr::Variable(name), None) => Some(name),
+            (Expr::Star, None) => Some(PassThrough::Star),
+            (Expr::Variable(name), None) => Some(PassThrough::Variable(name)),
+            (Expr::Variable(name), Some(alias)) if name == alias => {
+                Some(PassThrough::Variable(name))
+            }
             _ => None,
+        }
+    }
+
+    /// The output column name this item shadows, or `None` when it passes
+    /// incoming bindings through unchanged ([`Self::pass_through`]: `*`, a
+    /// bare variable `n`, or `n AS n`).
+    ///
+    /// The one home for the pass-through/shadowing policy: both the planner
+    /// (`scan_order`) and the executor (`scope::names`) delegate here.
+    pub fn shadowed_name(&self, idx: usize) -> Option<String> {
+        self.pass_through().is_none().then(|| self.output_name(idx))
+    }
+
+    /// The name this item imports from the enclosing scope, when it is a
+    /// legal *importing-WITH* item: a bare variable reference (`a`) or an
+    /// identity-aliased variable reference (`a AS a`) — the variable arm of
+    /// [`Self::pass_through`]. `None` for a renaming alias (`a AS b`) or a
+    /// non-variable expression (`a + 1 AS a`) — shapes 42I28 rejects, never
+    /// an import under a silently different name. The one home for that
+    /// policy: the planner's 42I28 classifier, the executor's naked CALL
+    /// seed builder, and the notification layer's import-set analysis all
+    /// read it.
+    pub fn imported_name(&self) -> Option<&SmallName> {
+        match self.pass_through() {
+            Some(PassThrough::Variable(name)) => Some(name),
+            Some(PassThrough::Star) | None => None,
         }
     }
 }
 
 /// The canonical names Neo4j spells identically regardless of source
-/// formatting: a bare variable (`n`), `*`, a `v.key` property access, and
-/// a map projection on a variable (`n {.name, .age}` → `n`). `None` for
-/// any other expression shape.
-fn canonical_name(expr: &Expr) -> Option<String> {
+/// formatting: a bare variable (`n`, and a parenthesized one — `(n)`
+/// names its column `n`), `*`, and a map projection on a variable
+/// (`n {.name, .age}` → `n`, parenthesized included). `None` for any
+/// other expression shape — a property access included: Neo4j (2026.10,
+/// probed live) names `n.name`, `n . name`, `n.` + backtick + `name` +
+/// backtick and `(n.name)` each by its verbatim source text, so every
+/// property spelling beyond the plain one is its own column name, and
+/// the verbatim `source_text` fallback owns it.
+///
+/// Doubles as the alias-gate vocabulary: an unaliased projection item
+/// whose expression is named here carries its own column name, so the
+/// planner's `WITH` and conditional-`RETURN` alias rules test it instead
+/// of re-spelling the shape list — an unaliased `WITH n {.*}` passes
+/// exactly like `WITH n` (Neo4j 2026.10 live-confirmed, REL8-1866). The
+/// parser-AST twin of this vocabulary is relate-front's
+/// `implicit_name` (the front's alias gates read that one); the drift
+/// test beside it in relate-front lowers the canonical shapes and pins
+/// the two spellings' agreement, so a shape admitted in one but not
+/// the other fails a test instead of silently splitting WITH acceptance
+/// from planner naming.
+pub fn canonical_name(expr: &Expr) -> Option<String> {
     // Rendering (a user-visible column name): the text arms resolve
     // through Display (ADR-0509 §2), once per name, not per lookup.
     match expr {
@@ -559,7 +627,7 @@ fn canonical_name(expr: &Expr) -> Option<String> {
             Expr::Variable(v) => Some(v.to_string()),
             _ => None,
         },
-        other => var_prop(other).map(|(v, key)| format!("{v}.{key}")),
+        _ => None,
     }
 }
 
@@ -592,6 +660,7 @@ mod tests {
         PathPattern {
             variable: variable.map(SmallName::from_name),
             subpath_variable: subpath_variable.map(SmallName::from_name),
+            length_variable: None,
             elements: vec![],
             nodes: vec![],
             rels: vec![],
@@ -636,5 +705,70 @@ mod tests {
         let unnamed = path(None, None);
         assert!(unnamed.path_names().next().is_none());
         assert!(!unnamed.has_path_name());
+    }
+
+    #[test]
+    fn projection_shadowed_name_matches_pass_through_policy() {
+        let proj = |expr: Expr, alias: Option<&str>| Projection {
+            expr,
+            alias: alias.map(SmallName::from_name),
+            source_text: None,
+        };
+        assert_eq!(proj(Expr::Star, None).shadowed_name(0), None);
+        assert_eq!(
+            proj(Expr::Variable(SmallName::from_name("n")), None).shadowed_name(0),
+            None
+        );
+        assert_eq!(
+            proj(Expr::Variable(SmallName::from_name("n")), Some("n")).shadowed_name(0),
+            None
+        );
+        assert_eq!(
+            proj(Expr::Variable(SmallName::from_name("m")), Some("n")).shadowed_name(0),
+            Some("n".to_string())
+        );
+        assert_eq!(
+            proj(
+                Expr::MapProjection {
+                    expr: Box::new(Expr::Variable(SmallName::from_name("n"))),
+                    items: vec![],
+                },
+                None
+            )
+            .shadowed_name(0),
+            Some("n".to_string())
+        );
+        assert_eq!(
+            proj(Expr::Int(1), Some("n")).shadowed_name(0),
+            Some("n".to_string())
+        );
+        assert_eq!(
+            proj(Expr::Int(1), None).shadowed_name(2),
+            Some("column_2".to_string())
+        );
+    }
+
+    #[test]
+    fn projection_imported_name_accepts_bare_and_identity_alias() {
+        let proj = |expr: Expr, alias: Option<&str>| Projection {
+            expr,
+            alias: alias.map(SmallName::from_name),
+            source_text: None,
+        };
+        let n = SmallName::from_name("n");
+        assert_eq!(
+            proj(Expr::Variable(n.clone()), None).imported_name(),
+            Some(&n)
+        );
+        assert_eq!(
+            proj(Expr::Variable(n.clone()), Some("n")).imported_name(),
+            Some(&n)
+        );
+        assert_eq!(
+            proj(Expr::Variable(n.clone()), Some("m")).imported_name(),
+            None
+        );
+        assert_eq!(proj(Expr::Star, None).imported_name(), None);
+        assert_eq!(proj(Expr::Int(1), Some("n")).imported_name(), None);
     }
 }

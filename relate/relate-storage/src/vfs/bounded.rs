@@ -8,7 +8,7 @@
 
 use std::io::{self, Write};
 
-use relate_core::tokens::WorkspaceCharge;
+use relate_core::tokens::{charged_growth_target, GrowthRefused, WorkspaceCharge};
 use relate_core::{CapacityKind, Error, Result};
 
 #[cfg(any(test, parquet_codec))]
@@ -39,25 +39,26 @@ enum Refused {
     /// bytes counted so far when the capped allocation refused.
     Crossed(u64),
     /// A charged capture could not grow its buffer.
-    Growth(GrowthFailure),
+    Growth(GrowthRefused),
 }
 
-/// Why a charged capture could not grow: the charge was refused (the
-/// ledger's own typed error, carried verbatim) or the allocator declined
-/// the granted bytes. Neutral facts — the caller renders its own text.
-enum GrowthFailure {
-    Charge(Error),
-    Allocation { bytes: usize },
+/// The rendering a refused growth aborts the in-flight serializer with.
+fn abort_growth(refused: &GrowthRefused) -> io::Error {
+    match refused {
+        GrowthRefused::Charge(error) => io::Error::other(error.to_string()),
+        GrowthRefused::Allocation { bytes } => {
+            io::Error::other(format!("buffer allocation of {bytes} bytes failed"))
+        }
+    }
 }
 
-impl GrowthFailure {
-    /// The rendering the in-flight serializer is aborted with.
-    fn abort(&self) -> io::Error {
+impl Refused {
+    /// The byte total a crossing was recorded at; `None` for a growth
+    /// failure. The one accessor both crossing consumers read.
+    fn crossed_at(&self) -> Option<u64> {
         match self {
-            GrowthFailure::Charge(error) => io::Error::other(error.to_string()),
-            GrowthFailure::Allocation { bytes } => {
-                io::Error::other(format!("buffer allocation of {bytes} bytes failed"))
-            }
+            Refused::Crossed(crossed_at) => Some(*crossed_at),
+            Refused::Growth(_) => None,
         }
     }
 }
@@ -98,8 +99,8 @@ impl BoundCore {
     }
 
     /// Record a growth failure in the same slot and render its abort.
-    fn refuse_growth(&mut self, failure: GrowthFailure) -> io::Error {
-        let abort = failure.abort();
+    fn refuse_growth(&mut self, failure: GrowthRefused) -> io::Error {
+        let abort = abort_growth(&failure);
         self.refused = Some(Refused::Growth(failure));
         abort
     }
@@ -114,10 +115,8 @@ impl BoundCore {
     /// surfaces as; `None` while the bound held, so the serializer's io
     /// abort never re-stringifies into it.
     fn crossed_refusal(&self) -> Option<Error> {
-        match self.refused {
-            Some(Refused::Crossed(crossed_at)) => Some(self.refusal.error(crossed_at, self.limit)),
-            _ => None,
-        }
+        let crossed_at = self.refused.as_ref()?.crossed_at()?;
+        Some(self.refusal.error(crossed_at, self.limit))
     }
 }
 
@@ -186,12 +185,6 @@ pub(crate) struct BoundedSink<'a> {
     growth: Option<ChargedGrowth<'a>>,
 }
 
-/// Smallest growth step of a charged capture. Small enough that a tiny
-/// commit is charged close to its length (the ledger counts exact bytes
-/// and rounds only the pool), doubled per growth so a large record still
-/// reaches its size in a handful of copies.
-const CHARGED_FIRST_STEP_BYTES: usize = 1024;
-
 /// The workspace charge a charged capture extends before each growth of its
 /// buffer, so the bytes are accounted before they are allocated. The step
 /// is a power of two from 1 KiB (doubling, or the next power of two that
@@ -203,8 +196,7 @@ struct ChargedGrowth<'a> {
     /// policy with nothing accounted (a throwaway capture).
     charge: Option<&'a mut WorkspaceCharge>,
     /// Bytes the charge held before the capture: the buffer's own share is
-    /// charged on top of it. Supplied once by the caller, who also settles
-    /// the charge against it.
+    /// charged on top of it, and the sink's trim settles against it.
     base: u64,
     /// The sink's bound in allocation space, narrowed once at construction.
     limit: usize,
@@ -216,30 +208,24 @@ impl ChargedGrowth<'_> {
         &mut self,
         output: &mut Vec<u8>,
         needed: usize,
-    ) -> std::result::Result<(), GrowthFailure> {
+    ) -> std::result::Result<(), GrowthRefused> {
         if needed <= output.capacity() {
             return Ok(());
         }
         let old = output.capacity();
-        let target = old
-            .saturating_mul(2)
-            .max(CHARGED_FIRST_STEP_BYTES)
-            .max(needed.checked_next_power_of_two().unwrap_or(needed))
-            .min(self.limit);
-        let base = self.base;
-        let mut settle = |bytes: usize| match self.charge.as_deref_mut() {
-            Some(charge) => charge
-                .resize(base.saturating_add(bytes as u64))
-                .map_err(GrowthFailure::Charge),
-            None => Ok(()),
+        let target = charged_growth_target(old, needed).min(self.limit);
+        let mut reserve = || {
+            output
+                .try_reserve_exact(target - output.len())
+                .ok()
+                .map(|()| output.capacity())
         };
-        // Old and new buffers are both resident during the copy.
-        settle(old.saturating_add(target))?;
-        if output.try_reserve_exact(target - output.len()).is_err() {
-            settle(old)?;
-            return Err(GrowthFailure::Allocation { bytes: target });
+        match self.charge.as_deref_mut() {
+            Some(charge) => charge.grow_buffer(self.base, old, target, reserve),
+            None => reserve()
+                .map(|_| ())
+                .ok_or(GrowthRefused::Allocation { bytes: target }),
         }
-        settle(output.capacity())
     }
 }
 
@@ -300,8 +286,9 @@ impl<'a> BoundedSink<'a> {
     /// charge aborts the serialization at once with its typed error
     /// ([`Self::finish`]). The byte bound is admitted first, so the bound's
     /// refusal and its figures fire at the same write as without a charge.
-    /// `base` is what `charge` held before the capture; the buffer's share
-    /// is charged on top of it. With no `charge` the buffer grows by the
+    /// The sink reads what `charge` holds at this call as its base: the
+    /// buffer's share is charged on top of it, and [`Self::finish_trimmed`]
+    /// settles against the same base. With no `charge` the buffer grows by the
     /// same steps and nothing is accounted. A `limit` beyond allocation space is a
     /// typed error: it could bound no buffer.
     pub(crate) fn capture_charged(
@@ -309,13 +296,13 @@ impl<'a> BoundedSink<'a> {
         limit: u64,
         refusal: Refusal,
         charge: Option<&'a mut WorkspaceCharge>,
-        base: u64,
     ) -> Result<Self> {
         let limit_bytes = usize::try_from(limit).map_err(|_| {
             Error::storage(format!(
                 "a charged capture bound of {limit} bytes exceeds the allocation space"
             ))
         })?;
+        let base = charge.as_deref().map_or(0, WorkspaceCharge::bytes);
         let mut sink = Self::capture(output, limit, refusal);
         sink.growth = Some(ChargedGrowth {
             charge,
@@ -332,22 +319,67 @@ impl<'a> BoundedSink<'a> {
     /// `allocation_error(bytes)` when the allocator declined granted bytes;
     /// otherwise the serializer's own failure mapped by `serde_error`. The
     /// sink mints no subsystem-named error: the caller words what it owns.
+    ///
+    /// Only the Parquet snapshot's manifest encode concludes an uncharged,
+    /// untrimmed capture; [`Self::finish_trimmed`] is the other entry.
+    #[cfg(parquet_codec)]
     pub(crate) fn finish<E>(
         self,
         result: std::result::Result<(), E>,
         serde_error: impl FnOnce(E) -> Error,
         allocation_error: impl FnOnce(usize) -> Error,
     ) -> Result<u64> {
-        if let Some(error) = self.core.crossed_refusal() {
+        Self::conclude(self.core, result, serde_error, allocation_error)
+    }
+
+    /// [`Self::finish`] that also owns the end of a charged capture's
+    /// lifecycle: when the buffer's capacity stayed within `trim_at` bytes
+    /// it is trimmed to its length and the sink's own charge is settled at
+    /// base plus the trimmed capacity; a larger buffer keeps its capacity
+    /// and its charge, never copied again. An uncharged capture is trimmed
+    /// the same way with nothing to settle. Nothing is trimmed when the
+    /// serialization was refused.
+    pub(crate) fn finish_trimmed<E>(
+        self,
+        result: std::result::Result<(), E>,
+        serde_error: impl FnOnce(E) -> Error,
+        allocation_error: impl FnOnce(usize) -> Error,
+        trim_at: usize,
+    ) -> Result<u64> {
+        let Self {
+            core,
+            output,
+            growth,
+        } = self;
+        let bytes = Self::conclude(core, result, serde_error, allocation_error)?;
+        if output.capacity() <= trim_at {
+            output.shrink_to_fit();
+            if let Some(ChargedGrowth {
+                charge: Some(charge),
+                base,
+                ..
+            }) = growth
+            {
+                charge.resize(base.saturating_add(output.capacity() as u64))?;
+            }
+        }
+        Ok(bytes)
+    }
+
+    fn conclude<E>(
+        core: BoundCore,
+        result: std::result::Result<(), E>,
+        serde_error: impl FnOnce(E) -> Error,
+        allocation_error: impl FnOnce(usize) -> Error,
+    ) -> Result<u64> {
+        if let Some(error) = core.crossed_refusal() {
             return Err(error);
         }
-        match self.core.refused {
+        match core.refused {
             // Handled above; kept so the match stays exhaustive.
-            Some(Refused::Crossed(_)) | None => {
-                result.map_err(serde_error).map(|()| self.core.bytes)
-            }
-            Some(Refused::Growth(GrowthFailure::Charge(error))) => Err(error),
-            Some(Refused::Growth(GrowthFailure::Allocation { bytes })) => {
+            Some(Refused::Crossed(_)) | None => result.map_err(serde_error).map(|()| core.bytes),
+            Some(Refused::Growth(GrowthRefused::Charge(error))) => Err(error),
+            Some(Refused::Growth(GrowthRefused::Allocation { bytes })) => {
                 Err(allocation_error(bytes))
             }
         }
@@ -363,6 +395,8 @@ impl<'a> BoundedSink<'a> {
 pub(crate) struct CappedSink<'a> {
     core: BoundCore,
     out: &'a mut Vec<u8>,
+    /// The bound narrowed to allocation space once, at construction.
+    cap: usize,
 }
 
 #[cfg(test)]
@@ -383,6 +417,7 @@ impl<'a> CappedSink<'a> {
         Self {
             core: BoundCore::new(bound, refusal),
             out: output,
+            cap: usize::try_from(bound).expect("the capped capture's bound fits allocation space"),
         }
     }
 
@@ -417,7 +452,7 @@ impl Write for CappedSink<'_> {
         // far — the core's own running total, equal to the buffer's
         // length under the constructor's empty-buffer invariant —
         // recorded and rendered by the one refusal path.
-        if append_bounded(self.out, buf, self.core.limit).is_err() {
+        if append_bounded(self.out, buf, self.cap).is_err() {
             return Err(self.core.refuse_at(self.core.bytes));
         }
         self.core.commit(total);
@@ -470,9 +505,7 @@ fn bound_refusal(refusal: &Error) -> io::Error {
 /// path ([`BoundCore::refuse_at`]) — never re-derived from the buffer
 /// here.
 #[cfg(test)]
-fn append_bounded(out: &mut Vec<u8>, buf: &[u8], limit: u64) -> std::result::Result<(), ()> {
-    // A bound beyond usize space caps no allocation a Vec can hold.
-    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+fn append_bounded(out: &mut Vec<u8>, buf: &[u8], limit: usize) -> std::result::Result<(), ()> {
     if out.capacity() > limit {
         return Err(());
     }

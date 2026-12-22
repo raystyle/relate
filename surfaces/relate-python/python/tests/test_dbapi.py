@@ -93,6 +93,14 @@ def test_cursor_execute_with_params(db):
     assert cur.fetchone()["n"] == 7
 
 
+def test_closed_connection_autocommit_assignment_raises(db):
+    # Enabling autocommit commits first, and commit() refuses a closed
+    # connection: the closed-connection edge of the autocommit setter.
+    db.close()
+    with pytest.raises(relate.ProgrammingError):
+        db.autocommit = True
+
+
 def test_unbound_cursor_execute_raises():
     cur = relate.Cursor()
     with pytest.raises(relate.ProgrammingError):
@@ -142,6 +150,18 @@ def test_description_none_for_empty_result(db):
     # which has no DB-API counterpart -> type_code is None.
     cur = db.execute("MATCH (n:DoesNotExist) RETURN n")
     assert cur.description == [("n", None, None, None, None, None, None)]
+
+
+def test_description_for_a_standalone_call_with_no_rows(db):
+    # gh #1194 (the concluding-CALL columns fix): a standalone procedure
+    # call on a fresh store answers its signature column even with no
+    # rows, so description is the column list, never None — the same
+    # spelling the YIELD ... RETURN form answers beside it (the zero-row
+    # ANY stamp has no DB-API counterpart, so the type code is None).
+    for statement in ["CALL db.labels()", "CALL db.labels() YIELD label RETURN label"]:
+        cur = db.execute(statement)
+        assert cur.description == [("label", None, None, None, None, None, None)]
+        assert cur.fetchall() == []
 
 
 def test_description_none_for_write(db):
@@ -216,6 +236,21 @@ def test_result_dict_preserves_column_order(db):
 def test_syntax_error_is_programming_error(db):
     with pytest.raises(relate.ProgrammingError):
         db.execute("INVALID SYNTAX HERE")
+
+
+def test_locked_store_is_operational_error(tmp_path):
+    """REL8-93: a store held open by another connection refuses a second
+    writable open with OperationalError (kind ``StorageError``, message
+    ``storage locked: <path>``), never a generic DatabaseError."""
+    path = str(tmp_path / "store")
+    conn = relate.connect(path)
+    try:
+        with pytest.raises(relate.OperationalError) as excinfo:
+            relate.connect(path)
+    finally:
+        conn.close()
+    assert excinfo.value.kind == "StorageError"
+    assert str(excinfo.value) == f"storage locked: {path}/.relate.writer"
 
 
 def test_missing_parameter_is_programming_error(db):

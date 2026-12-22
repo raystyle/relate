@@ -1,10 +1,11 @@
 //! ADR-0508's per-statement memo over the planner's value-keyed stats
 //! consults: one [`PatternStats`] wrapper, built once by
 //! [`crate::plan_with_stats`] for a whole plan call and dropped at plan
-//! return, that answers the three value-keyed consults
+//! return, that answers the value-keyed consults
 //! ([`PatternStats::equality_rows`], [`PatternStats::range_rows`],
-//! [`PatternStats::contains_rows`]) from a table of the consults already
-//! made and forwards every other method unmemoized — the counter reads
+//! [`PatternStats::contains_rows`], [`PatternStats::equality_estimate`])
+//! and the per-key figures ([`PatternStats::key_stats`]) from a table of
+//! the consults already made and forwards every other method unmemoized — the counter reads
 //! (`label_rows`, `rel_type_rows`, `degree_tail`) are O(1) keyed by
 //! interned names, where a memo lookup would cost about as much as the
 //! answer, so the split is stated once, here, and nowhere else.
@@ -24,10 +25,12 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use relate_ir::{BinaryOp, Expr};
-use relate_names::{NamedToken, SmallName};
+use relate_names::{LabelId, NamedToken, PropKeyId, RelTypeId, SmallName};
 
 use super::ContainsCount;
+use super::DegreeMoments;
 use super::PatternStats;
+use super::{KeyStats, RowEstimate};
 
 /// The borrowed classification of a consult operand into its memo identity
 /// (ADR-0508 §1): a parameter, keyed by its parameter name (a sound key
@@ -168,6 +171,11 @@ struct Consults {
     equality: Vec<(PairQuestion, u64)>,
     range: Vec<(RangeQuestion, u64)>,
     contains: Vec<(PairQuestion, ContainsCount)>,
+    estimate: Vec<(PairQuestion, RowEstimate)>,
+    /// The `(label, property)` key figures. The question has no operand,
+    /// so it cannot ride [`StatsMemo::pair_consult`]; the answer is an
+    /// `Arc`, so a repeat clones a pointer, not the heavy values.
+    keys: Vec<((SmallName, SmallName), Arc<KeyStats>)>,
 }
 
 /// ADR-0508's per-statement memo: see the [module](self) docs.
@@ -257,14 +265,14 @@ impl<'a> StatsMemo<'a> {
 }
 
 impl PatternStats for StatsMemo<'_> {
-    fn label_rows(&self, label: &NamedToken) -> Option<u64> {
+    fn label_rows(&self, label: &NamedToken<LabelId>) -> Option<u64> {
         self.inner.label_rows(label)
     }
 
     fn equality_rows(
         &self,
-        label: &NamedToken,
-        property: &NamedToken,
+        label: &NamedToken<LabelId>,
+        property: &NamedToken<PropKeyId>,
         value: &Expr,
     ) -> Option<u64> {
         self.pair_consult(
@@ -278,8 +286,8 @@ impl PatternStats for StatsMemo<'_> {
 
     fn range_rows(
         &self,
-        label: &NamedToken,
-        property: &NamedToken,
+        label: &NamedToken<LabelId>,
+        property: &NamedToken<PropKeyId>,
         op: BinaryOp,
         bound: &Expr,
     ) -> Option<u64> {
@@ -308,8 +316,8 @@ impl PatternStats for StatsMemo<'_> {
 
     fn contains_rows(
         &self,
-        label: &NamedToken,
-        property: &NamedToken,
+        label: &NamedToken<LabelId>,
+        property: &NamedToken<PropKeyId>,
         needle: &Expr,
     ) -> Option<ContainsCount> {
         self.pair_consult(
@@ -321,15 +329,113 @@ impl PatternStats for StatsMemo<'_> {
         )
     }
 
-    fn rel_type_rows(&self, rel_type: &NamedToken) -> Option<u64> {
+    fn rel_type_rows(&self, rel_type: &NamedToken<RelTypeId>) -> Option<u64> {
         self.inner.rel_type_rows(rel_type)
     }
 
-    fn degree_tail(&self, label: &NamedToken, rel_type: &NamedToken) -> Option<u64> {
+    fn key_stats(
+        &self,
+        label: &NamedToken<LabelId>,
+        property: &NamedToken<PropKeyId>,
+    ) -> Option<Arc<KeyStats>> {
+        let mut consults = self.consults.borrow_mut();
+        if let Some((_, answer)) = consults
+            .keys
+            .iter()
+            .find(|((l, p), _)| *l == label.0 && *p == property.0)
+        {
+            return Some(Arc::clone(answer));
+        }
+        let answer = self.inner.key_stats(label, property)?;
+        consults
+            .keys
+            .push(((label.0.clone(), property.0.clone()), Arc::clone(&answer)));
+        Some(answer)
+    }
+
+    fn equality_estimate(
+        &self,
+        label: &NamedToken<LabelId>,
+        property: &NamedToken<PropKeyId>,
+        value: &Expr,
+    ) -> Option<RowEstimate> {
+        self.pair_consult(
+            &mut self.consults.borrow_mut().estimate,
+            &label.0,
+            &property.0,
+            value,
+            || self.inner.equality_estimate(label, property, value),
+        )
+    }
+
+    fn bound_value(&self, bound: &Expr) -> Option<relate_core::Value> {
+        self.inner.bound_value(bound)
+    }
+
+    fn degree_tail(
+        &self,
+        label: &NamedToken<LabelId>,
+        rel_type: &NamedToken<RelTypeId>,
+    ) -> Option<u64> {
         self.inner.degree_tail(label, rel_type)
     }
 
-    fn any_degree_tail(&self, rel_type: Option<&SmallName>) -> Option<u64> {
+    fn any_degree_tail(&self, rel_type: Option<&NamedToken<RelTypeId>>) -> Option<u64> {
         self.inner.any_degree_tail(rel_type)
+    }
+
+    fn degree_moments(
+        &self,
+        labels: &[NamedToken<LabelId>],
+        rel_types: &[NamedToken<RelTypeId>],
+    ) -> Option<DegreeMoments> {
+        self.inner.degree_moments(labels, rel_types)
+    }
+
+    fn in_degree_sum(
+        &self,
+        labels: &[NamedToken<LabelId>],
+        rel_types: &[NamedToken<RelTypeId>],
+    ) -> Option<u128> {
+        self.inner.in_degree_sum(labels, rel_types)
+    }
+
+    fn directional_degree_stats(
+        &self,
+        label: &NamedToken<LabelId>,
+        rel_type: &NamedToken<RelTypeId>,
+        dir: super::DegreeDir,
+    ) -> Option<super::DirectionalDegreeStats> {
+        self.inner.directional_degree_stats(label, rel_type, dir)
+    }
+
+    fn in_degree_tail(
+        &self,
+        label: &NamedToken<LabelId>,
+        rel_type: &NamedToken<RelTypeId>,
+    ) -> Option<u64> {
+        self.inner.in_degree_tail(label, rel_type)
+    }
+
+    fn two_hop_count(
+        &self,
+        shape: super::TwoHopShape,
+        mid_label: Option<&NamedToken<LabelId>>,
+        first_type: &NamedToken<RelTypeId>,
+        second_type: &NamedToken<RelTypeId>,
+    ) -> Option<u128> {
+        self.inner
+            .two_hop_count(shape, mid_label, first_type, second_type)
+    }
+
+    fn sample_walk_work(
+        &self,
+        path: &relate_ir::PathPattern,
+        reverse: bool,
+        where_conjuncts: &[&Expr],
+        budget: usize,
+    ) -> Option<u128> {
+        self.inner
+            .sample_walk_work(path, reverse, where_conjuncts, budget)
     }
 }

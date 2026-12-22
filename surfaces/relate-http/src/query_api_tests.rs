@@ -24,26 +24,45 @@ pub(super) fn seed_person_and_city(db: &Database) {
     conn.query("CREATE (:City)").unwrap();
 }
 
-/// Dispatch one in-process request through the route: `handle` with the
-/// discovery classification this direct caller computes itself (the wire
-/// path reads the gate's carried flag instead).
+/// One in-process request, end to end: the credential check the
+/// connection gate makes on the wire (`read_admitted_request`, which then
+/// hands the route `Accepted`) — every route but the public discovery
+/// document is checked — then the route, its pending statement collected.
+pub(crate) fn handle(
+    db: &Database,
+    request: &Request,
+    auth: &relate_auth::AuthConfig,
+    bolt_direct: Option<&str>,
+    txs: &TxRegistry,
+    extension: Option<&dyn crate::HttpExtension>,
+) -> Reply {
+    if !is_discovery_probe(request) {
+        if let Err(err) = auth.check_authorization(request.header("authorization")) {
+            return auth_failure(auth, err);
+        }
+    }
+    handle_pending(
+        db,
+        request,
+        auth,
+        bolt_direct,
+        txs,
+        CredentialGate::Accepted,
+        extension,
+        relate::TimeoutPolicy::default(),
+    )
+    .materialize()
+}
+
+/// Dispatch one in-process request through the route: [`handle`] with no
+/// Bolt endpoint and no extension.
 pub(super) fn dispatch(
     db: &Database,
     request: &Request,
     auth: &relate_auth::AuthConfig,
     txs: &TxRegistry,
 ) -> Reply {
-    handle(
-        db,
-        request,
-        auth,
-        None,
-        txs,
-        CredentialGate::Unchecked {
-            public: is_discovery_probe(request),
-        },
-        None,
-    )
+    handle(db, request, auth, None, txs, None)
 }
 
 /// Neo4j Browser's actual Accept list, verbatim (LABS-376): the versioned
@@ -52,24 +71,47 @@ pub(super) fn dispatch(
 pub(crate) const BROWSER_ACCEPT: &str =
     "application/vnd.neo4j.query.v1.0+jsonl, application/vnd.neo4j.query, application/json";
 
-/// The Browser request header pair (ADR-0425's request dialect): the
-/// versioned content type plus the LABS-376 Accept list — one spelling
-/// for every Browser-scenario test.
-pub(super) fn browser_request_headers() -> Vec<(String, String)> {
-    vec![
-        (
-            "content-type".to_string(),
-            "application/vnd.neo4j.query.v1.2".to_string(),
-        ),
-        ("accept".to_string(), BROWSER_ACCEPT.to_string()),
-    ]
+/// The unversioned Query API request content type the hosted Browser
+/// and Console wrapper sends — the v1.0 alias (ADR-0425), beside the
+/// Accept list it negotiates the response with.
+pub(crate) const BROWSER_CONTENT_TYPE: &str = "application/vnd.neo4j.query";
+
+/// The one Accept attachment: `accept` onto an already-built request —
+/// the Browser delegates' fixed list and every other Accept-carrying
+/// test route through this, so the mechanism exists once.
+pub(super) fn with_accept(mut request: Request, accept: &str) -> Request {
+    request
+        .headers
+        .push(("accept".to_string(), accept.to_string()));
+    request
+}
+
+/// The hosted Browser and Console wrapper's statement POST at an
+/// explicit path: the unversioned content type plus its Accept list —
+/// the fixed-dialect twin of [`tx_post`], so no Browser-scenario test
+/// builds a request through one dialect and swaps its headers.
+pub(super) fn tx_post_browser(path: &str, body: &str) -> Request {
+    with_accept(
+        tx_post_with_type(path, Some(BROWSER_CONTENT_TYPE), body),
+        BROWSER_ACCEPT,
+    )
+}
+
+/// The hosted Browser and Console wrapper's statement POST at the
+/// auto-commit query route of one database — [`post_with_type`]'s
+/// Browser spelling, the fixed-dialect twin of [`post_typed`].
+pub(super) fn post_browser(database: &str, body: &str) -> Request {
+    with_accept(
+        post_with_type(database, Some(BROWSER_CONTENT_TYPE), body),
+        BROWSER_ACCEPT,
+    )
 }
 
 /// A statement POST at an explicit path with an explicit content type
 /// (or none) — the one in-process request construction the fixed-dialect
 /// helpers and the fail-closed cases share (ADR-0425: a statement POST
-/// carries a content type; the negative cases spell the missing and the
-/// unversioned one).
+/// carries a content type; negative cases exercise missing or unsupported
+/// types).
 fn tx_post_with_type(path: &str, content_type: Option<&str>, body: &str) -> Request {
     let headers: Vec<(&str, &str)> = content_type
         .map(|value| vec![("content-type", value)])
@@ -359,223 +401,6 @@ fn a_below_threshold_envelope_writes_data_first_and_streams_the_same_bytes() {
     );
 }
 
-/// LABS-376: the v2 node walks the engine's UNDECORATED wire form — the
-/// decorated root's `EstimatedRows` is a Neo4j-facing float that the
-/// engine-form accessor rejects (ADR-0345), so handing the decorated value
-/// to the walk would panic on any estimated plan.
-#[test]
-fn an_estimated_plan_serves_over_http() {
-    let db = db();
-    let reply = dispatch(
-        &db,
-        &post(
-            "neo4j",
-            r#"{"statement": "EXPLAIN MATCH (n:Person) RETURN n.name"}"#,
-        ),
-        OPEN,
-        &txs(),
-    );
-    assert_eq!(reply.status, 200);
-    let body = body_json(&reply);
-    let plan = &body["queryPlan"];
-    let scan = &plan["children"][0];
-    assert_eq!(scan["operatorType"], json!("NodeByLabelScan@relate"));
-    // The engine's own integer estimate rides `arguments` — the walk read
-    // the undecorated form, so no float reached the strict accessor.
-    assert!(
-        scan["arguments"]["EstimatedRows"].is_i64() || scan["arguments"]["EstimatedRows"].is_null(),
-        "the estimate is the engine's integer form: {scan:?}"
-    );
-}
-
-/// ADR-0486: an index-backed start narrates the seek over HTTP too —
-/// `NodeIndexSeekByRange@relate` in the v2 plan shape, the seek line
-/// in `Details` and the posting window in `EstimatedRows`, the same
-/// engine wire form every surface reads.
-#[test]
-fn an_index_backed_start_narrates_the_seek_over_http() {
-    let db = db();
-    {
-        let mut conn = db.connect().unwrap();
-        conn.query("CREATE RANGE INDEX user_age FOR (u:User) ON (u.age)")
-            .unwrap();
-        conn.query("UNWIND range(1, 10) AS i CREATE (:User {age: i})")
-            .unwrap();
-    }
-    let reply = dispatch(
-        &db,
-        &post(
-            "neo4j",
-            r#"{"statement": "EXPLAIN MATCH (n:User) WHERE n.age > 5 RETURN n"}"#,
-        ),
-        OPEN,
-        &txs(),
-    );
-    assert_eq!(reply.status, 200);
-    let body = body_json(&reply);
-    let seek = &body["queryPlan"]["children"][0];
-    assert_eq!(seek["operatorType"], json!("NodeIndexSeekByRange@relate"));
-    assert_eq!(
-        seek["arguments"]["Details"],
-        json!("RANGE INDEX n:User(age) WHERE age > 5, WHERE filter")
-    );
-    assert_eq!(seek["arguments"]["EstimatedRows"], json!(5));
-}
-
-/// LABS-1117: the v2 plan's `arguments` carry the per-clause traversal
-/// rung (`KernelRung`, with the chain's `KernelHops`) and the static
-/// pattern-engine mode (`PatternEngine`) on the MATCH operator — the
-/// shared plan presentation's args, no HTTP-specific encoding.
-#[test]
-fn profile_plan_arguments_carry_the_traversal_rung() {
-    let db = db();
-    {
-        let mut conn = db.connect().unwrap();
-        conn.query(relate_test_support::plan_rung::THREE_HOP_CORRIDOR)
-            .unwrap();
-    }
-    let statement = format!(
-        "PROFILE {}",
-        relate_test_support::plan_rung::THREE_HOP_MATCH
-    );
-    let body = serde_json::json!({ "statement": statement }).to_string();
-    let reply = dispatch(&db, &post("neo4j", &body), OPEN, &txs());
-    assert_eq!(reply.status, 200);
-    let body = body_json(&reply);
-    let plan = &body["profiledQueryPlan"];
-
-    /// The first node (pre-order) whose `arguments` carry `key`.
-    fn arg<'a>(node: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
-        if let Some(value) = node.get("arguments").and_then(|args| args.get(key)) {
-            return Some(value);
-        }
-        node.get("children")
-            .and_then(serde_json::Value::as_array)
-            .and_then(|children| children.iter().find_map(|child| arg(child, key)))
-    }
-
-    assert_eq!(
-        arg(plan, "KernelRung"),
-        Some(&json!("chain")),
-        "the v2 plan names the chain rung: {plan:?}"
-    );
-    assert_eq!(arg(plan, "KernelHops"), Some(&json!(3)));
-    assert_eq!(
-        arg(plan, "PatternEngine"),
-        Some(&json!("auto")),
-        "the static pattern-engine mode rides the MATCH operator: {plan:?}"
-    );
-}
-
-#[test]
-fn explain_carries_query_plan_and_profile_carries_profiled_query_plan() {
-    let db = db();
-    // EXPLAIN: the envelope carries `queryPlan` in the Neo4j Query API v2
-    // node shape (operatorType with this engine's suffix / arguments /
-    // identifiers / children / the metric fields), never
-    // `profiledQueryPlan`.
-    let explain = dispatch(
-        &db,
-        &post(
-            "neo4j",
-            r#"{"statement": "EXPLAIN MATCH (n) RETURN n.name"}"#,
-        ),
-        OPEN,
-        &txs(),
-    );
-    assert_eq!(explain.status, 200);
-    let explain_body = body_json(&explain);
-    let plan = &explain_body["queryPlan"];
-    assert_eq!(plan["operatorType"], json!("ProduceResults@relate"));
-    assert_eq!(plan["arguments"]["Id"], json!(0));
-    // The metrics ride as node fields, like Neo4j's own v2 response.
-    assert!(plan["dbHits"].is_number());
-    assert!(plan["records"].is_number());
-    assert!(plan["time"].is_number());
-    assert_eq!(plan["hasPageCacheStats"], json!(false));
-    // A bare node pattern is a scan (ADR-0344 phase 3 subjects).
-    assert_eq!(
-        plan["children"][0]["operatorType"],
-        json!("AllNodesScan@relate")
-    );
-    assert!(plan["identifiers"].is_array());
-    assert!(explain_body.get("profiledQueryPlan").is_none());
-
-    // PROFILE: the envelope carries `profiledQueryPlan`, the same
-    // node shape plus the per-operator metric fields (node-level
-    // `records`/`time`/`dbHits` and the engine's own `arguments` entries),
-    // never `queryPlan`.
-    let profile = dispatch(
-        &db,
-        &post(
-            "neo4j",
-            r#"{"statement": "PROFILE CREATE (n:N {name: 'A'})"}"#,
-        ),
-        OPEN,
-        &txs(),
-    );
-    assert_eq!(profile.status, 200);
-    let profile_body = body_json(&profile);
-    let profiled = &profile_body["profiledQueryPlan"];
-    assert_eq!(profiled["operatorType"], json!("Create@relate"));
-    assert!(profiled["records"].is_number());
-    assert!(profiled["time"].is_number());
-    // The metrics ride BOTH the node fields and the engine's richer
-    // `arguments` entries — Neo4j keeps its `Rows`/`DbHits` in
-    // `arguments` too (its `Memory`/`GlobalMemory` live there), so the
-    // richer internal form survives the projection at this seam.
-    assert!(profiled["arguments"]["Rows"].is_number());
-    assert!(profiled["arguments"]["TimeNs"].is_number());
-    assert!(profiled["arguments"]["Id"].is_i64());
-    // The plan's structural fields are PLAIN containers with typed LEAVES
-    // (Neo4j's shape): the client iterates `arguments` and decodes each
-    // value, so a tagged Map here would expose `$type`/`_value` entries and
-    // throw `Unknown type: undefined` (LABS-376).
-    assert!(
-        profiled["arguments"].is_object() && profiled["arguments"].get("$type").is_none(),
-        "arguments is a plain object (never a tagged Map): {profiled:?}"
-    );
-    assert!(
-        profiled["identifiers"].is_array()
-            && profiled["identifiers"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|i| i.is_string()),
-        "identifiers is a plain array of strings: {profiled:?}"
-    );
-    assert!(profile_body.get("queryPlan").is_none());
-
-    // A plain run carries neither key.
-    let plain = dispatch(
-        &db,
-        &post("neo4j", r#"{"statement": "RETURN 1 AS n"}"#),
-        OPEN,
-        &txs(),
-    );
-    let plain_body = body_json(&plain);
-    assert!(plain_body.get("queryPlan").is_none());
-    assert!(plain_body.get("profiledQueryPlan").is_none());
-}
-
-#[test]
-fn query_plan_field_projects_the_plain_json_node() {
-    let db = db();
-    let mut conn = db.connect().unwrap();
-    let explained = conn.query("EXPLAIN RETURN 1 AS n").unwrap();
-    let (key, node) = crate::query_plan_field(explained.plan_root().unwrap());
-    assert_eq!(key, "queryPlan");
-    assert_eq!(node["operatorType"], json!("ProduceResults@relate"));
-    assert!(node["arguments"].is_object());
-    assert!(node["arguments"].get("$type").is_none());
-
-    let profiled = conn.query("PROFILE RETURN 1 AS n").unwrap();
-    let (key, node) = crate::query_plan_field(profiled.plan_root().unwrap());
-    assert_eq!(key, "profiledQueryPlan");
-    assert!(node["records"].is_number());
-    assert!(node["arguments"].get("$type").is_none());
-}
-
 #[test]
 fn cypher_error_is_the_error_envelope() {
     let db = db();
@@ -610,13 +435,14 @@ fn traversal_depth_exceeded_is_a_syntax_error_envelope() {
     assert_eq!(body["errors"][0]["code"], "42N06");
     let message = body["errors"][0]["message"].as_str().unwrap();
     assert!(message.contains("TraversalDepthExceeded"), "{message}");
-    assert!(message.contains("--max-traversal-depth"), "{message}");
+    assert!(message.contains("traversal-depth limit"), "{message}");
+    assert!(!message.contains("--max-traversal-depth"), "{message}");
 }
 
-/// LABS-680 (ADR-0477): a safe-mode refusal is the same syntax-error
-/// envelope (HTTP 400 / `42N06`), with no new surface mapping.
+/// LABS-680 (ADR-0477): a safe-mode refusal is a semantic-error
+/// envelope (HTTP 400), not a syntax one, with no new surface mapping.
 #[test]
-fn safe_mode_violation_is_a_syntax_error_envelope() {
+fn safe_mode_violation_is_a_semantic_error_envelope() {
     let db = Database::open_with(
         ":memory:",
         relate::OpenOptions {
@@ -633,7 +459,7 @@ fn safe_mode_violation_is_a_syntax_error_envelope() {
     );
     assert_eq!(reply.status, 400);
     let body = body_json(&reply);
-    assert_eq!(body["errors"][0]["code"], "42N06");
+    assert_eq!(body["errors"][0]["code"], "42000");
     let message = body["errors"][0]["message"].as_str().unwrap();
     assert!(message.contains("SafeModeViolation"), "{message}");
     assert!(
@@ -761,9 +587,6 @@ fn discovery_document_is_public_and_minimal() {
         CLOSED,
         Some("bolt://127.0.0.1:7687"),
         &txs(),
-        CredentialGate::Unchecked {
-            public: is_discovery_probe(&get),
-        },
         None,
     );
     let body = body_json(&reply);

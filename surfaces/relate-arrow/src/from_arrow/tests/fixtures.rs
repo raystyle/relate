@@ -1,5 +1,5 @@
 use super::super::*;
-use crate::record_batch::result_to_record_batch;
+use crate::record_batch::{result_to_record_batch, RELATE_VALUE_TYPE_KEY, VALUE_TYPE_VECTOR_V1};
 use arrow_array::ArrayRef;
 use arrow_schema::Schema;
 use std::{collections::HashMap, sync::Arc};
@@ -90,6 +90,29 @@ pub(super) fn roundtrip(vals: Vec<CypherValue>) -> Vec<CypherValue> {
     out.into_iter()
         .map(|mut r| r.swap_remove("x").unwrap())
         .collect()
+}
+
+/// Decode `vals` through the emitted batch with its column marker rewritten
+/// to the legacy unkinded `vector-v1` — the one scaffold every legacy-marker
+/// test shares.
+pub(super) fn legacy_roundtrip(
+    vals: Vec<CypherValue>,
+) -> Result<Vec<CypherValue>, arrow_schema::ArrowError> {
+    let (cols, rows) = one_col("x", vals);
+    let kinded = result_to_record_batch(&cols, &rows)?;
+    let legacy = batch(
+        with_metadata(
+            kinded.schema().field(0),
+            RELATE_VALUE_TYPE_KEY,
+            VALUE_TYPE_VECTOR_V1,
+        ),
+        std::sync::Arc::<dyn arrow_array::Array>::clone(kinded.column(0)),
+    );
+    let (_c, out) = record_batch_to_rows(&legacy)?;
+    Ok(out
+        .into_iter()
+        .map(|mut r| r.swap_remove("x").unwrap())
+        .collect())
 }
 
 pub(super) fn node(id: i64, label: &str, name: &str) -> CypherValue {

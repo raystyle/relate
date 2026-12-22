@@ -2,17 +2,23 @@
 //!
 //! The one `Value` → Cypher-type-name spelling and the one type-union order
 //! (CIP-100, mirroring the parser's `type_normalize::rank`; a pinning test in
-//! each crate fails when its table moves). Two renderings come from the one
-//! table: [`value_type_name`] for the executor's `valueType()` surface (its
-//! `exec`/`eval` call sites import `relate_core::value_type_name`) and
+//! each crate fails when its table moves). Four renderings come from this
+//! module: [`value_type_name`] for the executor's `valueType()` surface (its
+//! `exec`/`eval` call sites import `relate_core::value_type_name`),
 //! [`bare_type_name`] for the 22N27/22NB1 dynamic-operand detail text, which
-//! drops the nullability suffix. The suffix spelling is [`NOT_NULL_SUFFIX`],
-//! so neither consumer restates it.
+//! drops the nullability suffix, [`property_value_type_name`] for a property
+//! type constraint violation, which drops only the outermost suffix, and [`camel_value_name`] for live's
+//! `Type mismatch: … but was <Type>` sentences — a third spelling family
+//! (CamelCase sentence names), stated beside the UPPER wire names because
+//! the two are not derivable from one another (`ZONED DATETIME` wires,
+//! `DateTime` sentences). The suffix spelling is [`NOT_NULL_SUFFIX`],
+//! so no consumer restates it.
 
 use std::collections::HashSet;
 
-use crate::temporal;
+use crate::literal::LiteralValueKind;
 use crate::Value;
+use relate_model::wire::ColumnTypeKind;
 
 /// The nullability suffix the `valueType()` surface renders on every
 /// non-null type occurrence, nested occurrences included: a list of integers
@@ -25,39 +31,46 @@ fn suffixed(name: &str) -> String {
 }
 
 /// The Cypher type name of `value`, including the ` NOT NULL` suffix the
-/// `valueType()` surface renders.
+/// `valueType()` surface renders. The literal vocabulary's names come from
+/// the one literal-kind table ([`LiteralValueKind::name`]), so the static
+/// rules' rejection details and this surface can never diverge.
 pub fn value_type_name(value: &Value) -> String {
     match value {
-        Value::Null => "NULL".into(),
-        Value::Bool(_) => suffixed("BOOLEAN"),
-        Value::Int(_) => suffixed("INTEGER"),
-        Value::Float(_) => suffixed("FLOAT"),
-        Value::String(_) => suffixed("STRING"),
-        Value::Map(_) => suffixed("MAP"),
-        Value::Node(_) => suffixed("NODE"),
-        Value::Relationship(_) => suffixed("RELATIONSHIP"),
-        Value::Path(_) => suffixed("PATH"),
-        Value::Point(_) => suffixed("POINT"),
-        Value::Uuid(_) => suffixed("UUID"),
+        Value::Null => LiteralValueKind::Null.name().into(),
+        Value::Bool(_) => suffixed(LiteralValueKind::Boolean.name()),
+        Value::Int(_) => suffixed(LiteralValueKind::Integer.name()),
+        Value::Float(_) => suffixed(LiteralValueKind::Float.name()),
+        Value::String(_) => suffixed(LiteralValueKind::String.name()),
+        Value::Map(_) => suffixed(LiteralValueKind::Map.name()),
+        Value::Node(_) => suffixed(NODE_WIRE_NAME),
+        Value::Relationship(_) => suffixed(RELATIONSHIP_WIRE_NAME),
+        Value::Path(_) => suffixed(PATH_WIRE_NAME),
+        Value::Point(_) => suffixed(POINT_WIRE_NAME),
+        Value::Uuid(_) => suffixed(UUID_WIRE_NAME),
         // Cypher has no byte-array type: Neo4j types a byte array as a
         // list of integers (ADR-0327), and an empty one as an empty list.
         Value::Bytes(b) if b.is_empty() => format!("LIST<NOTHING>{NOT_NULL_SUFFIX}"),
         Value::Bytes(_) => format!("LIST<INTEGER{NOT_NULL_SUFFIX}>{NOT_NULL_SUFFIX}"),
-        Value::Temporal(t) => suffixed(match t.kind() {
-            temporal::TemporalKind::Date => "DATE",
-            temporal::TemporalKind::LocalTime => "LOCAL TIME",
-            temporal::TemporalKind::Time => "ZONED TIME",
-            temporal::TemporalKind::LocalDateTime => "LOCAL DATETIME",
-            temporal::TemporalKind::DateTime => "ZONED DATETIME",
-            temporal::TemporalKind::Duration => "DURATION",
-        }),
-        Value::Vector { coord, values } => format!(
+        // The kind's own UPPER wire spelling — the one home of the
+        // temporal wire names (`TemporalKind::wire_name`), so the value
+        // type the catalogue declares and the type this renders cannot
+        // drift apart.
+        Value::Temporal(t) => suffixed(t.kind().wire_name()),
+        Value::Vector { coord, coords } => format!(
             "VECTOR<{}{NOT_NULL_SUFFIX}>({}){NOT_NULL_SUFFIX}",
             coord.canonical_name(),
-            values.len()
+            coords.len()
         ),
         Value::List(values) => list_type_name(values),
     }
+}
+
+/// [`value_type_name`] without its outermost ` NOT NULL` only — the spelling
+/// a property type constraint violation reports for the offending value
+/// (`INTEGER`, `VECTOR<FLOAT32 NOT NULL>(3)`), the same shape the declared
+/// constraint type renders in. Inner occurrences keep their suffix.
+pub fn property_value_type_name(value: &Value) -> String {
+    strip_outer_not_null(&value_type_name(value)).to_string()
 }
 
 /// [`value_type_name`] without the nullability suffix — the type spelling the
@@ -69,6 +82,79 @@ pub fn value_type_name(value: &Value) -> String {
 /// stay in this module.
 pub fn bare_type_name(value: &Value) -> String {
     value_type_name(value).replace(NOT_NULL_SUFFIX, "")
+}
+
+/// The CamelCase sentence spellings for the non-literal, non-temporal
+/// value kinds, shared by [`camel_value_name`], `StaticArgKind::camel_name`,
+/// and `PATH [ ... ]` element typing so the layers cannot diverge.
+/// (`UUID` is the one all-caps spelling, matching live's `UUID NOT NULL`.)
+pub(crate) const NODE_CAMEL_NAME: &str = "Node";
+pub(crate) const RELATIONSHIP_CAMEL_NAME: &str = "Relationship";
+pub(crate) const PATH_CAMEL_NAME: &str = "Path";
+pub(crate) const POINT_CAMEL_NAME: &str = "Point";
+pub(crate) const UUID_CAMEL_NAME: &str = "UUID";
+pub(crate) const VECTOR_CAMEL_NAME: &str = "Vector";
+
+/// The UPPER wire spellings for the same non-literal, non-temporal kinds —
+/// each derived from the canonical ADR-0224 spelling table
+/// ([`ColumnTypeKind::name`](relate_model::wire::ColumnTypeKind::name)),
+/// the same names [`value_type_name`](fn@value_type_name)'s arms render
+/// and `StaticArgKind::wire_name` reads, so the CamelCase and wire
+/// vocabularies of one kind live in this one module, beside each other,
+/// and neither re-spells the model's table.
+pub(crate) const NODE_WIRE_NAME: &str = ColumnTypeKind::Node.name();
+pub(crate) const RELATIONSHIP_WIRE_NAME: &str = ColumnTypeKind::Relationship.name();
+pub(crate) const PATH_WIRE_NAME: &str = ColumnTypeKind::Path.name();
+pub(crate) const POINT_WIRE_NAME: &str = ColumnTypeKind::Point.name();
+pub(crate) const UUID_WIRE_NAME: &str = ColumnTypeKind::Uuid.name();
+pub(crate) const VECTOR_WIRE_NAME: &str = ColumnTypeKind::Vector.name();
+
+/// The CamelCase type name live's `Type mismatch: … but was <Type>`
+/// sentences render for any value — [`LiteralValueKind::camel_name`]'s one
+/// table for every kind a literal can spell, and the shared `*_CAMEL_NAME`
+/// constants above for the runtime-only kinds. Both static argument checks
+/// and runtime rejections read those homes, so the two layers' sentences can
+/// never diverge.
+///
+/// The match is deliberately one exhaustive `Value` match with no wildcard —
+/// the same shape [`value_type_name`] holds for the UPPER wire vocabulary —
+/// rather than a routing hand-off through
+/// [`LiteralValueKind::of_value`]: that would glue a second partial match
+/// with an `unreachable` wildcard for the literal kinds, and a wildcard
+/// would let a future runtime-only variant reach this table un-named (a
+/// panic at first use instead of the compile error the no-wildcard match
+/// raises). The names themselves have one home each — the literal kinds'
+/// `spellings` table, the temporals' `TemporalKind::camel_name`, and the
+/// `*_CAMEL_NAME` constants above — so only the variant routing is restated,
+/// and both spellings are compiler-forced on a new variant.
+pub fn camel_value_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => LiteralValueKind::Null.camel_name(),
+        Value::Bool(_) => LiteralValueKind::Boolean.camel_name(),
+        Value::Int(_) => LiteralValueKind::Integer.camel_name(),
+        Value::Float(_) => LiteralValueKind::Float.camel_name(),
+        Value::String(_) => LiteralValueKind::String.camel_name(),
+        Value::List(_) => LiteralValueKind::List.camel_name(),
+        Value::Map(_) => LiteralValueKind::Map.camel_name(),
+        // Live's mismatch names for the runtime-only kinds follow its
+        // TypeName vocabulary: `… but was Date` is live-pinned (the
+        // temporal `IN` rejection), the remaining temporals, the point
+        // and the graph kinds its documented CamelCase spellings, and a
+        // UUID the all-caps spelling live's `valueType` pins for the
+        // kind (`UUID NOT NULL`) — the one name in this table that is
+        // not CamelCase.
+        Value::Node(_) => NODE_CAMEL_NAME,
+        Value::Relationship(_) => RELATIONSHIP_CAMEL_NAME,
+        Value::Path(_) => PATH_CAMEL_NAME,
+        Value::Temporal(temporal) => temporal.kind().camel_name(),
+        Value::Point(_) => POINT_CAMEL_NAME,
+        Value::Uuid(_) => UUID_CAMEL_NAME,
+        Value::Vector { .. } => VECTOR_CAMEL_NAME,
+        // A byte array has no sentence name of its own: Cypher types it
+        // as a list of integers (ADR-0327), so the mismatch sentence
+        // names the list kind.
+        Value::Bytes(_) => LiteralValueKind::List.camel_name(),
+    }
 }
 
 /// Strip exactly one trailing ` NOT NULL` refinement — the outer-only
@@ -95,8 +181,9 @@ pub fn expected_value_type_detail(expected: &str, value: &Value) -> String {
     )
 }
 
-/// The CIP-100 union type name of a list's element types: an empty (or
-/// all-null) list renders `LIST<NOTHING>`; otherwise the element types
+/// The CIP-100 union type name of a list's element types: an empty list
+/// renders `LIST<NOTHING>`, an all-null list `LIST<NULL>` (its null
+/// members are the only element type); otherwise the element types
 /// are built once ([`ElementType::of`]), sorted ([`sort_union_members`]),
 /// deduplicated, subtype-subsumed ([`retain_not_subsumed`]) and joined —
 /// a null sibling's outer suffix strip applied once, here, where the
@@ -132,23 +219,10 @@ fn list_type_name(values: &[Value]) -> String {
     format!("LIST<{element}>{NOT_NULL_SUFFIX}")
 }
 
-/// The union's CIP-100 order — one total order: the type sort key's rank
-/// and member count, then the element's flatness (a flat `LIST<…>` name
-/// sorts after a nested one), then the name — descending between two
-/// flat lists (live Neo4j's rendering order), ascending otherwise. Every
-/// level is a per-element key, so no comparison can mix directions and
-/// the order can never cycle.
+/// Sort the union's members by [`ElementType::union_order`], the one
+/// statement of the CIP-100 order.
 fn sort_union_members(types: &mut [ElementType]) {
-    types.sort_by(|a, b| {
-        let ak = value_type_sort_key(&a.name);
-        let bk = value_type_sort_key(&b.name);
-        (ak.0, ak.1, a.flat())
-            .cmp(&(bk.0, bk.1, b.flat()))
-            .then_with(|| match (a.flat(), b.flat()) {
-                (true, true) => b.name.cmp(&a.name),
-                _ => a.name.cmp(&b.name),
-            })
-    });
+    types.sort_by(ElementType::union_order);
 }
 
 /// Drop every element whose flat-list member set another element
@@ -182,73 +256,131 @@ fn retain_not_subsumed(types: Vec<ElementType>) -> Vec<ElementType> {
 }
 
 /// One element's type as the CIP-100 union merge reads it — the rendered
-/// name and, for a flat list union, the member rows the subsumption
-/// merge consumes, classified once from the value (never re-parsed from
-/// a rendered name).
+/// name, the member rows a flat list union feeds the subsumption merge,
+/// and the CIP-100 rank/member-count pair the union order compares, all
+/// classified once from the value (never re-derived from a rendered
+/// name at comparison time).
 struct ElementType {
     name: String,
-    members: Option<HashSet<(String, bool)>>,
+    members: MemberShape,
+    /// The CIP-100 rank and member count of `name`, read once from the
+    /// one rank table ([`value_type_sort_key`]) at classification.
+    rank: u8,
+    member_count: usize,
+}
+
+/// A flat list's member rows — the member type names and the one
+/// list-level fact that every member of the list is non-null. Non-empty by
+/// construction (the only constructors refuse the empty set, which
+/// [`MemberShape::EmptySequence`] names), so a row set that exists always
+/// has a member.
+#[derive(PartialEq, Eq)]
+struct MemberRows {
+    names: HashSet<String>,
+    not_null: bool,
+}
+
+impl MemberRows {
+    /// `None` for the empty set.
+    fn new(names: HashSet<String>, not_null: bool) -> Option<MemberRows> {
+        (!names.is_empty()).then_some(MemberRows { names, not_null })
+    }
+
+    fn single(name: impl Into<String>, not_null: bool) -> MemberRows {
+        MemberRows {
+            names: [name.into()].into(),
+            not_null,
+        }
+    }
+}
+
+/// The member classification of one element, one variant per state the
+/// union merge distinguishes. The three readers each read the variants
+/// positively, and each states its own policy for
+/// [`MemberShape::EmptySequence`]: [`ElementType::member_rows`] (no rows,
+/// so no subsumption either way), [`ElementType::flat`] (flat, so it
+/// sorts with the flat lists) and [`ElementType::is_empty_sequence`]
+/// (elided by the multi-element union).
+enum MemberShape {
+    /// A nested list (a member that is itself a list or byte array
+    /// renders an inner `LIST<`) or a non-list element: skips the
+    /// subsumption step.
+    NotAList,
+    /// An empty sequence (empty bytes or an empty list): no members at
+    /// all, elided by the multi-element union.
+    EmptySequence,
+    /// A flat list's non-empty member rows.
+    Rows(MemberRows),
+}
+
+impl MemberShape {
+    /// The classification of one value, read once.
+    fn of(v: &Value) -> MemberShape {
+        match v {
+            Value::Bytes(b) if b.is_empty() => MemberShape::EmptySequence,
+            Value::Bytes(_) => {
+                MemberShape::Rows(MemberRows::single(LiteralValueKind::Integer.name(), true))
+            }
+            Value::List(items) => MemberShape::of_list(items),
+            _ => MemberShape::NotAList,
+        }
+    }
+
+    /// The classification of a list's items: empty is
+    /// [`MemberShape::EmptySequence`]; an all-null list keeps its null
+    /// member's NULL row; a nested list or byte-array member is
+    /// [`MemberShape::NotAList`].
+    fn of_list(items: &[Value]) -> MemberShape {
+        if items.is_empty() {
+            return MemberShape::EmptySequence;
+        }
+        // The non-null members, collected once: their count is the
+        // element's own not-null flag. A list of only nulls is an
+        // all-null list (whose one member is the null literal — its row
+        // renders NULL and survives the union: live 2026.10.1 types
+        // valueType([[null],[1]]) as
+        // LIST<LIST<NULL> NOT NULL | LIST<INTEGER NOT NULL>>).
+        let non_null: Vec<&Value> = items.iter().filter(|it| !it.is_null()).collect();
+        let not_null = non_null.len() == items.len();
+        if non_null.is_empty() {
+            return MemberShape::Rows(MemberRows::single(LiteralValueKind::Null.name(), false));
+        }
+        // One walk builds the rows and answers the nested-list question:
+        // a list/byte-array member yields `None` and `collect`
+        // short-circuits on the first one.
+        non_null
+            .into_iter()
+            .map(|it| match it {
+                Value::List(_) | Value::Bytes(_) => None,
+                _ => Some(strip_outer_not_null(&value_type_name(it)).to_string()),
+            })
+            .collect::<Option<HashSet<_>>>()
+            .and_then(|names| MemberRows::new(names, not_null))
+            .map_or(MemberShape::NotAList, MemberShape::Rows)
+    }
 }
 
 impl ElementType {
+    /// The one construction path: classify the rank/member-count pair
+    /// from the rendered name once, beside the member rows.
+    fn classified(name: String, members: MemberShape) -> ElementType {
+        let (rank, member_count) = value_type_sort_key(&name);
+        ElementType {
+            name,
+            members,
+            rank,
+            member_count,
+        }
+    }
+
     /// One element's typed representation, classified once from the
     /// value in this pure constructor: the rendered name (the union's
     /// join applies the outer null-sibling strip, where the parent's
-    /// null fact lives) plus the member rows a flat list union
-    /// contributes to the subsumption merge. The empty row set marks an
-    /// empty sequence (empty bytes or an empty list); non-empty bytes
-    /// are a flat INTEGER list; an all-null list keeps its null
-    /// member's NULL row. A byte-array element's own suffix sits inside
-    /// the brackets and never strips (ADR-0327). `None` member rows — a
-    /// nested list (a member that is itself a list or byte array
-    /// renders an inner `LIST<`) or a non-list element — skip the
-    /// subsumption step.
+    /// null fact lives) plus the [`MemberShape`] a flat list union
+    /// contributes to the subsumption merge. A byte-array element's own
+    /// suffix sits inside the brackets and never strips (ADR-0327).
     fn of(v: &Value) -> ElementType {
-        let name = value_type_name(v);
-        let members = match v {
-            // An empty sequence has no members at all: the empty row set
-            // is the marker `is_empty_sequence` reads.
-            Value::Bytes(b) if b.is_empty() => Some(HashSet::new()),
-            Value::Bytes(_) => Some([("INTEGER".to_string(), true)].into()),
-            Value::List(items) => {
-                // The non-null members, collected once: their count is
-                // the element's own not-null flag. An empty collection
-                // is an empty list (no members) or an all-null list
-                // (whose one member is the null literal — its row
-                // renders NULL and survives the union: live 2026.10.1
-                // types valueType([[null],[1]]) as
-                // LIST<LIST<NULL> NOT NULL | LIST<INTEGER NOT NULL>>).
-                let non_null: Vec<&Value> = items.iter().filter(|it| !it.is_null()).collect();
-                let not_null = non_null.len() == items.len();
-                if non_null.is_empty() {
-                    return match items.is_empty() {
-                        true => ElementType {
-                            name,
-                            members: Some(HashSet::new()),
-                        },
-                        false => ElementType {
-                            name,
-                            members: Some([("NULL".to_string(), false)].into()),
-                        },
-                    };
-                }
-                // One walk builds the rows and answers the nested-list
-                // question: a list/byte-array member yields `None` and
-                // `collect` short-circuits on the first one.
-                non_null
-                    .into_iter()
-                    .map(|it| match it {
-                        Value::List(_) | Value::Bytes(_) => None,
-                        _ => Some((
-                            strip_outer_not_null(&value_type_name(it)).to_string(),
-                            not_null,
-                        )),
-                    })
-                    .collect()
-            }
-            _ => None,
-        };
-        ElementType { name, members }
+        ElementType::classified(value_type_name(v), MemberShape::of(v))
     }
 
     /// The non-empty member rows a subsumption candidate carries —
@@ -256,8 +388,11 @@ impl ElementType {
     /// empty-sequence marker (which participates in neither side of the
     /// subsumption step; the union's elision owns it). The one read
     /// path for the member classification.
-    fn member_rows(&self) -> Option<&HashSet<(String, bool)>> {
-        self.members.as_ref().filter(|rows| !rows.is_empty())
+    fn member_rows(&self) -> Option<&MemberRows> {
+        match &self.members {
+            MemberShape::Rows(rows) => Some(rows),
+            MemberShape::NotAList | MemberShape::EmptySequence => None,
+        }
     }
 
     /// A flat list union element — one that carries member rows; a
@@ -265,16 +400,46 @@ impl ElementType {
     /// classified shape, so the sort key can never drift from the
     /// classifier and names stay render-only.
     fn flat(&self) -> bool {
-        self.members.is_some()
+        match self.members {
+            MemberShape::Rows(_) | MemberShape::EmptySequence => true,
+            MemberShape::NotAList => false,
+        }
+    }
+
+    /// The union's CIP-100 order, stated once as the element's own
+    /// ordering over its classified fields: the rank and member count,
+    /// then flatness (a flat `LIST<…>` sorts before a nested one — live
+    /// 2026.10.1 renders the flat `LIST<INTEGER | FLOAT>` ahead of the
+    /// nested `LIST<INTEGER | LIST<NULL>>` in
+    /// `valueType([1, [], [2, [null]], [2.0, 2]])`, in either input
+    /// order), then the name — descending between two flat lists (live's
+    /// rendering order for the measured pairs), ascending between two
+    /// nested ones, the direction one explicit reversal of the level's
+    /// one comparison. A lexicographic total order: each level runs only
+    /// while every earlier level ties, and flatness is one of those
+    /// earlier levels — so by the time the name level runs the two
+    /// elements share one flatness class; a mixed pair can never reach
+    /// the name level.
+    fn union_order(&self, other: &ElementType) -> std::cmp::Ordering {
+        (self.rank, self.member_count, !self.flat())
+            .cmp(&(other.rank, other.member_count, !other.flat()))
+            .then_with(|| {
+                let by_name = self.name.cmp(&other.name);
+                if self.flat() {
+                    by_name.reverse()
+                } else {
+                    by_name
+                }
+            })
     }
 
     /// An empty sequence element — empty bytes or an empty list — the
     /// row the multi-element union elides (live 2026.10.1:
     /// valueType([[],[1]]) keeps only LIST<INTEGER NOT NULL>). The
-    /// empty member-row set is the marker; an all-null list is not
+    /// [`MemberShape::EmptySequence`] is the marker; an all-null list is not
     /// empty — its null member renders NULL and survives.
     fn is_empty_sequence(&self) -> bool {
-        self.members.as_ref().is_some_and(|rows| rows.is_empty())
+        matches!(self.members, MemberShape::EmptySequence)
     }
 }
 
@@ -285,18 +450,15 @@ impl ElementType {
 /// same list of non-null elements — live Neo4j 2026.10.1 types
 /// `[[1, null], [2]]` as `LIST<LIST<INTEGER> NOT NULL> NOT NULL` and
 /// `[[1, 2], [1.0, 1, null]]` as `LIST<LIST<INTEGER | FLOAT>> NOT NULL`.
-fn subsumes(wide: &HashSet<(String, bool)>, narrow: &HashSet<(String, bool)>) -> bool {
-    wide != narrow
-        && narrow.iter().all(|(name, narrow_not_null)| {
-            wide.iter().any(|(wide_name, wide_not_null)| {
-                wide_name == name && (!wide_not_null || *narrow_not_null)
-            })
-        })
+fn subsumes(wide: &MemberRows, narrow: &MemberRows) -> bool {
+    wide != narrow && narrow.names.is_subset(&wide.names) && (!wide.not_null || narrow.not_null)
 }
 
 /// CIP-100 "General order of types" rank for a rendered type name, with the
-/// member count as tiebreaker so a union sorts after its members.
-fn value_type_sort_key(name: &str) -> (u8, usize, &str) {
+/// member count as tiebreaker so a union sorts after its members. The
+/// name-derived tiebreak below [`ElementType::union_order`]'s flatness
+/// level owns everything past these two components.
+fn value_type_sort_key(name: &str) -> (u8, usize) {
     // CIP-100 order (matching type_normalize::rank so a dynamic union
     // normalizes identically wherever it is sorted): UUID sits between
     // STRING and the numerics per the CIP-246 amendment.
@@ -343,13 +505,25 @@ fn value_type_sort_key(name: &str) -> (u8, usize, &str) {
     // zero separators and yield 1 -- no rank gate needed (the old
     // rank-based gate silently widened with every renumbering).
     let members = name.matches(" | ").count() + 1;
-    (rank, members, name)
+    (rank, members)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::temporal::Temporal;
+
+    /// A property type violation names the value's type without the outermost
+    /// ` NOT NULL`; the nested suffixes stay.
+    #[test]
+    fn property_value_type_name_drops_only_the_outer_suffix() {
+        assert_eq!(property_value_type_name(&Value::Int(1)), "INTEGER");
+        assert_eq!(
+            property_value_type_name(&list(vec![Value::Int(1)])),
+            "LIST<INTEGER NOT NULL>"
+        );
+        assert_eq!(property_value_type_name(&Value::Null), "NULL");
+    }
 
     /// The one list-construction helper the union tests share.
     fn list(values: Vec<Value>) -> Value {
@@ -402,7 +576,7 @@ mod tests {
         assert_eq!(value_type_name(&Value::Int(1)), "INTEGER NOT NULL");
         assert_eq!(bare_type_name(&Value::Bool(true)), "BOOLEAN");
 
-        let date = Value::Temporal(Temporal::CivilDate {
+        let date = Value::temporal(Temporal::CivilDate {
             year: 2020,
             month: 1,
             day: 1,
@@ -422,6 +596,66 @@ mod tests {
             value_type_name(&mixed),
             "LIST<STRING NOT NULL | INTEGER NOT NULL> NOT NULL"
         );
+    }
+
+    /// The sentence-name table's pin: one value per `Value` variant with
+    /// the name [`camel_value_name`] renders. The function's
+    /// wildcard-free match already fails compilation on a new variant;
+    /// this table pins what each renders, so a renamed spelling fails
+    /// here instead of drifting silently.
+    #[test]
+    fn camel_value_name_names_every_variant() {
+        use crate::value::VectorCoords;
+        use crate::{Node, Path, PointValue, PropertyMap, Relationship, VectorCoordKind};
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        let props = || PropertyMap::share(BTreeMap::new());
+        let node = || Value::from_node(Node::new(-1, Arc::new(vec![]), props()));
+        let temporal = |name: &str, text: &str| {
+            crate::temporal::construct_named(name, &[Value::String(text.into())])
+                .expect("the fixture text parses")
+        };
+        for (value, name) in [
+            (Value::Null, "Null"),
+            (Value::Bool(true), "Boolean"),
+            (Value::Int(1), "Integer"),
+            (Value::Float(1.5), "Float"),
+            (Value::String("s".into()), "String"),
+            (Value::List(vec![Value::Int(1)].into()), "List"),
+            (Value::map(BTreeMap::new()), "Map"),
+            (node(), "Node"),
+            (
+                Value::from_relationship(Relationship::new(-2, -1, -1, "T".to_string(), props())),
+                "Relationship",
+            ),
+            (
+                Value::Path(Arc::new(Path {
+                    nodes: vec![],
+                    rels: vec![],
+                })),
+                "Path",
+            ),
+            (temporal("date", "2024-02-29"), "Date"),
+            (temporal("localtime", "10:00:00"), "LocalTime"),
+            (temporal("time", "10:00:00"), "Time"),
+            (
+                temporal("localdatetime", "2024-02-29T10:00:00"),
+                "LocalDateTime",
+            ),
+            (temporal("datetime", "2024-02-29T10:00:00"), "DateTime"),
+            (temporal("duration", "P14DT16H12M"), "Duration"),
+            (Value::point(PointValue::cartesian_2d(1.0, 2.0)), "Point"),
+            (Value::Uuid(1), "UUID"),
+            (
+                Value::vector(VectorCoordKind::Float64, VectorCoords::from_f64(vec![1.0])),
+                "Vector",
+            ),
+            // A byte array is typed as a list of integers (ADR-0327).
+            (Value::Bytes(vec![1u8].into()), "List"),
+        ] {
+            assert_eq!(camel_value_name(&value), name, "{value:?}");
+        }
     }
 
     /// Nested list types merge by subtype subsumption on the bare member
@@ -470,12 +704,51 @@ mod tests {
         );
     }
 
+    /// A flat list union member sorts before a nested one when rank and
+    /// member count tie. Every expectation is live Neo4j 2026.10.1,
+    /// verified in both input orders (the order is canonical, not
+    /// first-seen).
+    #[test]
+    fn a_flat_list_union_member_sorts_before_a_nested_one() {
+        // The corpus shape (valueType acceptance + CIP-90): INTEGER, then
+        // the flat LIST<INTEGER | FLOAT>, then the nested
+        // LIST<INTEGER | LIST<NULL>> — the flat member must not fall
+        // behind the nested one on the flatness key. Both input orders
+        // render the one pinned string.
+        let corpus_shape = |third: Value, fourth: Value| {
+            list(vec![Value::Int(1), list(Vec::new()), third, fourth])
+        };
+        let flat = || list(vec![Value::Float(2.0), Value::Int(2)]);
+        let nested = || list(vec![Value::Int(2), list(vec![Value::Null])]);
+        let rendered = "LIST<INTEGER NOT NULL | LIST<INTEGER NOT NULL | FLOAT NOT NULL> NOT NULL \
+             | LIST<INTEGER NOT NULL | LIST<NULL> NOT NULL> NOT NULL> NOT NULL";
+        assert_eq!(value_type_name(&corpus_shape(nested(), flat())), rendered);
+        assert_eq!(value_type_name(&corpus_shape(flat(), nested())), rendered);
+        // Single-member lists, same tie: the flat LIST<FLOAT> stays ahead
+        // of the nested LIST<LIST<INTEGER>>.
+        assert_eq!(
+            value_type_name(&list(vec![
+                list(vec![list(vec![Value::Int(1)])]),
+                list(vec![Value::Float(2.5)]),
+            ])),
+            "LIST<LIST<FLOAT NOT NULL> NOT NULL | LIST<LIST<INTEGER NOT NULL> NOT NULL> NOT NULL> \
+             NOT NULL"
+        );
+    }
+
     /// An empty sequence element is elided from a multi-element union;
     /// an all-null element is not — its null member renders NULL and
     /// survives. Every expectation is live Neo4j 2026.10.1 (the
     /// empty-row-set marker vs the surviving NULL row).
     #[test]
     fn unions_elide_empty_sequences_but_keep_all_null_elements() {
+        // The top-level contract: an empty list is NOTHING, an all-null
+        // list keeps its NULL element type.
+        assert_eq!(value_type_name(&list(Vec::new())), "LIST<NOTHING> NOT NULL");
+        assert_eq!(
+            value_type_name(&list(vec![Value::Null, Value::Null])),
+            "LIST<NULL> NOT NULL"
+        );
         // [[], [1]] and [[null], []]: the empty element drops, the
         // all-null one stays.
         assert_eq!(

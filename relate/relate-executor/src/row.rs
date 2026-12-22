@@ -15,37 +15,198 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use relate_core::Value;
 use relate_names::SmallName;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct RowSchema {
-    names: Vec<String>,
-    index: HashMap<String, usize>,
+/// The most appended-name links one schema remembers: a hot bind site
+/// extends a handful of shapes by one name, so a short list serves it
+/// and the scan stays a few string compares.
+const APPENDED_LINKS: usize = 8;
+
+#[derive(Clone)]
+enum NameLookup {
+    Linear,
+    Indexed(HashMap<String, usize>),
 }
 
+impl NameLookup {
+    fn for_names(names: &[String]) -> Self {
+        if names.len() > LINEAR_SLOTS {
+            let mut index = HashMap::with_capacity(names.len());
+            for (slot, name) in names.iter().enumerate() {
+                index.insert(name.clone(), slot);
+            }
+            Self::Indexed(index)
+        } else {
+            Self::Linear
+        }
+    }
+}
+
+struct RowSchema {
+    names: Vec<String>,
+    lookup: NameLookup,
+    appended: Mutex<Vec<(String, Weak<RowSchema>)>>,
+}
+
+/// Schemas at most this wide resolve a name by scanning `names`: a few
+/// length-checked string compares beat hashing the key (the std SipHash
+/// dominated the per-row `get` on wide pattern queries), and the keys are
+/// query variable names, so no hash seed is involved. Wider schemas keep
+/// the indexed lookup.
+const LINEAR_SLOTS: usize = 8;
+
+impl Clone for RowSchema {
+    /// A copy starts with no links: it may be mutated in place
+    /// (`schema_mut`), and a link is only valid for the names it was
+    /// recorded against.
+    fn clone(&self) -> Self {
+        Self {
+            names: self.names.clone(),
+            lookup: self.lookup.clone(),
+            appended: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl std::fmt::Debug for RowSchema {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RowSchema")
+            .field("names", &self.names)
+            .finish()
+    }
+}
+
+impl PartialEq for RowSchema {
+    fn eq(&self, other: &Self) -> bool {
+        self.names == other.names
+    }
+}
+
+impl Eq for RowSchema {}
+
 impl RowSchema {
+    fn slot(&self, key: &str) -> Option<usize> {
+        match &self.lookup {
+            NameLookup::Linear => self.names.iter().position(|n| n == key),
+            NameLookup::Indexed(index) => index.get(key).copied(),
+        }
+    }
+
+    fn swap_remove(&mut self, slot: usize) {
+        let name = self.names.swap_remove(slot);
+        if self.names.len() <= LINEAR_SLOTS {
+            self.lookup = NameLookup::Linear;
+        } else {
+            match &mut self.lookup {
+                NameLookup::Indexed(index) => {
+                    index.remove(&name);
+                    if slot != self.names.len() {
+                        let swapped = self.names[slot].clone();
+                        index.insert(swapped, slot);
+                    }
+                }
+                NameLookup::Linear => {
+                    self.lookup = NameLookup::for_names(&self.names);
+                }
+            }
+        }
+    }
+
     fn empty() -> Arc<Self> {
         static EMPTY: OnceLock<Arc<RowSchema>> = OnceLock::new();
         Arc::clone(EMPTY.get_or_init(|| {
             Arc::new(RowSchema {
                 names: Vec::new(),
-                index: HashMap::new(),
+                lookup: NameLookup::Linear,
+                appended: Mutex::new(Vec::new()),
             })
         }))
     }
 
     fn from_names(names: &[String]) -> Arc<Self> {
-        let mut index = HashMap::with_capacity(names.len());
-        for (slot, name) in names.iter().enumerate() {
-            index.insert(name.clone(), slot);
-        }
         Arc::new(Self {
             names: names.to_vec(),
-            index,
+            lookup: NameLookup::for_names(names),
+            appended: Mutex::new(Vec::new()),
         })
+    }
+
+    #[cfg(test)]
+    fn with_appended(&self, name: impl AsRef<str>) -> Arc<Self> {
+        let mut child = self.clone();
+        child.push(name.as_ref().to_string());
+        Arc::new(child)
+    }
+
+    #[cfg(test)]
+    fn push(&mut self, name: String) {
+        self.names.push(name);
+        if self.names.len() <= LINEAR_SLOTS {
+            return;
+        }
+        match &mut self.lookup {
+            NameLookup::Linear => {
+                self.lookup = NameLookup::for_names(&self.names);
+            }
+            NameLookup::Indexed(index) => {
+                let slot = self.names.len() - 1;
+                index.insert(self.names[slot].clone(), slot);
+            }
+        }
+    }
+
+    /// Whether this schema may carry append links: the empty schema is one
+    /// process-wide `Arc` (`empty()`), so its one-name children come from
+    /// the thread-local intern cache, never a link on the shared singleton.
+    fn links_enabled(&self) -> bool {
+        !self.names.is_empty()
+    }
+
+    /// The schema this one becomes with `key` appended, when a prior
+    /// append recorded it and it is still alive.
+    fn appended_with(&self, key: &str) -> Option<Arc<RowSchema>> {
+        if !self.links_enabled() {
+            return None;
+        }
+        let links = self.appended.lock().expect("row schema links poisoned");
+        links
+            .iter()
+            .find(|(name, _)| name == key)
+            .and_then(|(_, child)| child.upgrade())
+    }
+
+    /// Record that appending `key` yields `child` (dead links drop first;
+    /// the oldest goes at the bound).
+    fn record_appended(&self, key: &str, child: &Arc<RowSchema>) {
+        if !self.links_enabled() {
+            return;
+        }
+        let mut links = self.appended.lock().expect("row schema links poisoned");
+        links.retain(|(_, weak)| weak.strong_count() > 0);
+        if links.iter().any(|(name, _)| name == key) {
+            return;
+        }
+        if links.len() >= APPENDED_LINKS {
+            links.remove(0);
+        }
+        links.push((key.to_string(), Arc::downgrade(child)));
+    }
+}
+
+/// An owned handle on a row's shared schema, compared by allocation
+/// identity: the key a per-pattern memo uses for "the same entry schema".
+/// It holds the `Arc`, so the allocation cannot be freed and its address
+/// reused while the handle lives — pointer equality stays a sound identity.
+#[derive(Clone)]
+pub(crate) struct SchemaKey(Arc<RowSchema>);
+
+impl SchemaKey {
+    /// Whether `row` carries the very schema allocation this key holds.
+    pub(crate) fn is(&self, row: &Row) -> bool {
+        std::ptr::eq(Arc::as_ptr(&self.0) as *const (), row.schema_ptr())
     }
 }
 
@@ -98,6 +259,11 @@ impl RowRung {
             push_bind_name(&mut names, name);
         }
         Self::from_names(&names)
+    }
+
+    /// The column names of this rung in slot order.
+    pub(crate) fn names(&self) -> &[String] {
+        &self.0.names
     }
 }
 
@@ -178,16 +344,9 @@ impl Row {
     /// Remove `key` without preserving the order of the names after it.
     /// Matches `IndexMap::swap_remove`.
     pub fn swap_remove(&mut self, key: &str) -> Option<Value> {
-        let slot = *self.schema.index.get(key)?;
-        let last = self.values.len() - 1;
-        self.schema_mut();
+        let slot = self.schema.slot(key)?;
         let removed = self.values.swap_remove(slot);
-        let name = self.schema_mut().names.swap_remove(slot);
-        self.schema_mut().index.remove(&name);
-        if slot != last {
-            let swapped = self.schema.names[slot].clone();
-            self.schema_mut().index.insert(swapped, slot);
-        }
+        self.schema_mut().swap_remove(slot);
         Some(removed)
     }
 
@@ -203,12 +362,21 @@ impl Row {
         &self.values
     }
 
+    pub(crate) fn into_values(self) -> Vec<Value> {
+        self.values
+    }
+
     /// Capacity of the value buffer. The sink reserves exactly the column
     /// count; a test pins that so a size-hint-less collect cannot grow it
     /// back to the four-slot minimum.
     #[cfg(test)]
     pub(crate) fn values_capacity(&self) -> usize {
         self.values.capacity()
+    }
+
+    /// An owned identity handle on this row's schema (see [`SchemaKey`]).
+    pub(crate) fn schema_key(&self) -> SchemaKey {
+        SchemaKey(Arc::clone(&self.schema))
     }
 
     /// Identity of the shared schema allocation. Rows from one clause
@@ -228,7 +396,9 @@ impl Row {
         } else {
             VEC_HEADER + reserved_len(names) as u64 * std::mem::size_of::<String>() as u64
         };
-        bytes += self.schema.index.len() as u64 * OVERHEAD_MAP_ENTRY;
+        if let NameLookup::Indexed(index) = &self.schema.lookup {
+            bytes += index.len() as u64 * OVERHEAD_MAP_ENTRY;
+        }
         for name in &self.schema.names {
             bytes = bytes.saturating_add(relate_core::str_logical_bytes(name).saturating_mul(2));
         }
@@ -236,7 +406,7 @@ impl Row {
     }
 
     pub fn get(&self, key: &str) -> Option<&Value> {
-        self.schema.index.get(key).map(|slot| &self.values[*slot])
+        self.schema.slot(key).map(|slot| &self.values[slot])
     }
 
     /// Read a column through a [`SmallName`]: the one text bridge from
@@ -246,12 +416,12 @@ impl Row {
     }
 
     pub fn get_mut(&mut self, key: &str) -> Option<&mut Value> {
-        let slot = *self.schema.index.get(key)?;
+        let slot = self.schema.slot(key)?;
         Some(&mut self.values[slot])
     }
 
     pub fn contains_key(&self, key: &str) -> bool {
-        self.schema.index.contains_key(key)
+        self.schema.slot(key).is_some()
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &String> {
@@ -278,19 +448,35 @@ impl Row {
     }
 
     pub fn insert(&mut self, key: String, value: Value) -> Option<Value> {
-        if let Some(slot) = self.schema.index.get(&key).copied() {
+        self.insert_name(&key, value)
+    }
+
+    /// [`Row::insert`] for a borrowed name: a bind that lands on a known
+    /// slot, or on a schema a prior append already linked, allocates no
+    /// `String` (a comprehension binds its element name per element); only
+    /// the first append of a new shape owns one.
+    pub fn insert_name(&mut self, key: &str, value: Value) -> Option<Value> {
+        if let Some(slot) = self.schema.slot(key) {
             return Some(std::mem::replace(&mut self.values[slot], value));
         }
+        if let Some(child) = self.schema.appended_with(key) {
+            self.schema = child;
+            self.values.push(value);
+            return None;
+        }
         let mut names = self.schema.names.clone();
-        names.push(key);
-        self.schema = interned_schema(&names);
+        names.push(key.to_string());
+        let child = interned_schema(&names);
+        let key = names.last().expect("the appended name was just pushed");
+        self.schema.record_appended(key, &child);
+        self.schema = child;
         self.values.push(value);
         None
     }
 
     /// Remove `key`, keeping the order of the names that remain.
     pub fn shift_remove(&mut self, key: &str) -> Option<Value> {
-        let slot = *self.schema.index.get(key)?;
+        let slot = self.schema.slot(key)?;
         let removed = std::mem::replace(&mut self.values[slot], Value::Null);
         let keep: Vec<usize> = (0..self.values.len()).filter(|i| *i != slot).collect();
         self.rebuild(keep);
@@ -300,7 +486,7 @@ impl Row {
     /// Move `key`'s value out, leaving null in the slot. The schema stays
     /// shared with every other row from the same clause.
     pub fn take_value(&mut self, key: &str) -> Option<Value> {
-        let slot = *self.schema.index.get(key)?;
+        let slot = self.schema.slot(key)?;
         Some(std::mem::replace(&mut self.values[slot], Value::Null))
     }
 
@@ -317,7 +503,7 @@ impl Row {
     }
 
     pub fn entry(&mut self, key: String) -> RowEntry<'_> {
-        let slot = self.schema.index.get(&key).copied();
+        let slot = self.schema.slot(&key);
         RowEntry {
             row: self,
             key,
@@ -329,11 +515,25 @@ impl Row {
         self.schema.names.iter().zip(self.values.iter())
     }
 
+    /// Each column's name with its value, mutable in place: the schema is
+    /// shared and untouched, so a pass over many rows never rebuilds or
+    /// re-interns one.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&String, &mut Value)> {
+        self.schema.names.iter().zip(self.values.iter_mut())
+    }
+
     fn schema_mut(&mut self) -> &mut RowSchema {
         if Arc::get_mut(&mut self.schema).is_none() {
             self.schema = Arc::new((*self.schema).clone());
         }
-        Arc::get_mut(&mut self.schema).expect("schema was just made unique")
+        let schema = Arc::get_mut(&mut self.schema).expect("schema was just made unique");
+        // an in-place edit invalidates every recorded append link
+        schema
+            .appended
+            .get_mut()
+            .expect("row schema links poisoned")
+            .clear();
+        schema
     }
 
     fn rebuild(&mut self, keep: Vec<usize>) {
@@ -356,7 +556,7 @@ impl Row {
 /// It is row vocabulary, not start-selection vocabulary, so it lives
 /// beside [`Row`] rather than in the first caller that needed it.
 pub(crate) fn row_bound(row: &Row) -> impl Fn(&str) -> bool + '_ {
-    |name: &str| row.get(name).is_some()
+    |name: &str| row.contains_key(name)
 }
 
 // Counts `interned_schema` calls: the per-row schema cost a hot path must
@@ -493,6 +693,24 @@ mod tests {
         assert_eq!(rows[7].get("s"), Some(&Value::Int(7)));
     }
 
+    /// `insert_name` is `insert` for a borrowed name: a new name appends
+    /// (sharing the schema every other append of it built), a known name
+    /// replaces its slot and answers the old value.
+    #[test]
+    fn insert_name_matches_insert() {
+        let mut owned = Row::new();
+        let mut borrowed = Row::new();
+        for (name, value) in [("a", 1), ("b", 2), ("a", 3)] {
+            let was_owned = owned.insert(name.to_string(), Value::Int(value));
+            let was_borrowed = borrowed.insert_name(name, Value::Int(value));
+            assert_eq!(was_owned, was_borrowed, "{name}");
+        }
+        assert_eq!(owned, borrowed);
+        assert_eq!(borrowed.get("a"), Some(&Value::Int(3)));
+        assert_eq!(borrowed.get("b"), Some(&Value::Int(2)));
+        assert_eq!(owned.schema_ptr(), borrowed.schema_ptr());
+    }
+
     proptest! {
         #![proptest_config(crate::test_support::config_with_floor(100))]
 
@@ -563,6 +781,133 @@ mod tests {
             }
             let shared = stamped[0].schema_ptr();
             prop_assert!(stamped.iter().all(|row| row.schema_ptr() == shared));
+        }
+    }
+
+    #[test]
+    fn row_schema_lazy_index_invariants() {
+        let index_len = |s: &RowSchema| match &s.lookup {
+            NameLookup::Linear => None,
+            NameLookup::Indexed(index) => Some(index.len()),
+        };
+
+        for width in 0..=LINEAR_SLOTS {
+            let names: Vec<String> = (0..width).map(|i| format!("col_{i}")).collect();
+            let schema = RowSchema::from_names(&names);
+            assert_eq!(index_len(&schema), None);
+            assert_eq!(schema.names.len(), width);
+            for (slot, name) in names.iter().enumerate() {
+                assert_eq!(schema.slot(name), Some(slot));
+            }
+            assert_eq!(schema.slot("nonexistent"), None);
+        }
+
+        for width in (LINEAR_SLOTS + 1)..=12 {
+            let names: Vec<String> = (0..width).map(|i| format!("col_{i}")).collect();
+            let schema = RowSchema::from_names(&names);
+            assert_eq!(index_len(&schema), Some(width));
+            for (slot, name) in names.iter().enumerate() {
+                assert_eq!(schema.slot(name), Some(slot));
+            }
+            assert_eq!(schema.slot("nonexistent"), None);
+        }
+
+        let mut schema = RowSchema::empty();
+        for i in 1..=10 {
+            let name = format!("c{i}");
+            schema = schema.with_appended(&name);
+            assert_eq!(schema.names.len(), i);
+            if i <= LINEAR_SLOTS {
+                assert_eq!(index_len(&schema), None);
+            } else {
+                assert_eq!(index_len(&schema), Some(i));
+            }
+            for j in 1..=i {
+                assert_eq!(schema.slot(&format!("c{j}")), Some(j - 1));
+            }
+            assert_eq!(schema.slot("missing"), None);
+        }
+
+        let mut row = Row::new();
+        for i in 1..=10 {
+            let name = format!("rc{i}");
+            row.insert(name.clone(), Value::Int(i as i64));
+            assert_eq!(row.len(), i);
+            if i <= LINEAR_SLOTS {
+                assert_eq!(index_len(&row.schema), None);
+            } else {
+                assert_eq!(index_len(&row.schema), Some(i));
+            }
+            for j in 1..=i {
+                assert_eq!(row.schema.slot(&format!("rc{j}")), Some(j - 1));
+                assert_eq!(row.get(&format!("rc{j}")), Some(&Value::Int(j as i64)));
+            }
+        }
+
+        let names10: Vec<String> = (0..10).map(|i| format!("f{i}")).collect();
+        let mut s = (*RowSchema::from_names(&names10)).clone();
+        assert_eq!(s.names.len(), 10);
+        assert_eq!(index_len(&s), Some(10));
+
+        s.swap_remove(4);
+        assert_eq!(s.names.len(), 9);
+        assert_eq!(index_len(&s), Some(9));
+        assert_eq!(s.slot("f4"), None);
+        for (slot, name) in s.names.iter().enumerate() {
+            assert_eq!(s.slot(name), Some(slot));
+        }
+
+        let removed_name = s.names[2].clone();
+        s.swap_remove(2);
+        assert_eq!(s.names.len(), 8);
+        assert_eq!(index_len(&s), None);
+        assert_eq!(s.slot(&removed_name), None);
+        for (slot, name) in s.names.iter().enumerate() {
+            assert_eq!(s.slot(name), Some(slot));
+        }
+
+        let removed_name = s.names[0].clone();
+        s.swap_remove(0);
+        assert_eq!(s.names.len(), 7);
+        assert_eq!(index_len(&s), None);
+        assert_eq!(s.slot(&removed_name), None);
+        for (slot, name) in s.names.iter().enumerate() {
+            assert_eq!(s.slot(name), Some(slot));
+        }
+
+        let mut row = Row::new();
+        for i in 0..10 {
+            row.insert(format!("v{i}"), Value::Int(i as i64));
+        }
+        assert_eq!(row.len(), 10);
+        assert_eq!(index_len(&row.schema), Some(10));
+
+        assert_eq!(row.swap_remove("v4"), Some(Value::Int(4)));
+        assert_eq!(row.len(), 9);
+        assert_eq!(index_len(&row.schema), Some(9));
+        assert_eq!(row.get("v4"), None);
+        for name in row.keys() {
+            assert!(row.get(name).is_some());
+        }
+
+        let removed_key = row.schema.names[2].clone();
+        let expected_val = row.get(&removed_key).cloned().unwrap();
+        assert_eq!(row.swap_remove(&removed_key), Some(expected_val));
+        assert_eq!(row.len(), 8);
+        assert_eq!(index_len(&row.schema), None);
+        assert_eq!(row.get(&removed_key), None);
+        for name in row.keys() {
+            assert!(row.get(name).is_some());
+        }
+
+        let removed_key = row.schema.names[0].clone();
+        let expected_val = row.get(&removed_key).cloned().unwrap();
+        assert_eq!(row.swap_remove(&removed_key), Some(expected_val));
+        assert_eq!(row.len(), 7);
+        assert_eq!(index_len(&row.schema), None);
+        assert_eq!(row.get(&removed_key), None);
+        for name in row.keys() {
+            assert!(row.get(name).is_some());
         }
     }
 }

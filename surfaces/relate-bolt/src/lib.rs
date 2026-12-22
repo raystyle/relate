@@ -27,6 +27,7 @@ mod results;
 pub mod server;
 mod session;
 pub mod signal;
+mod stream;
 mod summary;
 pub mod tls;
 pub mod transport;
@@ -35,6 +36,20 @@ mod value_structs;
 mod version;
 pub mod websocket;
 
+#[cfg(test)]
+mod cap_boundary_tests;
+#[cfg(test)]
+mod cap_wire_golden_tests;
+#[cfg(test)]
+mod fsm_policy_dialect_model_tests;
+#[cfg(test)]
+mod fsm_scan_model_tests;
+#[cfg(test)]
+mod fsm_session_model_tests;
+#[cfg(test)]
+mod fsm_stream_model_tests;
+#[cfg(test)]
+mod fsm_ws_model_tests;
 #[cfg(test)]
 pub mod testutil;
 

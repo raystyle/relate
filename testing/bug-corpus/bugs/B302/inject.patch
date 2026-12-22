@@ -1,0 +1,14 @@
+diff --git a/relate/relate-executor/src/exec/write.rs b/relate/relate-executor/src/exec/write.rs
+index cbfeb3a9e..a7a42d27d 100644
+--- a/relate/relate-executor/src/exec/write.rs
++++ b/relate/relate-executor/src/exec/write.rs
+@@ -327,6 +327,9 @@ fn resolve_property_target(
+         TargetReject::classify(target),
+         params,
+     )?;
++    if relate_core::corpus_trigger!("B302", entity.is_none()) && relate_core::corpus_on!("B302") {
++        return Ok(None);
++    }
+     let key = match key {
+         // The property key renders once, at the write it names. A
+         // dynamic key renders even when the entity resolved to null:

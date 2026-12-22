@@ -3,8 +3,8 @@
 //! the resolved flag values the host parsed from the committed manifest's
 //! flag table — and its whole output is the MCP session it drives as the
 //! client: the `initialize` handshake, the three write phases as
-//! `write_cypher` calls with their rows, the post-commit `file_content`
-//! index as one `update_schema`, and the run's summary through
+//! `write_cypher` calls with their rows, the `file_content` index as one
+//! `update_schema` after the write phases, and the run's summary through
 //! `report_output`.
 //!
 //! It carries no `Database` and never touches a store (ADR-0447 §4): the
@@ -15,6 +15,8 @@
 //! value the host's kind-checked parse could not refuse, an unreadable tree,
 //! a cap) prints the importer's own wording on stderr and exits 1, so the
 //! host renders it under its `Error:` line.
+
+#![forbid(unsafe_code)]
 
 use relate_fs_to_graph::{
     walk, Envelope, INDEX_FILE_CONTENT, STARTER_QUERIES, WRITE_EDGES, WRITE_FILES, WRITE_FOLDERS,

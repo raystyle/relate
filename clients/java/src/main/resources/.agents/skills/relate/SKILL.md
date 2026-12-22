@@ -18,7 +18,7 @@ no environment variable, no library path:
 
 ```xml
 <dependency>
-  <groupId>com.relate</groupId>
+  <groupId>ai.relatedb</groupId>
   <artifactId>relate</artifactId>
   <version>${relate.version}</version>
 </dependency>
@@ -34,7 +34,7 @@ and the classifier to add.
 ## Connect and query
 
 ```java
-import com.relate.Database;
+import ai.relatedb.Database;
 
 try (Database db = Database.open("./mydata");      // or ":memory:" / "./task.rl"
      Database.Connection conn = db.connect()) {    // or db.connect("system")
@@ -53,9 +53,13 @@ type — see Results below for the bindable types). Transactions:
 the transaction's bookmark (`"relate:<n>"`, or null when the
 transaction committed nothing). Read-only access:
 `Database.openReadOnly(path)` — the store must exist; no writes or
-checkpoints. `db.checkpoint()` folds the WAL into a checkpoint. `Database`
-and `Connection` are `AutoCloseable` — close them (a file store cannot be
-reopened in the same JVM otherwise).
+checkpoints. `db.checkpoint()` folds the WAL into a checkpoint. A `.rl`
+bundle's bytes open with no host file (ADR-0835):
+`Database.openBytes(bytes)` — a read-only view, no writes or checkpoints
+— and `Database.cloneFromBytes(bytes, dest)` — the same bytes published
+into a new writable store at `dest`, which must not already exist.
+`Database` and `Connection` are `AutoCloseable` — close them (a file
+store cannot be reopened in the same JVM otherwise).
 
 ## Results
 
@@ -89,8 +93,10 @@ depth); an unsupported Java type throws `IllegalArgumentException`.
 
 - `getQueryType()` — `QueryType` enum `READ`, `WRITE`, `READ_WRITE` or `SCHEMA` (plan-time; `EXPLAIN`
   reports the wrapped statement's type without running it).
-- `getNamespace()` — the resolved namespace: `Namespace` enum `NEO4J`, `SYSTEM` or
-  `SYSTEM_ONTOLOGIES`.
+- `isWriteRouted()` — `boolean` conservative write-routing flag (ADR-0937: `true` for writes, schema
+  statements, constant-false dead writes and read-only `LOAD CSV`). Check alongside `getQueryType()`
+  when enforcing read-only gates.
+- `getNamespace()` — the resolved namespace: `Namespace` enum `NEO4J` or `SYSTEM`.
 - `getBookmark()` — `"relate:<n>"` after an auto-commit write, `null`
   when the statement committed nothing. Order bookmarks by the numeric
   `n`, not string order (`"relate:10"` sorts before `"relate:9"`).

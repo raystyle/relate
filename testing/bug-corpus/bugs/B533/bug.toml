@@ -1,0 +1,12 @@
+id = "B533"
+prs = [1798]
+fix_sha = "355f6508fbe3325beca439f3b2a135ae390b9bad"
+class = "DATA-LOSS"
+components = ["relate-codec-markdown"]
+kind = "switch"
+base_sha = "ddaa520f288d26e4fe572915eb19dcd09c34c678"
+port_tier = 1
+witness = ["relate-codec-markdown::the_key_mirror_keeps_a_value_that_sanitizes_to_its_filename"]
+fix_tests = ["the_key_mirror_keeps_a_value_that_sanitizes_to_its_filename", "a_key_value_that_needs_sanitization_round_trips_as_written"]
+predicate_kind = "guard"
+status = "verified"

@@ -1,7 +1,7 @@
 package relate
 
 /*
-#cgo CFLAGS: -I${SRCDIR}/../../surfaces/relate-ffi/include
+#cgo CFLAGS: -I${SRCDIR}/include
 #cgo LDFLAGS: -L${SRCDIR}/../../target/debug -L${SRCDIR}/../../target/release -lrelate_ffi
 #include <stdlib.h>
 #include "relate.h"
@@ -22,6 +22,16 @@ func decodeCell(res C.relate_query_result, row, col int) (any, error) {
 		return nil, fmt.Errorf("ABI contract violated: no handle for cell (%d,%d)", row, col)
 	}
 	return decodeValue(v)
+}
+
+// requiredText reads one pointer the walker handed back, refusing a NULL
+// the way every other read in this file refuses one — no handle-derived
+// pointer is consumed unchecked (relate.h's panic-safety clause).
+func requiredText(p *C.char, what string) (string, error) {
+	if p == nil {
+		return "", fmt.Errorf("walker returned no %s", what)
+	}
+	return C.GoString(p), nil
 }
 
 // decodeValue decodes one value handle by its kind: one switch, recursion for
@@ -49,56 +59,11 @@ func decodeValue(v C.relate_value) (any, error) {
 		}
 		return float64(f), nil
 	case C.RELATE_V_STRING:
-		var n C.size_t
-		s, err := copyString(C.relate_value_string(v, &n), n, "string payload")
-		if err != nil {
-			return nil, err
-		}
-		return s, nil
+		return readText(v, "string payload")
 	case C.RELATE_V_NODE:
-		var id C.int64_t
-		if err := refused(C.relate_value_id(v, &id), "id"); err != nil {
-			return nil, err
-		}
-		labels, err := nodeLabels(v)
-		if err != nil {
-			return nil, err
-		}
-		props, err := properties(v)
-		if err != nil {
-			return nil, err
-		}
-		return Node{ElementID: C.GoString(C.relate_value_element_id(v)), ID: int64(id), Labels: labels, Properties: props}, nil
+		return nodeValue(v)
 	case C.RELATE_V_RELATIONSHIP:
-		var id, startID, endID C.int64_t
-		if err := refused(C.relate_value_id(v, &id), "id"); err != nil {
-			return nil, err
-		}
-		if err := refused(C.relate_value_start_id(v, &startID), "start id"); err != nil {
-			return nil, err
-		}
-		if err := refused(C.relate_value_end_id(v, &endID), "end id"); err != nil {
-			return nil, err
-		}
-		var n C.size_t
-		typ, err := copyString(C.relate_value_string(v, &n), n, "relationship type")
-		if err != nil {
-			return nil, err
-		}
-		props, err := properties(v)
-		if err != nil {
-			return nil, err
-		}
-		return Relationship{
-			ElementID:      C.GoString(C.relate_value_element_id(v)),
-			StartElementID: C.GoString(C.relate_value_start_element_id(v)),
-			EndElementID:   C.GoString(C.relate_value_end_element_id(v)),
-			ID:             int64(id),
-			StartID:        int64(startID),
-			EndID:          int64(endID),
-			Type:           typ,
-			Properties:     props,
-		}, nil
+		return relationshipValue(v)
 	case C.RELATE_V_PATH:
 		items, err := listItems(v)
 		if err != nil {
@@ -170,9 +135,95 @@ func decodeValue(v C.relate_value) (any, error) {
 		return Duration{Months: int64(months), Days: int64(days), Seconds: int64(seconds), Nanos: int64(nanos)}, nil
 	case C.RELATE_V_VECTOR:
 		return vectorOf(v)
+	case C.RELATE_V_UUID:
+		return readText(v, "uuid text")
+	case C.RELATE_V_BYTES:
+		// ADR-0915: a byte array reads as a []byte, copied out of the
+		// result-owned buffer (never nil, the empty array included).
+		var data *C.uint8_t
+		var n C.size_t
+		if err := refused(C.relate_value_bytes(v, &data, &n), "bytes"); err != nil {
+			return nil, err
+		}
+		return copyBytes(data, n, "bytes")
 	default:
 		return nil, fmt.Errorf("unsupported value kind %d", int(kind))
 	}
+}
+
+// readText reads one text-bearing kind (STRING's payload, a RELATIONSHIP's
+// type, a UUID's canonical hyphenated text — ADR-0747) through the one
+// length-aware copy; `what` names the read in a refusal's error.
+func readText(v C.relate_value, what string) (string, error) {
+	var n C.size_t
+	return copyString(C.relate_value_string(v, &n), n, what)
+}
+
+// nodeValue reads one NODE: its element ids, the deprecated numeric id,
+// labels (its list read) and properties (its map read).
+func nodeValue(v C.relate_value) (Node, error) {
+	var id C.int64_t
+	if err := refused(C.relate_value_id(v, &id), "id"); err != nil {
+		return Node{}, err
+	}
+	labels, err := nodeLabels(v)
+	if err != nil {
+		return Node{}, err
+	}
+	props, err := properties(v)
+	if err != nil {
+		return Node{}, err
+	}
+	elementID, err := requiredText(C.relate_value_element_id(v), "element id")
+	if err != nil {
+		return Node{}, err
+	}
+	return Node{ElementID: elementID, ID: int64(id), Labels: labels, Properties: props}, nil
+}
+
+// relationshipValue reads one RELATIONSHIP: both endpoints' element and
+// numeric ids, its type through the shared text read, and its properties.
+func relationshipValue(v C.relate_value) (Relationship, error) {
+	var id, startID, endID C.int64_t
+	if err := refused(C.relate_value_id(v, &id), "id"); err != nil {
+		return Relationship{}, err
+	}
+	if err := refused(C.relate_value_start_id(v, &startID), "start id"); err != nil {
+		return Relationship{}, err
+	}
+	if err := refused(C.relate_value_end_id(v, &endID), "end id"); err != nil {
+		return Relationship{}, err
+	}
+	typ, err := readText(v, "relationship type")
+	if err != nil {
+		return Relationship{}, err
+	}
+	props, err := properties(v)
+	if err != nil {
+		return Relationship{}, err
+	}
+	elementID, err := requiredText(C.relate_value_element_id(v), "element id")
+	if err != nil {
+		return Relationship{}, err
+	}
+	startElementID, err := requiredText(C.relate_value_start_element_id(v), "start element id")
+	if err != nil {
+		return Relationship{}, err
+	}
+	endElementID, err := requiredText(C.relate_value_end_element_id(v), "end element id")
+	if err != nil {
+		return Relationship{}, err
+	}
+	return Relationship{
+		ElementID:      elementID,
+		StartElementID: startElementID,
+		EndElementID:   endElementID,
+		ID:             int64(id),
+		StartID:        int64(startID),
+		EndID:          int64(endID),
+		Type:           typ,
+		Properties:     props,
+	}, nil
 }
 
 // refused turns a walker refusal into an error. Each call site has already
@@ -194,6 +245,15 @@ func copyString(p *C.char, n C.size_t, what string) (string, error) {
 		return "", nil
 	}
 	return string(unsafe.Slice((*byte)(unsafe.Pointer(p)), int(n))), nil
+}
+
+// copyBytes copies a result-owned byte array of n bytes — never nil, the
+// empty array included — refusing a missing buffer as copyString does.
+func copyBytes(p *C.uint8_t, n C.size_t, what string) ([]byte, error) {
+	if p == nil {
+		return nil, fmt.Errorf("ABI contract violated: walker returned no %s", what)
+	}
+	return append([]byte{}, unsafe.Slice((*byte)(unsafe.Pointer(p)), int(n))...), nil
 }
 
 // listItems decodes every item of a LIST or PATH handle.
@@ -251,12 +311,12 @@ func properties(v C.relate_value) (map[string]any, error) {
 		// map_get takes a NUL-terminated key, so a key with an interior NUL
 		// cannot be looked up through the walker — cString refuses it
 		// rather than let a truncated name read a different key's value.
-		ckey, err := cString(fmt.Sprintf("map key %q", key), key)
+		child, err := withCString(fmt.Sprintf("map key %q", key), key, func(ckey *C.char) (C.relate_value, error) {
+			return C.relate_value_map_get(v, ckey), nil
+		})
 		if err != nil {
 			return nil, err
 		}
-		child := C.relate_value_map_get(v, ckey)
-		C.free(unsafe.Pointer(ckey))
 		if child == nil {
 			return nil, fmt.Errorf("ABI contract violated: walker lost map key %q", key)
 		}
@@ -308,17 +368,17 @@ func offsetOf(v C.relate_value) (int64, error) {
 	return int64(off), nil
 }
 
-// vectorOf reads a VECTOR. The dtype names are the engine's closed set of
+// vectorOf reads a VECTOR as an IntVector or a FloatVector. The dtype names are the engine's closed set of
 // eight canonical spellings; they are matched exactly, never by prefix.
-func vectorOf(v C.relate_value) (Vector, error) {
+func vectorOf(v C.relate_value) (any, error) {
 	dt := C.relate_value_vector_dtype(v)
 	if dt == nil {
-		return Vector{}, fmt.Errorf("ABI contract violated: walker returned no vector dtype")
+		return nil, fmt.Errorf("ABI contract violated: walker returned no vector dtype")
 	}
 	dtype := C.GoString(dt)
 	dim := int(C.relate_value_vector_dim(v))
 	if dim < 0 {
-		return Vector{}, fmt.Errorf("ABI contract violated: walker refused vector dimension")
+		return nil, fmt.Errorf("ABI contract violated: walker refused vector dimension")
 	}
 	switch dtype {
 	case "INTEGER8", "INTEGER16", "INTEGER32", "INTEGER":
@@ -326,22 +386,22 @@ func vectorOf(v C.relate_value) (Vector, error) {
 		for i := range ints {
 			var x C.int64_t
 			if err := refused(C.relate_value_vector_int(v, C.longlong(i), &x), "vector coordinate"); err != nil {
-				return Vector{}, err
+				return nil, err
 			}
 			ints[i] = int64(x)
 		}
-		return Vector{DType: dtype, Ints: ints}, nil
+		return IntVector{DType: dtype, Ints: ints}, nil
 	case "FLOAT16", "BFLOAT16", "FLOAT32", "FLOAT":
 		floats := make([]float64, dim)
 		for i := range floats {
 			var x C.double
 			if err := refused(C.relate_value_vector_float(v, C.longlong(i), &x), "vector coordinate"); err != nil {
-				return Vector{}, err
+				return nil, err
 			}
 			floats[i] = float64(x)
 		}
-		return Vector{DType: dtype, Floats: floats}, nil
+		return FloatVector{DType: dtype, Floats: floats}, nil
 	default:
-		return Vector{}, fmt.Errorf("unsupported vector dtype %q", dtype)
+		return nil, fmt.Errorf("unsupported vector dtype %q", dtype)
 	}
 }

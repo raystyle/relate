@@ -7,8 +7,8 @@
     "class": "relate-loadtest-baseline/v1",
     "arch": "x86_64",
     "os": "linux",
-    "build_image": "rust:1.88-bookworm@sha256:af306cfa71d987911a781c37b59d7d67d934f49684058f96cf72079c3626bfe0",
-    "run_image": "debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc",
+    "build_image": "rust:1.99-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c",
+    "run_image": "debian:bookworm-20261123-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e",
     "cpus": 2,
     "cpu_period_us": 10000,
     "cpu_quota_us": 20000,
@@ -16,7 +16,8 @@
     "ops": null,
     "warmup": null,
     "workers": null,
-    "runner": "github-actions:linux-4-core-x86"
+    "runner": "github-actions:linux-4-core-x86",
+    "cpu_model": "AMD EPYC 9V74 80-Core Processor"
   },
   "knobs": {
     "logical_target_bytes": 33554432,
@@ -30,12 +31,12 @@
       "nodes": 0,
       "relationships": 0,
       "logical_bytes": {
-        "min": 258,
-        "max": 258
+        "min": 434,
+        "max": 434
       },
       "disk_bytes": {
-        "min": 769,
-        "max": 769
+        "min": 819,
+        "max": 819
       },
       "attributed_rss_bytes": {
         "min": 0,
@@ -50,80 +51,100 @@
       "nodes": 120000,
       "relationships": 0,
       "logical_bytes": {
-        "min": 27286276,
-        "max": 27286276
+        "min": 14355628,
+        "max": 14355628
       },
       "disk_bytes": {
-        "min": 2041295,
-        "max": 2041295
+        "min": 1329234,
+        "max": 1329234
       },
       "attributed_rss_bytes": {
-        "min": 38260736,
-        "max": 38723584
+        "min": 21811200,
+        "max": 22282240
       },
       "ratio": {
-        "min": 1.402197060529623,
-        "max": 1.4191597270364047
+        "min": 1.5193483698518797,
+        "max": 1.5521605881679297
       }
     },
     "fanout": {
       "nodes": 52016,
       "relationships": 52000,
       "logical_bytes": {
-        "min": 30015298,
-        "max": 30015298
+        "min": 20917272,
+        "max": 20917272
       },
       "disk_bytes": {
-        "min": 1837437,
-        "max": 1837437
+        "min": 1158106,
+        "max": 1158106
       },
       "attributed_rss_bytes": {
-        "min": 36622336,
-        "max": 38383616
+        "min": 31051776,
+        "max": 31551488
       },
       "ratio": {
-        "min": 1.2201223522751632,
-        "max": 1.278801763020977
+        "min": 1.4845040978575026,
+        "max": 1.508394020023261
       }
     },
     "ring": {
       "nodes": 46000,
       "relationships": 46000,
       "logical_bytes": {
-        "min": 31442900,
-        "max": 31442900
+        "min": 23937572,
+        "max": 23937572
       },
       "disk_bytes": {
-        "min": 1850979,
-        "max": 1850979
+        "min": 1266757,
+        "max": 1266757
       },
       "attributed_rss_bytes": {
-        "min": 37019648,
-        "max": 37629952
+        "min": 33693696,
+        "max": 34750464
       },
       "ratio": {
-        "min": 1.1773611212706208,
-        "max": 1.1967710357505192
+        "min": 1.4075653119706544,
+        "max": 1.451712145241798
       }
     },
     "dense ring": {
       "nodes": 5000,
       "relationships": 100000,
       "logical_bytes": {
-        "min": 32931406,
-        "max": 32931406
+        "min": 27288067,
+        "max": 27288067
       },
       "disk_bytes": {
-        "min": 1699957,
-        "max": 1699957
+        "min": 778659,
+        "max": 778659
       },
       "attributed_rss_bytes": {
-        "min": 32788480,
-        "max": 34041856
+        "min": 32354304,
+        "max": 33177600
       },
       "ratio": {
-        "min": 0.9956598877071936,
-        "max": 1.03372009078507
+        "min": 1.1856575989790703,
+        "max": 1.215828149351876
+      }
+    },
+    "mid degree": {
+      "nodes": 1312,
+      "relationships": 119392,
+      "logical_bytes": {
+        "min": 22856537,
+        "max": 22856537
+      },
+      "disk_bytes": {
+        "min": 1016403,
+        "max": 1016403
+      },
+      "attributed_rss_bytes": {
+        "min": 34213888,
+        "max": 34512896
+      },
+      "ratio": {
+        "min": 1.496897277133452,
+        "max": 1.509979223886803
       }
     }
   }

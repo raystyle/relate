@@ -8,32 +8,42 @@ use std::path::{Path, PathBuf};
 
 use relate_core::{Error, Result};
 
-use super::LOCK_MARKER;
+use super::LOCK_SPELLINGS;
 
 mod evidence;
 mod preflight;
 mod scan;
 
-pub(crate) use evidence::{direct_wal, empty_except_lock, lstat_exists};
+pub(crate) use evidence::{direct_wal, lstat_exists, lstat_meta, root_holds_no_store_data};
 pub(crate) use preflight::{
     accept_readonly_marker, check_locked_role, preflight_manual_wal, preflight_role,
-    sync_marker_parent, write_locked_role, write_shared_lease_role, RoleCheck,
+    sync_marker_parent, write_locked_role, write_shared_lease_role, wrong_role, RoleCheck,
 };
 pub(crate) use scan::{
-    overlap, scan_nested_databases, validate_reset_overlap, Overlap, WalExemption,
+    overlap, scan_nested_databases, validate_reset_overlap, NestedScanOp, Overlap, WalExemption,
 };
 // The direction-sensitive prefix primitive is crate-facing only for the
 // case-folded-path tests; production consumers go through `overlap`.
 #[cfg(all(test, any(target_os = "macos", windows)))]
 pub(crate) use scan::reset_path_starts_with;
 
-/// Stable role bytes for the root database directory lock marker (ADR-0090).
+/// Stable role bytes for the root database directory lock marker
+/// (ADR-0090, ADR-0738).
 ///
 /// Exported so ownership admission, the WAL magic check and tests share one
 /// byte string instead of private copies.
-pub const ROOT_ROLE: &[u8] = b"CYPHERLITE-LOCK-v1 root\n";
-/// Stable role bytes for the WAL directory lock marker (ADR-0090).
-pub const WAL_ROLE: &[u8] = b"CYPHERLITE-LOCK-v1 wal\n";
+pub const ROOT_ROLE: &[u8] = b"RELATE-LOCK-v1 root\n";
+/// Stable role bytes for the WAL directory lock marker (ADR-0090,
+/// ADR-0738).
+pub const WAL_ROLE: &[u8] = b"RELATE-LOCK-v1 wal\n";
+/// The pre-rename root role bytes (ADR-0738): the content the marker
+/// adoption reads at the legacy spelling and retypes to
+/// [`ROOT_ROLE`]. No admission path accepts them — the adoption
+/// normalizes a store before any admission reads its marker.
+pub const LEGACY_ROOT_ROLE: &[u8] = b"CYPHERLITE-LOCK-v1 root\n";
+/// The pre-rename WAL role bytes (ADR-0738): the adoption input for
+/// [`WAL_ROLE`], never an admission.
+pub const LEGACY_WAL_ROLE: &[u8] = b"CYPHERLITE-LOCK-v1 wal\n";
 
 /// Which lock marker a directory admits: derived from [`RoleCheck`]'s
 /// variant, never a second argument that can disagree with it.
@@ -54,7 +64,7 @@ impl DirectoryRole {
 
 /// The root's storage shape (ADR-0406): an ordinary engine-owned root, or a
 /// markdown vault whose content is hand-authored and whose WAL lives under
-/// `.cypherlite/wal`.
+/// `.relate/wal`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RootShape {
     Ordinary,
@@ -68,7 +78,7 @@ pub(super) fn markdown_wal(root: &Path) -> PathBuf {
 }
 
 /// The root's shape per its WAL spelling (ADR-0406 §3): the markdown default
-/// `<root>/.cypherlite/wal` marks a vault root. Lexical: the open path
+/// `<root>/.relate/wal` marks a vault root. Lexical: the open path
 /// constructs the spelling; canonicalization is the caller's.
 pub(crate) fn markdown_root_shape(root: &Path, wal: &Path) -> RootShape {
     if *wal == markdown_wal(root) {
@@ -184,21 +194,21 @@ pub(crate) fn resolve_identity_path(path: &Path) -> Result<PathBuf> {
 
 /// Resolve actual ancestors, never interpreting a WAL or root lock as a
 /// symlink alias. Called both before creation and after taking our lease.
+/// Both marker spellings are probed (ADR-0738): an ancestor store not
+/// opened since the rename still carries its identity at the legacy one.
 pub(crate) fn reject_nested(path: &Path) -> Result<()> {
     let resolved = resolve_identity_path(path)?;
     let mut ancestor = resolved.parent();
     while let Some(dir) = ancestor {
-        let marker = dir.join(LOCK_MARKER);
-        match std::fs::symlink_metadata(&marker) {
-            Ok(_) => {
+        for marker_name in LOCK_SPELLINGS {
+            let marker = dir.join(marker_name);
+            if lstat_exists(&marker)? {
                 return Err(Error::storage(format!(
                     "database path {} is nested under persistent storage identity {}",
                     resolved.display(),
                     marker.display()
-                )))
+                )));
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e.into()),
         }
         ancestor = dir.parent();
     }

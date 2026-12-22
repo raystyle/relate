@@ -6,13 +6,17 @@
 //! (`one_of` entries, extension payloads) that is stable across JSON/YAML
 //! submissions of the same logical document: compact with object keys
 //! sorted ([`write_json_sorted`]).
+//!
+//! The `serde_json` view of a value ([`to_json_value`]) is a wire
+//! conversion too and lives here with the rest — the bridge the spec
+//! library's schema-validation entry point reads.
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use saphyr::{Mapping, Scalar, ScalarStyle, Yaml, YamlEmitter};
 
-use crate::error::OntologyError;
+use crate::error::{Construct, OntologyError};
 use crate::value::Value;
 
 /// The serialization depth limit, mirroring the parse screen's 128-level
@@ -22,6 +26,21 @@ use crate::value::Value;
 /// builder and saphyr's emitter past the stack with no typed failure.
 pub(crate) const MAX_SERIALIZE_DEPTH: usize = 128;
 
+/// The one depth guard for both container kinds: every level adds one.
+fn push_children<'v>(
+    stack: &mut Vec<(&'v Value, usize)>,
+    children: impl Iterator<Item = &'v Value>,
+    depth: usize,
+) -> Result<(), OntologyError> {
+    if depth + 1 > MAX_SERIALIZE_DEPTH {
+        return Err(OntologyError::NestingTooDeep {
+            limit: MAX_SERIALIZE_DEPTH,
+        });
+    }
+    stack.extend(children.map(|item| (item, depth + 1)));
+    Ok(())
+}
+
 /// Iteratively check a value is serializable: no more than
 /// [`MAX_SERIALIZE_DEPTH`] levels of nesting, and no non-finite floats (a
 /// hand-built `Value::Float(NAN)` would panic the `expect`-guarded writers;
@@ -29,28 +48,18 @@ pub(crate) const MAX_SERIALIZE_DEPTH: usize = 128;
 /// it). The check walks an explicit stack, so a hand-built value of any
 /// depth is checked without recursing itself. Scalars are depth 0; every
 /// array/object level adds one, matching the parse screen's counting.
-fn check_serializable_depth(value: &Value) -> Result<(), OntologyError> {
+/// Shared by the text serializers and [`to_json_value`] — the crate's
+/// every wire conversion runs this one screen first.
+pub(crate) fn check_serializable_depth(value: &Value) -> Result<(), OntologyError> {
     let mut stack: Vec<(&Value, usize)> = vec![(value, 0)];
     while let Some((current, depth)) = stack.pop() {
         match current {
-            Value::Array(items) => {
-                if depth + 1 > MAX_SERIALIZE_DEPTH {
-                    return Err(OntologyError::NestingTooDeep {
-                        limit: MAX_SERIALIZE_DEPTH,
-                    });
-                }
-                stack.extend(items.iter().map(|item| (item, depth + 1)));
-            }
-            Value::Object(map) => {
-                if depth + 1 > MAX_SERIALIZE_DEPTH {
-                    return Err(OntologyError::NestingTooDeep {
-                        limit: MAX_SERIALIZE_DEPTH,
-                    });
-                }
-                stack.extend(map.values().map(|item| (item, depth + 1)));
-            }
+            Value::Array(items) => push_children(&mut stack, items.iter(), depth)?,
+            Value::Object(map) => push_children(&mut stack, map.values(), depth)?,
             Value::Float(f) if !f.is_finite() => {
-                return Err(OntologyError::NonFiniteFloat);
+                return Err(OntologyError::UnsupportedConstruct(
+                    Construct::NonFiniteFloat,
+                ));
             }
             _ => {}
         }
@@ -94,6 +103,43 @@ pub fn to_json_sorted_string(value: &Value) -> Result<String, OntologyError> {
     let mut out = String::new();
     write_json(value, &mut out, true);
     Ok(out)
+}
+
+/// The `serde_json` view of a value — the bridge the spec library's
+/// schema-validation entry point
+/// (`ontology_graph_spec::validate_document_schema`) reads. Total like
+/// the crate's other wire converters: the one serializability screen
+/// ([`check_serializable_depth`]) runs once, here at the entry, so the
+/// recursive walk below ([`json_value`]) never sees a value the parse
+/// screen would have refused — the screen's own text names the depth
+/// and non-finite rules, and the O(subtree) screen never re-runs once
+/// per ancestor.
+pub(crate) fn to_json_value(value: &Value) -> Result<serde_json::Value, OntologyError> {
+    check_serializable_depth(value)?;
+    Ok(json_value(value))
+}
+
+/// The recursive `serde_json` conversion [`to_json_value`] screens
+/// once at its entry: the shape mapping, recursing on itself — the
+/// entry owns the guard, this walk owns the conversion, so a nested
+/// value is screened exactly once, never once per ancestor.
+fn json_value(value: &Value) -> serde_json::Value {
+    match value {
+        Value::Null => serde_json::Value::Null,
+        Value::Boolean(b) => serde_json::Value::Bool(*b),
+        Value::Integer(i) => serde_json::Value::Number((*i).into()),
+        Value::Float(f) => serde_json::Value::Number(
+            serde_json::Number::from_f64(*f)
+                .expect("check_serializable_depth rejects non-finite floats"),
+        ),
+        Value::String(s) => serde_json::Value::String(s.clone()),
+        Value::Array(items) => serde_json::Value::Array(items.iter().map(json_value).collect()),
+        Value::Object(map) => serde_json::Value::Object(
+            map.iter()
+                .map(|(key, value)| (key.clone(), json_value(value)))
+                .collect(),
+        ),
+    }
 }
 
 fn write_json(value: &Value, out: &mut String, sort_keys: bool) {

@@ -1,66 +1,44 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
-use std::path::{Component, Path};
 
-use serde_json::Value;
+use crate::workspace::{package_index, DepKind, Package, PathDep};
 
-const TEST_SUPPORT_DIR: &str = "testing/relate-test-support";
-/// The wire kit (ADR-0430's shared half: the bounded reads and the v1
-/// wire facts) — the one `extensions/*` package a surface may link (the
-/// CLI host's own dep); the importer children are spawn-only, never
-/// linkable into a product binary (ADR-0431 §11).
-const WIRE_KIT_DIR: &str = "extensions/relate-wire";
-/// The engine leaf crates an `extensions/*` child may link (ADR-0434: "the
-/// engine's leaf crates only — a first-party child carries no `Database`").
-/// Every other `relate/*` member — the `Database` crate itself above
-/// all — is an R7 refusal: a child linking it is exactly the direction the
-/// group exists to prevent. `relate-core` is the one engine reach today
-/// (the temporal parser the git child uses).
-/// Write-engine crates own durability. They talk to a query engine only
-/// through `relate-engine-api` (GraphExport / GraphImport), so a normal or
-/// build edge onto a query-engine crate is an R8 refusal.
-const WRITE_ENGINE_DIRS: &[&str] = &["relate/relate-storage", "relate/relate-write-local"];
-/// Query-engine crates own execution and the live graph layout.
-const QUERY_ENGINE_DIRS: &[&str] = &["relate/relate-executor"];
-
-const LEAF_ENGINE_DIRS: &[&str] = &[
-    "relate/relate-core",
-    "relate/relate-model",
-    "relate/relate-error",
-    "relate/relate-parser",
-    "relate/relate-splitter",
-    "relate/relate-catalog",
+/// Special directory roles singled out by R2, R3, R7, R8, and R9. Every
+/// directory appears at most once (verified by `role_dirs_are_unique_and_placed`).
+const ROLE_DIRS: &[(Role, &[&str])] = &[
+    // Engine leaf crates that built-in folder codecs may also link (ADR-0877, ADR-0896).
+    (
+        Role::CodecDepLeaf,
+        &[
+            "relate/relate-core",
+            "relate/relate-model",
+            "relate/relate-markdown",
+        ],
+    ),
+    // Remaining engine leaf crates an extensions child may link (ADR-0434).
+    (
+        Role::LeafEngine,
+        &[
+            "relate/relate-error",
+            "relate/relate-parser",
+            "relate/relate-splitter",
+            "relate/relate-catalog",
+        ],
+    ),
+    // Write-engine crates (R8: talk to query engine only via relate-engine-api).
+    (
+        Role::WriteEngine,
+        &["relate/relate-storage", "relate/relate-write-local"],
+    ),
+    // Query-engine crates (R8).
+    (Role::QueryEngine, &["relate/relate-executor"]),
+    // Built-in folder codec crates (R9: link CodecDepLeaf only).
+    (Role::Codec, &["relate/relate-codec-markdown"]),
+    // Shared test support (R2, R3, R7).
+    (Role::TestSupport, &["testing/relate-test-support"]),
+    // The one extensions-group package a surface may link (ADR-0431 §11).
+    (Role::WireKit, &["extensions/relate-wire"]),
 ];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum DepKind {
-    Normal,
-    Dev,
-    Build,
-}
-
-impl fmt::Display for DepKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            DepKind::Normal => "normal",
-            DepKind::Dev => "dev",
-            DepKind::Build => "build",
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Dep {
-    pub kind: DepKind,
-    pub path: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Package {
-    pub name: String,
-    pub dir: String,
-    pub deps: Vec<Dep>,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Group {
@@ -71,7 +49,7 @@ enum Group {
     /// children — subprocesses the CLI host spawns, never libraries the
     /// engine or a surface links into a product binary — and the wire kit,
     /// the one group member a surface links on the product path
-    /// (`WIRE_KIT_DIR` above).
+    /// (`Role::WireKit` in `ROLE_DIRS`).
     Extensions,
 }
 
@@ -93,6 +71,9 @@ pub enum Rule {
     /// `relate-engine-api`. A dev dependency is allowed so the toolkit's
     /// tests can build the in-memory graph.
     R8,
+    /// A built-in folder codec crate takes normal and build dependencies
+    /// on `Role::CodecDepLeaf` crates (`ROLE_DIRS`) only.
+    R9,
 }
 
 impl fmt::Display for Rule {
@@ -104,6 +85,7 @@ impl fmt::Display for Rule {
             Rule::R7 => "R7",
             Rule::R5 => "R5",
             Rule::R8 => "R8",
+            Rule::R9 => "R9",
         })
     }
 }
@@ -120,6 +102,39 @@ pub enum Violation {
         package: String,
         dir: String,
     },
+    ExternalPath {
+        from: String,
+        to: String,
+        path: String,
+        kind: DepKind,
+    },
+}
+
+impl Violation {
+    fn misplaced(package: &Package) -> Self {
+        Self::Misplaced {
+            package: package.name.clone(),
+            dir: package.dir.clone(),
+        }
+    }
+
+    fn edge(from: &Package, to: &Package, kind: DepKind, rule: Rule) -> Self {
+        Self::Edge {
+            from: from.name.clone(),
+            to: to.name.clone(),
+            kind,
+            rule,
+        }
+    }
+
+    fn external(from: &Package, to: &str, path: &str, kind: DepKind) -> Self {
+        Self::ExternalPath {
+            from: from.name.clone(),
+            to: to.to_string(),
+            path: path.to_string(),
+            kind,
+        }
+    }
 }
 
 impl fmt::Display for Violation {
@@ -134,6 +149,15 @@ impl fmt::Display for Violation {
             Violation::Misplaced { package, dir } => {
                 write!(f, "{package} ({dir}): {}", Rule::R5)
             }
+            Violation::ExternalPath {
+                from,
+                to,
+                path,
+                kind,
+            } => write!(
+                f,
+                "{from} -> {to} ({kind}): path dependency '{path}' targets outside workspace members"
+            ),
         }
     }
 }
@@ -145,85 +169,9 @@ pub struct Report {
     pub violations: Vec<Violation>,
 }
 
-pub fn parse_metadata(metadata: &Value) -> Result<Vec<Package>, String> {
-    let root = metadata
-        .get("workspace_root")
-        .and_then(Value::as_str)
-        .map(Path::new)
-        .ok_or("cargo metadata: missing workspace_root")?;
-    let members: BTreeSet<&str> = metadata
-        .get("workspace_members")
-        .and_then(Value::as_array)
-        .ok_or("cargo metadata: missing workspace_members")?
-        .iter()
-        .filter_map(Value::as_str)
-        .collect();
-    let packages = metadata
-        .get("packages")
-        .and_then(Value::as_array)
-        .ok_or("cargo metadata: missing packages")?;
-
-    let mut out = Vec::new();
-    for package in packages {
-        let id = package.get("id").and_then(Value::as_str).unwrap_or("");
-        if !members.contains(id) {
-            continue;
-        }
-        let name = package
-            .get("name")
-            .and_then(Value::as_str)
-            .ok_or_else(|| format!("cargo metadata: package {id} has no name"))?;
-        let manifest = package
-            .get("manifest_path")
-            .and_then(Value::as_str)
-            .map(Path::new)
-            .ok_or_else(|| format!("cargo metadata: package {name} has no manifest_path"))?;
-        let dir = manifest.parent().unwrap_or(manifest);
-        let mut deps = Vec::new();
-        for dep in package
-            .get("dependencies")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or_default()
-        {
-            let kind = match dep.get("kind").and_then(Value::as_str) {
-                None => DepKind::Normal,
-                Some("dev") => DepKind::Dev,
-                Some("build") => DepKind::Build,
-                Some(other) => {
-                    return Err(format!(
-                        "cargo metadata: package {name} has unknown dependency kind {other:?}"
-                    ))
-                }
-            };
-            let path = dep
-                .get("path")
-                .and_then(Value::as_str)
-                .map(|p| relative(root, Path::new(p)));
-            deps.push(Dep { kind, path });
-        }
-        out.push(Package {
-            name: name.to_string(),
-            dir: relative(root, dir),
-            deps,
-        });
-    }
-    out.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(out)
-}
-
-fn relative(root: &Path, path: &Path) -> String {
-    let rel = path.strip_prefix(root).unwrap_or(path);
-    rel.components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
-fn classify(dir: &str) -> Option<Group> {
+/// Where the package at `dir` sits, or `None` when it is not directly
+/// under one of the four groups (the group is `Placement::group`).
+fn classify(dir: &str) -> Option<Placement> {
     let mut parts = dir.split('/');
     let group = match parts.next()? {
         "relate" => Group::Engine,
@@ -233,86 +181,118 @@ fn classify(dir: &str) -> Option<Group> {
         _ => return None,
     };
     match (parts.next(), parts.next()) {
-        (Some(name), None) if !name.is_empty() => Some(group),
+        (Some(name), None) if !name.is_empty() => Some(Placement {
+            group,
+            role: role_of(dir),
+        }),
         _ => None,
     }
 }
 
-fn rule_for(from: Group, kind: DepKind, to: Group, to_dir: &str) -> Option<Rule> {
-    let test_support = to_dir == TEST_SUPPORT_DIR;
-    // The one extensions-group package a surface may link: the wire kit.
-    let linkable_extension = to_dir == WIRE_KIT_DIR;
-    // The engine leaf crates an extensions child may reach (ADR-0434).
-    let leaf_engine = to == Group::Engine && LEAF_ENGINE_DIRS.contains(&to_dir);
-    match (from, kind) {
-        (Group::Engine, DepKind::Normal | DepKind::Build) => {
-            (to != Group::Engine).then_some(Rule::R1)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Plain,
+    CodecDepLeaf,
+    LeafEngine,
+    WriteEngine,
+    QueryEngine,
+    Codec,
+    TestSupport,
+    WireKit,
+}
+
+impl Role {
+    fn is_leaf_engine(self) -> bool {
+        matches!(self, Self::CodecDepLeaf | Self::LeafEngine)
+    }
+}
+
+/// Where a package sits: its top-level group and any special role declared
+/// in [`ROLE_DIRS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Placement {
+    group: Group,
+    role: Role,
+}
+
+fn role_of(dir: &str) -> Role {
+    ROLE_DIRS
+        .iter()
+        .find_map(|&(role, dirs)| dirs.contains(&dir).then_some(role))
+        .unwrap_or(Role::Plain)
+}
+
+fn engine_internal_rule(from: Role, to: Role) -> Option<Rule> {
+    match (from, to) {
+        (Role::WriteEngine, Role::QueryEngine) => Some(Rule::R8),
+        (Role::Codec, role) if role != Role::CodecDepLeaf => Some(Rule::R9),
+        _ => None,
+    }
+}
+
+fn rule_for(from: Placement, kind: DepKind, to: Placement) -> Option<Rule> {
+    if kind.is_dev() && to.role == Role::TestSupport {
+        return None;
+    }
+    match (from.group, kind.is_publish_edge()) {
+        (Group::Engine, true) if to.group == Group::Engine => {
+            engine_internal_rule(from.role, to.role)
         }
-        (Group::Engine, DepKind::Dev) => (to != Group::Engine && !test_support).then_some(Rule::R2),
+        (Group::Engine, true) => Some(Rule::R1),
+        (Group::Engine, false) => (to.group != Group::Engine).then_some(Rule::R2),
         // Surfaces reach the extensions group for the wire kit only on
         // the product path (ADR-0431 §11): a surface linking an importer
         // child would re-create the compiled-in importer surface the
         // extraction retired. Dev deps are test ties — the e2e suites'
         // pins against the importer crates' own constants — and may
         // reach any member, because a dev edge never ships in a binary.
-        (Group::Surfaces, DepKind::Normal | DepKind::Build) => (to == Group::Testing
-            || (to == Group::Extensions && !linkable_extension))
+        (Group::Surfaces, true) => (!(matches!(to.group, Group::Engine | Group::Surfaces)
+            || to.role == Role::WireKit))
             .then_some(Rule::R3),
-        (Group::Surfaces, DepKind::Dev) => {
-            (to == Group::Testing && !test_support).then_some(Rule::R3)
-        }
+        (Group::Surfaces, false) => (!matches!(
+            to.group,
+            Group::Engine | Group::Surfaces | Group::Extensions
+        ))
+        .then_some(Rule::R3),
         // First-party children reach the engine's LEAF crates (the
-        // Database-free set, `LEAF_ENGINE_DIRS`) and their own group's
-        // kit, nothing further (ADR-0434).
-        (Group::Extensions, DepKind::Normal | DepKind::Build) => {
-            (!(leaf_engine || to == Group::Extensions)).then_some(Rule::R7)
-        }
-        (Group::Extensions, DepKind::Dev) => {
-            (!(leaf_engine || to == Group::Extensions || test_support)).then_some(Rule::R7)
+        // Database-free set) and their own group's kit, nothing further
+        // (ADR-0434).
+        (Group::Extensions, _) => {
+            (!(to.role.is_leaf_engine() || to.group == Group::Extensions)).then_some(Rule::R7)
         }
         (Group::Testing, _) => None,
     }
 }
 
 pub fn check(packages: &[Package]) -> Report {
-    let by_dir: BTreeMap<&str, &Package> = packages.iter().map(|p| (p.dir.as_str(), p)).collect();
+    let by_dir = package_index(packages);
     let mut violations = Vec::new();
     let mut edges = BTreeSet::new();
 
     for package in packages {
-        let from_group = classify(&package.dir);
-        if from_group.is_none() {
-            violations.push(Violation::Misplaced {
-                package: package.name.clone(),
-                dir: package.dir.clone(),
-            });
-        }
+        let Some(from) = classify(&package.dir) else {
+            violations.push(Violation::misplaced(package));
+            continue;
+        };
         for dep in &package.deps {
-            let Some(target) = dep.path.as_deref().and_then(|p| by_dir.get(p)) else {
+            let Some(target) = dep.path_dep(&by_dir) else {
                 continue;
             };
-            if edges.insert((package.name.as_str(), target.name.as_str(), dep.kind)) {
-                let (Some(from), Some(to)) = (from_group, classify(&target.dir)) else {
-                    continue;
-                };
-                if let Some(rule) = rule_for(from, dep.kind, to, &target.dir) {
-                    violations.push(Violation::Edge {
-                        from: package.name.clone(),
-                        to: target.name.clone(),
-                        kind: dep.kind,
-                        rule,
-                    });
+            if !edges.insert((package.dir.as_str(), target.dir(), dep.kind)) {
+                continue;
+            }
+            match target {
+                PathDep::Member(member) => {
+                    let Some(to) = classify(&member.dir) else {
+                        continue;
+                    };
+                    let Some(rule) = rule_for(from, dep.kind, to) else {
+                        continue;
+                    };
+                    violations.push(Violation::edge(package, member, dep.kind, rule));
                 }
-                if WRITE_ENGINE_DIRS.contains(&package.dir.as_str())
-                    && QUERY_ENGINE_DIRS.contains(&target.dir.as_str())
-                    && matches!(dep.kind, DepKind::Normal | DepKind::Build)
-                {
-                    violations.push(Violation::Edge {
-                        from: package.name.clone(),
-                        to: target.name.clone(),
-                        kind: dep.kind,
-                        rule: Rule::R8,
-                    });
+                PathDep::External(dir) => {
+                    violations.push(Violation::external(package, &dep.name, dir, dep.kind));
                 }
             }
         }
@@ -329,38 +309,66 @@ pub fn check(packages: &[Package]) -> Report {
 mod tests {
     use super::*;
 
-    fn pkg(dir: &str, deps: &[(&str, DepKind)]) -> Package {
-        Package {
-            name: dir.rsplit('/').next().unwrap().to_string(),
-            dir: dir.to_string(),
-            deps: deps
-                .iter()
-                .map(|(path, kind)| Dep {
-                    kind: *kind,
-                    path: Some(path.to_string()),
-                })
-                .collect(),
+    #[test]
+    fn role_dirs_are_unique_and_placed() {
+        let mut seen = BTreeSet::new();
+        for &(role, dirs) in ROLE_DIRS {
+            let expected_group = match role {
+                Role::CodecDepLeaf
+                | Role::LeafEngine
+                | Role::WriteEngine
+                | Role::QueryEngine
+                | Role::Codec => Group::Engine,
+                Role::TestSupport => Group::Testing,
+                Role::WireKit => Group::Extensions,
+                Role::Plain => panic!("Role::Plain does not belong in ROLE_DIRS"),
+            };
+            for &dir in dirs {
+                assert!(seen.insert(dir), "duplicate directory '{dir}' in ROLE_DIRS");
+                let placed = classify(dir).expect("ROLE_DIRS entry must classify");
+                assert_eq!(placed.group, expected_group, "group mismatch for '{dir}'");
+            }
+        }
+    }
+
+    fn assert_refused(from_dir: &str, target_dir: &str, kind: DepKind, rule: Rule) {
+        let from = Package::fixture(from_dir, &[(target_dir, kind)]);
+        let from_name = from.name.clone();
+        let target_name = Package::fixture(target_dir, &[]).name;
+        let v = violations(from);
+        assert_eq!(
+            v,
+            [format!("{from_name} -> {target_name} ({kind}): {rule}")],
+            "{from_dir} -> {target_dir} ({kind})"
+        );
+    }
+
+    fn assert_refused_for_publish_kinds(from_dir: &str, target_dir: &str, rule: Rule) {
+        for kind in DepKind::ALL.into_iter().filter(|k| k.is_publish_edge()) {
+            assert_refused(from_dir, target_dir, kind, rule);
         }
     }
 
     fn workspace(extra: Package) -> Vec<Package> {
         vec![
-            pkg("relate/relate-core", &[]),
-            pkg("relate/relate", &[("relate/relate-core", DepKind::Normal)]),
-            pkg("relate/relate-executor", &[]),
-            pkg("surfaces/relate-formatter", &[]),
+            Package::fixture("relate/relate-core", &[]),
+            Package::fixture("relate/relate-model", &[]),
+            Package::fixture("relate/relate-markdown", &[]),
+            Package::fixture("relate/relate", &[("relate/relate-core", DepKind::Normal)]),
+            Package::fixture("relate/relate-executor", &[]),
+            Package::fixture("surfaces/relate-formatter", &[]),
             // The wire kit and the importer children (ADR-0431 §11): the
             // extensions group's members.
-            pkg("extensions/relate-wire", &[]),
-            pkg(
+            Package::fixture("extensions/relate-wire", &[]),
+            Package::fixture(
                 "extensions/relate-git-to-graph",
                 &[
                     ("extensions/relate-wire", DepKind::Normal),
                     ("relate/relate-core", DepKind::Normal),
                 ],
             ),
-            pkg("testing/relate-test-support", &[]),
-            pkg("testing/relate-query-latency", &[]),
+            Package::fixture("testing/relate-test-support", &[]),
+            Package::fixture("testing/relate-query-latency", &[]),
             extra,
         ]
     }
@@ -375,7 +383,7 @@ mod tests {
 
     #[test]
     fn engine_normal_dep_on_surface_is_rejected() {
-        let v = violations(pkg(
+        let v = violations(Package::fixture(
             "relate/relate-storage",
             &[("surfaces/relate-formatter", DepKind::Normal)],
         ));
@@ -384,7 +392,7 @@ mod tests {
 
     #[test]
     fn engine_build_dep_on_testing_is_rejected() {
-        let v = violations(pkg(
+        let v = violations(Package::fixture(
             "relate/relate-storage",
             &[("testing/relate-test-support", DepKind::Build)],
         ));
@@ -393,7 +401,7 @@ mod tests {
 
     #[test]
     fn write_engine_normal_dep_on_query_engine_is_rejected() {
-        let v = violations(pkg(
+        let v = violations(Package::fixture(
             "relate/relate-storage",
             &[("relate/relate-executor", DepKind::Normal)],
         ));
@@ -402,7 +410,7 @@ mod tests {
 
     #[test]
     fn write_engine_dev_dep_on_query_engine_is_allowed() {
-        let v = violations(pkg(
+        let v = violations(Package::fixture(
             "relate/relate-storage",
             &[("relate/relate-executor", DepKind::Dev)],
         ));
@@ -411,7 +419,7 @@ mod tests {
 
     #[test]
     fn engine_dev_dep_on_test_support_is_allowed() {
-        let v = violations(pkg(
+        let v = violations(Package::fixture(
             "relate/relate-storage",
             &[
                 ("testing/relate-test-support", DepKind::Dev),
@@ -423,7 +431,7 @@ mod tests {
 
     #[test]
     fn engine_dev_dep_on_other_testing_package_is_rejected() {
-        let v = violations(pkg(
+        let v = violations(Package::fixture(
             "relate/relate-storage",
             &[("testing/relate-query-latency", DepKind::Dev)],
         ));
@@ -432,7 +440,7 @@ mod tests {
 
     #[test]
     fn engine_dev_dep_on_surface_is_rejected() {
-        let v = violations(pkg(
+        let v = violations(Package::fixture(
             "relate/relate-storage",
             &[("surfaces/relate-formatter", DepKind::Dev)],
         ));
@@ -441,7 +449,7 @@ mod tests {
 
     #[test]
     fn surface_normal_dep_on_testing_is_rejected() {
-        let v = violations(pkg(
+        let v = violations(Package::fixture(
             "surfaces/relate-cli",
             &[("testing/relate-test-support", DepKind::Normal)],
         ));
@@ -450,7 +458,7 @@ mod tests {
 
     #[test]
     fn surface_deps_on_engine_and_surfaces_are_allowed() {
-        let v = violations(pkg(
+        let v = violations(Package::fixture(
             "surfaces/relate-cli",
             &[
                 ("relate/relate", DepKind::Normal),
@@ -463,7 +471,7 @@ mod tests {
 
     #[test]
     fn surface_dev_dep_on_other_testing_package_is_rejected() {
-        let v = violations(pkg(
+        let v = violations(Package::fixture(
             "surfaces/relate-cli",
             &[("testing/relate-query-latency", DepKind::Dev)],
         ));
@@ -472,7 +480,7 @@ mod tests {
 
     #[test]
     fn testing_dep_on_surface_is_allowed() {
-        let v = violations(pkg(
+        let v = violations(Package::fixture(
             "testing/relate-datasets",
             &[
                 ("surfaces/relate-formatter", DepKind::Normal),
@@ -484,31 +492,69 @@ mod tests {
     }
 
     #[test]
-    fn member_outside_the_three_folders_is_rejected() {
-        let v = violations(pkg("legacy/relate-old", &[]));
+    fn member_outside_the_group_folders_is_rejected() {
+        let v = violations(Package::fixture("legacy/relate-old", &[]));
         assert_eq!(v, ["relate-old (legacy/relate-old): R5"]);
     }
 
     #[test]
     fn member_nested_too_deep_is_rejected() {
-        let v = violations(pkg("surfaces/nested/relate-deep", &[]));
+        let v = violations(Package::fixture("surfaces/nested/relate-deep", &[]));
         assert_eq!(v, ["relate-deep (surfaces/nested/relate-deep): R5"]);
     }
 
     #[test]
+    fn external_path_dependency_is_counted_and_reported() {
+        let report = check(&workspace(Package::fixture(
+            "relate/relate-storage",
+            &[("vendor/external-crate", DepKind::Normal)],
+        )));
+        assert_eq!(report.edges, 4);
+        let rendered: Vec<String> = report.violations.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            rendered,
+            ["relate-storage -> external-crate (normal): path dependency 'vendor/external-crate' targets outside workspace members"]
+        );
+    }
+
+    #[test]
     fn duplicate_edges_are_counted_once() {
-        let report = check(&workspace(pkg(
+        let report = check(&workspace(Package::fixture(
             "relate/relate-storage",
             &[
                 ("surfaces/relate-formatter", DepKind::Normal),
                 ("surfaces/relate-formatter", DepKind::Normal),
             ],
         )));
-        assert_eq!(report.packages, 9);
+        assert_eq!(report.packages, 11);
         // The fixture's own edges (relate→core, git-to-graph→wire and
         // →core) plus the deduplicated storage→formatter pair.
         assert_eq!(report.edges, 4);
         assert_eq!(report.violations.len(), 1);
+    }
+
+    #[test]
+    fn a_codec_crate_reaches_core_model_and_the_vault_grammar() {
+        let v = violations(Package::fixture(
+            "relate/relate-codec-markdown",
+            &[
+                ("relate/relate-core", DepKind::Normal),
+                ("relate/relate-model", DepKind::Normal),
+                ("relate/relate-markdown", DepKind::Build),
+                ("relate/relate-executor", DepKind::Dev),
+                ("testing/relate-test-support", DepKind::Dev),
+            ],
+        ));
+        assert!(v.is_empty(), "{v:?}");
+    }
+
+    #[test]
+    fn a_codec_crate_linking_any_other_engine_crate_is_rejected() {
+        assert_refused_for_publish_kinds(
+            "relate/relate-codec-markdown",
+            "relate/relate-executor",
+            Rule::R9,
+        );
     }
 
     // --- the extensions group's placement rules (ADR-0431 §11) ---
@@ -518,7 +564,7 @@ mod tests {
     /// nothing further.
     #[test]
     fn extension_children_reach_the_engine_and_their_group() {
-        let v = violations(pkg(
+        let v = violations(Package::fixture(
             "extensions/relate-fs-to-graph",
             &[
                 ("relate/relate-core", DepKind::Normal),
@@ -530,58 +576,40 @@ mod tests {
         assert!(v.is_empty(), "{v:?}");
     }
 
+    /// The vault grammar is a leaf an extension child links: the YAML span
+    /// kit reads scalars through its core-schema toolkit, and a markdown
+    /// codec child would link it whole (ADR-0896).
+    #[test]
+    fn extension_children_reach_the_vault_grammar() {
+        let v = violations(Package::fixture(
+            "extensions/relate-codec-yaml",
+            &[("relate/relate-markdown", DepKind::Normal)],
+        ));
+        assert!(v.is_empty(), "{v:?}");
+    }
+
     /// A first-party child may not link a surface (the host is not
     /// linkable into a child, ADR-0430 §6) nor a testing package beyond
     /// test support.
     #[test]
     fn extension_children_never_link_surfaces_or_testing() {
-        for (target, name, kind, rule) in [
-            (
-                "surfaces/relate-formatter",
-                "relate-formatter",
+        const CHILD: &str = "extensions/relate-fs-to-graph";
+        for target in ["surfaces/relate-formatter", "testing/relate-query-latency"] {
+            assert_refused_for_publish_kinds(CHILD, target, Rule::R7);
+            assert_refused(CHILD, target, DepKind::Dev, Rule::R7);
+        }
+    }
+
+    /// A first-party child carries no `Database` and never links non-leaf
+    /// engine internals (ADR-0434).
+    #[test]
+    fn extension_children_never_link_the_database_or_its_internals() {
+        for target in ["relate/relate", "relate/relate-executor"] {
+            assert_refused(
+                "extensions/relate-fs-to-graph",
+                target,
                 DepKind::Normal,
-                "R7",
-            ),
-            (
-                "surfaces/relate-formatter",
-                "relate-formatter",
-                DepKind::Build,
-                "R7",
-            ),
-            (
-                "surfaces/relate-formatter",
-                "relate-formatter",
-                DepKind::Dev,
-                "R7",
-            ),
-            (
-                "testing/relate-query-latency",
-                "relate-query-latency",
-                DepKind::Dev,
-                "R7",
-            ),
-            (
-                "testing/relate-query-latency",
-                "relate-query-latency",
-                DepKind::Normal,
-                "R7",
-            ),
-            // The engine's Database crate and its non-leaf internals are
-            // refusals too (ADR-0434: leaf crates only — a child carries
-            // no Database).
-            ("relate/relate", "relate", DepKind::Normal, "R7"),
-            (
-                "relate/relate-executor",
-                "relate-executor",
-                DepKind::Normal,
-                "R7",
-            ),
-        ] {
-            let v = violations(pkg("extensions/relate-fs-to-graph", &[(target, kind)]));
-            assert_eq!(
-                v,
-                [format!("relate-fs-to-graph -> {name} ({kind}): {rule}")],
-                "{target} ({kind})"
+                Rule::R7,
             );
         }
     }
@@ -593,7 +621,7 @@ mod tests {
     /// importer crates' own constants — and may reach any member.
     #[test]
     fn surfaces_link_only_the_wire_kit_from_the_extensions_group() {
-        let v = violations(pkg(
+        let v = violations(Package::fixture(
             "surfaces/relate-cli",
             &[
                 ("extensions/relate-wire", DepKind::Normal),
@@ -601,67 +629,33 @@ mod tests {
             ],
         ));
         assert!(v.is_empty(), "{v:?}");
-        for kind in [DepKind::Normal, DepKind::Build] {
-            let v = violations(pkg(
-                "surfaces/relate-cli",
-                &[("extensions/relate-git-to-graph", kind)],
-            ));
-            assert_eq!(
-                v,
-                [format!("relate-cli -> relate-git-to-graph ({kind}): R3")],
-                "{kind}"
-            );
-        }
+        assert_refused_for_publish_kinds(
+            "surfaces/relate-cli",
+            "extensions/relate-git-to-graph",
+            Rule::R3,
+        );
     }
 
     #[test]
     fn an_extensions_member_nested_too_deep_is_rejected() {
-        let v = violations(pkg("extensions/nested/relate-deep", &[]));
+        let v = violations(Package::fixture("extensions/nested/relate-deep", &[]));
         assert_eq!(v, ["relate-deep (extensions/nested/relate-deep): R5"]);
     }
 
     #[test]
-    fn parses_cargo_metadata_json() {
-        let metadata = serde_json::json!({
-            "workspace_root": "/ws",
-            "workspace_members": ["path+file:///ws/relate/a#0.1.0", "path+file:///ws/surfaces/b#0.1.0"],
-            "packages": [
-                {
-                    "id": "path+file:///ws/relate/a#0.1.0",
-                    "name": "a",
-                    "manifest_path": "/ws/relate/a/Cargo.toml",
-                    "dependencies": [
-                        { "name": "b", "kind": null, "path": "/ws/surfaces/b" },
-                        { "name": "serde_json", "kind": null },
-                        { "name": "b", "kind": "dev", "path": "/ws/surfaces/b" }
-                    ]
-                },
-                {
-                    "id": "path+file:///ws/surfaces/b#0.1.0",
-                    "name": "b",
-                    "manifest_path": "/ws/surfaces/b/Cargo.toml",
-                    "dependencies": [
-                        { "name": "a", "kind": "build", "path": "/ws/relate/a" }
-                    ]
-                },
-                {
-                    "id": "registry+https://example/serde_json#1.0.0",
-                    "name": "serde_json",
-                    "manifest_path": "/registry/serde_json/Cargo.toml",
-                    "dependencies": []
-                }
-            ]
-        });
-        let packages = parse_metadata(&metadata).unwrap();
-        assert_eq!(packages.len(), 2);
-        assert_eq!(packages[0].dir, "relate/a");
-        assert_eq!(
-            packages[0].deps[0],
-            Dep {
-                kind: DepKind::Normal,
-                path: Some("surfaces/b".to_string())
-            }
-        );
+    fn check_reports_the_boundary_violations_it_is_given() {
+        // The metadata parser's own refusals live beside it in
+        // `workspace.rs`; this test owns the boundary verdict only.
+        let packages = vec![
+            Package::fixture(
+                "relate/a",
+                &[
+                    ("surfaces/b", DepKind::Normal),
+                    ("surfaces/b", DepKind::Dev),
+                ],
+            ),
+            Package::fixture("surfaces/b", &[("relate/a", DepKind::Build)]),
+        ];
         let report = check(&packages);
         assert_eq!(report.edges, 3);
         let v: Vec<String> = report.violations.iter().map(ToString::to_string).collect();

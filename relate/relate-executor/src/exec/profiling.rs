@@ -10,6 +10,8 @@
 
 use std::cell::Cell;
 
+use web_time::Instant;
+
 thread_local! {
     pub(crate) static HOP_EXPANDS: Cell<u64> = const { Cell::new(0) };
     pub(crate) static NEIGHBOR_WALKS: Cell<u64> = const { Cell::new(0) };
@@ -41,6 +43,17 @@ pub(crate) fn arm_store_profiling() -> bool {
 /// disarm (a pre-armed thread — the test-build default — stays armed).
 pub(crate) fn restore_store_profiling(prior: bool) {
     STORE_PROFILING.with(|c| c.set(prior));
+}
+
+/// Whether store-read profiling is currently armed on this thread.
+pub(crate) fn is_store_profiling_armed() -> bool {
+    STORE_PROFILING.with(Cell::get)
+}
+
+/// Set the store-read profiling arm flag on this thread, returning its prior value.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn replace_store_profiling(armed: bool) -> bool {
+    STORE_PROFILING.with(|c| c.replace(armed))
 }
 
 /// Disarm the store-read counters (LABS-805) — the tests' explicit
@@ -89,6 +102,8 @@ pub(crate) fn count_neighbor_walks(count: u64) {
 pub(crate) struct WalkTallies {
     hops: Cell<u64>,
     walks: Cell<u64>,
+    expand_into_probes: Cell<u64>,
+    expand_into_reversed: Cell<u64>,
 }
 
 impl WalkTallies {
@@ -118,6 +133,17 @@ impl WalkTallies {
         self.walks.set(self.walks.get() + 1);
     }
 
+    /// Tally one bound-both-ends ExpandInto probe, noting whether it was
+    /// reversed (scanned from the destination node because to_deg < from_deg).
+    pub(crate) fn expand_into(&self, reversed: bool) {
+        self.expand_into_probes
+            .set(self.expand_into_probes.get() + 1);
+        if reversed {
+            self.expand_into_reversed
+                .set(self.expand_into_reversed.get() + 1);
+        }
+    }
+
     /// Flush the run's totals into the thread-local counters, draining
     /// the cells: any number of flushes partition the run's total
     /// instead of multiplying it, so the flush's timing is the owner's
@@ -127,6 +153,10 @@ impl WalkTallies {
     fn flush(&self) {
         count_hop_expands(self.hops.replace(0));
         count_neighbor_walks(self.walks.replace(0));
+        count_expand_into(crate::metrics::ExpandIntoCounters {
+            probes: self.expand_into_probes.replace(0),
+            reversed: self.expand_into_reversed.replace(0),
+        });
     }
 }
 
@@ -143,8 +173,8 @@ impl Drop for WalkTallies {
 /// The store-read mix right now (LABS-369): the three counters the one
 /// `Db Hits` total blends, read at clause boundaries so a per-clause delta
 /// costs three thread-local reads, never a per-row one.
-pub(crate) fn store_reads() -> crate::ctx::StoreReads {
-    crate::ctx::StoreReads {
+pub(crate) fn store_reads() -> crate::metrics::StoreReads {
+    crate::metrics::StoreReads {
         hops: HOP_EXPANDS.with(Cell::get),
         neighbor_walks: NEIGHBOR_WALKS.with(Cell::get),
         node_reads: crate::ctx::node_reads(),
@@ -174,14 +204,22 @@ pub(crate) fn zone_skips() -> u64 {
     ZONE_SKIPS.with(Cell::get)
 }
 
+/// Fold a worker thread's zone-skip delta into this thread's total.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn add_zone_skips(count: u64) {
+    if count > 0 {
+        ZONE_SKIPS.with(|c| c.set(c.get() + count));
+    }
+}
+
 thread_local! {
     /// The frontier family's run counters (ADR-0478), accumulated
     /// wherever a frontier run completes — the rider wiring
     /// (`exec/kernels/frontier_run.rs`), PROFILEd or not — and read per
     /// clause like the store-read mix: the delta across the arm is the
     /// clause the frontier served.
-    static FRONTIER: Cell<crate::ctx::FrontierCounters> = const {
-        Cell::new(crate::ctx::FrontierCounters {
+    static FRONTIER: Cell<crate::metrics::FrontierCounters> = const {
+        Cell::new(crate::metrics::FrontierCounters {
             edge_visits: 0,
             levels: 0,
             endpoints: 0,
@@ -200,7 +238,7 @@ thread_local! {
 /// Add one completed frontier run's counters (ADR-0478) — the one
 /// counting point, the zone-skip idiom's: the rider wiring calls it once
 /// per run, never an inline field-by-field spelling beside it.
-pub(crate) fn count_frontier(run: crate::ctx::FrontierCounters) {
+pub(crate) fn count_frontier(run: crate::metrics::FrontierCounters) {
     FRONTIER.with(|c| {
         let mut counters = c.get();
         counters += run;
@@ -211,50 +249,261 @@ pub(crate) fn count_frontier(run: crate::ctx::FrontierCounters) {
 /// The frontier counters right now, snapshotted at the clause tick the
 /// way [`zone_skips`] is: the delta across the arm is the clause the
 /// frontier served.
-pub(crate) fn frontier_counters() -> crate::ctx::FrontierCounters {
+pub(crate) fn frontier_counters() -> crate::metrics::FrontierCounters {
     FRONTIER.with(Cell::get)
 }
 
 thread_local! {
-    /// The frontier rung's run-time decline (ADR-0516), recorded by the
-    /// rider wiring's decline paths and taken once per clause by the
-    /// metric tick — the walk-start slot's pattern: the typed reason the
-    /// PROFILE record carries beside the run counters. The rung's one
-    /// decline aborts the clause, so one slot's `set`/`take` pair is the
-    /// whole protocol.
-    static FRONTIER_DECLINE: Cell<Option<crate::ctx::FrontierRunDecline>> = const {
-        Cell::new(None)
+    /// The expression-memo counters (ADR-0654) of the memos that finished
+    /// inside a PROFILE arm, summed — written only while the arm is armed
+    /// ([`record_memos`]) and read per clause like the zone skips: the
+    /// delta across the arm is the clause's own memos.
+    static MEMO: Cell<crate::metrics::MemoCounters> = const {
+        Cell::new(crate::metrics::MemoCounters {
+            probes: 0,
+            hits: 0,
+            inserts: 0,
+            refused: 0,
+            bytes: 0,
+            disabled_count: 0,
+        })
     };
 }
 
-/// Record the frontier rung's run-time decline (ADR-0516) — the one
-/// recording point, the walk-start idiom's: the rider wiring's decline
-/// paths call it, never an inline spelling beside it. Production's
-/// decline is the caller's own fall-through; the recorded reason is the
-/// PROFILE record's fact, never a second behavior beside it.
-pub(crate) fn record_frontier_decline(reason: crate::ctx::FrontierRunDecline) {
-    FRONTIER_DECLINE.with(|c| c.set(Some(reason)));
+/// Fold a finishing memo owner's counters into the PROFILE total
+/// (ADR-0654 §6). `read` is the stats reader and runs **only** while a
+/// PROFILE arm is armed: a non-PROFILEd statement pays this one flag read
+/// where the owner drops — never an increment, atomic or branch on the
+/// memo's probe path — and never reads a table.
+pub(crate) fn record_memos(read: impl FnOnce() -> crate::metrics::MemoCounters) {
+    if STORE_PROFILING.with(Cell::get) {
+        let run = read();
+        MEMO.with(|c| {
+            let mut total = c.get();
+            total += run;
+            c.set(total);
+        });
+    }
 }
 
-/// Take the recorded run-time decline, clearing it: the metric tick
-/// reads it once per clause, so a stale decline never leaks into the
-/// next clause.
-pub(crate) fn take_frontier_decline() -> Option<crate::ctx::FrontierRunDecline> {
-    FRONTIER_DECLINE.with(|c| c.take())
+/// The memo counters right now, snapshotted at the clause tick the way
+/// [`zone_skips`] is.
+pub(crate) fn memo_counters() -> crate::metrics::MemoCounters {
+    MEMO.with(Cell::get)
+}
+
+/// Fold a worker thread's memo-counter delta into this thread's total.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn add_memo_counters(delta: crate::metrics::MemoCounters) {
+    if STORE_PROFILING.with(Cell::get) {
+        MEMO.with(|c| {
+            let mut total = c.get();
+            total += delta;
+            c.set(total);
+        });
+    }
+}
+
+thread_local! {
+    /// Bound-both-ends ExpandInto probes and reversed probes.
+    static EXPAND_INTO: Cell<crate::metrics::ExpandIntoCounters> = const {
+        Cell::new(crate::metrics::ExpandIntoCounters {
+            probes: 0,
+            reversed: 0,
+        })
+    };
+}
+
+/// Add one completed ExpandInto run's counters.
+pub(crate) fn count_expand_into(run: crate::metrics::ExpandIntoCounters) {
+    if STORE_PROFILING.with(Cell::get) && run.probes > 0 {
+        EXPAND_INTO.with(|c| {
+            let mut current = c.get();
+            current += run;
+            c.set(current);
+        });
+    }
+}
+
+thread_local! {
+    /// Vector scans by the path that served them (ADR-0424).
+    static VECTOR_SCAN: Cell<crate::metrics::VectorScanCounters> = const {
+        Cell::new(crate::metrics::VectorScanCounters {
+            value_scan: 0,
+            companion: 0,
+            filter_first: 0,
+        })
+    };
+}
+
+/// Add one completed vector-scan delta (ADR-0424): the one-field counts the
+/// scan site passes, merged like the sibling counter groups.
+pub(crate) fn count_vector_scan(run: crate::metrics::VectorScanCounters) {
+    if STORE_PROFILING.with(Cell::get) && run.ran() {
+        VECTOR_SCAN.with(|c| {
+            let mut current = c.get();
+            current += run;
+            c.set(current);
+        });
+    }
+}
+
+/// The vector-scan counters right now, snapshotted at the clause tick.
+pub(crate) fn vector_scan_counters() -> crate::metrics::VectorScanCounters {
+    VECTOR_SCAN.with(Cell::get)
+}
+
+thread_local! {
+    /// Fulltext scans by their work facts (ADR-0897 §9), accumulated at
+    /// the scan and read per clause like the vector-scan mix.
+    static FULLTEXT_SCAN: Cell<crate::metrics::FulltextScanCounters> =
+        Cell::new(crate::metrics::FulltextScanCounters::default());
+}
+
+/// Add one fulltext scan's facts (ADR-0897 §9) — the memo fold's idiom:
+/// `read` runs **only** while a PROFILE arm is armed, so a non-PROFILEd
+/// statement pays this one flag read per scan and never computes the
+/// counts (the postings figure is a sum the scan does not otherwise
+/// need). The scan and the corpus memo call this on the thread that ran
+/// them — the coordinator, after any pool join.
+pub(crate) fn count_fulltext_scan(read: impl FnOnce() -> crate::metrics::FulltextScanCounters) {
+    if STORE_PROFILING.with(Cell::get) {
+        let run = read();
+        if run.ran() {
+            FULLTEXT_SCAN.with(|c| {
+                let mut current = c.get();
+                current += run;
+                c.set(current);
+            });
+        }
+    }
+}
+
+/// The fulltext-scan counters right now, snapshotted at the clause tick
+/// the way [`vector_scan_counters`] is.
+pub(crate) fn fulltext_scan_counters() -> crate::metrics::FulltextScanCounters {
+    FULLTEXT_SCAN.with(Cell::get)
+}
+
+thread_local! {
+    /// The running clause's COMBINE facts (ADR-0897 §9): the per-source
+    /// records and the fused stage's sums, appended by `combine_candidates`
+    /// while a PROFILE arm is armed and drained into the clause's record
+    /// at its tick — arm-local like the `IN TRANSACTIONS` batch facts, not
+    /// a snapshot delta (the records are a list, not a monotone counter).
+    static COMBINE_PROFILE: std::cell::RefCell<crate::metrics::CombineProfile> =
+        const { std::cell::RefCell::new(crate::metrics::CombineProfile {
+            sources: Vec::new(),
+            fused_entries: 0,
+            fused_bytes: 0,
+        }) };
+    /// The enclosing COMBINE sources' ordinals, outermost first — a
+    /// source record's path prefix, so a nested COMBINE's sources
+    /// attribute under their enclosing source. Pushed for a source fetch
+    /// only while armed (the guard is `None` otherwise, and the fetch
+    /// pays one flag read).
+    static COMBINE_PATH: std::cell::RefCell<Vec<usize>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Fold one COMBINE source fetch's record into the running clause's
+/// profile (ADR-0897 §9) — a no-op outside a PROFILE arm.
+pub(crate) fn note_combine_source(record: crate::metrics::CombineSourceRecord) {
+    if STORE_PROFILING.with(Cell::get) {
+        COMBINE_PROFILE.with(|c| c.borrow_mut().note_source(record));
+    }
+}
+
+/// Fold one row's fused facts (set size, charged bytes) into the running
+/// clause's COMBINE profile — a no-op outside a PROFILE arm.
+pub(crate) fn note_combine_fused(entries: u64, bytes: u64) {
+    if STORE_PROFILING.with(Cell::get) {
+        COMBINE_PROFILE.with(|c| c.borrow_mut().note_fused(entries, bytes));
+    }
+}
+
+/// Drain the accumulated COMBINE facts — the clause tick's read, once per
+/// clause record, so a clause's record carries exactly the combines its
+/// own arm ran (a nested clause's tick drains its own first) and no
+/// record leaks into a later statement.
+pub(crate) fn take_combine_profile() -> crate::metrics::CombineProfile {
+    COMBINE_PROFILE.with(|c| c.take())
+}
+
+/// Push one source ordinal onto the COMBINE path for the duration of its
+/// fetch — the guard drops (pops) however the fetch ends. `None` outside
+/// a PROFILE arm: the path exists only to attribute records.
+pub(crate) fn combine_path_guard(ordinal: usize) -> Option<CombinePathGuard> {
+    STORE_PROFILING.with(Cell::get).then(|| {
+        COMBINE_PATH.with(|path| path.borrow_mut().push(ordinal));
+        CombinePathGuard
+    })
+}
+
+/// [`combine_path_guard`]'s pop-on-drop half — the `WalkTallies` idiom,
+/// so a source fetch's error path unwinds the path exactly like its
+/// success path.
+pub(crate) struct CombinePathGuard;
+
+impl Drop for CombinePathGuard {
+    fn drop(&mut self) {
+        COMBINE_PATH.with(|path| {
+            path.borrow_mut()
+                .pop()
+                .expect("the path guard pops its own push");
+        });
+    }
+}
+
+/// The current COMBINE source path — the prefix a source record carries.
+pub(crate) fn combine_path() -> Vec<usize> {
+    COMBINE_PATH.with(|path| path.borrow().clone())
+}
+
+/// The ExpandInto counters right now.
+pub(crate) fn expand_into_counters() -> crate::metrics::ExpandIntoCounters {
+    EXPAND_INTO.with(Cell::get)
+}
+
+thread_local! {
+    /// Composable HashJoin build rows, probe rows, and semi-mask rejects.
+    static HASH_JOIN: Cell<crate::metrics::HashJoinCounters> = const {
+        Cell::new(crate::metrics::HashJoinCounters {
+            build_rows: 0,
+            probe_rows: 0,
+            semi_mask_rejected: 0,
+        })
+    };
+}
+
+/// Add one completed HashJoin run's counters.
+pub(crate) fn count_hash_join(run: crate::metrics::HashJoinCounters) {
+    if STORE_PROFILING.with(Cell::get) && run.build_rows > 0 {
+        HASH_JOIN.with(|c| {
+            let mut current = c.get();
+            current += run;
+            c.set(current);
+        });
+    }
+}
+
+/// The HashJoin counters right now.
+pub(crate) fn hash_join_counters() -> crate::metrics::HashJoinCounters {
+    HASH_JOIN.with(Cell::get)
 }
 
 thread_local! {
     /// The start the current clause's walk chose (LABS-369), recorded once
     /// per walk by the selection site and taken at the clause's metric
     /// tick. `None` until a walk records one.
-    static WALK_START: Cell<Option<crate::ctx::WalkStart>> = const { Cell::new(None) };
+    static WALK_START: Cell<Option<crate::metrics::WalkStart>> = const { Cell::new(None) };
 }
 
 /// Record how the walk starting now chose its element (LABS-369). The
 /// clause's FIRST walk wins: a clause whose start varies per outer row
 /// (the bound pivot depends on the row's binding) reports its
 /// representative first start rather than the last row's.
-pub(crate) fn record_walk_start(start: crate::ctx::WalkStart) {
+pub(crate) fn record_walk_start(start: crate::metrics::WalkStart) {
     WALK_START.with(|slot| {
         if slot.get().is_none() {
             slot.set(Some(start));
@@ -264,8 +513,33 @@ pub(crate) fn record_walk_start(start: crate::ctx::WalkStart) {
 
 /// Take the recorded walk start, clearing it: the metric tick reads it
 /// once per clause, so a stale start never leaks into the next clause.
-pub(crate) fn take_walk_start() -> Option<crate::ctx::WalkStart> {
+pub(crate) fn take_walk_start() -> Option<crate::metrics::WalkStart> {
     WALK_START.with(|slot| slot.take())
+}
+
+/// Put a walk start back unconditionally — the swap guard's restore half.
+fn put_walk_start(start: Option<crate::metrics::WalkStart>) {
+    WALK_START.with(|slot| slot.set(start));
+}
+
+/// Take the producer's walk start out for the duration of one streamed
+/// stage's transform (`profile_chain.rs`): the first-wins slot is one per
+/// clause, so a stage's own first walk records into the empty slot, and
+/// the guard hands the producer's start back — on success and on every
+/// error path alike (`Drop`, the `WalkTallies` idiom). First-wins
+/// semantics stay per clause inside one streamed arm.
+pub(crate) struct WalkStartSwap(Option<crate::metrics::WalkStart>);
+
+impl WalkStartSwap {
+    pub(crate) fn take() -> Self {
+        Self(take_walk_start())
+    }
+}
+
+impl Drop for WalkStartSwap {
+    fn drop(&mut self) {
+        put_walk_start(self.0.take());
+    }
 }
 
 /// The node-read counter's test snapshot: it homes in `crate::ctx` beside
@@ -284,12 +558,199 @@ pub(crate) fn take_neighbor_walks() -> u64 {
     NEIGHBOR_WALKS.with(|c| c.replace(0))
 }
 
+/// The documents fulltext scans on this thread scored since the last
+/// take — the differential suite's work pin (the walk the posting scan
+/// replaced scored the whole population per query, so the count proves
+/// the selectivity: absent term 0, `df = k` term `k`) without wall-clock
+/// in CI. Read from the production counter (ADR-0897 §9) the tests'
+/// default-armed arm accumulates, so the take needs no key and no lock.
+#[cfg(test)]
+pub(crate) fn take_fulltext_docs_scored() -> u64 {
+    FULLTEXT_SCAN.with(|c| {
+        c.replace(crate::metrics::FulltextScanCounters::default())
+            .docs_scored
+    })
+}
+
 #[cfg(test)]
 pub(crate) fn take_zone_skips() -> u64 {
     ZONE_SKIPS.with(|c| c.replace(0))
 }
 
 #[cfg(test)]
-pub(crate) fn take_frontier_counters() -> crate::ctx::FrontierCounters {
-    FRONTIER.with(|c| c.replace(crate::ctx::FrontierCounters::default()))
+pub(crate) fn take_frontier_counters() -> crate::metrics::FrontierCounters {
+    FRONTIER.with(|c| c.replace(crate::metrics::FrontierCounters::default()))
+}
+
+// The PROFILE metric family's two typed meters beside the counter kinds:
+// the raw `u64` counters whose delta is not the checked subtraction the
+// `delta_counters!` family states. Each carries its own `since` — the
+// zone-skip counter's checked like its counter siblings, the expression
+// meter's saturating because the live figure falls when an arm releases
+// memory — and the merge the stage windows accumulate.
+
+/// The zone-skip counter's typed figure (LABS-645): checked delta, the
+/// monotone counters' shape.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ZoneSkips(u64);
+
+impl ZoneSkips {
+    pub(crate) fn now() -> Self {
+        Self(zone_skips())
+    }
+
+    pub(crate) fn since(self, start: Self) -> Self {
+        Self(
+            self.0
+                .checked_sub(start.0)
+                .expect("the counters only ever increase"),
+        )
+    }
+
+    /// The counter's figure, for the record.
+    pub(crate) fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl std::ops::AddAssign for ZoneSkips {
+    fn add_assign(&mut self, window: Self) {
+        self.0 = self
+            .0
+            .checked_add(window.0)
+            .expect("the counters only ever accumulate");
+    }
+}
+
+/// The expression-built meter's typed figure (ADR-0463): a live
+/// allocation total, not a counter — it falls when an arm releases
+/// expression memory, so the delta saturates and yields a bare byte
+/// count, never a counter type.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExpressionBytes(u64);
+
+impl ExpressionBytes {
+    pub(crate) fn now(graph: &crate::overlay::ExecGraph<'_>) -> Self {
+        Self(graph.expression_built_bytes())
+    }
+
+    pub(crate) fn since(self, start: Self) -> Self {
+        Self(self.0.saturating_sub(start.0))
+    }
+
+    /// The meter's byte figure, for the record.
+    pub(crate) fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl std::ops::AddAssign for ExpressionBytes {
+    fn add_assign(&mut self, window: Self) {
+        self.0 = self.0.saturating_add(window.0);
+    }
+}
+
+/// The PROFILE metric family, one field list in two forms: the snapshot
+/// (each counter's base plus the clock) a clause arm or a stage window
+/// takes, and the delta (the elapsed time plus each counter's delta) a
+/// record reports. Every field's type states its own delta (`since`) and
+/// its own accumulation (`+=`), so the list is the only thing the two
+/// forms share — a new metric lands in it once and both forms carry it.
+/// `time_ns` is the delta's own derived field: the clock the snapshot
+/// holds becomes the elapsed figure the delta reports.
+macro_rules! profile_family {
+    (
+        $(#[$doc:meta])*
+        $snapshot:ident / $delta:ident { $($field:ident : $ty:ty,)+ }
+    ) => {
+        $(#[$doc])*
+        #[derive(Clone, Copy)]
+        pub(crate) struct $snapshot {
+            t0: Instant,
+            $($field: $ty,)+
+        }
+
+        impl $snapshot {
+            /// The delta since `start`: the wall time elapsed from the
+            /// start snapshot's clock plus each field's own subtraction.
+            pub(crate) fn since(self, start: Self) -> $delta {
+                $delta {
+                    time_ns: start.t0.elapsed().as_nanos(),
+                    $($field: self.$field.since(start.$field),)+
+                }
+            }
+        }
+
+        /// The delta form: what one window or one clause arm moved its
+        /// metrics — the record's own figures, with the elapsed time the
+        /// snapshot's clock becomes.
+        #[derive(Clone, Copy, Default)]
+        pub(crate) struct $delta {
+            pub(super) time_ns: u128,
+            $(pub(super) $field: $ty,)+
+        }
+
+        impl $delta {
+            /// This unit's own facts: its totals minus the **immediate**
+            /// downstream unit's totals. The windows nest — each unit's
+            /// totals already contain everything the units after it did —
+            /// so the immediate downstream total is the whole subtrahend;
+            /// summing the tail would count every deeper unit twice.
+            pub(crate) fn minus(self, downstream: Self) -> Self {
+                Self {
+                    time_ns: self.time_ns.saturating_sub(downstream.time_ns),
+                    $($field: self.$field.since(downstream.$field),)+
+                }
+            }
+
+            /// Add one window's delta into the totals — the accumulation
+            /// half of the same field list.
+            pub(crate) fn accumulate(&mut self, window: Self) {
+                self.time_ns += window.time_ns;
+                $(self.$field += window.$field;)+
+            }
+        }
+    };
+}
+
+profile_family! {
+    /// The PROFILE snapshot — LABS-369's read kinds,
+    /// LABS-448's phase times, LABS-645's zone skips, ADR-0478's frontier
+    /// counters, ADR-0654's memo counters, ADR-0463's expression meter,
+    /// bound-both-ends ExpandInto counters, the HashJoin counters, the
+    /// vector-scan path counts (ADR-0705), the fulltext-scan work facts
+    /// (ADR-0897 §9), and the clock — the one
+    /// snapshot family the clause tick (`profile_tick.rs`) and the
+    /// streamed stage windows (`profile_chain.rs`) both take.
+    DeltaSnapshot / StageDelta {
+        reads: crate::metrics::StoreReads,
+        phases: crate::metrics::PhaseTimes,
+        zone_skips: ZoneSkips,
+        frontier: crate::metrics::FrontierCounters,
+        memo: crate::metrics::MemoCounters,
+        expression_built: ExpressionBytes,
+        expand_into: crate::metrics::ExpandIntoCounters,
+        hash_join: crate::metrics::HashJoinCounters,
+        vector_scan: crate::metrics::VectorScanCounters,
+        fulltext_scan: crate::metrics::FulltextScanCounters,
+    }
+}
+
+impl DeltaSnapshot {
+    /// Take the family's snapshot: the clock plus each counter's base.
+    pub(crate) fn now(graph: &crate::overlay::ExecGraph<'_>) -> Self {
+        Self {
+            t0: Instant::now(),
+            reads: store_reads(),
+            phases: crate::ctx::phase_times(),
+            zone_skips: ZoneSkips::now(),
+            frontier: frontier_counters(),
+            memo: memo_counters(),
+            expression_built: ExpressionBytes::now(graph),
+            expand_into: expand_into_counters(),
+            hash_join: hash_join_counters(),
+            vector_scan: vector_scan_counters(),
+            fulltext_scan: fulltext_scan_counters(),
+        }
+    }
 }

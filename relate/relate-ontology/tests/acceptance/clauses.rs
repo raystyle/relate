@@ -1,11 +1,16 @@
-//! Per-clause validator fixtures: node/labels/property/relationship,
-//! `RelationshipTarget`, id-keyed constraints, the typed extension
-//! envelopes and the value model (ADR-0364 §2, on the 1.1.0 shapes of
-//! ADR-0487 §2).
+//! Per-clause validator fixtures on the published engine (ADR-0744 §4):
+//! node/labels/property/relationship entries, `RelationshipTarget`,
+//! id-keyed constraints and the value model. The structural refusals
+//! are the published library's — its
+//! embedded JSON Schema for the shapes, its core validation for the
+//! cross-references — so the rows are the library's texts.
 
-use relate_ontology::{parse_ontology_document, ConstraintType, OntologyError, PINNED_SCHEMA_URI};
+use relate_ontology::{
+    parse_ontology_document, to_graph_type_body, to_json_sorted_string, to_json_string,
+    to_yaml_string, ConstraintType, OntologyError, Value, PINNED_SCHEMA_URI,
+};
 
-use crate::support::{at, json_doc, neo4j_type_tokens};
+use crate::support::{json_doc, neo4j_type_tokens, refused};
 
 // ---------------------------------------------------------------------------
 // Node entry and labels clauses
@@ -28,35 +33,44 @@ fn node_entry_clause_fixtures() {
         .as_bytes(),
     )
     .unwrap();
-    assert_eq!(doc.nodes()[0].identifying_label(), Some("Person"));
-    assert_eq!(doc.nodes()[1].identifying_label(), Some("Company"));
-    assert_eq!(doc.nodes()[1].labels.implied, ["Org"]);
-    assert_eq!(doc.nodes()[2].identifying_label(), Some("Same"));
-    assert_eq!(doc.nodes()[3].aliases, ["Alias"]);
+    assert_eq!(
+        doc.nodes["shorthand"].labels.identifier.as_deref(),
+        Some("Person")
+    );
+    assert_eq!(
+        doc.nodes["object"].labels.identifier.as_deref(),
+        Some("Company")
+    );
+    assert_eq!(doc.nodes["object"].labels.implied, ["Org"]);
+    assert_eq!(doc.nodes["both"].labels.identifier.as_deref(), Some("Same"));
+    assert_eq!(doc.nodes["display"].aliases, ["Alias"]);
 
-    // A conflicting shorthand/identifier pair is an ambiguous identity.
-    let err = parse_ontology_document(
+    // A conflicting shorthand/identifier pair is carried, both members —
+    // the library's rule (ADR-0744 §4), where the hand-rolled walk
+    // refused it as ambiguous.
+    let doc = parse_ontology_document(
         json_doc(",\"nodes\":{\"N\":{\"label\":\"A\",\"labels\":{\"identifier\":\"B\"}}}")
             .as_bytes(),
     )
-    .unwrap_err();
-    assert!(err.to_string().contains("must be equal"), "{err}");
+    .expect("a conflicting label pair is carried");
+    assert_eq!(doc.nodes["N"].label.as_deref(), Some("A"));
+    assert_eq!(doc.nodes["N"].labels.identifier.as_deref(), Some("B"));
 
     // Node entries are closed and keyed by id; 1.1.0 carries no node
-    // `name` member (ADR-0487 §2).
-    for (rest, path) in [
+    // `name` member (ADR-0487 §2). The library's schema message names
+    // the offending member and the object it sat on.
+    for (rest, needle) in [
         (
             ",\"nodes\":{\"N\":{\"label\":\"N\",\"bogus\":1}}",
-            "/nodes/N/bogus",
+            "at /nodes/N: Additional properties are not allowed ('bogus' was unexpected)",
         ),
         (
             ",\"nodes\":{\"N\":{\"label\":\"N\",\"name\":\"N\"}}",
-            "/nodes/N/name",
+            "at /nodes/N: Additional properties are not allowed ('name' was unexpected)",
         ),
     ] {
-        let err = parse_ontology_document(json_doc(rest).as_bytes()).unwrap_err();
-        assert!(err.to_string().contains(path), "{path}: {err}");
-        assert!(err.to_string().contains("unknown field"), "{path}: {err}");
+        let text = refused(&json_doc(rest));
+        assert!(text.contains(needle), "{needle}: {text}");
     }
 }
 
@@ -74,23 +88,25 @@ fn labels_clause_fixtures() {
         .as_bytes(),
     )
     .unwrap();
-    assert_eq!(doc.nodes()[0].identifying_label(), None);
-    assert_eq!(doc.nodes()[1].identifying_label(), None);
-    assert!(doc.nodes()[2].labels.implied.is_empty());
+    assert_eq!(doc.nodes["null-id"].labels.identifier, None);
+    assert_eq!(doc.nodes["empty"].labels.identifier, None);
+    assert!(doc.nodes["arrays"].labels.implied.is_empty());
 
-    // `labels` is closed and its arrays are string-only.
-    let err = parse_ontology_document(
-        json_doc(",\"nodes\":{\"N\":{\"labels\":{\"bogus\":1}}}").as_bytes(),
-    )
-    .unwrap_err();
-    assert!(err.to_string().contains("/nodes/N/labels/bogus"), "{err}");
-    let err = parse_ontology_document(
-        json_doc(",\"nodes\":{\"N\":{\"labels\":{\"implied\":[\"A\",1]}}}").as_bytes(),
-    )
-    .unwrap_err();
+    // `labels` is closed and its arrays are string-only — the library's
+    // schema messages.
+    let text = refused(&json_doc(",\"nodes\":{\"N\":{\"labels\":{\"bogus\":1}}}"));
     assert!(
-        err.to_string().contains("/nodes/N/labels/implied/1"),
-        "{err}"
+        text.contains(
+            "at /nodes/N/labels: Additional properties are not allowed ('bogus' was unexpected)"
+        ),
+        "{text}"
+    );
+    let text = refused(&json_doc(
+        ",\"nodes\":{\"N\":{\"labels\":{\"implied\":[\"A\",1]}}}",
+    ));
+    assert!(
+        text.contains("at /nodes/N/labels/implied/1: 1 is not of type \"string\""),
+        "{text}"
     );
 }
 
@@ -100,15 +116,16 @@ fn labels_clause_fixtures() {
 
 #[test]
 fn property_clause_fixtures() {
-    // Every optional member in the 1.1.0 shape, plus the nullable forms
-    // and an empty property name (accepted since
-    // `propertyNames.minLength` is gone).
+    // Every optional member in the shape, plus the nullable forms and
+    // an empty property id (the schema sets no minimum length). The
+    // property display `name` member is gone in 2.0.0 — carried by no
+    // fixture here, refused by the closed-envelope table (ADR-0874 §2).
     let doc = parse_ontology_document(
         json_doc(
             ",\"nodes\":{\"N\":{\"label\":\"N\",\"properties\":{\
              \"p\":{\"type\":\"STRING\",\"dimension\":null,\"must_exist\":true,\
                   \"unique\":null,\"key\":null,\"one_of\":[\"a\",\"b\"],\
-                  \"pattern\":\"^a$\",\"name\":null,\"aliases\":[\"P\",\"p1\"],\
+                  \"aliases\":[\"P\",\"p1\"],\
                   \"reference\":\"r\",\
                   \"description\":\"d\",\"extensions\":{\"custom\":{\"x\":1}}},\
              \"\":{\"type\":\"ANY\"}}}}",
@@ -116,88 +133,78 @@ fn property_clause_fixtures() {
         .as_bytes(),
     )
     .unwrap();
-    let p = &doc.nodes()[0].properties[0];
-    assert_eq!(p.must_exist, Some(true));
+    let p = &doc.nodes["N"].properties["p"];
+    // The set flag expanded: the property carries no flag, and the
+    // decode added the derived `EXISTS` entry naming it.
+    assert_eq!(p.must_exist, None);
+    let derived = doc.nodes["N"]
+        .constraints
+        .values()
+        .find(|c| c.r#type == ConstraintType::Exists)
+        .expect("the must_exist flag became an EXISTS entry");
+    assert_eq!(derived.properties, ["p"]);
     assert_eq!(p.dimension, None);
     assert_eq!(p.unique, None);
-    assert_eq!(p.name, None);
+    // The property display `name` member is gone in 2.0.0 — the model
+    // carries no field to assert (ADR-0874 §2).
     assert_eq!(p.aliases, ["P", "p1"]);
-    assert_eq!(
-        p.one_of.as_deref(),
-        Some(&["a".to_owned(), "b".to_owned()][..])
-    );
-    assert_eq!(doc.nodes()[0].properties[1].id, "");
-    assert_eq!(doc.nodes()[0].properties[1].one_of, None);
+    assert_eq!(p.one_of, ["a", "b"]);
+    assert!(doc.nodes["N"].properties.contains_key(""));
 
     // The pinned draft's `mustExist` is an unknown member; property
     // `aliases` is back in 1.1.0 and accepted (ADR-0487 §2).
-    let err = parse_ontology_document(
-        json_doc(
-            ",\"nodes\":{\"N\":{\"label\":\"N\",\"properties\":{\"p\":{\"mustExist\":true}}}}",
-        )
-        .as_bytes(),
-    )
-    .unwrap_err();
-    assert!(err.to_string().contains("unknown field"), "{err}");
+    let text = refused(&json_doc(
+        ",\"nodes\":{\"N\":{\"label\":\"N\",\"properties\":{\"p\":{\"mustExist\":true}}}}",
+    ));
+    assert!(
+        text.contains("Additional properties are not allowed ('mustExist' was unexpected)"),
+        "{text}"
+    );
 
     // `one_of` items are strings only.
-    let err = parse_ontology_document(
-        json_doc(
-            ",\"nodes\":{\"N\":{\"label\":\"N\",\"properties\":{\"p\":{\"one_of\":[\"a\",1]}}}}",
-        )
-        .as_bytes(),
-    )
-    .unwrap_err();
+    let text = refused(&json_doc(
+        ",\"nodes\":{\"N\":{\"label\":\"N\",\"properties\":{\"p\":{\"one_of\":[\"a\",1]}}}}",
+    ));
     assert!(
-        err.to_string().contains("/nodes/N/properties/p/one_of/1"),
-        "{err}"
-    );
-    assert!(err.to_string().contains("strings"), "{err}");
-
-    // A non-array `one_of` is a type error on the field, not an item error.
-    let err = parse_ontology_document(
-        json_doc(",\"nodes\":{\"N\":{\"label\":\"N\",\"properties\":{\"p\":{\"one_of\":\"a\"}}}}")
-            .as_bytes(),
-    )
-    .unwrap_err();
-    assert!(
-        err.to_string().contains("/nodes/N/properties/p/one_of"),
-        "{err}"
-    );
-    assert!(
-        err.to_string()
-            .contains("'one_of' must be an array, found a string"),
-        "{err}"
+        text.contains("at /nodes/N/properties/p/one_of/1: 1 is not of type \"string\""),
+        "{text}"
     );
 
-    // Flags are nullable booleans; a non-boolean or a string dimension is a
-    // type error on the field.
-    let err = parse_ontology_document(
-        json_doc(
-            ",\"nodes\":{\"N\":{\"label\":\"N\",\"properties\":{\"p\":{\"must_exist\":\"yes\"}}}}",
-        )
-        .as_bytes(),
-    )
-    .unwrap_err();
+    // A non-array `one_of` is a type error on the field.
+    let text = refused(&json_doc(
+        ",\"nodes\":{\"N\":{\"label\":\"N\",\"properties\":{\"p\":{\"one_of\":\"a\"}}}}",
+    ));
     assert!(
-        err.to_string().contains("/nodes/N/properties/p/must_exist"),
-        "{err}"
+        text.contains("at /nodes/N/properties/p/one_of: \"a\" is not of type \"array\""),
+        "{text}"
     );
-    let err = parse_ontology_document(
-        json_doc(",\"nodes\":{\"N\":{\"label\":\"N\",\"properties\":{\"p\":{\"dimension\":3.5}}}}")
-            .as_bytes(),
-    )
-    .unwrap_err();
+
+    // Flags are nullable booleans; a non-boolean or a string dimension
+    // is a type error on the field.
+    let text = refused(&json_doc(
+        ",\"nodes\":{\"N\":{\"label\":\"N\",\"properties\":{\"p\":{\"must_exist\":\"yes\"}}}}",
+    ));
     assert!(
-        err.to_string().contains("/nodes/N/properties/p/dimension"),
-        "{err}"
+        text.contains(
+            "at /nodes/N/properties/p/must_exist: \"yes\" is not of types \"boolean\", \"null\""
+        ),
+        "{text}"
+    );
+    let text = refused(&json_doc(
+        ",\"nodes\":{\"N\":{\"label\":\"N\",\"properties\":{\"p\":{\"dimension\":3.5}}}}",
+    ));
+    assert!(
+        text.contains(
+            "at /nodes/N/properties/p/dimension: 3.5 is not of types \"integer\", \"null\""
+        ),
+        "{text}"
     );
 }
 
 #[test]
 fn neo4j_type_vocabulary_accepts_every_schema_token() {
     // Walk the vendored schema's `$defs.Neo4jType.enum`, the canonical
-    // source the crate's closed table mirrors. The length pin catches a
+    // source this compilation unit can read. The length pin catches a
     // schema bump that changes the vocabulary.
     let tokens = neo4j_type_tokens();
     assert_eq!(tokens.len(), 39);
@@ -209,17 +216,19 @@ fn neo4j_type_vocabulary_accepts_every_schema_token() {
             .as_bytes(),
         )
         .unwrap_or_else(|e| panic!("{token}: {e}"));
-        let ty = doc.nodes()[0].properties[0]
-            .property_type
-            .expect("type parsed");
-        assert_eq!(ty.as_str(), token.as_str());
+        assert_eq!(
+            doc.nodes["N"].properties["p"].r#type.as_str(),
+            token.as_str()
+        );
     }
 }
 
 #[test]
 fn property_type_tokens_outside_the_closed_enum_fail() {
     // The draft's bare spellings and `BYTES` are gone; lower-case,
-    // unions, nested lists and unknown tokens are rejected too.
+    // unions, nested lists and unknown tokens are rejected too — the
+    // library's schema enum message (and, past the schema gate, its
+    // serde message).
     for token in [
         "TIME",
         "DATETIME",
@@ -234,16 +243,12 @@ fn property_type_tokens_outside_the_closed_enum_fail() {
         "LIST<>",
         "",
     ] {
-        let err = parse_ontology_document(
-            json_doc(&format!(
-                ",\"nodes\":{{\"N\":{{\"label\":\"N\",\"properties\":{{\"p\":{{\"type\":\"{token}\"}}}}}}}}"
-            ))
-            .as_bytes(),
-        )
-        .unwrap_err();
+        let text = refused(&json_doc(&format!(
+            ",\"nodes\":{{\"N\":{{\"label\":\"N\",\"properties\":{{\"p\":{{\"type\":\"{token}\"}}}}}}}}"
+        )));
         assert!(
-            err.to_string().contains("/nodes/N/properties/p/type"),
-            "{token}: {err}"
+            text.contains("/nodes/N/properties/p/type"),
+            "{token}: {text}"
         );
     }
 }
@@ -254,21 +259,41 @@ fn property_type_tokens_outside_the_closed_enum_fail() {
 
 #[test]
 fn relationship_clause_fixtures() {
+    // `type`, `from` and `to` are required (the published schema's
+    // rule, restored by ADR-0744 §4 — ADR-0667's type-optional
+    // relaxation is gone).
     for (missing, body) in [
         ("type", "\"from\":{\"node\":\"N\"},\"to\":{\"node\":\"N\"}"),
         ("from", "\"type\":\"R\",\"to\":{\"node\":\"N\"}"),
         ("to", "\"type\":\"R\",\"from\":{\"node\":\"N\"}"),
     ] {
-        let doc = json_doc(&format!(
+        let text = refused(&json_doc(&format!(
             ",\"nodes\":{{\"N\":{{\"label\":\"N\"}}}},\"relationships\":{{\"R\":{{{body}}}}}"
-        ));
-        let err = parse_ontology_document(doc.as_bytes()).unwrap_err();
+        )));
         assert!(
-            err.to_string().contains(missing),
-            "missing {missing}: {err}"
+            text.contains(&format!("\"{missing}\" is a required property")),
+            "missing {missing}: {text}"
         );
-        assert!(err.to_string().contains("/relationships/R"), "{err}");
+        assert!(text.contains("/relationships/R"), "{text}");
     }
+
+    // The empty-string `type` decodes and fails at the converter,
+    // naming the entry.
+    let doc = parse_ontology_document(
+        json_doc(
+            ",\"nodes\":{\"N\":{\"label\":\"N\"}},\"relationships\":\
+             {\"R\":{\"type\":\"\",\"from\":{\"node\":\"N\"},\"to\":{\"node\":\"N\"}}}",
+        )
+        .as_bytes(),
+    )
+    .expect("the empty-string type is schema-valid");
+    assert_eq!(doc.relationships["R"].r#type, "");
+    let err = to_graph_type_body(&doc).expect_err("the converter is the empty-type gate");
+    assert!(
+        err.to_string()
+            .contains("Ontology relationship 'R' has no type."),
+        "{err}"
+    );
 
     // Aliases, reference and description are carried; 1.1.0 carries no
     // relationship `name` member (ADR-0487 §2).
@@ -281,94 +306,83 @@ fn relationship_clause_fixtures() {
         .as_bytes(),
     )
     .unwrap();
-    assert_eq!(doc.relationships()[0].aliases, ["A"]);
+    assert_eq!(doc.relationships["R"].aliases, ["A"]);
 
     // Relationship entries are closed; the 1.0.0 `name` spelling is
     // rejected as unknown.
-    for (rest, path) in [
+    for (rest, needle) in [
         (
             ",\"nodes\":{\"N\":{\"label\":\"N\"}},\"relationships\":{\"R\":{\
              \"type\":\"R\",\"from\":{\"node\":\"N\"},\"to\":{\"node\":\"N\"},\"bogus\":1}}",
-            "/relationships/R/bogus",
+            "at /relationships/R: Additional properties are not allowed ('bogus' was unexpected)",
         ),
         (
             ",\"nodes\":{\"N\":{\"label\":\"N\"}},\"relationships\":{\"R\":{\
              \"type\":\"R\",\"from\":{\"node\":\"N\"},\"to\":{\"node\":\"N\"},\"name\":\"R\"}}",
-            "/relationships/R/name",
+            "at /relationships/R: Additional properties are not allowed ('name' was unexpected)",
         ),
     ] {
-        let err = parse_ontology_document(json_doc(rest).as_bytes()).unwrap_err();
-        assert!(err.to_string().contains(path), "{path}: {err}");
-        assert!(err.to_string().contains("unknown field"), "{path}: {err}");
+        let text = refused(&json_doc(rest));
+        assert!(text.contains(needle), "{needle}: {text}");
     }
 }
 
 #[test]
 fn relationship_target_clause_fixtures() {
     // Main requires no member: empty, node-only, label-only and nullable
-    // counts are all accepted, with no minimums (a negative count is
-    // carried verbatim).
+    // counts are all accepted. A negative count is the library's core
+    // validation's refusal (ADR-0744 §4), not a carried value.
     let doc = parse_ontology_document(
         json_doc(
             ",\"nodes\":{\"N\":{\"label\":\"N\"}},\"relationships\":{\
              \"empty\":{\"type\":\"E\",\"from\":{},\"to\":{}},\
              \"forms\":{\"type\":\"F\",\"from\":{\"node\":\"N\",\"label\":\"N\",\
                         \"count\":null},\
-                       \"to\":{\"label\":\"Only\",\"min_count\":-1,\"max_count\":null}},\
+                       \"to\":{\"label\":\"Only\",\"min_count\":1,\"max_count\":null}},\
              \"exact\":{\"type\":\"X\",\"from\":{\"node\":\"N\",\"count\":2},\
                         \"to\":{\"node\":\"N\",\"max_count\":5}}}",
         )
         .as_bytes(),
     )
     .unwrap();
-    assert_eq!(doc.relationships()[0].from.node, None);
-    assert_eq!(doc.relationships()[1].from.count, None);
-    assert_eq!(doc.relationships()[1].to.node, None);
-    assert_eq!(doc.relationships()[1].to.min_count, Some(-1));
-    assert_eq!(doc.relationships()[2].from.count, Some(2));
+    assert_eq!(doc.relationships["empty"].from.node, "");
+    assert_eq!(doc.relationships["forms"].from.count, None);
+    assert_eq!(doc.relationships["forms"].to.node, "");
+    assert_eq!(doc.relationships["forms"].to.min_count, Some(1));
+    assert_eq!(doc.relationships["exact"].from.count, Some(2));
 
-    // The one cardinality conflict the model cannot represent is still
-    // rejected: `count` with a range bound.
+    // The one cardinality conflict the model cannot represent is the
+    // core validation's refusal: `count` with a range bound.
     for extra in ["\"min_count\":1", "\"max_count\":2"] {
-        let doc = json_doc(&format!(
+        let text = refused(&json_doc(&format!(
             ",\"nodes\":{{\"N\":{{\"label\":\"N\"}}}},\"relationships\":{{\"R\":{{\"type\":\"R\",\
              \"from\":{{\"node\":\"N\",\"count\":1,{extra}}},\"to\":{{\"node\":\"N\"}}}}}}"
-        ));
-        let err = parse_ontology_document(doc.as_bytes()).unwrap_err();
+        )));
         assert!(
-            err.to_string().contains("cannot be combined"),
-            "{extra}: {err}"
+            text.contains("can't set both count and min/max count"),
+            "{extra}: {text}"
         );
-        assert!(
-            err.to_string().contains("/relationships/R/from"),
-            "{extra}: {err}"
-        );
+        assert!(text.contains("/relationships/R/from"), "{extra}: {text}");
     }
 
     // Targets are closed and counts are integers.
-    let err = parse_ontology_document(
-        json_doc(
-            ",\"nodes\":{\"N\":{\"label\":\"N\"}},\"relationships\":{\"R\":{\"type\":\"R\",\
-             \"from\":{\"node\":\"N\",\"property\":\"p\"},\"to\":{\"node\":\"N\"}}}",
-        )
-        .as_bytes(),
-    )
-    .unwrap_err();
+    let text = refused(&json_doc(
+        ",\"nodes\":{\"N\":{\"label\":\"N\"}},\"relationships\":{\"R\":{\"type\":\"R\",\
+         \"from\":{\"node\":\"N\",\"property\":\"p\"},\"to\":{\"node\":\"N\"}}}",
+    ));
     assert!(
-        err.to_string().contains("/relationships/R/from/property"),
-        "{err}"
+        text.contains("at /relationships/R/from: Additional properties are not allowed ('property' was unexpected)"),
+        "{text}"
     );
-    let err = parse_ontology_document(
-        json_doc(
-            ",\"nodes\":{\"N\":{\"label\":\"N\"}},\"relationships\":{\"R\":{\"type\":\"R\",\
-             \"from\":{\"node\":\"N\",\"count\":\"two\"},\"to\":{\"node\":\"N\"}}}",
-        )
-        .as_bytes(),
-    )
-    .unwrap_err();
+    let text = refused(&json_doc(
+        ",\"nodes\":{\"N\":{\"label\":\"N\"}},\"relationships\":{\"R\":{\"type\":\"R\",\
+         \"from\":{\"node\":\"N\",\"count\":\"two\"},\"to\":{\"node\":\"N\"}}}",
+    ));
     assert!(
-        err.to_string().contains("/relationships/R/from/count"),
-        "{err}"
+        text.contains(
+            "at /relationships/R/from/count: \"two\" is not of types \"integer\", \"null\""
+        ),
+        "{text}"
     );
 }
 
@@ -379,8 +393,8 @@ fn relationship_target_clause_fixtures() {
 #[test]
 fn constraint_clause_fixtures() {
     // Id-keyed maps with the uppercase type enum, nullable name, an
-    // empty property list and all four kinds; one closed shape for both
-    // owners (ADR-0487 §2).
+    // empty property list on a non-existence kind and all four kinds;
+    // one closed shape for both owners (ADR-0487 §2).
     let doc = parse_ontology_document(
         json_doc(
             ",\"nodes\":{\"N\":{\"label\":\"N\",\"properties\":{\
@@ -397,248 +411,71 @@ fn constraint_clause_fixtures() {
         .as_bytes(),
     )
     .unwrap();
-    let constraints = &doc.nodes()[0].constraints;
-    assert_eq!(constraints[0].id, "c-exists");
-    assert_eq!(constraints[1].constraint_type, ConstraintType::Key);
-    assert_eq!(constraints[1].properties, ["a", "b"]);
-    assert_eq!(constraints[2].constraint_type, ConstraintType::PropertyType);
-    assert!(constraints[3].properties.is_empty());
+    let constraints = &doc.nodes["N"].constraints;
+    assert_eq!(constraints["c-exists"].r#type, ConstraintType::Exists);
+    assert_eq!(constraints["c-key"].r#type, ConstraintType::Key);
+    assert_eq!(constraints["c-key"].properties, ["a", "b"]);
+    assert_eq!(constraints["c-type"].r#type, ConstraintType::PropertyType);
+    assert!(constraints["c-unique"].properties.is_empty());
 
-    // Required members and the enum.
+    // Required members and the enum — the library's messages.
     for (missing, body) in [
         ("type", "\"properties\":[\"a\"]"),
         ("properties", "\"type\":\"UNIQUE\""),
     ] {
-        let err = parse_ontology_document(
-            json_doc(&format!(
-                ",\"nodes\":{{\"N\":{{\"label\":\"N\",\"constraints\":{{\"c\":{{{body}}}}}}}}}"
-            ))
-            .as_bytes(),
-        )
-        .unwrap_err();
+        let text = refused(&json_doc(&format!(
+            ",\"nodes\":{{\"N\":{{\"label\":\"N\",\"constraints\":{{\"c\":{{{body}}}}}}}}}"
+        )));
         assert!(
-            err.to_string().contains(missing),
-            "missing {missing}: {err}"
+            text.contains(&format!("\"{missing}\" is a required property")),
+            "missing {missing}: {text}"
         );
     }
-    let err = parse_ontology_document(
-        json_doc(",\"nodes\":{\"N\":{\"label\":\"N\",\"constraints\":{\"c\":{\"type\":\"mandatory\",\"properties\":[\"p\"]}}}}")
-            .as_bytes(),
-    )
-    .unwrap_err();
-    assert!(err.to_string().contains("invalid constraint type"), "{err}");
+    let text = refused(&json_doc(
+        ",\"nodes\":{\"N\":{\"label\":\"N\",\"constraints\":{\"c\":{\"type\":\"mandatory\",\"properties\":[\"p\"]}}}}",
+    ));
+    assert!(
+        text.contains("\"mandatory\" is not one of")
+            && text.contains("at /nodes/N/constraints/c/type"),
+        "{text}"
+    );
 
     // The draft's array-of-objects and `constraint_type` are gone.
-    let err = parse_ontology_document(
-        json_doc(",\"nodes\":{\"N\":{\"label\":\"N\",\"constraints\":[{\"type\":\"KEY\",\"properties\":[\"a\"]}]}}")
-            .as_bytes(),
-    )
-    .unwrap_err();
-    assert!(err.to_string().contains("/nodes/N/constraints"), "{err}");
-    assert!(err.to_string().contains("must be an object"), "{err}");
-    let err = parse_ontology_document(
-        json_doc(",\"nodes\":{\"N\":{\"label\":\"N\",\"constraints\":{\"c\":{\"constraint_type\":\"key\",\"properties\":[\"a\"]}}}}")
-            .as_bytes(),
-    )
-    .unwrap_err();
-    assert!(err.to_string().contains("unknown field"), "{err}");
+    let text = refused(&json_doc(
+        ",\"nodes\":{\"N\":{\"label\":\"N\",\"constraints\":[{\"type\":\"KEY\",\"properties\":[\"a\"]}]}}",
+    ));
+    assert!(
+        text.contains("at /nodes/N/constraints: [{\"type\":\"KEY\",\"properties\":[\"a\"]}] is not of type \"object\""),
+        "{text}"
+    );
+    let text = refused(&json_doc(
+        ",\"nodes\":{\"N\":{\"label\":\"N\",\"constraints\":{\"c\":{\"constraint_type\":\"key\",\"properties\":[\"a\"]}}}}",
+    ));
+    // The schema's first row names the missing required `type` member
+    // the draft spelling displaced.
+    assert!(
+        text.contains("at /nodes/N/constraints/c: \"type\" is a required property"),
+        "{text}"
+    );
 
     // No constraint owner has a `label` member in 1.1.0: the node
     // constraint lost it with the 1.0.0 → 1.1.0 bump (ADR-0487 §2), and
     // relationship constraints never had one.
-    for (rest, path) in [
+    for (rest, needle) in [
         (
             ",\"nodes\":{\"N\":{\"label\":\"N\",\"constraints\":{\"c\":{\"type\":\"UNIQUE\",\"properties\":[\"a\"],\"label\":\"N\"}}}}",
-            "/nodes/N/constraints/c/label",
+            "at /nodes/N/constraints/c: Additional properties are not allowed ('label' was unexpected)",
         ),
         (
             ",\"nodes\":{\"N\":{\"label\":\"N\"}},\"relationships\":{\"R\":{\"type\":\"R\",\
              \"from\":{\"node\":\"N\"},\"to\":{\"node\":\"N\"},\
              \"constraints\":{\"c\":{\"type\":\"UNIQUE\",\"properties\":[\"a\"],\"label\":\"N\"}}}}",
-            "/relationships/R/constraints/c/label",
+            "at /relationships/R/constraints/c: Additional properties are not allowed ('label' was unexpected)",
         ),
     ] {
-        let err = parse_ontology_document(json_doc(rest).as_bytes()).unwrap_err();
-        assert!(err.to_string().contains(path), "{path}: {err}");
-        assert!(err.to_string().contains("unknown field"), "{path}: {err}");
+        let text = refused(&json_doc(rest));
+        assert!(text.contains(needle), "{needle}: {text}");
     }
-}
-
-// ---------------------------------------------------------------------------
-// Extension clauses
-// ---------------------------------------------------------------------------
-
-#[test]
-fn typed_extensions_are_accepted() {
-    let doc = parse_ontology_document(
-        json_doc(
-            ",\"nodes\":{\"N\":{\"label\":\"N\",\"extensions\":{\
-             \"indexes\":{\
-             \"i-range\":{\"type\":\"RANGE\",\"labels\":[\"N\"],\"properties\":[\"p\"],\
-                         \"options\":null,\"custom\":{},\"name\":null},\
-             \"i-fulltext\":{\"type\":\"FULLTEXT\",\"labels\":[\"N\"],\"properties\":[\"p\"],\
-                            \"options\":{\"type\":\"FULLTEXT\",\
-                                        \"fulltext.default_analyzer\":\"standard\",\
-                                        \"fulltext.eventually_consistent\":true}}},\
-             \"display\":{\"x\":1,\"y\":2.5,\"colour\":\"#fff\",\"custom\":{\"icon\":\"n\"}},\
-             \"custom\":{\"owner\":\"relate\"}}}},\
-             \"relationships\":{\"R\":{\"type\":\"R\",\"from\":{\"node\":\"N\"},\
-                    \"to\":{\"node\":\"N\"},\
-                    \"extensions\":{\"indexes\":{\"i\":{\"type\":\"LOOKUP\",\
-                    \"properties\":[\"p\"],\"custom\":{}}}}}}",
-        )
-        .as_bytes(),
-    )
-    .unwrap();
-    // The payloads stay on the root value tree, in source order.
-    let root = doc.root();
-    let node_extensions = at(root, &["nodes", "N", "extensions"]);
-    assert_eq!(
-        at(node_extensions, &["indexes"])
-            .as_object()
-            .expect("indexes is an object")
-            .len(),
-        2
-    );
-    assert_eq!(
-        at(node_extensions, &["indexes", "i-fulltext", "type"]).as_str(),
-        Some("FULLTEXT")
-    );
-    assert!(!at(node_extensions, &["display"]).is_null());
-    assert!(!at(node_extensions, &["custom"]).is_null());
-    assert_eq!(
-        at(
-            root,
-            &["relationships", "R", "extensions", "indexes", "i", "type"]
-        )
-        .as_str(),
-        Some("LOOKUP")
-    );
-}
-
-#[test]
-fn document_extensions_are_carried_structurally() {
-    // Document `data_source_tables` / `data_source_mappings` / `custom`
-    // are carried structurally (the 1.1.0 spellings, ADR-0487 §2).
-    let doc = parse_ontology_document(
-        json_doc(
-            ",\"extensions\":{\
-             \"data_source_tables\":{\"t\":{\"source\":\"csv\",\"columns\":[{\"name\":\"id\",\
-             \"type\":\"varchar\",\"suggested\":\"STRING\",\"supported\":[\"STRING\",\"UUID\"],\
-             \"nullable\":false}],\
-             \"primary_keys\":[\"id\"],\"foreign_keys\":{\"fk\":{\"columns\":[\"id\"],\
-             \"references\":{\"table\":\"t\",\"columns\":[\"id\"]}}}}},\
-             \"data_source_mappings\":{\"m\":[{\"type\":\"NODE\",\"node\":\"N\",\"table\":\"t\",\
-             \"properties\":{\"id\":{\"column\":\"id\"}},\"mode\":\"MERGE\",\
-             \"key\":[\"id\"],\"depends_on\":\"\",\"id\":\"n\"},\
-             {\"type\":\"QUERY\",\"table\":\"t\",\"query\":\"RETURN 1\",\"depends_on\":\"\"},\
-             {\"type\":\"RELATIONSHIP\",\"relationship\":\"R\",\"table\":\"t\",\
-              \"from_node\":{\"label\":\"N\",\"properties\":{\"id\":{\"column\":\"id\"}}},\
-              \"to_node\":{},\"properties\":{},\"mode\":\"CREATE\",\"key\":[],\
-              \"depends_on\":\"\"}]},\
-             \"custom\":{\"owner\":\"relate\"}}",
-        )
-        .as_bytes(),
-    )
-    .unwrap();
-    let root = doc.root();
-    assert_eq!(
-        at(root, &["extensions", "data_source_tables", "t"])
-            .as_object()
-            .expect("table t is an object")
-            .len(),
-        4
-    );
-    assert_eq!(
-        at(root, &["extensions", "data_source_mappings", "m"])
-            .as_array()
-            .expect("data_source_mappings m is an array")
-            .len(),
-        3
-    );
-    assert!(!at(root, &["extensions", "custom"]).is_null());
-}
-
-#[test]
-fn extension_envelopes_are_closed_and_typed_payloads_are_checked() {
-    // One rejection table: every row is a document fragment and the
-    // needles its error must carry. The envelopes are closed (only the
-    // schema's members are accepted) and the typed payloads are validated
-    // deeply, not carried as opaque keys.
-    for (rest, needles) in [
-        // Closed envelopes: only the schema's members are accepted.
-        (
-            ",\"nodes\":{\"N\":{\"label\":\"N\",\"extensions\":{\"neo4j:index\":{}}}}",
-            ["/nodes/N/extensions/neo4j:index", "unknown field"].as_slice(),
-        ),
-        (
-            ",\"nodes\":{\"N\":{\"label\":\"N\",\"properties\":{\"p\":{\"extensions\":{\"alias\":{}}}}}}",
-            ["/nodes/N/properties/p/extensions/alias", "unknown field"].as_slice(),
-        ),
-        // A bad index type token, and a display payload missing `y`.
-        (
-            ",\"nodes\":{\"N\":{\"label\":\"N\",\"extensions\":{\"indexes\":{\"i\":{\"type\":\"NOPE\",\"properties\":[]}}}}}",
-            ["/nodes/N/extensions/indexes/i/type"].as_slice(),
-        ),
-        (
-            ",\"nodes\":{\"N\":{\"label\":\"N\",\"extensions\":{\"display\":{\"x\":1}}}}",
-            ["missing required field 'y'"].as_slice(),
-        ),
-        // A bad `suggested` token, the 1.1.0 shape's new plain-boolean
-        // column member (ADR-0487 §2), and an unknown table member.
-        (
-            ",\"extensions\":{\"data_source_tables\":{\"t\":{\"source\":\"csv\",\"columns\":[{\"suggested\":\"NOPE\"}]}}}",
-            [
-                "/extensions/data_source_tables/t/columns/0/suggested",
-                "invalid Neo4jType token",
-            ]
-            .as_slice(),
-        ),
-        (
-            ",\"extensions\":{\"data_source_tables\":{\"t\":{\"source\":\"csv\",\"columns\":[{\"nullable\":\"yes\"}]}}}",
-            [
-                "/extensions/data_source_tables/t/columns/0/nullable",
-                "must be a boolean",
-            ]
-            .as_slice(),
-        ),
-        (
-            ",\"extensions\":{\"data_source_tables\":{\"t\":{\"source\":\"csv\",\"unknown\":1}}}",
-            ["/extensions/data_source_tables/t/unknown", "unknown field"].as_slice(),
-        ),
-        // A node mapping without its `node` reference.
-        (
-            ",\"extensions\":{\"data_source_mappings\":{\"m\":[{\"type\":\"NODE\",\"table\":\"t\",\"properties\":{}}]}}",
-            ["node", "missing required field"].as_slice(),
-        ),
-        // The 1.0.0 key spellings are unknown members now (ADR-0487 §2).
-        (
-            ",\"extensions\":{\"tables\":{\"t\":{\"source\":\"csv\"}}}",
-            ["/extensions/tables", "unknown field"].as_slice(),
-        ),
-        (
-            ",\"extensions\":{\"mappings\":{}}",
-            ["/extensions/mappings", "unknown field"].as_slice(),
-        ),
-        // `custom` is the one free-form member — but still an object.
-        (
-            ",\"nodes\":{\"N\":{\"label\":\"N\",\"extensions\":{\"custom\":[]}}}",
-            ["'custom' must be an object"].as_slice(),
-        ),
-    ] {
-        let err = parse_ontology_document(json_doc(rest).as_bytes()).unwrap_err();
-        for needle in needles {
-            assert!(err.to_string().contains(needle), "{needle}: {err}");
-        }
-    }
-
-    // `custom` is never interpreted: an arbitrary object is accepted.
-    let doc = parse_ontology_document(
-        json_doc(",\"extensions\":{\"custom\":{\"anything\":[1,{\"nested\":true}],\"null\":null}}")
-            .as_bytes(),
-    )
-    .unwrap();
-    assert!(!at(doc.root(), &["extensions", "custom"]).is_null());
 }
 
 // ---------------------------------------------------------------------------
@@ -669,4 +506,25 @@ fn constructs_outside_the_value_model_are_rejected() {
     // Garbage.
     let err = parse_ontology_document(b"{ not json [").unwrap_err();
     assert!(matches!(err, OntologyError::Syntax { .. }), "{err}");
+}
+
+/// The serializer-side twin of the parse-side non-finite refusal above:
+/// `Value::Float` is publicly constructible, so a hand-built NaN must
+/// fail the Result-returning serializers typed, not panic the expect
+/// guards — the value-model restriction enforced at the layer a
+/// hand-built value can reach.
+#[test]
+fn hand_built_non_finite_floats_fail_serialization_typed_not_panic() {
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let value = Value::Float(bad);
+        let err = to_json_string(&value).unwrap_err();
+        assert!(
+            err.to_string().contains("non-finite"),
+            "names the non-finite rule: {err}"
+        );
+        assert!(to_yaml_string(&value).is_err());
+        assert!(to_json_sorted_string(&value).is_err());
+    }
+    // A finite float serializes.
+    assert!(to_json_string(&Value::Float(1.5)).is_ok());
 }

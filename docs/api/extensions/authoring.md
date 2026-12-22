@@ -153,7 +153,9 @@ decision, nothing is fetched, nothing is signed. The installer copies
 exactly two files — the manifest and the executable — records the
 provenance marker, and leaves the rest of your directory (a Rust `target/`,
 `.venv`, `node_modules`) behind. That is also the reason a package's
-executable must be self-contained. The other tiers are [install.md](install.md).
+executable must be self-contained. `--from` also takes an https URL (the
+unsigned remote tier, [quickstart](quickstart.md#install-from-a-url)). The
+other tiers are [install.md](install.md).
 
 ## 5. Run it
 

@@ -10,7 +10,7 @@ use relate_core::Value;
 use crate::graph::Graph;
 use crate::shortest::test_support::counting_expands;
 
-use super::test_support::{exec_cypher, Builder};
+use super::test_support::{error_of, exec_cypher, try_exec_cypher, Builder};
 
 /// The single value of a one-row, one-column result, and the expansions
 /// it took.
@@ -68,22 +68,28 @@ fn null_bound_end_matches_nothing_on_both_engines() {
     );
     assert_eq!(hops, Value::Int(2));
     assert!(expands > 0, "the fast path did not run the BFS");
+    // The eval walk (the classic engine, the reference — reached by a
+    // pattern comprehension): a null-bound end matches nothing, and a
+    // statically scalar end is the comprehension's plan-time type conflict.
+    let rows = exec_cypher(
+        &g,
+        "MATCH (a:N {id: 'a'}) WITH a, null AS b RETURN [(a)-[*]->(b) | 1] AS xs",
+    )
+    .rows;
+    assert_eq!(
+        rows,
+        vec![vec![Value::List(Vec::new().into())]],
+        "the walk matched a null-bound end"
+    );
+    let err = error_of(try_exec_cypher(
+        &g,
+        "MATCH (a:N {id: 'a'}) WITH a, 1 AS b RETURN [(a)-[*]->(b) | 1] AS xs",
+    ));
+    assert!(
+        err.contains("VariableTypeConflict"),
+        "unexpected error: {err}"
+    );
     for bound in ["null", "1"] {
-        // The eval walk (the classic engine, the reference — reached by a
-        // pattern comprehension): matches nothing.
-        let rows = exec_cypher(
-            &g,
-            &format!(
-                "MATCH (a:N {{id: 'a'}}) WITH a, {bound} AS b \
-                 RETURN [(a)-[*]->(b) | 1] AS xs"
-            ),
-        )
-        .rows;
-        assert_eq!(
-            rows,
-            vec![vec![Value::List(Vec::new().into())]],
-            "{bound}: the walk matched a null-bound end"
-        );
         // The fast path (min_hops ≤ 1, followable — LABS-811: it used to
         // read the null binding as unbound and return the 1-hop trail to
         // m): the same null, no search.
@@ -117,19 +123,56 @@ fn assert_shortest_null_bound(g: &Graph, bound: &str) {
 }
 
 #[test]
-fn relationship_property_map_runs_on_enumeration() {
-    // a→b with k: 0, and a→m→b with k: 1.
+fn null_bound_endpoint_in_cyclic_graph_does_not_walk() {
     let b = Builder::new();
-    let (a, end, m) = (b.node("a", &["N"]), b.node("b", &["N"]), b.node("m", &[]));
-    for (from, to, k) in [(a, end, 0), (a, m, 1), (m, end, 1)] {
-        b.rel(from, to, "E", &[("k", Value::Int(k))]);
+    let ids: Vec<_> = (0..6).map(|i| b.node(&i.to_string(), &["N"])).collect();
+    for (i, &from) in ids.iter().enumerate() {
+        for (j, &to) in ids.iter().enumerate() {
+            if i != j {
+                b.rel(from, to, "R", &[]);
+            }
+        }
     }
     let g = b.done();
-    let (hops, expands) = value(
-        &g,
-        "MATCH (a:N {id: 'a'}), (b:N {id: 'b'}) \
-         RETURN length(shortestPath((a)-[*1..3 {k: 1}]->(b)))",
+
+    let (rows, expands) = counting_expands(|| {
+        exec_cypher(
+            &g,
+            "MATCH (a:N {id: '0'}) OPTIONAL MATCH (b:Missing) \
+             RETURN shortestPath((a)-[:R*]-(b)), \
+                    allShortestPaths((a)-[:R*]-(b)), \
+                    length(shortestPath((a)-[:R*]-(b))), \
+                    EXISTS((a)-[:R*]-(b))",
+        )
+        .rows
+    });
+    assert_eq!(
+        rows,
+        vec![vec![
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Bool(false)
+        ]]
     );
-    assert_eq!(hops, Value::Int(2));
-    assert_eq!(expands, 0, "the BFS ignores relationship property maps");
+    assert_eq!(expands, 0);
+
+    let (rows, expands) = counting_expands(|| {
+        exec_cypher(
+            &g,
+            "MATCH (b:N {id: '0'}) OPTIONAL MATCH (a:Missing) \
+             RETURN shortestPath((a)-[:R*]-(b)), EXISTS((a)-[:R*]-(b))",
+        )
+        .rows
+    });
+    assert_eq!(rows, vec![vec![Value::Null, Value::Bool(false)]]);
+    assert_eq!(expands, 0);
+
+    let rows = exec_cypher(
+        &g,
+        "MATCH (a:N {id: '0'}), (b:N {id: '1'}) WITH a, b, null AS r \
+         RETURN EXISTS((a)-[r:R*]-(b)), EXISTS((a)-[r:R]-(b))",
+    )
+    .rows;
+    assert_eq!(rows, vec![vec![Value::Bool(false), Value::Bool(false)]]);
 }

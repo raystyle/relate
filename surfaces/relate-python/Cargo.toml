@@ -5,6 +5,9 @@ edition = "2021"
 publish = false
 license.workspace = true
 
+[lints]
+workspace = true
+
 [lib]
 # Compiled extension module, imported by the Python package as `relate._native`.
 name = "_native"
@@ -18,10 +21,14 @@ relate-model = { workspace = true }
 # the engine's rule, not a second copy of it.
 relate-core = { workspace = true }
 relate-arrow = { workspace = true }
+# The installed folder codec extensions, registered at import as the
+# process's codec provider (ADR-0834): a store that names its folder codec
+# opens with no codec argument.
+relate-codec-host = { workspace = true }
 # Deliberately not the workspace pyo3 (which force-enables extension-module):
 # `cargo test` needs to link libpython, while maturin wheel builds enable
 # extension-module via [tool.maturin] features in pyproject.toml.
-pyo3 = { version = "0.23", features = ["abi3-py39"] }
+pyo3 = { version = "0.30", features = ["abi3-py39"] }
 indexmap = { workspace = true }
 chrono = { workspace = true }
 serde_json = { workspace = true }
@@ -31,4 +38,5 @@ serde_json = { workspace = true }
 arrow-ipc = { workspace = true }
 
 [dev-dependencies]
+relate-storage = { workspace = true }
 tempfile = { workspace = true }

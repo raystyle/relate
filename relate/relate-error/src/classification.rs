@@ -15,7 +15,14 @@
 //! general code for every other class), so deriving a surface from
 //! [`ErrorInfo`] cannot change what that surface sends today.
 
-use relate_core::{ArithmeticFailure, Error};
+use crate::nested_class::{
+    nested_error_class, nested_own_code, stringly_gql_status, NestedErrorClass,
+    GQLSTATUS_CONSTRAINT_CREATION_FAILED, GQLSTATUS_DATABASE_NOT_FOUND, GQLSTATUS_GENERAL,
+    GQLSTATUS_INTERNAL, GQLSTATUS_PARAMETER_MISSING, GQLSTATUS_PROCEDURE_CALL, GQLSTATUS_SYNTAX,
+    GQLSTATUS_TRUNCATION_UNIT_TOO_LARGE, GQLSTATUS_TRUNCATION_UNIT_TOO_SMALL, GQLSTATUS_TYPE,
+};
+use relate_core::{ArgumentFault, ArithmeticFailure, Error, TruncationCondition};
+use relate_model::folder_codec::CodecErrorKind;
 
 /// The `code` of a statement the parser rejects (engine `Syntax`).
 pub const SYNTAX_ERROR_CODE: &str = "Neo.ClientError.Statement.SyntaxError";
@@ -24,6 +31,10 @@ pub const SYNTAX_ERROR_CODE: &str = "Neo.ClientError.Statement.SyntaxError";
 /// register (ADR-0138): neo4j-browser branches on the exact Neo4j code for
 /// its `dbms.clientConfig` → `dbms.listConfig` fallback.
 pub const PROCEDURE_NOT_FOUND_CODE: &str = "Neo.ClientError.Procedure.ProcedureNotFound";
+
+/// A registered call failing its own signature (live's
+/// `Neo.ClientError.Procedure.ProcedureCallFailed`, probed on 2026.10.1).
+pub const PROCEDURE_CALL_FAILED_CODE: &str = "Neo.ClientError.Procedure.ProcedureCallFailed";
 
 /// The `code` of a statement that references an absent parameter
 /// (ADR-0308).
@@ -50,6 +61,36 @@ pub const ARGUMENT_ERROR_CODE: &str = "Neo.ClientError.General.InvalidArguments"
 /// `ArgumentError` class as [`ARGUMENT_ERROR_CODE`], a different stage.
 pub const ARGUMENT_VALUE_ERROR_CODE: &str = "Neo.ClientError.Statement.ArgumentError";
 
+/// The GQLSTATUS of a run-time argument rejection's per-site fault — live's
+/// codes for `point()`'s in-map rejections (probed on 2026.09.0), duration
+/// overflow (`22N28`), and malformed path (`22G0Z`): the one table a site's
+/// code derives from.
+fn argument_fault_gql_status(fault: ArgumentFault) -> &'static str {
+    match fault {
+        ArgumentFault::InvalidDimension => "22N20",
+        ArgumentFault::UnknownCrs => "22N21",
+        ArgumentFault::InvalidLatitude => "22N23",
+        ArgumentFault::NonFiniteCoordinate => "22N24",
+        ArgumentFault::Overflow => "22N28",
+        ArgumentFault::MalformedPath => "22G0Z",
+        ArgumentFault::WrongType => GQLSTATUS_TYPE,
+        ArgumentFault::General(_) => GQLSTATUS_GENERAL,
+    }
+}
+
+/// The GQLSTATUS of a temporal truncation unit-vs-kind condition — the
+/// one mapping the typed `TruncationUnit` row reads (the
+/// [`argument_fault_gql_status`] shape): the documented condition codes
+/// (`nested_class`), live's per-condition answers (probed 2026-12-04 on
+/// 2026.10.1 — `22G05` for the too-small family, `22000` for the
+/// too-large one).
+fn truncation_condition_gql_status(condition: TruncationCondition) -> &'static str {
+    match condition {
+        TruncationCondition::TooSmall => GQLSTATUS_TRUNCATION_UNIT_TOO_SMALL,
+        TruncationCondition::TooLarge => GQLSTATUS_TRUNCATION_UNIT_TOO_LARGE,
+    }
+}
+
 /// The `code` of an arithmetic failure (`Arithmetic`: division or modulo by
 /// zero, rounding necessary).
 pub const ARITHMETIC_ERROR_CODE: &str = "Neo.ClientError.Statement.ArithmeticError";
@@ -61,6 +102,10 @@ pub const CONSTRAINT_VALIDATION_FAILED_CODE: &str =
 /// The `code` of a query stopped by `--query-timeout-secs` (the engine's
 /// `Cancelled`).
 pub const TRANSACTION_TIMED_OUT_CODE: &str = "Neo.ClientError.Transaction.TransactionTimedOut";
+/// A statement stopped by a deadline the request itself set (a driver's
+/// `tx_timeout`, an HTTP `maxExecutionTime`), ADR-0692.
+pub const TRANSACTION_TIMED_OUT_CLIENT_CONFIGURATION_CODE: &str =
+    "Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration";
 
 /// The `code` of a write-write conflict: a `TransientError`, so drivers'
 /// managed transactions retry it (the engine never does, ADR-0017).
@@ -84,36 +129,11 @@ pub const MEMORY_POOL_OUT_OF_MEMORY_CODE: &str =
 pub const UNKNOWN_ERROR_CODE: &str = "Neo.DatabaseError.General.UnknownError";
 
 // The GQLSTATUS column (ADR-0502 §2's error shape). The values are the
-// codes the repo's surfaces emit today: the engine-documented codes of
-// ADR-0116 §9 for the fixed-namespace classes, and the GQL general error
-// code for every class without a class-specific code — exactly the split
-// HTTP's error envelope (ADR-0232) has always made.
-
-/// The GQL general error code: the code of a caller-facing class without a
-/// class-specific GQLSTATUS.
-pub const GQLSTATUS_GENERAL: &str = "42000";
-
-/// The GQLSTATUS of a rejected statement (the `SyntaxError` class).
-pub const GQLSTATUS_SYNTAX: &str = "42N06";
-
-/// The GQLSTATUS of an absent query parameter (ADR-0308).
-const GQLSTATUS_PARAMETER_MISSING: &str = "42N02";
-
-/// The GQLSTATUS of a type failure.
-const GQLSTATUS_TYPE: &str = "22G03";
-
-/// The GQLSTATUS of an unknown database (ADR-0116 §9).
-pub const GQLSTATUS_DATABASE_NOT_FOUND: &str = "42N00";
-
-/// The GQLSTATUS of an unsupported administration command (ADR-0116 §9).
-const GQLSTATUS_UNSUPPORTED_ADMINISTRATION_COMMAND: &str = "51N27";
-
-/// The GQLSTATUS of a write against the read-only `system_ontologies`
-/// namespace (ADR-0116 §9).
-const GQLSTATUS_WRITE_ON_READ_ONLY: &str = "42N18";
-
-/// The GQLSTATUS of an engine-internal failure.
-const GQLSTATUS_INTERNAL: &str = "50N42";
+// documented Neo4j GQLSTATUS codes: the engine-documented codes of
+// ADR-0116 §9 for the fixed-namespace classes, the documented schema/DDL
+// condition codes below (live-verified 2026-11-12 on Neo4j 2026.10.1), and
+// the GQL general error code for every class without a class-specific code
+// — exactly the split HTTP's error envelope (ADR-0232) has always made.
 
 /// Which stage of statement handling an error belongs to (ADR-0319): a
 /// compile-class error fails the statement before any work is done (Bolt's
@@ -181,11 +201,90 @@ pub struct ErrorInfo {
 /// [`INTERNAL_MESSAGE`], because engine-internal, IO, storage and locked
 /// messages can hold file paths and engine internals. A boundary that
 /// wants the original for its own log reads it itself (it has `e`) —
-/// this helper never leaks it.
+/// this helper never leaks it. A located error whose position was resolved
+/// (ADR-0824) carries the Neo4j `(line L, column C (offset: O))` suffix, the
+/// form drivers display; the structured position rides the surface's
+/// metadata.
 pub fn client_message(e: &Error) -> std::borrow::Cow<'_, str> {
     match error_info(e).stage {
-        ErrorStage::Compile | ErrorStage::Runtime => std::borrow::Cow::Owned(e.to_string()),
+        ErrorStage::Compile | ErrorStage::Runtime => match e.position() {
+            Some(position) => {
+                let text = e.to_string();
+                let suffix = crate::position::position_suffix(position);
+                // A syntax error's text echoes its source line and caret, so
+                // its suffix rides the headline, not the caret line.
+                std::borrow::Cow::Owned(match (e.unlocated(), text.split_once('\n')) {
+                    (Error::Syntax(_), Some((headline, echo))) => {
+                        format!("{headline} {suffix}\n{echo}")
+                    }
+                    _ => format!("{text} {suffix}"),
+                })
+            }
+            None => std::borrow::Cow::Owned(e.to_string()),
+        },
         ErrorStage::Internal => std::borrow::Cow::Borrowed(INTERNAL_MESSAGE),
+    }
+}
+
+/// The message an **in-process** embedder may show for `e` (ADR-0745):
+/// the engine's Display text for every engine error but the
+/// engine-internal variant — the other side of
+/// the boundary taxonomy from [`client_message`]. The embedder owns the
+/// process, supplied the store path, and is debugging its own machine,
+/// so a message naming the host's own path is a fact the host already
+/// has, not a disclosure. The C ABI and Python read this helper; wasm's
+/// Display conversion yields the same text for every error but the
+/// engine-internal variant, where wasm keeps its raw Display — the one
+/// recorded divergence, to be closed by the future policy change that
+/// adds wasm's typed port (ADR-0745 item 4); the remote boundaries
+/// (Bolt, HTTP) keep [`client_message`]. This doc is the taxonomy's one
+/// canonical statement — the surface docs cite it, they do not
+/// re-spell it.
+/// A caught panic payload is not an engine error and never rides this
+/// helper — the C ABI's panic channel keeps the fixed
+/// [`INTERNAL_MESSAGE`], and so does the engine's own panic
+/// containment: `Error::Internal` text is where a wrapped payload
+/// travels (`query worker thread panicked: …`), so the engine-internal
+/// variant keeps the fixed text here too, while the rest of the
+/// internal *stage* — storage, locked, IO, whose messages name the
+/// host's own store — crosses.
+///
+/// Unlike [`client_message`], this helper owns its text (an owned
+/// [`String`], not a [`Cow`](std::borrow::Cow)): every error it renders
+/// produces fresh Display bytes, so there is nothing to borrow — the
+/// return type states exactly what the caller gets.
+///
+/// ```
+/// use relate_error::{client_message, embedded_message, INTERNAL_MESSAGE};
+///
+/// let locked = relate_core::Error::Locked("/store".into());
+/// // The remote boundary genericizes the internal stage (ADR-0260) …
+/// assert_eq!(client_message(&locked).as_ref(), "internal error");
+/// // … the in-process embedder sees the storage text (ADR-0745): the
+/// // path names the store its caller supplied.
+/// assert_eq!(embedded_message(&locked), "storage locked: /store");
+/// // The engine-internal variant stays behind every boundary: its text
+/// // is engine internals — including the panic payloads the engine's
+/// // own containment wraps into it.
+/// let internal = relate_core::Error::internal("query worker thread panicked: boom");
+/// assert_eq!(embedded_message(&internal), INTERNAL_MESSAGE);
+/// ```
+pub fn embedded_message(e: &Error) -> String {
+    // The exposure decision reads the classification's own stage table
+    // (the one vocabulary `client_message` reads), with one guard for
+    // the single member the stage cannot decide: the engine-internal
+    // variant, whose Display is where the engine's own panic
+    // containment ships wrapped payloads (`query worker thread
+    // panicked: …`) — it keeps the fixed text (ADR-0745 items 1–2),
+    // while the rest of the internal stage (storage, locked, IO)
+    // names the host's own store and crosses.
+    match error_info(e).stage {
+        // The caller-facing classes cross at both boundaries.
+        ErrorStage::Compile | ErrorStage::Runtime => e.to_string(),
+        ErrorStage::Internal if matches!(e.unlocated(), Error::Internal(_)) => {
+            INTERNAL_MESSAGE.to_string()
+        }
+        ErrorStage::Internal => e.to_string(),
     }
 }
 
@@ -210,145 +309,6 @@ pub fn log_internal_original(e: &Error, boundary: &str) {
 /// returns `None` when the payload carries no recognized class — the
 /// caller's variant-level class is then the answer.
 ///
-/// The closed vocabulary of that scan: one variant per class name the
-/// engine's CE formatters (`relate_core::ce_messages`,
-/// ADR-0116 §9/ADR-0117 §6) and the legacy constraint classes embed. The
-/// token parsing stays at the scan's one boundary; every consumer matches
-/// the typed variant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NestedErrorClass {
-    /// The legacy constraint family (`ConstraintValidationFailed:` /
-    /// `ConstraintVerificationFailed:` tokens, anywhere in the payload).
-    ConstraintVerificationFailed,
-    /// A DDL argument-value rejection (`ArgumentError:`).
-    ArgumentError,
-    /// A missing node or relationship (`EntityNotFound:`).
-    EntityNotFound,
-    /// A registered procedure's own failure (`ProcedureError:`).
-    ProcedureError,
-    /// A rejected statement (`SyntaxError:`).
-    SyntaxError,
-    /// A semantic rejection (`SemanticError:`).
-    SemanticError,
-    /// An unsupported administration command (ADR-0116 §9).
-    UnsupportedAdministrationCommand,
-    /// A write against the read-only `system_ontologies` namespace
-    /// (ADR-0116 §9).
-    WriteOnReadOnlyAccessDatabase,
-    /// An unknown database (`DatabaseNotFound:`).
-    DatabaseNotFound,
-    /// A transaction-state failure (`TransactionError:`).
-    TransactionError,
-}
-
-impl NestedErrorClass {
-    /// Every class the scan recognizes, in enum order — the one list the
-    /// scan's exact-match half and the round-trip test derive from, so a
-    /// new variant lands in both by construction and the ten spellings are
-    /// written exactly once (in [`as_str`](Self::as_str)).
-    pub(crate) const ALL: [NestedErrorClass; 10] = [
-        NestedErrorClass::ConstraintVerificationFailed,
-        NestedErrorClass::ArgumentError,
-        NestedErrorClass::EntityNotFound,
-        NestedErrorClass::ProcedureError,
-        NestedErrorClass::SyntaxError,
-        NestedErrorClass::SemanticError,
-        NestedErrorClass::UnsupportedAdministrationCommand,
-        NestedErrorClass::WriteOnReadOnlyAccessDatabase,
-        NestedErrorClass::DatabaseNotFound,
-        NestedErrorClass::TransactionError,
-    ];
-
-    /// The one string spelling of the class — the `<Class>:` token the
-    /// engine embeds and the bindings report. Derived from the enum, so
-    /// the spelling is single-sourced.
-    ///
-    /// ```
-    /// use relate_error::{nested_error_class, NestedErrorClass};
-    ///
-    /// assert_eq!(
-    ///     NestedErrorClass::ConstraintVerificationFailed.as_str(),
-    ///     "ConstraintVerificationFailed"
-    /// );
-    /// assert_eq!(
-    ///     nested_error_class("ArgumentError: bad options"),
-    ///     Some(NestedErrorClass::ArgumentError)
-    /// );
-    /// assert_eq!(NestedErrorClass::ArgumentError.as_str(), "ArgumentError");
-    /// ```
-    pub fn as_str(self) -> &'static str {
-        match self {
-            NestedErrorClass::ConstraintVerificationFailed => "ConstraintVerificationFailed",
-            NestedErrorClass::ArgumentError => "ArgumentError",
-            NestedErrorClass::EntityNotFound => "EntityNotFound",
-            NestedErrorClass::ProcedureError => "ProcedureError",
-            NestedErrorClass::SyntaxError => "SyntaxError",
-            NestedErrorClass::SemanticError => "SemanticError",
-            NestedErrorClass::UnsupportedAdministrationCommand => {
-                "UnsupportedAdministrationCommand"
-            }
-            NestedErrorClass::WriteOnReadOnlyAccessDatabase => "WriteOnReadOnlyAccessDatabase",
-            NestedErrorClass::DatabaseNotFound => "DatabaseNotFound",
-            NestedErrorClass::TransactionError => "TransactionError",
-        }
-    }
-}
-
-/// The one canonical scan (AGENTS.md: one canonical helper per policy) of
-/// a still-stringly payload's nested class, consulted by both consumers of
-/// the nested-class fact: [`error_info`]'s GQLSTATUS for these payloads,
-/// and the language bindings' `binding_error_metadata`. A string that
-/// merely resembles a typed class's token does not adopt that class — the
-/// recognized names are the ones [`NestedErrorClass`] closes over.
-pub fn nested_error_class(payload: &str) -> Option<NestedErrorClass> {
-    // The one documented alias: the legacy constraint class was spelled
-    // `ConstraintValidationFailed:` and can appear anywhere in the payload,
-    // not only as the leading token, so the leading-name lookup below
-    // cannot carry it.
-    if payload.contains("ConstraintValidationFailed:")
-        || payload.contains("ConstraintVerificationFailed:")
-    {
-        return Some(NestedErrorClass::ConstraintVerificationFailed);
-    }
-    // A leading `<Class>:` name token. The class names are distinct and the
-    // historical match was exact equality, so this lookup over
-    // [`NestedErrorClass::ALL`] is behavior-identical to the exact-match
-    // arms it replaces — and a new variant joins the scan by joining ALL.
-    let name = payload.split_once(':').map(|(name, _)| name.trim())?;
-    NestedErrorClass::ALL
-        .into_iter()
-        .find(|&class| class.as_str() == name)
-}
-
-/// The GQLSTATUS of a still-stringly payload: a recognized nested class
-/// carries its own code (the engine-documented ones of ADR-0116 §9, the
-/// syntax class's own code, the GQL general code for every other nested
-/// class), and a payload with no nested class carries `own` — its
-/// variant's code. The exact split HTTP's error envelope (ADR-0232) has
-/// always made over the same scan.
-fn stringly_gql_status(payload: &str, own: &'static str) -> &'static str {
-    match nested_error_class(payload) {
-        None => own,
-        Some(NestedErrorClass::DatabaseNotFound) => GQLSTATUS_DATABASE_NOT_FOUND,
-        Some(NestedErrorClass::UnsupportedAdministrationCommand) => {
-            GQLSTATUS_UNSUPPORTED_ADMINISTRATION_COMMAND
-        }
-        Some(NestedErrorClass::WriteOnReadOnlyAccessDatabase) => GQLSTATUS_WRITE_ON_READ_ONLY,
-        Some(NestedErrorClass::SyntaxError) => GQLSTATUS_SYNTAX,
-        // The recognized nested classes without a class-specific GQLSTATUS
-        // carry the general code, never the variant's own — named, not
-        // wildcarded, so a future variant forces its own decision here.
-        Some(
-            NestedErrorClass::ConstraintVerificationFailed
-            | NestedErrorClass::ArgumentError
-            | NestedErrorClass::EntityNotFound
-            | NestedErrorClass::ProcedureError
-            | NestedErrorClass::SemanticError
-            | NestedErrorClass::TransactionError,
-        ) => GQLSTATUS_GENERAL,
-    }
-}
-
 /// The fixed client message every trust boundary substitutes for an
 /// internal-class failure (ADR-0260, OPLANE_REQ-00340359): engine-internal,
 /// IO, storage and locked errors — and caught panic payloads — can carry
@@ -372,6 +332,21 @@ pub const INTERNAL_ERROR_INFO: ErrorInfo = ErrorInfo {
     retryable: false,
 };
 
+/// The storage family's classification: the internal code with the
+/// general GQLSTATUS — the store refused, not the statement.
+const STORAGE_ERROR_INFO: ErrorInfo = ErrorInfo {
+    gql_status: GQLSTATUS_GENERAL,
+    ..INTERNAL_ERROR_INFO
+};
+
+/// A constraint the write broke: the schema's validation-failed code.
+const CONSTRAINT_VALIDATION_FAILED_INFO: ErrorInfo = ErrorInfo {
+    neo4j_code: CONSTRAINT_VALIDATION_FAILED_CODE,
+    gql_status: GQLSTATUS_GENERAL,
+    stage: ErrorStage::Runtime,
+    retryable: false,
+};
+
 /// Classify a query-engine error (ADR-0307, single-sourced by ADR-0502 §2).
 /// Exhaustive on purpose: a new engine variant does not compile until it
 /// has a code, a GQLSTATUS, a stage and a retryable verdict — the match
@@ -389,11 +364,14 @@ pub const INTERNAL_ERROR_INFO: ErrorInfo = ErrorInfo {
 /// ```
 pub fn error_info(e: &Error) -> ErrorInfo {
     use ErrorStage::{Compile, Runtime};
-    match e {
+    // A located error classifies as the error it wraps (ADR-0800): peeled
+    // once here, so no arm below sees the wrapper.
+    match e.unlocated() {
+        Error::Located { .. } => unreachable!("unlocated() peels every Located"),
         // --- Compile class: the statement is rejected before any work. ---
         Error::Syntax(payload) => ErrorInfo {
             neo4j_code: SYNTAX_ERROR_CODE,
-            gql_status: stringly_gql_status(payload, GQLSTATUS_SYNTAX),
+            gql_status: stringly_gql_status(nested_error_class(payload), GQLSTATUS_SYNTAX),
             stage: Compile,
             retryable: false,
         },
@@ -431,15 +409,43 @@ pub fn error_info(e: &Error) -> ErrorInfo {
         // The function-argument validator's rejections share the DDL
         // argument class but are discovered while rows are produced, so live
         // fails the PULL — its own code and stage, not the DDL one's.
-        Error::ArgumentValue { .. } => ErrorInfo {
+        Error::ArgumentValue { fault, .. } => ErrorInfo {
             neo4j_code: ARGUMENT_VALUE_ERROR_CODE,
-            gql_status: GQLSTATUS_GENERAL,
+            gql_status: argument_fault_gql_status(*fault),
             stage: Runtime,
             retryable: false,
         },
-        Error::Type(_) | Error::TypeError(_) | Error::InvalidArgumentType(_) => ErrorInfo {
+        // A registered call failing its own signature: live fails the PULL
+        // with ProcedureCallFailed and its 42001 (probed 2026-11-20 on
+        // 2026.10.1 for both the temporal constructors' value rejections
+        // and `duration.between`'s non-temporal operands) — the one
+        // procedure-family site where the recorded GQLSTATUS is live's,
+        // not ADR-0565's compile-time syntax mapping.
+        Error::ProcedureCall(_) => ErrorInfo {
+            neo4j_code: PROCEDURE_CALL_FAILED_CODE,
+            gql_status: GQLSTATUS_PROCEDURE_CALL,
+            stage: Runtime,
+            retryable: false,
+        },
+        Error::Type(_)
+        | Error::TypeError(_)
+        | Error::InvalidArgumentType(_)
+        | Error::VectorDimensionMismatch { .. } => ErrorInfo {
             neo4j_code: TYPE_ERROR_CODE,
             gql_status: GQLSTATUS_TYPE,
+            stage: Runtime,
+            retryable: false,
+        },
+        // The temporal truncation unit-vs-kind rejection is one typed
+        // condition (REL8-2829, the `ArgumentValue`/`ArgumentFault`
+        // shape): the condition selects live's per-condition GQLSTATUS
+        // while the class, the code and the stage stay the type family's
+        // — live reports every shape as
+        // `Neo.ClientError.Statement.TypeError` (probed 2026-12-04 on
+        // 2026.10.1).
+        Error::TruncationUnit { condition, .. } => ErrorInfo {
+            neo4j_code: TYPE_ERROR_CODE,
+            gql_status: truncation_condition_gql_status(*condition),
             stage: Runtime,
             retryable: false,
         },
@@ -460,14 +466,28 @@ pub fn error_info(e: &Error) -> ErrorInfo {
             stage: Runtime,
             retryable: false,
         },
-        Error::UniquenessViolation { .. } => ErrorInfo {
-            neo4j_code: CONSTRAINT_VALIDATION_FAILED_CODE,
+        Error::UniquenessViolation { .. } => CONSTRAINT_VALIDATION_FAILED_INFO,
+        // A folder codec's refusal (ADR-0837) by its kind: a graph state
+        // the codec cannot express is the write's constraint failure; a
+        // folder file the codec cannot read is the store's, like any
+        // storage refusal.
+        Error::CodecRefused { error, .. } => match error.kind {
+            CodecErrorKind::Unsupported => CONSTRAINT_VALIDATION_FAILED_INFO,
+            CodecErrorKind::Malformed => STORAGE_ERROR_INFO,
+        },
+        Error::CodecUnresolved(_) => STORAGE_ERROR_INFO,
+        Error::Cancelled => ErrorInfo {
+            neo4j_code: TRANSACTION_TIMED_OUT_CODE,
             gql_status: GQLSTATUS_GENERAL,
             stage: Runtime,
             retryable: false,
         },
-        Error::Cancelled => ErrorInfo {
-            neo4j_code: TRANSACTION_TIMED_OUT_CODE,
+        Error::TimedOut { requested, .. } => ErrorInfo {
+            neo4j_code: if *requested {
+                TRANSACTION_TIMED_OUT_CLIENT_CONFIGURATION_CODE
+            } else {
+                TRANSACTION_TIMED_OUT_CODE
+            },
             gql_status: GQLSTATUS_GENERAL,
             stage: Runtime,
             retryable: false,
@@ -501,9 +521,47 @@ pub fn error_info(e: &Error) -> ErrorInfo {
             stage: Runtime,
             retryable: *retryable,
         },
-        Error::Semantic(payload) | Error::Execution(payload) => ErrorInfo {
+        // The typed wrong-kind index error reports what the stringly
+        // `Execution("WrongIndexType: …")` it replaced reported: the
+        // semantic family default, no nested class.
+        Error::WrongIndexType { .. } => ErrorInfo {
             neo4j_code: SEMANTIC_ERROR_CODE,
-            gql_status: stringly_gql_status(payload, GQLSTATUS_GENERAL),
+            gql_status: GQLSTATUS_GENERAL,
+            stage: Runtime,
+            retryable: false,
+        },
+        Error::Semantic(payload) | Error::Execution(payload) => {
+            let nested = nested_error_class(payload);
+            ErrorInfo {
+                // ADR-0502 §2: a nested class may carry its own Neo4j code
+                // instead of the family's `SemanticError` default — the
+                // one exception table, kept beside the vocabulary it reads
+                // (`nested_class`), so a new coded class is decided in one
+                // module.
+                neo4j_code: nested
+                    .and_then(nested_own_code)
+                    .unwrap_or(SEMANTIC_ERROR_CODE),
+                gql_status: stringly_gql_status(nested, GQLSTATUS_GENERAL),
+                // A refusal raised before the statement plans (a safe-mode
+                // rejection) is a compile-stage failure whatever its
+                // payload's family, so a Bolt RUN still fails on it.
+                stage: if nested.is_some_and(NestedErrorClass::fails_at_compile) {
+                    Compile
+                } else {
+                    Runtime
+                },
+                retryable: false,
+            }
+        }
+        // The creation condition is typed, so it carries its own row rather
+        // than a token the classifier recovers from the rendered message.
+        // Its client code is the constraint code every creation over
+        // violating data has always reported (the legacy
+        // `ConstraintVerificationFailed` class the bindings keep), and its
+        // documented GQLSTATUS is `50N11`.
+        Error::ConstraintCreationFailed { .. } => ErrorInfo {
+            neo4j_code: CONSTRAINT_VALIDATION_FAILED_CODE,
+            gql_status: GQLSTATUS_CONSTRAINT_CREATION_FAILED,
             stage: Runtime,
             retryable: false,
         },
@@ -512,303 +570,13 @@ pub fn error_info(e: &Error) -> ErrorInfo {
         // GQLSTATUS; the storage/IO/locked family has always ridden the GQL
         // general code on the HTTP wire, so it does here. ---
         Error::Internal(_) => INTERNAL_ERROR_INFO,
-        Error::Storage(_) | Error::Io(_) | Error::Locked(_) => ErrorInfo {
-            gql_status: GQLSTATUS_GENERAL,
-            ..INTERNAL_ERROR_INFO
-        },
+        Error::Storage(_)
+        | Error::Io(_)
+        | Error::Locked(_)
+        | Error::DestinationExists { .. }
+        | Error::StoreNotFound { .. } => STORAGE_ERROR_INFO,
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use relate_core::ErrorKind;
-    use ErrorStage::{Compile, Internal, Runtime};
-
-    /// The published internal row is exactly the row `error_info`
-    /// classifies an engine-internal failure under — the fact
-    /// [`INTERNAL_ERROR_INFO`] exists to single-source for the boundaries
-    /// that fail without an engine error.
-    #[test]
-    fn internal_error_info_is_error_infos_internal_row() {
-        assert_eq!(
-            error_info(&Error::Internal(String::new())),
-            INTERNAL_ERROR_INFO
-        );
-    }
-
-    /// The ADR-0307 table as it now lives here, one row per engine
-    /// variant: the Neo4j code and the compile/runtime/internal stage,
-    /// byte-identical to the table Bolt's failure tests pin over the wire.
-    #[test]
-    fn every_engine_variant_carries_its_adr_0307_code_and_stage() {
-        let rows: Vec<(Error, &str, ErrorStage)> = vec![
-            (Error::syntax("parse error"), SYNTAX_ERROR_CODE, Compile),
-            (
-                Error::procedure_not_found("dbms.noSuchProc"),
-                PROCEDURE_NOT_FOUND_CODE,
-                Compile,
-            ),
-            (
-                Error::parameters_missing(["p"]),
-                PARAMETER_MISSING_CODE,
-                Compile,
-            ),
-            (
-                Error::database_not_found("nosuchdb"),
-                DATABASE_NOT_FOUND_CODE,
-                Compile,
-            ),
-            (
-                Error::argument_error("bad options"),
-                ARGUMENT_ERROR_CODE,
-                Compile,
-            ),
-            (
-                Error::argument_value_kind(ErrorKind::NumberOutOfRange, "range() step"),
-                ARGUMENT_VALUE_ERROR_CODE,
-                Runtime,
-            ),
-            (Error::ty("expected number"), TYPE_ERROR_CODE, Runtime),
-            (Error::type_error("x"), TYPE_ERROR_CODE, Runtime),
-            (Error::invalid_argument_type("x"), TYPE_ERROR_CODE, Runtime),
-            (
-                Error::arithmetic(ArithmeticFailure::DivisionByZero),
-                ARITHMETIC_ERROR_CODE,
-                Runtime,
-            ),
-            (
-                Error::arithmetic(ArithmeticFailure::ModuloByZero),
-                ARITHMETIC_ERROR_CODE,
-                Runtime,
-            ),
-            (
-                Error::arithmetic(ArithmeticFailure::RoundingNecessary),
-                ARITHMETIC_ERROR_CODE,
-                Runtime,
-            ),
-            (
-                Error::uniqueness_violation("p_id"),
-                CONSTRAINT_VALIDATION_FAILED_CODE,
-                Runtime,
-            ),
-            (Error::cancelled(), TRANSACTION_TIMED_OUT_CODE, Runtime),
-            (Error::conflict(), OUTDATED_CODE, Runtime),
-            (
-                Error::capacity(7, 5),
-                TRANSACTION_OUT_OF_MEMORY_CODE,
-                Runtime,
-            ),
-            (
-                Error::capacity_wal_payload(67_108_864, Error::WAL_PAYLOAD_CAP_BYTES),
-                TRANSACTION_OUT_OF_MEMORY_CODE,
-                Runtime,
-            ),
-            (
-                Error::resource_limit(Error::CONCURRENT_LOGICAL_WORKSPACE_LIMIT, 16, true),
-                MEMORY_POOL_OUT_OF_MEMORY_CODE,
-                Runtime,
-            ),
-            (
-                Error::resource_limit(Error::CONCURRENT_LOGICAL_WORKSPACE_LIMIT, 16, false),
-                TRANSACTION_OUT_OF_MEMORY_CODE,
-                Runtime,
-            ),
-            (
-                Error::semantic("variable `n` not defined"),
-                SEMANTIC_ERROR_CODE,
-                Runtime,
-            ),
-            (
-                Error::execution("node ID exhausted"),
-                SEMANTIC_ERROR_CODE,
-                Runtime,
-            ),
-            (Error::internal("boom"), UNKNOWN_ERROR_CODE, Internal),
-            (Error::storage("/x"), UNKNOWN_ERROR_CODE, Internal),
-            (Error::io("os error 2"), UNKNOWN_ERROR_CODE, Internal),
-            (Error::Locked("/x".into()), UNKNOWN_ERROR_CODE, Internal),
-        ];
-        for (e, code, stage) in rows {
-            let i = error_info(&e);
-            assert_eq!(i.neo4j_code, code, "{e}");
-            assert_eq!(i.stage, stage, "{e}");
-        }
-    }
-
-    /// The drivers' transient test: a write-write conflict and a retryable
-    /// processing cap are the only retryable classes.
-    #[test]
-    fn only_the_transient_classes_are_retryable() {
-        let retryable = [
-            Error::conflict(),
-            Error::resource_limit(Error::CONCURRENT_LOGICAL_WORKSPACE_LIMIT, 16, true),
-        ];
-        let not_retryable = [
-            Error::syntax("x"),
-            Error::semantic("x"),
-            Error::argument_error("x"),
-            Error::parameter_missing("x"),
-            Error::database_not_found("x"),
-            Error::ty("x"),
-            Error::arithmetic(ArithmeticFailure::RoundingNecessary),
-            Error::uniqueness_violation("u"),
-            Error::cancelled(),
-            Error::capacity(7, 5),
-            // The non-retryable cap is a client memory refusal: retrying
-            // fails again.
-            Error::resource_limit(Error::CONCURRENT_LOGICAL_WORKSPACE_LIMIT, 16, false),
-            Error::execution("x"),
-            Error::internal("x"),
-            Error::storage("x"),
-            Error::io("x"),
-            Error::Locked("x".into()),
-        ];
-        for e in &retryable {
-            let i = error_info(e);
-            assert!(i.retryable, "{e}");
-        }
-        for e in &not_retryable {
-            let i = error_info(e);
-            assert!(!i.retryable, "{e}");
-        }
-    }
-
-    /// The GQLSTATUS column: the codes the repo's surfaces emit today —
-    /// the engine-documented codes for the fixed-namespace classes and the
-    /// typed classes HTTP maps, the GQL general code for every other
-    /// caller-facing class, the internal code for the engine-internal
-    /// failure.
-    #[test]
-    fn gql_status_is_the_code_the_surfaces_emit_today() {
-        let rows: Vec<(Error, &str)> = vec![
-            (Error::syntax("bad query"), GQLSTATUS_SYNTAX),
-            // A syntax error whose text merely resembles a typed class's
-            // token keeps the syntax code (ADR-0307).
-            (Error::syntax("ProcedureNotFound: dbms.x"), GQLSTATUS_SYNTAX),
-            (Error::procedure_not_found("dbms.x"), GQLSTATUS_SYNTAX),
-            (Error::parameter_missing("p"), GQLSTATUS_PARAMETER_MISSING),
-            (
-                Error::database_not_found("movies"),
-                GQLSTATUS_DATABASE_NOT_FOUND,
-            ),
-            (
-                Error::argument_error("InvalidIndexConfig"),
-                GQLSTATUS_GENERAL,
-            ),
-            (
-                Error::argument_value_kind(ErrorKind::NumberOutOfRange, "range() step"),
-                GQLSTATUS_GENERAL,
-            ),
-            (Error::ty("x"), GQLSTATUS_TYPE),
-            (Error::type_error("x"), GQLSTATUS_TYPE),
-            (Error::invalid_argument_type("x"), GQLSTATUS_TYPE),
-            (
-                Error::arithmetic(ArithmeticFailure::DivisionByZero),
-                GQLSTATUS_TYPE,
-            ),
-            (
-                Error::arithmetic(ArithmeticFailure::RoundingNecessary),
-                GQLSTATUS_GENERAL,
-            ),
-            (Error::uniqueness_violation("u"), GQLSTATUS_GENERAL),
-            (Error::cancelled(), GQLSTATUS_GENERAL),
-            (Error::conflict(), GQLSTATUS_GENERAL),
-            (Error::capacity(7, 5), GQLSTATUS_GENERAL),
-            (
-                Error::resource_limit(Error::CONCURRENT_LOGICAL_WORKSPACE_LIMIT, 16, true),
-                GQLSTATUS_GENERAL,
-            ),
-            (
-                Error::semantic("variable `n` not defined"),
-                GQLSTATUS_GENERAL,
-            ),
-            (Error::execution("node ID exhausted"), GQLSTATUS_GENERAL),
-            (Error::internal("boom"), GQLSTATUS_INTERNAL),
-            (Error::storage("/x"), GQLSTATUS_GENERAL),
-            (Error::io("os error 2"), GQLSTATUS_GENERAL),
-            (Error::Locked("/x".into()), GQLSTATUS_GENERAL),
-        ];
-        for (e, status) in rows {
-            let i = error_info(&e);
-            assert_eq!(i.gql_status, status, "{e}");
-        }
-    }
-
-    /// A nested `<Class>:` token in a still-stringly payload carries its
-    /// own documented GQLSTATUS (ADR-0116 §9), exactly the code HTTP's
-    /// envelope has always resolved through the same scan.
-    #[test]
-    fn a_nested_class_token_carries_its_own_gql_status() {
-        let rows: Vec<(Error, &str)> = vec![
-            (
-                Error::semantic("WriteOnReadOnlyAccessDatabase: No write operations are allowed"),
-                GQLSTATUS_WRITE_ON_READ_ONLY,
-            ),
-            (
-                Error::semantic("UnsupportedAdministrationCommand: CREATE DATABASE foo"),
-                GQLSTATUS_UNSUPPORTED_ADMINISTRATION_COMMAND,
-            ),
-            (
-                Error::semantic("DatabaseNotFound: Graph not found: movies"),
-                GQLSTATUS_DATABASE_NOT_FOUND,
-            ),
-            (
-                Error::execution("ConstraintVerificationFailed: duplicate"),
-                GQLSTATUS_GENERAL,
-            ),
-            // A recognized class without a class-specific code carries the
-            // general code, never the variant's own.
-            (Error::syntax("ArgumentError: x"), GQLSTATUS_GENERAL),
-            (Error::semantic("SyntaxError: x"), GQLSTATUS_SYNTAX),
-            // Lookalike tokens adopt nothing: the variant's own code.
-            (
-                Error::execution("while running: InvalidArgumentType: q"),
-                GQLSTATUS_GENERAL,
-            ),
-            (
-                Error::syntax("TypeError: not the typed class"),
-                GQLSTATUS_SYNTAX,
-            ),
-        ];
-        for (e, status) in rows {
-            let i = error_info(&e);
-            assert_eq!(i.gql_status, status, "{e}");
-        }
-    }
-
-    /// The canonical nested-class scan: the names the engine embeds are
-    /// recovered, lookalikes are not, and every recovered class renders
-    /// the token it was scanned from.
-    #[test]
-    fn nested_error_class_recovers_the_embedded_names() {
-        assert_eq!(
-            nested_error_class("ArgumentError: x"),
-            Some(NestedErrorClass::ArgumentError)
-        );
-        assert_eq!(
-            nested_error_class("outer context: ConstraintVerificationFailed: duplicate key"),
-            Some(NestedErrorClass::ConstraintVerificationFailed)
-        );
-        assert_eq!(
-            nested_error_class("outer: ConstraintValidationFailed: bad"),
-            Some(NestedErrorClass::ConstraintVerificationFailed)
-        );
-        assert_eq!(nested_error_class("no class here"), None);
-        assert_eq!(nested_error_class("nested ParameterMissing: p"), None);
-        assert_eq!(nested_error_class(""), None);
-    }
-
-    /// The closed vocabulary: every class in [`NestedErrorClass::ALL`] is
-    /// recovered from its own rendered token, so the enum, the scan and
-    /// the wire spelling cannot drift.
-    #[test]
-    fn every_nested_class_renders_its_embedded_token() {
-        for class in NestedErrorClass::ALL {
-            let token = class.as_str();
-            let scanned = nested_error_class(&format!("{token}: x"))
-                .unwrap_or_else(|| panic!("token {token} not recognized by the scan"));
-            assert_eq!(scanned.as_str(), token);
-        }
-    }
-}
+mod tests;

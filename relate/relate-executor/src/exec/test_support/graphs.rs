@@ -1,4 +1,6 @@
-//! Graph builders: the hub-and-fan and range-start fixtures, and the name-keyed `Builder`.
+//! Graph builders: the hub-and-fan, range-start, layered and star
+//! fixtures, the `build` pair, the person fixture, and the name-keyed
+//! `Builder`.
 use std::collections::BTreeMap;
 
 use relate_core::{NodeId, RelId, Value};
@@ -92,6 +94,41 @@ pub(crate) fn range_start_graph(prop: &str, values: &[Value]) -> Graph {
     g
 }
 
+/// A layered graph: `layers + 1` layers of `width` nodes, every node of
+/// one layer linked `R` to every node of the next — `width^k` walks of
+/// length `k` from any layer-0 seed, the count shapes' fan substrate.
+/// One definition shared by the frontier count suite and the kernel
+/// ratio guard.
+pub(crate) fn layered(layers: usize, width: usize) -> Graph {
+    let labels = vec![&["N"][..]; (layers + 1) * width];
+    let mut rels = Vec::with_capacity(layers * width * width);
+    for layer in 0..layers {
+        for from in 0..width {
+            for to in 0..width {
+                rels.push((layer * width + from, (layer + 1) * width + to, "R"));
+            }
+        }
+    }
+    build(&labels, &rels).graph
+}
+
+/// The shared-terminal star: `hubs` `:H` nodes, each reaching the same
+/// `terminals` `:T` nodes by both `A` and `B` — the hub-star kernel's
+/// per-hub combination shape. One definition shared by the footprint
+/// suite and the kernel ratio guard.
+pub(crate) fn star(hubs: usize, terminals: usize) -> Graph {
+    let mut labels = vec![&["H"][..]; hubs];
+    labels.extend(vec![&["T"][..]; terminals]);
+    let mut rels = Vec::with_capacity(hubs * terminals * 2);
+    for hub in 0..hubs {
+        for terminal in 0..terminals {
+            rels.push((hub, hubs + terminal, "A"));
+            rels.push((hub, hubs + terminal, "B"));
+        }
+    }
+    build(&labels, &rels).graph
+}
+
 /// A built graph and its node and relationship ids, by index.
 pub(crate) struct Built {
     pub graph: Graph,
@@ -128,6 +165,28 @@ pub(crate) fn build(labels: &[&[&str]], rels: &[(usize, usize, &str)]) -> Built 
     Built { graph, nodes, rels }
 }
 
+/// The ring `i -> i+1` with the chord `i -> i+7` over `total` nodes.
+fn ring_rels(total: usize) -> Vec<(usize, usize, &'static str)> {
+    (0..total)
+        .flat_map(|i| [(i, (i + 1) % total, "E"), (i, (i + 7) % total, "E")])
+        .collect()
+}
+
+/// `total` nodes on a ring (`i -> i+1`) with a chord (`i -> i+7`): nodes
+/// matching `is_p` carry `:P`, the rest `:N`. Ids are the indexes.
+pub(crate) fn ring_labelled(total: usize, is_p: impl Fn(usize) -> bool) -> Built {
+    let labels: Vec<&[&str]> = (0..total)
+        .map(|i| if is_p(i) { &["P"][..] } else { &["N"][..] })
+        .collect();
+    build(&labels, &ring_rels(total))
+}
+
+/// `n` nodes on a ring (`i -> i+1`) with a chord (`i -> i+7`); every fifth
+/// node is a `:P`, the rest `:N`. Ids are the indexes.
+pub(crate) fn ring(n: usize) -> Built {
+    ring_labelled(n, |i| i % 5 == 0)
+}
+
 /// Builds a graph in one write, keyed by the names tests give its nodes.
 pub(crate) struct Builder(Graph);
 
@@ -140,8 +199,7 @@ impl Builder {
 
     /// A node with `labels` and its name as `id`.
     pub(crate) fn node(&self, id: &str, labels: &[&str]) -> NodeId {
-        let props = BTreeMap::from([("id".into(), Value::String(id.into()))]);
-        self.create(labels, props)
+        self.prop_node(id, labels, &[])
     }
 
     /// A node with `labels`, its name as `id`, and extra properties.
@@ -182,4 +240,35 @@ impl Builder {
         self.0.commit_write();
         self.0
     }
+}
+
+/// `pairs` `A` nodes named `n0`, `n1`, … (`name` property), each with one
+/// `:E` edge to a `B` of its own: the grouped-key fixture the charge pins
+/// build their group tables from.
+pub(crate) fn named_a_to_b_pairs(pairs: usize) -> Graph {
+    let builder = Builder::new();
+    for i in 0..pairs {
+        let a = builder.prop_node(
+            &format!("a{i}"),
+            &["A"],
+            &[("name", Value::String(format!("n{i}").into()))],
+        );
+        let b = builder.node(&format!("b{i}"), &["B"]);
+        builder.edge(a, b);
+    }
+    builder.done()
+}
+
+/// One `:Person` with `firstName`/`lastName`/`ID` — the person fixture the
+/// path-fold suites share.
+pub(crate) fn person_named(g: &Graph, id: i64, first: &str, last: &str) -> NodeId {
+    g.create_node(
+        vec!["Person".into()],
+        BTreeMap::from([
+            ("firstName".into(), Value::String(first.into())),
+            ("lastName".into(), Value::String(last.into())),
+            ("ID".into(), Value::Int(id)),
+        ]),
+    )
+    .unwrap()
 }

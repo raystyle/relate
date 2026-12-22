@@ -18,6 +18,9 @@ license.workspace = true
 # child this port replaces lives on as `reference/dungeon.py` — the
 # iteration artifact the Rust source mirrors statement-for-statement.
 
+[lints]
+workspace = true
+
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }

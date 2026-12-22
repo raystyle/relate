@@ -1,0 +1,65 @@
+# The rows `relate --help` must gain against the pre-feature golden
+# (pre-feature-top-level-help.txt), one line each, byte for byte;
+# `{codecs}` splices the build's compiled snapshot codecs. A
+# `#[feature NAME]` .. `#[end]` block holds rows the final help gains only
+# when that cargo feature is on (the block's position is the rows' position
+# in the help); the reader keeps them under `cfg!(feature = NAME)` only.
+
+  import         Build a new database from CSV or Parquet files
+  feedback       File a GitHub issue about CLI friction, or manage the agent grant (enable, disable)
+  run            Run an installed extension action into a store the host owns
+  extension      Scaffold, install, check, list, or remove command extensions
+                       The store to open — never a URL: a remote store is a --load
+                       source
+  --timings     Append the per-statement timing line to --jsonl output (default off)
+  --snapshot-format F  Snapshot codec ({codecs}); empty dir or unbootstrapped vault
+                       F may also be an installed codec extension's format: the
+                       folder's files open as a live store; a folder store
+                       reopens with its recorded codec without F
+  --markdown-body-properties LIST  Markdown vault body properties (LIST or
+                       Label=LIST; entries separated by ';'; first bare, rest as
+                       ## sections; default: body)
+  --preview NAME[,NAME]  Preview feature opt-in (same grammar as
+                       RELATE_PREVIEW; additive with it and the store's
+                       relate.yaml preview list; see SHOW SETTINGS)
+  --durability-mode MODE  WAL durability (full|everysecond|snapshot; default full,
+                       RELATE_DURABILITY_MODE)
+                       Refuses growing writes only; reads and --read-only
+                       opens are not refused
+  --max-traversal-depth N  Largest explicit traversal hop bound (1-10000; default 500)
+                       A general enumeration query whose explicit hop bound
+                       exceeds this fails at admission with
+                       TraversalDepthExceeded (trail-mode shortest-path
+                       queries are exempt). This is a safety limit against
+                       excessive traversal work, not a database limit.
+                       Agent runs also stop at 64 KiB (RELATE_MAX_OUTPUT_BYTES)
+#[feature vortex-store]
+  --vortex-store      Attach the experimental Vortex columnar property store
+                       at open: point reads and the equality and
+                       aggregate lookups route to it, writes publish through
+                       its delta overlay; answers and the Cypher dialect are
+                       unchanged. Needs the vortex-store build feature; the
+                       same opt-in is RELATE_PREVIEW=vortex-store (then on for
+                       every open in the process).
+#[end]
+  --load SOURCE        Load a store's content from a .rl path, a directory, or an
+                       https URL. With :memory: (the default target) the source is
+                       turned into the in-memory store: a read-only open that releases
+                       the source after the load (nothing is held open or locked, so
+                       it can be deleted or opened writable underneath). With a
+                       --database path the source is cloned there and the store opens
+                       normally (the target must not exist yet). --read-only=live is
+                       refused
+                       An https URL is fetched to a private temp copy — a GitHub blob
+                       or raw link is rewritten to its raw form; a remote folder store
+                       is not supported. Nothing is kept: the memory target releases
+                       the copy after the load, a path target removes it after the
+                       clone
+                       refused for .rl, :memory:, and unbootstrapped vaults).
+                       Attach the value (--read-only=live); once per run.
+  --load-csv-max-bytes SIZE  Per-file LOAD CSV byte cap, 1 to 64 MiB (bytes, mb/mib/gb/gib; default 8 MiB; overrides RELATE_LOAD_CSV_MAX_BYTES)
+  --load-csv-remote    Allow LOAD CSV to fetch http(s) URLs (default denied; redirects followed, an https URL never downgrades; read under the per-file cap, --load-csv-max-bytes, default 8 MiB)
+  --history VALUE      Interactive shell history: a file path, in-memory or disable
+                       (default: .relate/history in a project with a .relate folder,
+                       else ~/.relate/history; RELATE_HISTORY)
+  --namespace NAME     Session namespace (neo4j|system; default neo4j)

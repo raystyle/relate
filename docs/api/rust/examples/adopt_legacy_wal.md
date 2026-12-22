@@ -24,4 +24,4 @@ cargo run -p relate --example adopt_legacy_wal -- /path/to/database
 
 The helper does not reset, replay, or move WAL/snapshot bytes. Reopen with
 `Database::open` only after adoption completes successfully; if a sync fails,
-inspect the `.cypherlite.lock` roles and retry after addressing the I/O error.
+inspect the `.relate.lock` roles and retry after addressing the I/O error.

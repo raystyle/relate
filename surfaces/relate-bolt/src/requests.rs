@@ -6,13 +6,13 @@
 //! gates and handlers over this vocabulary; the request-field decoders
 //! live in `fields.rs`.
 
-use crate::packstream::Pack;
+use crate::packstream::{DecodeClass, DecodeLimit, Pack};
 use crate::version::BoltVersion;
 
 /// The Bolt request messages (ADR-0315; the 5.x additions per
 /// ADR-0484): the one vocabulary the signature table and Neo4j's message
 /// class names derive from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Message {
     Hello,
     Goodbye,
@@ -78,10 +78,19 @@ impl Message {
     /// at every version, the 5.x additions (ADR-0484) only through the
     /// version's named derivation [`BoltVersion::speaks_5x`] — the one
     /// table a new spoken version extends, never a second equality here.
-    fn spoken_at(self, version: BoltVersion) -> bool {
+    pub(crate) fn spoken_at(self, version: BoltVersion) -> bool {
         match self {
             Message::Logon | Message::Logoff | Message::Telemetry => version.speaks_5x(),
-            _ => true,
+            Message::Hello
+            | Message::Goodbye
+            | Message::Reset
+            | Message::Run
+            | Message::Pull
+            | Message::Discard
+            | Message::Begin
+            | Message::Commit
+            | Message::Rollback
+            | Message::Route => true,
         }
     }
 
@@ -171,21 +180,39 @@ impl std::fmt::Display for Undecodable {
     }
 }
 
-/// A well-formed message over the decoded-value budget (ADR-0577): the
-/// decoder stopped at the limit, so `at_least` is a lower bound on its
-/// value count. `message` is the request the payload's structure tag names
+/// A well-formed message over the decode budget (ADR-0577, ADR-0579): the
+/// decoder stopped at the limit, so `at_least_bytes` is a lower bound on
+/// the size it decodes to. `message` is the request the payload's structure tag names
 /// at this connection's version, when it names one — read without
 /// decoding, so the session's ignore classifications still apply.
 pub(crate) struct OverBudget {
-    pub(crate) at_least: usize,
+    pub(crate) at_least_bytes: usize,
+    pub(crate) limit: DecodeLimit,
     pub(crate) bytes: usize,
     pub(crate) message: Option<Message>,
 }
 
 impl OverBudget {
+    /// The one constructor: the refusal of `payload` at `version`, naming
+    /// the request its structure tag reads as without decoding it.
+    pub(crate) fn of_payload(
+        at_least_bytes: usize,
+        limit: DecodeLimit,
+        payload: &[u8],
+        version: BoltVersion,
+    ) -> Self {
+        OverBudget {
+            at_least_bytes,
+            limit,
+            bytes: payload.len(),
+            message: crate::packstream::struct_tag(payload)
+                .and_then(|tag| Message::from_signature(tag, version)),
+        }
+    }
+
     /// The FAILURE text naming what was measured, the limit and the remedy.
     pub(crate) fn failure_text(&self) -> String {
-        crate::failures::value_limit_message(self.at_least, self.bytes)
+        crate::failures::decode_budget_message(self.at_least_bytes, self.limit, self.bytes)
     }
 
     /// Whether queued ahead of a batch's last RESET this message answers
@@ -208,6 +235,30 @@ impl OverBudget {
 pub(crate) enum Refused {
     Undecodable(Undecodable),
     OverBudget(OverBudget),
+}
+
+impl Refused {
+    /// Classify a decode failure through [`DecodeError::class`], the one
+    /// home of the split: the recoverable budget becomes a refusal of
+    /// `payload` at `version`; a fatal error is handed back.
+    pub(crate) fn from_decode(
+        error: crate::packstream::DecodeError,
+        payload: &[u8],
+        version: BoltVersion,
+    ) -> Result<Self, crate::packstream::DecodeError> {
+        match error.class() {
+            DecodeClass::OverBudget {
+                at_least_bytes,
+                limit,
+            } => Ok(Refused::OverBudget(OverBudget::of_payload(
+                at_least_bytes,
+                limit,
+                payload,
+                version,
+            ))),
+            DecodeClass::Fatal => Err(error),
+        }
+    }
 }
 
 /// Split a decoded message into its request and fields (ADR-0315), at the

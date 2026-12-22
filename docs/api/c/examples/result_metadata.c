@@ -121,6 +121,19 @@ int main(void) {
            relate_result_plan_ms(result),
            relate_result_execute_ms(result));
     relate_destroy_result(result);
+    result = NULL;
+
+    /* Plan-cache stage (ADR-0503, ADR-0687, ADR-0700): which stage served
+     * the statement -- "hit-template", "hit-raw-fastpath", "replan",
+     * "miss" or "bypassed". The string is result-owned, do not free. */
+    result = run(conn, "RETURN 1 AS n");
+    if (!result) return 1;
+    printf("plan_cache=%s\n", relate_result_plan_cache(result));
+    if (!relate_result_plan_cache(result)) {
+        fprintf(stderr, "expected non-NULL plan_cache outcome\n");
+        return 1;
+    }
+    relate_destroy_result(result);
 
     relate_disconnect(conn);
     relate_database_close(db);

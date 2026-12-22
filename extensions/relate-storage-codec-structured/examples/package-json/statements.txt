@@ -1,0 +1,9 @@
+MATCH (p:Package) OPTIONAL MATCH (p)-[:REQUIRES]->(d:Dependency)
+WITH p, d ORDER BY d.name
+RETURN p.name, p.version, collect(d.name + '@' + d.range) AS dependencies ORDER BY p.name
+
+MATCH (p:Package)-[:RUNS]->(s:Script {name: 'build'}) RETURN p.path, s.command ORDER BY p.path
+
+MATCH (p:Package {name: '@acme/web'})
+SET p.version = '1.3.0'
+CREATE (p)-[:REQUIRES]->(:Dependency {package: p.path, name: 'zod', range: '^3.23.8'})

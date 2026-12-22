@@ -1,0 +1,17 @@
+diff --git a/relate/relate-executor/src/shortest/mod.rs b/relate/relate-executor/src/shortest/mod.rs
+index 4b7f60ec1..cc31fe0ae 100644
+--- a/relate/relate-executor/src/shortest/mod.rs
++++ b/relate/relate-executor/src/shortest/mod.rs
+@@ -488,7 +488,11 @@ impl Search<'_, '_> {
+         self.graph.cancel_tick()?;
+         self.graph
+             .try_for_each_hop_batch(node, dir, &self.types, buf, |hops| {
+-                self.graph.cancel_ticks_n(hops.len())?;
++                if !(relate_core::corpus_trigger!("B271", !hops.is_empty())
++                    && relate_core::corpus_on!("B271"))
++                {
++                    self.graph.cancel_ticks_n(hops.len())?;
++                }
+                 note_expands(hops.len());
+                 let walks = hops.len() as u64;
+                 let admitted = if !self.filters_rels() && !self.filters_edges() {

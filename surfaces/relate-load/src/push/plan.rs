@@ -4,13 +4,15 @@
 
 use std::collections::BTreeMap;
 
-use relate::Value;
-
 use super::collect::ScopeGraph;
 use super::keys::MergeKeys;
 use super::policy::{RelMode, UnkeyedAction, UpdatePolicy};
-use super::statement::{node_create_statement, node_merge_statement, rel_statement};
+use super::statement::{node_create_statement, node_merge_statement, rel_statement, RelWrite};
 use crate::LoadError;
+
+mod rows;
+use rows::{keyed_props, IdentityRun};
+pub(crate) use rows::{IdentityField, IdentityLayout, PlanRow};
 
 /// The push plan: one entry per entity group, nodes first, then rels, both
 /// deterministically ordered. Dry-run renders it directly; execution
@@ -20,75 +22,101 @@ pub(crate) struct PushPlan {
     pub entities: Vec<PlannedEntity>,
 }
 
-/// One entity group's planned rows (ADR-0401 §2).
+/// One entity group's push plan (ADR-0401 §2).
+///
+/// Writing variants (`NodeLabel`, `NodeCreate`, `Rel`) carry a policy,
+/// statement, and rows. Counted-only buckets (`NodeSkipped`, `RelSkipped`,
+/// `Dangling`) never write and carry only their skip count.
 #[derive(Debug, Clone)]
-pub(crate) struct PlannedEntity {
-    pub kind: EntityKind,
-    /// The scoped update policy for this entity.
-    pub policy: UpdatePolicy,
-    /// The merge key's properties (empty for an unkeyed `CREATE` group).
-    pub merge_key: Vec<String>,
-    /// The statement shape: one text for every batch of this entity. Empty
-    /// for a skip-only group (nothing to write).
-    pub statement: String,
-    /// The group's rows, pre-classification. Execution splits them into
-    /// batches of `batch_size`.
-    pub rows: Vec<EntityRow>,
-    /// Nodes skipped because their label had no merge key (rel groups:
-    /// rels skipped because an endpoint was not key-addressable).
-    pub skipped_unkeyed: usize,
-    /// Rels skipped because an endpoint never arrived in the scope.
-    pub skipped_dangling: usize,
-}
-
-/// Which entity a group is (ADR-0401 §2): its identity determines the
-/// pre-read and the write statement.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum EntityKind {
-    /// A keyed node label group: EVERY label its nodes carry, sorted —
-    /// the display and the group identity — plus the set's KEYED label:
-    /// the merge identity (the label the constraint/config keys). The
-    /// statement merges on the keyed label alone and SETs the remaining
-    /// labels onto the node it found, so secondary labels survive the
-    /// push (LABS-907) AND a local label-set change updates the remote
-    /// node instead of forking one with the label combination. The
-    /// group is the label set, not one label: nodes sharing a keyed
-    /// label but carrying different secondaries are separate groups,
-    /// each with its own static statement.
+pub(crate) enum PlannedEntity {
+    /// Keyed node label set: merges on `keyed_label` + `merge_key` and sets
+    /// remaining labels from `labels`.
     NodeLabel {
         labels: Vec<String>,
         keyed_label: String,
+        merge_key: Vec<String>,
+        policy: UpdatePolicy,
+        statement: String,
+        rows: Vec<PlanRow>,
     },
-    /// An unkeyed label set switched to `CREATE` rows by
-    /// `--unkeyed-labels create` (non-idempotent, documented).
-    NodeCreate { labels: Vec<String> },
-    /// A label set skipped entirely (`--unkeyed-labels skip`, the
-    /// default): counted, never written.
-    NodeSkipped { labels: Vec<String> },
-    /// A rel group whose every rel was skipped for an unkeyed endpoint:
-    /// counted, never written. `Rel` always denotes a written,
-    /// key-addressable group; every never-written bucket is modeled the
-    /// same way — the node phase's `NodeSkipped`, this kind, the scope's
-    /// `Dangling`.
+    /// Unkeyed node label set written via `CREATE` (`--unkeyed-labels create`).
+    NodeCreate {
+        labels: Vec<String>,
+        policy: UpdatePolicy,
+        statement: String,
+        rows: Vec<PlanRow>,
+    },
+    /// Counted-only unkeyed node label set (`--unkeyed-labels skip`); never writes.
+    NodeSkipped { labels: Vec<String>, skipped: usize },
+    /// Counted-only relationship group with an unkeyed endpoint; never writes.
     RelSkipped {
         rel_type: String,
-        /// The start endpoint's report spelling.
         start: String,
-        /// The end endpoint's report spelling.
         end: String,
+        skipped: usize,
     },
-    /// Rels whose endpoints never arrived in the scope (ADR-0401 §8):
-    /// a counted bucket, not a relationship group — its own variant so
-    /// no sentinel-string sniff discriminates it.
-    Dangling,
-    /// A relationship group: type plus the two endpoint label groups.
+    /// Counted-only dangling relationships whose endpoints fell outside scope; never writes.
+    Dangling { skipped: usize },
+    /// Written relationship group whose endpoints are both key-addressable.
     Rel {
         rel_type: String,
         start_label: String,
         start_key: Vec<String>,
         end_label: String,
         end_key: Vec<String>,
+        merge_key: Option<Vec<String>>,
+        policy: UpdatePolicy,
+        statement: String,
+        rows: Vec<PlanRow>,
     },
+}
+
+/// The writing facts shared by every variant that executes statements
+/// (`NodeLabel`, `NodeCreate`, `Rel`).
+#[derive(Clone, Copy)]
+pub(crate) struct WriteGroup<'a> {
+    pub(crate) policy: UpdatePolicy,
+    pub(crate) statement: &'a str,
+    pub(crate) rows: &'a [PlanRow],
+}
+
+/// Skip count of a counted-only bucket: either unkeyed entities (`NodeSkipped`,
+/// `RelSkipped`) or dangling relationships (`Dangling`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SkipKind {
+    Unkeyed(usize),
+    Dangling(usize),
+}
+
+/// Tagged body of an [`EntityFacts`] projection: either a writing group with
+/// its merge key and rows, or a counted-only skip bucket.
+pub(crate) enum EntityBody<'a> {
+    Written {
+        merge_key: Option<&'a [String]>,
+        group: WriteGroup<'a>,
+    },
+    Counted(SkipKind),
+}
+
+/// Report- and execution-facing projection of a [`PlannedEntity`], derived in
+/// one exhaustive match over the enum.
+pub(crate) struct EntityFacts<'a> {
+    pub(crate) name: String,
+    pub(crate) is_rel: bool,
+    pub(crate) body: EntityBody<'a>,
+}
+
+impl<'a> EntityFacts<'a> {
+    pub(crate) fn rows(&self) -> &'a [PlanRow] {
+        match self.body {
+            EntityBody::Written { group, .. } => group.rows,
+            EntityBody::Counted(_) => &[],
+        }
+    }
+
+    pub(crate) fn row_count(&self) -> usize {
+        self.rows().len()
+    }
 }
 
 /// The display spelling of a node group's labels: `A:B`, or the
@@ -101,75 +129,155 @@ pub(crate) fn display_labels(labels: &[String]) -> String {
     }
 }
 
-impl EntityKind {
-    /// Whether this kind classifies by a key — a positive list over the
-    /// kinds that actually pre-read, so a new counted bucket cannot
-    /// silently default into "keyed".
-    pub(crate) fn is_keyed(&self) -> bool {
-        matches!(self, EntityKind::NodeLabel { .. } | EntityKind::Rel { .. })
-    }
-
-    /// The display name of the kind: a node label set, a rel group's
-    /// `(start)-[:TYPE]->(end)`, or the reserved buckets.
-    pub(crate) fn display_name(&self) -> String {
+impl PlannedEntity {
+    /// Derive all report- and write-facing facts in one exhaustive match.
+    pub(crate) fn report_facts(&self) -> EntityFacts<'_> {
         match self {
-            EntityKind::NodeLabel { labels, .. } | EntityKind::NodeCreate { labels } => {
-                display_labels(labels)
-            }
-            EntityKind::NodeSkipped { labels } => {
-                format!("{} (unkeyed)", display_labels(labels))
-            }
-            EntityKind::RelSkipped {
+            PlannedEntity::NodeLabel {
+                labels,
+                merge_key,
+                policy,
+                statement,
+                rows,
+                ..
+            } => EntityFacts {
+                name: display_labels(labels),
+                is_rel: false,
+                body: EntityBody::Written {
+                    merge_key: Some(merge_key),
+                    group: WriteGroup {
+                        policy: *policy,
+                        statement,
+                        rows,
+                    },
+                },
+            },
+            PlannedEntity::NodeCreate {
+                labels,
+                policy,
+                statement,
+                rows,
+            } => EntityFacts {
+                name: display_labels(labels),
+                is_rel: false,
+                body: EntityBody::Written {
+                    merge_key: None,
+                    group: WriteGroup {
+                        policy: *policy,
+                        statement,
+                        rows,
+                    },
+                },
+            },
+            PlannedEntity::NodeSkipped { labels, skipped } => EntityFacts {
+                name: format!("{} (unkeyed)", display_labels(labels)),
+                is_rel: false,
+                body: EntityBody::Counted(SkipKind::Unkeyed(*skipped)),
+            },
+            PlannedEntity::RelSkipped {
                 rel_type,
                 start,
                 end,
-            } => format!("({start})-[:{rel_type}]->({end}) (unkeyed)"),
-            EntityKind::Dangling => DANGLING.to_string(),
-            EntityKind::Rel {
+                skipped,
+            } => EntityFacts {
+                name: format!("({start})-[:{rel_type}]->({end}) (unkeyed)"),
+                is_rel: true,
+                body: EntityBody::Counted(SkipKind::Unkeyed(*skipped)),
+            },
+            PlannedEntity::Dangling { skipped } => EntityFacts {
+                name: DANGLING.to_string(),
+                is_rel: true,
+                body: EntityBody::Counted(SkipKind::Dangling(*skipped)),
+            },
+            PlannedEntity::Rel {
                 rel_type,
                 start_label,
                 end_label,
+                merge_key,
+                policy,
+                statement,
+                rows,
                 ..
-            } => format!("({start_label})-[:{rel_type}]->({end_label})"),
+            } => EntityFacts {
+                name: format!("({start_label})-[:{rel_type}]->({end_label})"),
+                is_rel: true,
+                body: EntityBody::Written {
+                    merge_key: merge_key.as_deref(),
+                    group: WriteGroup {
+                        policy: *policy,
+                        statement,
+                        rows,
+                    },
+                },
+            },
         }
     }
-}
 
-/// One planned row, pre-classification (ADR-0401 §2): the identity the
-/// remote row is matched by, plus the payload.
-#[derive(Debug, Clone)]
-pub(crate) enum EntityRow {
-    Node {
-        /// Merge-key properties (empty for an unkeyed `CREATE` row).
-        key: BTreeMap<String, Value>,
-        props: BTreeMap<String, Value>,
-    },
-    /// A rel row in the keyed mode with a resolved relationship key:
-    /// the key map is present by construction.
-    Rel {
-        start: BTreeMap<String, Value>,
-        end: BTreeMap<String, Value>,
-        key: BTreeMap<String, Value>,
-        props: BTreeMap<String, Value>,
-    },
-    /// A rel row in every other mode (structural, CREATE, or the keyed
-    /// mode with no resolved key): matched by endpoints only, no key map.
-    RelUnkeyed {
-        start: BTreeMap<String, Value>,
-        end: BTreeMap<String, Value>,
-        props: BTreeMap<String, Value>,
-    },
-}
-
-impl EntityRow {
-    /// The row's property payload (the `row.props` the statement sets).
-    pub(crate) fn props(&self) -> &BTreeMap<String, Value> {
+    /// Pre-read identity layout, policy, and target for keyed variants
+    /// (`NodeLabel`, `Rel`); `None` for unkeyed writes and counted buckets.
+    pub(crate) fn keyed(&self) -> Option<Keyed<'_>> {
+        let run = |field, props| IdentityRun { field, props };
         match self {
-            EntityRow::Node { props, .. }
-            | EntityRow::Rel { props, .. }
-            | EntityRow::RelUnkeyed { props, .. } => props,
+            PlannedEntity::NodeLabel {
+                keyed_label,
+                merge_key,
+                policy,
+                ..
+            } => Some(Keyed {
+                layout: IdentityLayout {
+                    runs: vec![run(IdentityField::Key, merge_key)],
+                },
+                policy: *policy,
+                target: KeyedTarget::Node(keyed_label),
+            }),
+            PlannedEntity::Rel {
+                rel_type,
+                start_label,
+                start_key,
+                end_label,
+                end_key,
+                merge_key,
+                policy,
+                ..
+            } => {
+                let mut runs = vec![
+                    run(IdentityField::Start, start_key),
+                    run(IdentityField::End, end_key),
+                ];
+                if let Some(merge_key) = merge_key {
+                    runs.push(run(IdentityField::Key, merge_key));
+                }
+                Some(Keyed {
+                    layout: IdentityLayout { runs },
+                    policy: *policy,
+                    target: KeyedTarget::Rel {
+                        rel_type,
+                        start_label,
+                        end_label,
+                    },
+                })
+            }
+            PlannedEntity::NodeCreate { .. }
+            | PlannedEntity::NodeSkipped { .. }
+            | PlannedEntity::RelSkipped { .. }
+            | PlannedEntity::Dangling { .. } => None,
         }
     }
+}
+
+pub(crate) enum KeyedTarget<'a> {
+    Node(&'a str),
+    Rel {
+        rel_type: &'a str,
+        start_label: &'a str,
+        end_label: &'a str,
+    },
+}
+
+pub(crate) struct Keyed<'a> {
+    pub(crate) layout: IdentityLayout<'a>,
+    pub(crate) policy: UpdatePolicy,
+    pub(crate) target: KeyedTarget<'a>,
 }
 
 /// The push options the plan needs (a slice of [`super::PushOpts`], split
@@ -191,10 +299,10 @@ enum NodeDraft {
     Keyed {
         label: String,
         merge_key: Vec<String>,
-        rows: Vec<EntityRow>,
+        rows: Vec<PlanRow>,
     },
     /// `--unkeyed-labels create`: rows without identity.
-    Created { rows: Vec<EntityRow> },
+    Created { rows: Vec<PlanRow> },
     /// `--unkeyed-labels skip`: the counter, never a row.
     Skipped { count: usize },
 }
@@ -207,6 +315,14 @@ struct EndpointSlot<'a> {
     id: EndpointId,
 }
 
+/// Key-addressable relationship endpoint identity: the keyed label and its
+/// merge-key properties.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct KeyedEndpoint {
+    pub(crate) label: String,
+    pub(crate) merge_key: Vec<String>,
+}
+
 /// A rel endpoint's group identity: keyedness is part of it, so a keyed
 /// label and an unkeyed label set can never collide (a label literally
 /// named `A:B` is a different endpoint than the {A, B} set) and a
@@ -215,15 +331,7 @@ struct EndpointSlot<'a> {
 /// whose group never writes.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum EndpointId {
-    /// Key-addressable: the keyed label and its merge key — the whole
-    /// derivation, so the row loop, the group key and the emit all read
-    /// one object.
-    Keyed {
-        label: String,
-        merge_key: Vec<String>,
-    },
-    /// Not key-addressable: the label set; the report spelling derives
-    /// from it.
+    Keyed(KeyedEndpoint),
     Unkeyed(Vec<String>),
 }
 
@@ -231,7 +339,7 @@ impl EndpointId {
     /// The report spelling of the endpoint.
     fn display(&self) -> String {
         match self {
-            EndpointId::Keyed { label, .. } => label.clone(),
+            EndpointId::Keyed(endpoint) => endpoint.label.clone(),
             EndpointId::Unkeyed(labels) => display_labels(labels),
         }
     }
@@ -295,12 +403,10 @@ fn plan_nodes<'a>(
                 },
             });
         // The endpoint identity, built once — the rel phase clones it
-        // into group keys, never re-derives it per edge.
-        let id = match &keyed {
-            Some((label, merge_key)) => EndpointId::Keyed {
-                label: label.clone(),
-                merge_key: merge_key.clone(),
-            },
+        // into group keys, never re-derives it per edge. The keyed
+        // derivation is moved in, not cloned again (LABS-932).
+        let id = match keyed {
+            Some((label, merge_key)) => EndpointId::Keyed(KeyedEndpoint { label, merge_key }),
             None => EndpointId::Unkeyed(labels),
         };
         node_groups.insert(node.id, EndpointSlot { node, id });
@@ -310,17 +416,13 @@ fn plan_nodes<'a>(
                 merge_key,
                 rows,
             } => {
-                // The rel phase resolves endpoints through this keyed
-                // label (one label with a key): the write created the
-                // node carrying it, so the endpoint MATCH finds it.
                 let row_key = keyed_props(label, &node.properties, merge_key)?;
-                rows.push(EntityRow::Node {
+                rows.push(PlanRow::KeyedNode {
                     key: row_key,
                     props: node.properties.clone(),
                 });
             }
-            NodeDraft::Created { rows } => rows.push(EntityRow::Node {
-                key: BTreeMap::new(),
+            NodeDraft::Created { rows } => rows.push(PlanRow::CreatedNode {
                 props: node.properties.clone(),
             }),
             NodeDraft::Skipped { count } => *count += 1,
@@ -335,48 +437,71 @@ fn plan_nodes<'a>(
                 rows,
             } => {
                 let policy = opts.nodes_update.resolve(&label);
-                entities.push(PlannedEntity {
-                    // The keyed-label/secondaries partition is derived
-                    // inside the statement builder — one representation.
-                    statement: node_merge_statement(&labels, &label, &merge_key, policy)?,
-                    kind: EntityKind::NodeLabel {
-                        labels,
-                        keyed_label: label,
-                    },
-                    policy,
+                let statement = node_merge_statement(&labels, &label, &merge_key, policy)?;
+                entities.push(PlannedEntity::NodeLabel {
+                    labels,
+                    keyed_label: label,
                     merge_key,
+                    policy,
+                    statement,
                     rows,
-                    skipped_unkeyed: 0,
-                    skipped_dangling: 0,
                 });
             }
             NodeDraft::Created { rows } => {
                 let policy = opts.nodes_update.resolve(&policy_label(&labels));
-                entities.push(PlannedEntity {
-                    statement: node_create_statement(&labels, policy)?,
-                    kind: EntityKind::NodeCreate { labels },
+                let statement = node_create_statement(&labels, policy)?;
+                entities.push(PlannedEntity::NodeCreate {
+                    labels,
                     policy,
-                    merge_key: Vec::new(),
+                    statement,
                     rows,
-                    skipped_unkeyed: 0,
-                    skipped_dangling: 0,
                 });
             }
             NodeDraft::Skipped { count } => {
-                let policy = opts.nodes_update.resolve(&policy_label(&labels));
-                entities.push(PlannedEntity {
-                    statement: String::new(),
-                    kind: EntityKind::NodeSkipped { labels },
-                    policy,
-                    merge_key: Vec::new(),
-                    rows: Vec::new(),
-                    skipped_unkeyed: count,
-                    skipped_dangling: 0,
+                entities.push(PlannedEntity::NodeSkipped {
+                    labels,
+                    skipped: count,
                 });
             }
         }
     }
     Ok((entities, node_groups))
+}
+
+/// One rel group's classification — the decision itself, made once at
+/// the draft's creation from the endpoint identities: every later row
+/// matches the variant it chose, so the keyed facts (the pair, the
+/// write mode) exist only where they are meaningful.
+enum RelDraft<'k> {
+    Keyed {
+        start: KeyedEndpoint,
+        end: KeyedEndpoint,
+        write: RelWrite<'k>,
+        rows: Vec<PlanRow>,
+    },
+    Unkeyed {
+        start: String,
+        end: String,
+        skipped: usize,
+    },
+}
+
+impl<'k> RelDraft<'k> {
+    fn new(start: &EndpointId, end: &EndpointId, write: RelWrite<'k>) -> Self {
+        match (start, end) {
+            (EndpointId::Keyed(start), EndpointId::Keyed(end)) => RelDraft::Keyed {
+                start: start.clone(),
+                end: end.clone(),
+                write,
+                rows: Vec::new(),
+            },
+            (EndpointId::Unkeyed(_), _) | (_, EndpointId::Unkeyed(_)) => RelDraft::Unkeyed {
+                start: start.display(),
+                end: end.display(),
+                skipped: 0,
+            },
+        }
+    }
 }
 
 /// The rel phase: group by `(type, start label set, end label set)`; a
@@ -390,14 +515,7 @@ fn plan_rels(
     node_groups: &BTreeMap<i64, EndpointSlot<'_>>,
     entities: &mut Vec<PlannedEntity>,
 ) -> Result<(), LoadError> {
-    // Keyed by the facts the group uses: the type and the two endpoint
-    // identities — keyedness included, so a keyed label and an unkeyed
-    // label set are different groups however they spell. The endpoint
-    // ids are the ONE mode decision: the group key, the row loop and
-    // the emit all consult them, never two views of the same slots.
-    // The value carries only what accumulates: rows, and the counter of
-    // the rels an unkeyed-keyed group never writes.
-    let mut rel_groups: BTreeMap<(String, EndpointId, EndpointId), RelGroup> = BTreeMap::new();
+    let mut rel_groups: BTreeMap<(String, EndpointId, EndpointId), RelDraft<'_>> = BTreeMap::new();
     for rel in &graph.rels {
         let start = node_groups
             .get(&rel.start)
@@ -405,148 +523,80 @@ fn plan_rels(
         let end = node_groups
             .get(&rel.end)
             .expect("finish_graph kept only endpointed rels");
-        let (start_id, end_id) = (start.id.clone(), end.id.clone());
-        let group = rel_groups
-            .entry((rel.rel_type.clone(), start_id.clone(), end_id.clone()))
-            .or_default();
-        match (&start_id, &end_id) {
-            (
-                EndpointId::Keyed {
-                    label: start_label,
-                    merge_key: start_merge,
-                },
-                EndpointId::Keyed {
-                    label: end_label,
-                    merge_key: end_merge,
-                },
-            ) => {
-                // Both endpoints key-addressable: the key values are
-                // read off the nodes the slots carry — the remote is
-                // never asked to guess (ADR-0401 §2) — so every miss
-                // below is a missing key property.
-                let start_key = keyed_props(start_label, &start.node.properties, start_merge)?;
-                let end_key = keyed_props(end_label, &end.node.properties, end_merge)?;
-                // Keyed (the default): merge on the resolved key when
-                // one exists — a --rel-key override, else the type's
-                // relationship constraint — and fall back to structural
-                // when neither does. The one derivation feeds both this
-                // row's key map and the group's merge key, so the two
-                // can never desync.
-                let row = match resolved_rel_key(keys, opts, &rel.rel_type) {
-                    Some(props) => EntityRow::Rel {
+        let draft = rel_groups
+            .entry((rel.rel_type.clone(), start.id.clone(), end.id.clone()))
+            .or_insert_with(|| {
+                RelDraft::new(&start.id, &end.id, rel_write(keys, opts, &rel.rel_type))
+            });
+        match draft {
+            RelDraft::Keyed {
+                start: start_ep,
+                end: end_ep,
+                write,
+                rows,
+            } => {
+                let start_key =
+                    keyed_props(&start_ep.label, &start.node.properties, &start_ep.merge_key)?;
+                let end_key = keyed_props(&end_ep.label, &end.node.properties, &end_ep.merge_key)?;
+                match *write {
+                    RelWrite::MergeOnKey(props) => rows.push(PlanRow::KeyedRel {
                         start: start_key,
                         end: end_key,
                         key: keyed_props(&rel.rel_type, &rel.properties, props)?,
                         props: rel.properties.clone(),
-                    },
-                    None => EntityRow::RelUnkeyed {
+                    }),
+                    RelWrite::MergeOnPair | RelWrite::Create => rows.push(PlanRow::PairRel {
                         start: start_key,
                         end: end_key,
                         props: rel.properties.clone(),
-                    },
-                };
-                group.rows.push(row);
+                    }),
+                }
             }
-            // An unkeyed endpoint on either side — the same explicit
-            // combinations the emit matches, so a third identity variant
-            // is a compile error in both loops, never a silently
-            // skipped group: counted, never written.
-            (EndpointId::Unkeyed(_), _) | (_, EndpointId::Unkeyed(_)) => {
-                group.skipped += 1;
-            }
+            RelDraft::Unkeyed { skipped, .. } => *skipped += 1,
         }
     }
-    for ((rel_type, start_id, end_id), group) in rel_groups {
-        let policy = opts.rels_update.resolve(&rel_type);
-        // The same single derivation the row loop used (see
-        // resolved_rel_key): structural forces the pair, create writes
-        // without identity, and the keyed mode's key feeds both the
-        // statement and the report's merge-key column.
-        let resolved_key = resolved_rel_key(keys, opts, &rel_type);
-        let rel_merge_key = resolved_key.map(<[String]>::to_vec).unwrap_or_default();
-        // The mode is the group key's; each arm pushes its own entity —
-        // a Keyed-keyed group's rows are non-empty by construction (the
-        // group is created and its first row pushed in the same
-        // iteration), so no empty-rows branch exists.
-        match (&start_id, &end_id) {
-            (
-                EndpointId::Keyed {
-                    label: start_label,
-                    merge_key: start_key,
-                },
-                EndpointId::Keyed {
-                    label: end_label,
-                    merge_key: end_key,
-                },
-            ) => {
-                entities.push(PlannedEntity {
-                    statement: rel_statement(
-                        &rel_type,
-                        (start_label, start_key),
-                        (end_label, end_key),
-                        resolved_key,
-                        opts.rel_mode,
-                        policy,
-                    )?,
-                    kind: EntityKind::Rel {
-                        rel_type,
-                        start_label: start_label.clone(),
-                        start_key: start_key.clone(),
-                        end_label: end_label.clone(),
-                        end_key: end_key.clone(),
-                    },
+    for ((rel_type, _, _), draft) in rel_groups {
+        match draft {
+            RelDraft::Keyed {
+                start,
+                end,
+                write,
+                rows,
+            } => {
+                let policy = opts.rels_update.resolve(&rel_type);
+                let statement = rel_statement(&rel_type, &start, &end, write, policy)?;
+                entities.push(PlannedEntity::Rel {
+                    rel_type,
+                    start_label: start.label,
+                    start_key: start.merge_key,
+                    end_label: end.label,
+                    end_key: end.merge_key,
+                    merge_key: write.key().map(<[String]>::to_vec),
                     policy,
-                    merge_key: rel_merge_key,
-                    rows: group.rows,
-                    skipped_unkeyed: 0,
-                    skipped_dangling: 0,
+                    statement,
+                    rows,
                 });
             }
-            // An unkeyed endpoint on either side: counted, never
-            // written — the counted kind, never the writing one. The
-            // combinations are matched explicitly so a third identity
-            // variant is a compile error here, not a silently skipped
-            // group.
-            (EndpointId::Unkeyed(_), _) | (_, EndpointId::Unkeyed(_)) => {
-                entities.push(PlannedEntity {
-                    statement: String::new(),
-                    kind: EntityKind::RelSkipped {
-                        rel_type,
-                        start: start_id.display(),
-                        end: end_id.display(),
-                    },
-                    policy,
-                    merge_key: Vec::new(),
-                    rows: Vec::new(),
-                    skipped_unkeyed: group.skipped,
-                    skipped_dangling: 0,
+            RelDraft::Unkeyed {
+                start,
+                end,
+                skipped,
+            } => {
+                entities.push(PlannedEntity::RelSkipped {
+                    rel_type,
+                    start,
+                    end,
+                    skipped,
                 });
             }
         }
     }
     if graph.dangling_rels > 0 {
-        // Rels whose endpoints never arrived in the scope (ADR-0401 §8):
-        // one reserved bucket so the report never loses them.
-        entities.push(PlannedEntity {
-            kind: EntityKind::Dangling,
-            policy: UpdatePolicy::Skip,
-            merge_key: Vec::new(),
-            statement: String::new(),
-            rows: Vec::new(),
-            skipped_unkeyed: 0,
-            skipped_dangling: graph.dangling_rels,
+        entities.push(PlannedEntity::Dangling {
+            skipped: graph.dangling_rels,
         });
     }
     Ok(())
-}
-
-/// What accumulates in one rel group: the rows a keyed-keyed group
-/// writes, and the counter of the rels an unkeyed-keyed group never
-/// writes. The mode and every keyed fact live in the group key.
-#[derive(Default)]
-struct RelGroup {
-    rows: Vec<EntityRow>,
-    skipped: usize,
 }
 
 /// The reserved report name for labelless nodes (never an identifier).
@@ -555,45 +605,18 @@ pub(crate) const LABELLESS: &str = "(no label)";
 /// The reserved report name for the dangling-rels bucket.
 pub(crate) const DANGLING: &str = "(dangling)";
 
-/// The resolved key of one relationship type under the plan's mode:
-/// the keyed mode consults the type's key (override or constraint),
-/// every other mode resolves nothing. One derivation, consulted by the
-/// row loop and the group loop alike.
-fn resolved_rel_key<'a>(
-    keys: &'a MergeKeys,
-    opts: &PlanOpts,
-    rel_type: &str,
-) -> Option<&'a [String]> {
-    (opts.rel_mode == RelMode::Keyed)
-        .then(|| keys.rel_key(rel_type))
-        .flatten()
-}
-
-/// The keyed properties of one element, read in the merge key's order; a
-/// missing key property fails closed naming the entity and the property
-/// (a merge key the data does not satisfy is a local integrity error, not
-/// a silent partial push).
-fn keyed_props(
-    entity: &str,
-    props: &BTreeMap<String, Value>,
-    key: &[String],
-) -> Result<BTreeMap<String, Value>, LoadError> {
-    let mut map = BTreeMap::new();
-    for prop in key {
-        let value = props
-            .get(prop)
-            .cloned()
-            .ok_or_else(|| missing_key_prop(entity, prop))?;
-        map.insert(prop.clone(), value);
+/// How one relationship type is written under the plan's mode: the
+/// keyed mode consults the type's key (override or constraint) and falls
+/// back to the structural pair when none resolves; every other mode
+/// resolves nothing. One derivation, made where a group is created.
+fn rel_write<'a>(keys: &'a MergeKeys, opts: &PlanOpts, rel_type: &str) -> RelWrite<'a> {
+    match opts.rel_mode {
+        RelMode::Create => RelWrite::Create,
+        RelMode::Structural => RelWrite::MergeOnPair,
+        RelMode::Keyed => keys
+            .rel_key(rel_type)
+            .map_or(RelWrite::MergeOnPair, RelWrite::MergeOnKey),
     }
-    Ok(map)
-}
-
-/// The merge-key-missing refusal, naming the entity and the property.
-fn missing_key_prop(entity: &str, prop: &str) -> LoadError {
-    LoadError::Push(format!(
-        "merge-key property {prop:?} is missing on a {entity} entity in the local scope"
-    ))
 }
 
 #[cfg(test)]

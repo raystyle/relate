@@ -6,4 +6,8 @@ license.workspace = true
 repository.workspace = true
 description = "Shared Cypher statement splitting and input-completeness scanning for Relate"
 
+[lints]
+workspace = true
+
 [dependencies]
+relate-core = { workspace = true }

@@ -18,7 +18,8 @@
 
 mod common;
 
-use common::{open_with_engine, rows, run};
+use common::fixtures::{open_with_engine, open_with_engine_gated};
+use common::rows::{rows, run};
 
 /// The f06 sample fixture, loaded from the fraud-qpp workload's own file
 /// (one source of truth; the compile-time path follows the
@@ -104,42 +105,43 @@ fn fraud_f03_to_f06_answer_identically_on_both_legs() {
     // generator is the fraud lane's, not a fixture file), shrunk to
     // three hops with one `test: false` decoy transaction the
     // per-state guards must exclude on both legs.
-    let queries = [
-        ("f03", f03),
-        ("f04", f04),
-        ("f05 on the needle ring", f05),
-        ("f06", f06),
-    ];
-    let mut nfa = open_with_engine("nfa");
+    const F05: &str = "f05 on the needle ring";
+    let queries = [("f03", f03), ("f04", f04), (F05, f05), ("f06", f06)];
+    let mut nfa = open_with_engine_gated("nfa", &[relate::PreviewFeature::SimplePathMode]);
     run(&mut nfa, FIXTURE_F06);
     run(&mut nfa, NEEDLE_RING);
-    let nfa_rows: Vec<Vec<Vec<relate::Value>>> =
-        queries.iter().map(|(_, q)| rows(&mut nfa, q)).collect();
+    let nfa_rows: std::collections::BTreeMap<&str, Vec<Vec<relate::Value>>> = queries
+        .iter()
+        .map(|(name, q)| (*name, rows(&mut nfa, q)))
+        .collect();
     drop(nfa);
 
-    let mut walk = open_with_engine("walk");
+    let mut walk = open_with_engine_gated("walk", &[relate::PreviewFeature::SimplePathMode]);
     run(&mut walk, FIXTURE_F06);
     run(&mut walk, NEEDLE_RING);
-    for ((name, query), nfa_rows) in queries.iter().zip(&nfa_rows) {
-        assert_identical(name, nfa_rows.clone(), rows(&mut walk, query));
+    let mut walk_rows = std::collections::BTreeMap::new();
+    for (name, query) in queries {
+        let answered = rows(&mut walk, query);
+        assert_identical(name, nfa_rows[name].clone(), answered.clone());
+        walk_rows.insert(name, answered);
     }
 
     // The oracle pin, on the forced rung's rows: the fixture's one
     // designed ring, exactly the answer oracle.json records for f06 —
     // nodes(p) lists the closed endpoint twice, so the ring column is
     // 1-2-3-4-1.
-    let f06_rows = &nfa_rows[3];
+    let f06_rows = &nfa_rows["f06"];
     assert_eq!(
         f06_rows,
         &vec![vec![
-            common::list(vec![
+            common::values::list(vec![
                 relate::Value::Int(1),
                 relate::Value::Int(2),
                 relate::Value::Int(3),
                 relate::Value::Int(4),
                 relate::Value::Int(1),
             ]),
-            common::list(
+            common::values::list(
                 [1000, 900, 810, 729]
                     .into_iter()
                     .map(relate::Value::Int)
@@ -151,16 +153,15 @@ fn fraud_f03_to_f06_answer_identically_on_both_legs() {
     // The needle ring, on both legs: the planted ring only — the
     // `test: false` decoy never rides (its date and decay rules pass, so
     // the per-state `test` guards are what exclude it).
-    let needle = vec![vec![common::strings(&[
+    let needle = vec![vec![common::values::strings(&[
         "needle-0", "needle-1", "needle-2", "needle-0",
     ])]];
     assert_eq!(
-        nfa_rows[2], needle,
+        nfa_rows[F05], needle,
         "forced-nfa: the needle ring and nothing else"
     );
     assert_eq!(
-        rows(&mut walk, f05),
-        needle,
+        walk_rows[F05], needle,
         "forced-walk: the needle ring and nothing else"
     );
 }
@@ -291,12 +292,15 @@ fn boundary_guard_shapes_answer_identically_on_both_legs() {
 /// record's `frontier.levels`), so the error is the rung's own.
 #[test]
 fn erroring_interior_guard_errors_on_both_legs() {
-    /// Whether any operator of the tree ran the frontier family — its
-    /// `frontier.levels > 0` engagement mark.
-    fn frontier_engaged(node: &relate::PlanNode) -> bool {
-        node.metrics.as_ref().is_some_and(|m| m.frontier.levels > 0)
-            || node.children.iter().any(frontier_engaged)
-    }
+    // Whether any operator of the tree ran the frontier family — its
+    // `frontier.levels > 0` engagement mark, asked through the
+    // family's predicate probe.
+    let frontier_engaged = |node: &relate::PlanNode| {
+        common::plan::find_node_where(node, |node| {
+            common::plan::metrics(node).is_some_and(|m| m.frontier.levels > 0)
+        })
+        .is_some()
+    };
 
     let seed = "CREATE \
                 (n0:N {id: 0, k: 1}), (n1:N {id: 1, k: 1}), (n2:N {id: 2, k: 1}), \
@@ -310,15 +314,15 @@ fn erroring_interior_guard_errors_on_both_legs() {
     let served = run(&mut nfa, &format!("PROFILE {}", shape("1")));
     assert!(!served.rows.is_empty(), "the evaluable guard answers");
     assert!(
-        frontier_engaged(common::plan(&served)),
+        frontier_engaged(common::plan::plan(&served)),
         "the forced leg serves the shape on the frontier rung"
     );
-    let nfa_class = common::error_class_literal(&mut nfa, &shape("1/0"));
+    let nfa_class = common::rows::error_class_literal(&mut nfa, &shape("1/0"));
     drop(nfa);
 
     let mut walk = open_with_engine("walk");
     run(&mut walk, seed);
-    let walk_class = common::error_class_literal(&mut walk, &shape("1/0"));
+    let walk_class = common::rows::error_class_literal(&mut walk, &shape("1/0"));
     assert_eq!(
         nfa_class, walk_class,
         "the legs raise the same error class for the erroring guard"
@@ -469,5 +473,43 @@ fn twelve_level_branching_reachability_counts_answer_without_enumeration() {
             elapsed < std::time::Duration::from_secs(10),
             "{query} took {elapsed:?} — the path enumeration is back"
         );
+    }
+}
+
+/// A quantified group predicate over a singleton declared after the group
+/// is decided per iteration against that singleton's final binding, and
+/// both forced legs answer identically: the frontier rung declines such a
+/// group (the walker answers on the `nfa` leg too).
+#[test]
+fn later_declared_group_predicate_answers_identically_on_both_legs() {
+    const CHAIN: &str = "CREATE (a:N {h:5})-[:R]->(b:N {h:1})-[:R]->(u:N {h:3})-[:R]->(:N {h:0})";
+    let queries = [
+        (
+            "MATCH ((a)-[e]->(b) WHERE u.h IS NULL)+ (u) RETURN count(*) AS c",
+            0,
+        ),
+        (
+            "MATCH ((a)-[e]->(b) WHERE u.h IS NOT NULL)+ (u) RETURN count(*) AS c",
+            6,
+        ),
+        (
+            "MATCH ((a)-[e]->(b) WHERE a.h > u.h)+ (u) RETURN count(*) AS c",
+            4,
+        ),
+        (
+            "MATCH (x)((:N)-[:R]->(:N) WHERE u.h > 2){1,2} (u) RETURN count(*) AS c",
+            2,
+        ),
+    ];
+    for engine in ["nfa", "walk"] {
+        let mut conn = open_with_engine(engine);
+        run(&mut conn, CHAIN);
+        for (query, expected) in queries {
+            assert_eq!(
+                rows(&mut conn, query),
+                vec![vec![relate::Value::Int(expected)]],
+                "{engine}: {query}"
+            );
+        }
     }
 }

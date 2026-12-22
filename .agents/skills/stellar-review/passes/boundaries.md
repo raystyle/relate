@@ -34,6 +34,13 @@ From the Review Questions:
 - For each new operator, clause arm, rung or kernel signature: does
   memory scale with output cardinality (e.g. returns `Vec<Row>`)? If so,
   name the breaker that bounds it (ADR-0555).
+- Does the diff add a new executor fast-path rung or bespoke
+  predicate/expression subset instead of composing existing physical
+  operators (`Scan`, `Filter`/`NodeBytecode`, `Expand`, `ExpandInto`,
+  `HashJoin`, `SemiMasker`, `Aggregate`)? Any new predicate compiler
+  beside `NodeBytecode` (ADR-0720) or any new bespoke fast-path rung
+  without an ADR justifying why composable operators cannot express it and
+  which rung it subsumes is a finding.
 
 From Flag Aggressively:
 
@@ -42,6 +49,8 @@ From Flag Aggressively:
   casts/`any`/`unknown`/optional params
 - copy-pasted logic instead of extracted helpers
 - bespoke helpers where a canonical utility already exists
+- new executor fast-path rungs or bespoke predicate subsets bypassing
+  `NodeBytecode` / composable physical operators
 - avoidable sequential async flow; partial-update logic that should be
   atomic
 

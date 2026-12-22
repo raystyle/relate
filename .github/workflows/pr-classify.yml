@@ -1,0 +1,76 @@
+name: PR classify
+
+# Every pull request — drafts included — carries three labels set by one
+# Rune (System One decision model) pass over its description, ADRs, and
+# diff: complexity:* (reviewer effort to verify correctness), risk:*
+# (blast radius if the change is wrong), and changelog:* (the ADR-0627
+# fragment kind to file — AGENTS.md sends a merging agent to that label
+# before the flip). Re-runs on every push and description edit; the
+# policy lives in scripts/pr_classify.py, never in the model, and this
+# lane only transports it. Labels are informational, never gates.
+on:
+  pull_request:
+    types: [opened, synchronize, ready_for_review, reopened, edited]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: pr-classify-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  classify:
+    runs-on: ubuntu-latest
+    # The script's own worst case: two 290s attempts plus a 60s retry
+    # sleep, plus the CA patch, checkout, and the gh calls — a typed
+    # ClassifyError beats a job killed mid-envelope.
+    timeout-minutes: 12
+    steps:
+      - name: Patch CVE-2026-111943 (eMudhra CA compromise)
+        if: runner.os == 'Linux'
+        run: |
+          if [ -f /etc/apt/apt-mirrors.txt ] && ! grep -q mirror.init7.net /etc/apt/apt-mirrors.txt; then
+            printf 'http://mirror.init7.net/ubuntu/\tpriority:0\n' | sudo tee -a /etc/apt/apt-mirrors.txt >/dev/null
+          fi
+          sudo apt-get update
+          sudo apt-get install --only-upgrade -y ca-certificates
+          sudo update-ca-certificates --fresh
+          # Post-condition (remediation assurance): the compromised root
+          # must be absent from the rebuilt store -- an on-path attacker
+          # replaying validly-signed metadata could otherwise make the
+          # upgrade a silent no-op behind a green check. A fixed runner
+          # image satisfies this too, so it never false-fails the lane.
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
+            echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
+            exit 1
+          fi
+          dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
+      # The classifier runs from the PR's BASE ref, never its head: this
+      # lane carries FIREWORKS_API_KEY and a write-scoped token, and the
+      # head's scripts/ is PR-authored. The script classifies the PR
+      # through the gh API — it never reads PR files off disk.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.base.sha }}
+      - name: Classify and label
+        env:
+          FIREWORKS_API_KEY: ${{ secrets.FIREWORKS_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -f scripts/pr_classify.py ]; then
+            echo "::notice::pr_classify is not on the base ref yet — the lane activates when the introducing PR merges"
+            exit 0
+          fi
+          python3 scripts/pr_classify.py \
+            --pr "${{ github.event.pull_request.number }}" \
+            --repo "${{ github.repository }}"

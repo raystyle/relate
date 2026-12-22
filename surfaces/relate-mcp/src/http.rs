@@ -206,8 +206,9 @@ fn handle_connection(
             (HttpResponse::error(400, message), drain)
         }
         AdmissionOutcome::Rejected { rejection, drain } => {
-            let mut response = HttpResponse::error(rejection.status, rejection.message);
-            response.headers = rejection.extra_headers;
+            let wire = rejection.into_wire();
+            let mut response = HttpResponse::error(wire.status, wire.message);
+            response.headers = wire.extra_headers;
             (response, drain)
         }
         AdmissionOutcome::Request { request, .. } => {
@@ -236,7 +237,7 @@ fn handle_connection(
         // The transport owns the socket, so it arms the short drain timeout
         // (the same shape as the HTTP surface's drain closure).
         stream.set_read_timeout(Some(REJECT_DRAIN_TIMEOUT))?;
-        drain_reader(&mut reader, drain, DEFAULT_MAX_BODY_BYTES);
+        drain_reader(&mut reader, drain, limits.max_body_bytes());
     }
     Ok(())
 }
@@ -257,6 +258,7 @@ mod tests {
                 ..McpServerConfig::default()
             },
         )
+        .unwrap()
     }
 
     const PING: &str = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;

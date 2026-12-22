@@ -1,12 +1,13 @@
 //! The percentile operand pool: one retained `f64` buffer per (group,
-//! operand expression), shared by every plain percentile call in that group
-//! that reads the same operand.
+//! operand expression), shared by every plain `percentileCont` call in that
+//! group that reads the same operand.
 //!
-//! A percentile only needs its operands as numbers, and every call over one
-//! operand sees the same sample, so k calls keep one 8-byte-per-row buffer
-//! instead of k `Value` buffers. The pool lives in the group's
-//! [`super::stream::GroupAccs`], so it is opened and dropped with the group
-//! and is never visible to another group key.
+//! A continuous percentile only needs its operands as numbers, and every
+//! call over one operand sees the same sample, so k calls keep one
+//! 8-byte-per-row buffer instead of k `Value` buffers. (`percentileDisc`
+//! answers an operand value, so it declines the pool.) The pool lives in
+//! the group's slot of its [`super::columns::AccTable`] column, so it is
+//! opened with the group and is never visible to another group key.
 
 use std::collections::BTreeMap;
 
@@ -14,105 +15,134 @@ use relate_core::{Result, Value};
 use relate_ir::Expr;
 
 use crate::eval::{eval, PercentileSample};
-use crate::overlay::{ExecGraph, RetainedTotal};
+use crate::overlay::ExecGraph;
 use crate::row::Row;
 
-/// One shared operand buffer.
-pub(super) struct OperandPool<'e> {
+use super::bill::GroupBill;
+
+/// One shared operand: what every group's buffer over it has in common.
+pub(super) struct PoolSite<'e> {
     operand: &'e Expr,
-    /// Whether every site reading the pool is lenient: only then does an
-    /// evaluation failure park instead of failing the statement (the one
-    /// rule, [`super::stream::GroupAccs::offer`]).
-    pub(super) lenient: bool,
-    sample: PercentileSample,
-    /// How many of the sample's numbers are already charged.
-    charged: usize,
-    /// Collecting ended: a non-numeric operand arrived (each reading call
-    /// reports its own `{name}() needs numbers` once its percentile argument
-    /// validated), or the failure was parked on the reading sites.
-    stopped: bool,
-    non_numeric: bool,
+    /// The indices of the sites that read this pool, assigned as
+    /// [`super::columns::AccTable::new`] routes them — the reverse edge of
+    /// the sites' pool reference, so a pool's failure parks its readers
+    /// without scanning every site. Whether the pool may park at all is
+    /// the readers' own lenience, read from them where it is needed.
+    pub(super) readers: Vec<usize>,
 }
 
-impl<'e> OperandPool<'e> {
-    pub(super) fn new(operand: &'e Expr, lenient: bool) -> Self {
+impl<'e> PoolSite<'e> {
+    /// A pool is born with the one site that first routed to it, so the
+    /// reverse edge of the sites' pool reference has no reader-less
+    /// spelling: a pool with no reader could never answer for its own
+    /// lenience.
+    pub(super) fn new(operand: &'e Expr, reader: usize) -> Self {
         Self {
             operand,
-            lenient,
-            sample: PercentileSample::default(),
-            charged: 0,
-            stopped: false,
-            non_numeric: false,
+            readers: vec![reader],
         }
-    }
-
-    /// The pool a fresh group starts from: same operand, empty buffer.
-    pub(super) fn open(&self) -> Self {
-        Self::new(self.operand, self.lenient)
     }
 
     /// Whether a call over `operand` reads this pool.
     pub(super) fn reads(&self, operand: &Expr) -> bool {
         self.operand == operand
     }
+}
 
-    /// Stop collecting: the failure was parked on the reading sites.
-    pub(super) fn stop(&mut self) {
-        self.stopped = true;
-    }
+pub(super) enum PoolState {
+    Open {
+        sample: PercentileSample,
+        charged: usize,
+    },
+    NonNumeric,
+    Parked,
+}
 
-    /// Offer one input row: evaluate the operand once and keep the number.
-    pub(super) fn offer(
-        &mut self,
-        graph: &ExecGraph<'_>,
-        row: &Row,
-        params: &BTreeMap<String, Value>,
-        cypher_version: Option<u32>,
-    ) -> Result<()> {
-        if self.stopped {
-            return Ok(());
-        }
-        graph.cancel_tick()?;
-        let value = eval(graph, row, self.operand, params, cypher_version)?;
-        if self.sample.offer(&value).is_err() {
-            self.stopped = true;
-            self.non_numeric = true;
-        }
-        Ok(())
-    }
-
-    /// Charge what the pool kept since the last settle to the aggregation's
-    /// running total: the buffer's growth, once, however many calls read it.
-    pub(super) fn settle(
-        &mut self,
-        graph: &ExecGraph<'_>,
-        total: &mut RetainedTotal,
-    ) -> Result<()> {
-        let len = self.sample.len();
-        if len > self.charged {
-            total.add_bytes(
-                graph,
-                crate::workspace::buffer_growth(self.charged, len, size_of::<f64>() as u64),
-            )?;
-            self.charged = len;
-        }
-        Ok(())
-    }
-
-    /// The group's resolved sample: sorted once, read by every call.
-    pub(super) fn finish(self) -> SortedPool {
-        SortedPool {
-            vals: self.sample.into_sorted(),
-            non_numeric: self.non_numeric,
+impl Default for PoolState {
+    fn default() -> Self {
+        Self::Open {
+            sample: PercentileSample::default(),
+            charged: 0,
         }
     }
 }
 
-/// A pool at resolve time: the ascending sample, and whether a non-numeric
-/// operand ended collecting.
-pub(super) struct SortedPool {
-    pub(super) vals: Vec<f64>,
-    pub(super) non_numeric: bool,
+impl PoolState {
+    pub(super) fn park(&mut self) {
+        if matches!(self, Self::Open { .. }) {
+            *self = Self::Parked;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn held(&self) -> usize {
+        match self {
+            Self::Open { sample, .. } => sample.len(),
+            Self::NonNumeric | Self::Parked => 0,
+        }
+    }
+
+    pub(super) fn offer_value(&mut self, value: &Value) {
+        let Self::Open { sample, .. } = self else {
+            return;
+        };
+        if sample.offer(value).is_err() {
+            *self = Self::NonNumeric;
+        }
+    }
+
+    pub(super) fn offer(
+        &mut self,
+        site: &PoolSite<'_>,
+        graph: &ExecGraph<'_>,
+        row: &Row,
+        params: &BTreeMap<String, Value>,
+    ) -> Result<()> {
+        if !matches!(self, Self::Open { .. }) {
+            return Ok(());
+        }
+        graph.cancel_tick()?;
+        let value = eval(graph, row, site.operand, params)?;
+        self.offer_value(&value);
+        Ok(())
+    }
+
+    pub(super) fn settle_with(
+        &mut self,
+        charge: impl FnOnce(usize, usize) -> Result<()>,
+    ) -> Result<()> {
+        let Self::Open { sample, charged } = self else {
+            return Ok(());
+        };
+        let len = sample.len();
+        if len > *charged {
+            charge(*charged, len)?;
+            *charged = len;
+        }
+        Ok(())
+    }
+
+    pub(super) fn settle(&mut self, graph: &ExecGraph<'_>, bill: &mut GroupBill) -> Result<()> {
+        self.settle_with(|charged, len| {
+            bill.add(
+                graph,
+                crate::workspace::buffer_growth(charged, len, size_of::<f64>() as u64),
+            )
+        })
+    }
+
+    pub(super) fn finish(self) -> SortedPool {
+        match self {
+            Self::Open { sample, .. } => SortedPool::Values(sample.into_sorted()),
+            Self::NonNumeric => SortedPool::NonNumeric,
+            Self::Parked => SortedPool::Values(Vec::new()),
+        }
+    }
+}
+
+pub(super) enum SortedPool {
+    Values(Vec<f64>),
+    NonNumeric,
 }
 
 /// Whether evaluating `operand` twice in one row gives one answer, so that
@@ -134,3 +164,7 @@ pub(super) fn shareable(operand: &Expr) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+#[path = "pool_tests.rs"]
+mod tests;

@@ -1,0 +1,5 @@
+# Default owners for everything
+* @acme/core
+
+/docs/ @acme/docs @acme/devrel
+*.rs @acme/rust

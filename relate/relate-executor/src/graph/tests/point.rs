@@ -85,7 +85,8 @@ fn point_index_dirty_drain_reposts_the_moved_point() {
     );
     // Move the point; the next seek drains the dirty mark and reposts.
     g.begin_write().unwrap();
-    g.set_property_node(node, "loc", point(7203, 100.0, 100.0));
+    g.set_property_node(node, "loc", point(7203, 100.0, 100.0))
+        .unwrap();
     g.commit_write();
     assert!(g
         .lookup_spatial_seek(&["P".into()], "loc", &near_origin, g.commit_ts())

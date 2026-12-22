@@ -4,15 +4,20 @@
 
 use relate::{Connection, Value};
 
-use crate::common::{connection, rows, run};
+use crate::common::fixtures::connection;
+use crate::common::rows::{rows, run};
 
 pub(crate) fn node_label(label: &str, enforced: &str) -> String {
     format!("ConstraintValidationFailed: node with label {label} must also have label {enforced}")
 }
 
-pub(crate) fn endpoint(enforced: &str) -> String {
+/// The endpoint-label failure on relationship `R` (id 0, the fixtures' one
+/// relationship): the end that lacks the label, the label, and what the
+/// endpoint node carries.
+pub(crate) fn endpoint(end: &str, enforced: &str, found: &str) -> String {
     format!(
-        "ConstraintValidationFailed: endpoint label presence verification failed: expected {enforced}"
+        "ConstraintValidationFailed: endpoint label presence verification failed: expected {enforced} \
+         on the {end} node of relationship type R (relationship id 0; the node has {found})"
     )
 }
 
@@ -107,3 +112,37 @@ pub(crate) const TARGET_LABEL: &str =
     "ALTER CURRENT GRAPH TYPE SET { (:B => {name :: STRING}), ()-[:R =>]->(:B) }";
 pub(crate) const TARGET_LABEL_EXISTENCE: &str =
     "CREATE CONSTRAINT r_tgt FOR (s)-[r:R]->(t) REQUIRE t:B";
+
+/// A property type violation by a STRING on node `id`, constraint `name`
+/// (label `P`, property `age`, declared `INTEGER`).
+pub(crate) fn typed_node(name: &str, id: i64) -> String {
+    crate::common::values::property_type(
+        name,
+        &format!("Node({id}) with label `P`"),
+        "age",
+        "INTEGER",
+        "STRING",
+    )
+}
+
+/// [`typed_node`] under the `TYPED` constraint, `p_age`.
+pub(crate) fn p_age(id: i64) -> String {
+    typed_node("p_age", id)
+}
+
+/// A property type violation by a STRING on relationship `id`, constraint
+/// `name` (type `R`, property `t`, declared `INTEGER`).
+pub(crate) fn typed_rel(name: &str, id: i64) -> String {
+    crate::common::values::property_type(
+        name,
+        &format!("Relationship({id}) with type `R`"),
+        "t",
+        "INTEGER",
+        "STRING",
+    )
+}
+
+/// [`typed_rel`] under the `REL_TYPED` constraint, `r_t`.
+pub(crate) fn r_t(id: i64) -> String {
+    typed_rel("r_t", id)
+}

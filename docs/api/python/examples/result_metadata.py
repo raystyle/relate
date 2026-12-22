@@ -43,6 +43,12 @@ def main():
     assert timed.execute_ms >= 0.0
     assert timed.parse_ms + timed.plan_ms + timed.execute_ms <= timed.elapsed_ms
 
+    # plan_cache (LABS-1120) describes the plan-cache outcome: "miss",
+    # "hit-template", "hit-raw-fastpath", "replan", or "bypassed".
+    assert timed.plan_cache in {"miss", "hit-template", "hit-raw-fastpath", "replan", "bypassed"}
+    again = db.execute("RETURN 1 AS n")
+    assert again.plan_cache == "hit-raw-fastpath"
+
     # column_types is the engine-reported per-column type (ADR-0224),
     # stamped from the first row; a result with no rows stamps ANY.
     typed = db.execute("RETURN 1 AS i, 'hi' AS s")

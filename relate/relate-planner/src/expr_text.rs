@@ -1,32 +1,38 @@
 //! Best-effort source spelling of a planner-IR expression, for diagnostics
-//! that must name the offending expression (the 42I28 importing-WITH
-//! message).
+//! that must name the offending expression:
 //!
-//! Every form whose operands the IR retains is rendered from those
-//! operands — including the carried modifiers (`IS NOT :: …`, `IS NOT
-//! NORMALIZED`, `IS NOT BEFORE …`) — so the quoted text is Cypher the query
-//! could have written. Two families are structural summaries instead of
-//! source text, because the IR keeps their tree and not their spelling:
-//! pattern forms (`(pattern)`) and subquery forms (`EXISTS { … }`); a
-//! literal the IR holds as an evaluated value renders as `<value>`. Callers
-//! prefer [`Projection::source_text`](relate_ir::Projection::source_text)
-//! when it exists, so these summaries are the synthetic-projection fallback.
+//! - [`expr_text`] renders general expressions for the 42I28 importing-WITH
+//!   message. Every form whose operands the IR retains is rendered from those
+//!   operands — including the carried modifiers (`IS NOT :: …`, `IS NOT
+//!   NORMALIZED`, `IS NOT BEFORE …`) — so the quoted text is Cypher the query
+//!   could have written. Two families are structural summaries instead of
+//!   source text, because the IR keeps their tree and not their spelling:
+//!   pattern forms (`(pattern)`) and subquery forms (`EXISTS { … }`); a
+//!   literal the IR holds as an evaluated value renders as `<value>`. Callers
+//!   prefer [`Projection::source_text`](relate_ir::Projection::source_text)
+//!   when it exists, so these summaries are the synthetic-projection fallback.
+//! - [`graph_call_text`] and [`graph_expr_text`] render graph-selector targets
+//!   for CE's `Attempted to access graph …` diagnostics (`USE` resolution and
+//!   expression checking): strings, variables, parameters, properties, and
+//!   function calls render as source, while any other shape degrades to CE's
+//!   `<dynamic>` stand-in.
 
-use relate_ir::{ChronoOp, Expr, LabelExpr, MapProjectionItem, QuantifierKind, TypeExpr};
-use relate_names::SmallName;
+use relate_ir::{Expr, LabelExpr, MapProjectionItem, QuantifierKind, TypeExpr};
+use relate_model::identifier::parameter_reference;
+use relate_names::FunctionName;
 
 /// Render `expr` the way the query spelled it, as far as the IR retains the
 /// spelling. Idempotent and allocation-light; recursion follows the arms
 /// below, which cover every variant either by rendering its operands or by
 /// naming its structural form.
-pub(crate) fn expr_text(expr: &Expr) -> String {
+pub fn expr_text(expr: &Expr) -> String {
     match expr {
         Expr::Null => "null".to_string(),
         Expr::Bool(value) => value.to_string(),
         Expr::Int(value) => value.to_string(),
         Expr::Float(value) => value.to_string(),
         Expr::String(value) => format!("'{value}'"),
-        Expr::Parameter(name) => format!("${name}"),
+        Expr::Parameter(name) => parameter_reference(name.as_str()),
         Expr::Variable(name) => name.to_string(),
         Expr::Star => "*".to_string(),
         Expr::CountStar => "count(*)".to_string(),
@@ -58,6 +64,14 @@ pub(crate) fn expr_text(expr: &Expr) -> String {
         Expr::List(items) => format!(
             "[{}]",
             items.iter().map(expr_text).collect::<Vec<_>>().join(", ")
+        ),
+        Expr::PathConstruct { elements } => format!(
+            "PATH [{}]",
+            elements
+                .iter()
+                .map(expr_text)
+                .collect::<Vec<_>>()
+                .join(", ")
         ),
         Expr::Map(pairs) => format!(
             "{{{}}}",
@@ -108,12 +122,16 @@ pub(crate) fn expr_text(expr: &Expr) -> String {
             "{} IS {}{} {}",
             expr_text(left),
             not_prefix(*negated),
-            chrono_op_text(*op),
+            op.as_str(),
             expr_text(right)
         ),
+        // The once-evaluated simple-CASE operand has no spelling of its own
+        // here: the arm predicates name it by this marker.
+        Expr::CaseOperand => "<case operand>".to_string(),
         Expr::Case {
             when_then,
             else_expr,
+            ..
         } => {
             let arms = when_then
                 .iter()
@@ -203,7 +221,6 @@ pub(crate) fn expr_text(expr: &Expr) -> String {
         Expr::CountSubquery { .. } => "COUNT { … }".to_string(),
         Expr::CollectSubquery { .. } => "COLLECT { … }".to_string(),
         Expr::PatternPred { .. } => "(pattern)".to_string(),
-        Expr::PatternComp { .. } => "[(pattern) | …]".to_string(),
         Expr::ShortestPath { all, .. } => {
             if *all {
                 "allShortestPaths(…)".to_string()
@@ -227,7 +244,7 @@ pub(crate) fn expr_text(expr: &Expr) -> String {
 
 /// Render a `graph.*` call as written for CE's `Attempted to access graph
 /// …` line (`graph.byName('neo4j')`).
-pub(crate) fn graph_call_text(name: &SmallName, args: &[Expr]) -> String {
+pub(crate) fn graph_call_text(name: &FunctionName, args: &[Expr]) -> String {
     let inner = args
         .iter()
         .map(graph_expr_text)
@@ -256,15 +273,6 @@ fn not_prefix(negated: bool) -> &'static str {
         "NOT "
     } else {
         ""
-    }
-}
-
-fn chrono_op_text(op: ChronoOp) -> &'static str {
-    match op {
-        ChronoOp::Before => "BEFORE",
-        ChronoOp::After => "AFTER",
-        ChronoOp::SameInstant => "SAME INSTANT",
-        ChronoOp::SameRepresentation => "SAME REPRESENTATION",
     }
 }
 
@@ -425,7 +433,7 @@ mod tests {
 
         let chrono = Expr::ChronoCompare {
             left: Box::new(var("a")),
-            op: ChronoOp::SameRepresentation,
+            op: relate_ir::ChronoOp::SameRepresentation,
             right: Box::new(var("b")),
             negated: true,
         };
@@ -434,8 +442,10 @@ mod tests {
         let label = Expr::LabelPredicate {
             expr: Box::new(var("n")),
             label_expr: LabelExpr::And(vec![
-                LabelExpr::Label(SmallName::from_name("A")),
-                LabelExpr::Not(Box::new(LabelExpr::Label(SmallName::from_name("B")))),
+                LabelExpr::Label(relate_names::SmallName::from_name("A")),
+                LabelExpr::Not(Box::new(LabelExpr::Label(
+                    relate_names::SmallName::from_name("B"),
+                ))),
             ]),
             strict: false,
         };

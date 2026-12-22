@@ -1,5 +1,5 @@
 //! Shared test helpers for the `procedure_rows` test modules (`mod.rs` and
-//! the `schema` module): run a built-in procedure against a graph and
+//! the family modules): run a built-in procedure against a graph and
 //! compare its rows.
 
 use std::collections::BTreeMap;
@@ -12,6 +12,19 @@ use crate::overlay::ExecGraph;
 
 pub(super) fn string(value: &str) -> Value {
     Value::String(value.into())
+}
+
+/// The `dbms.listCapabilities` rows' name column, in listing order —
+/// the capability tests' shared read (the twin of the facade suites'
+/// `first_column_strings`).
+pub(super) fn capability_names(rows: &[BTreeMap<String, Value>]) -> Vec<&str> {
+    rows.iter()
+        .map(|row| {
+            row["name"]
+                .as_string()
+                .expect("every capability row names itself")
+        })
+        .collect()
 }
 
 pub(super) fn rows(graph: &Graph, name: &str) -> Vec<BTreeMap<String, Value>> {

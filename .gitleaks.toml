@@ -1,0 +1,27 @@
+# Configuration for the per-PR secret scan (scripts/gitleaks-scan.sh, ADR-0981).
+# The default ruleset stays on; the allowlists below name the known
+# false positives from a full-history scan (13 findings, none a secret).
+title = "relate"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "HTTP API docs and examples show `curl -u user:password` against a local server with placeholder credentials"
+targetRules = ["curl-auth-user"]
+paths = ['''^docs/api/.*\.md$''']
+
+[[allowlists]]
+description = "A fake key constant in the structured codec's test: the value spells SECRET"
+targetRules = ["stripe-access-token"]
+regexes = ['''sk_live_51HxSECRETvalue''']
+
+[[allowlists]]
+description = "A public signature in the release-channel signing tests"
+targetRules = ["square-access-token"]
+paths = ['''^surfaces/relate-cli/src/release_channel/signing\.rs$''']
+
+[[allowlists]]
+description = "An API version string in a design note"
+targetRules = ["generic-api-key"]
+paths = ['''^docs/design/extension-system-findings\.md$''']

@@ -4,7 +4,7 @@ use crate::function_registry::{function_metas, FunctionMeta, CATALOG_ONLY_FUNCTI
 use crate::procedure_registry::BUILTIN_PROCEDURE_SIGNATURES;
 use indexmap::IndexMap;
 use relate_core::PreviewFeatures;
-use relate_front::KNOWN_FUNCTIONS;
+use relate_front::{KNOWN_FUNCTIONS, SYNTAX_FORM_FUNCTIONS};
 use relate_model::CypherValue;
 
 type Row = IndexMap<String, CypherValue>;
@@ -97,26 +97,32 @@ fn render_procedure_signature(name: &str, args: &[ProcArgMeta], returns: &[ProcA
 /// Every advertised function name, in catalog order, filtered by the preview
 /// set: the one derivation `function_catalog_rows` renders and the
 /// registry-coverage test compares its tables against, so the name sources
-/// and the listing predicate are spelled once.
+/// and the listing predicate are spelled once. Four sources, two classes:
+/// the callable registry rows (`KNOWN_FUNCTIONS`, the names the binder
+/// accepts) and three advertised-only sources — the grammar-form rows
+/// (`SYNTAX_FORM_FUNCTIONS`, reached only through their own syntax), the
+/// generated clock-access spellings and the catalog-only `graph.*` names.
 pub(crate) fn advertised_function_names(
     preview: PreviewFeatures,
 ) -> impl Iterator<Item = &'static str> {
     KNOWN_FUNCTIONS
         .iter()
+        .chain(SYNTAX_FORM_FUNCTIONS)
         .copied()
         .chain(relate_core::temporal::clock_spellings())
         .chain(CATALOG_ONLY_FUNCTIONS.iter().copied())
         .filter(move |&raw| relate_front::validate::function_passes_name_gate(raw, preview))
 }
 
-/// Build the function catalog as virtual rows, one per registry row in the
-/// known-function registry (`validate::KNOWN_FUNCTIONS`) that also backs
-/// function-call validation — so every callable built-in is discoverable
-/// and the catalog can't drift out of sync with what actually works. The
-/// clock-access spellings are generated from their own vocabulary (they are
-/// not registry entries) and the catalog-only `graph.*` names
-/// (`CATALOG_ONLY_FUNCTIONS`, CIP-230) ride beside them through the same
-/// renderer. A name with arity overloads (`range`, `round`, `coll.flatten`,
+/// Build the function catalog as virtual rows, one per name
+/// [`advertised_function_names`] yields: every callable registry row
+/// (`validate::KNOWN_FUNCTIONS`, the table that also backs function-call
+/// validation — so every callable built-in is discoverable and the catalog
+/// can't drift out of sync with what actually binds), plus the
+/// grammar-form rows (`validate::SYNTAX_FORM_FUNCTIONS`, listed but reached
+/// only through their own syntax), the clock-access spellings (generated
+/// from their own vocabulary) and the catalog-only `graph.*` names
+/// (`CATALOG_ONLY_FUNCTIONS`, CIP-230), all through the same renderer. A name with arity overloads (`range`, `round`, `coll.flatten`,
 /// …) contributes one row per signature (CIP-113).
 ///
 /// `preview` is the store-level preview-feature set (ADR-0371, ADR-0497): a
@@ -131,7 +137,7 @@ pub fn function_catalog_rows(preview: PreviewFeatures) -> Vec<Row> {
             // Every advertised name owns at least one registry row; the
             // pairing is pinned by
             // `the_metadata_tables_cover_exactly_the_advertised_registry`.
-            assert!(
+            relate_core::invariant!(
                 !metas.is_empty(),
                 "no function_registry row for advertised `{raw}`"
             );
@@ -250,7 +256,10 @@ fn procedure_row(signature: &crate::procedure_registry::ProcSignature) -> Row {
         "description".into(),
         CypherValue::Str(signature.description.to_string()),
     );
-    r.insert("mode".into(), CypherValue::Str(signature.mode.to_string()));
+    r.insert(
+        "mode".into(),
+        CypherValue::Str(signature.mode.as_str().to_string()),
+    );
     r.insert(
         "worksOnSystem".into(),
         CypherValue::Bool(signature.works_on_system),

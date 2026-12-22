@@ -1,17 +1,36 @@
 use super::*;
-use crate::vfs::{BundleVfs, NativeVfs, VfsMeta};
+use crate::vfs::{BundleVfs, NativeVfs, VfsFile, VfsMeta};
 use std::io::SeekFrom;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 #[path = "tests/encoded.rs"]
 mod encoded;
+#[path = "tests/follow.rs"]
+mod follow;
+#[path = "tests/lifecycle.rs"]
+mod lifecycle;
+#[path = "tests/model_check_encoded.rs"]
+mod model_check_encoded;
+#[path = "tests/model_check_wal.rs"]
+mod model_check_wal;
+#[path = "tests/older_magic.rs"]
+mod older_magic;
 #[path = "tests/ontology_magic.rs"]
 mod ontology_magic;
+#[path = "tests/open.rs"]
+mod open;
 #[path = "tests/payload_cap.rs"]
 mod payload_cap;
 #[path = "tests/undecodable.rs"]
 mod undecodable;
+
+/// First eight bytes of a segment file: its identity magic.
+fn segment_magic(vfs: &dyn Vfs, path: &str) -> [u8; 8] {
+    crate::vfs::read_to_vec(vfs, path).unwrap()[..8]
+        .try_into()
+        .unwrap()
+}
 
 fn write_frame(vfs: &dyn Vfs, path: &str, payload: &[u8]) {
     let mut f = vfs.open(path, VfsOpen::append_create()).unwrap();
@@ -19,6 +38,41 @@ fn write_frame(vfs: &dyn Vfs, path: &str, payload: &[u8]) {
         .unwrap();
     f.write_all(&(payload.len() as u32).to_le_bytes()).unwrap();
     f.write_all(payload).unwrap();
+}
+
+fn ontology_set() -> RedoOp {
+    RedoOp::OntologySet {
+        database: "neo4j".into(),
+        spec: "{}".into(),
+    }
+}
+
+fn ontology_drop() -> RedoOp {
+    RedoOp::OntologyDrop {
+        database: "neo4j".into(),
+    }
+}
+
+/// A `wal/` directory whose one segment heads with the pre-ADR-0735
+/// ontology magic (`MDBWAL02`) and holds a single frame of `ops` at lsn 1.
+fn seed_legacy_mdbwal02(ops: Vec<RedoOp>) -> Arc<MemoryVfs> {
+    let payload = serde_json::to_vec(&WalRecord {
+        lsn: 1,
+        commit_ts: 1,
+        ops,
+    })
+    .unwrap();
+    let vfs = Arc::new(MemoryVfs::new());
+    vfs.create_dir_all("wal").unwrap();
+    write_magic(
+        &*vfs,
+        "wal/00000001.log",
+        SegmentMagic::PrePackedOntology.bytes(),
+        true,
+    )
+    .unwrap();
+    write_frame(&*vfs, "wal/00000001.log", &payload);
+    vfs
 }
 
 fn write_header(vfs: &dyn Vfs, path: &str, len: u32) {
@@ -266,160 +320,6 @@ fn pull_identity_remote_id_and_property_values_are_not_local_ids() {
 }
 
 #[test]
-fn wal_torn_closed_tail_is_trimmed_but_existing_magic_must_be_complete() {
-    // A relaxed (snapshot) rotate skips the barrier, so a torn suffix can land
-    // on a just-rotated *closed* segment. Recovery keeps the intact prefix and
-    // trims the torn 2-byte suffix instead of failing closed.
-    let vfs = Arc::new(MemoryVfs::new());
-    write_magic(&*vfs, "00000001.log", MAGIC, true).unwrap();
-    vfs.open("00000001.log", VfsOpen::append_create())
-        .unwrap()
-        .write_all(&[1, 2])
-        .unwrap();
-    write_magic(&*vfs, "00000002.log", MAGIC, true).unwrap();
-
-    let wal = Wal::open(Arc::clone(&vfs) as Arc<dyn Vfs>, "", 0).unwrap();
-    assert!(wal.replay(0).unwrap().is_empty());
-    assert_eq!(
-        vfs.metadata("00000001.log").unwrap().len,
-        MAGIC.len() as u64,
-        "closed torn suffix must be trimmed to the committed prefix"
-    );
-
-    // A previously existing segment whose magic is empty or an incomplete
-    // non-frame prefix is still corruption: only a *complete* magic is normal.
-    for prefix in [b"".as_slice(), b"MDBWAL".as_slice()] {
-        let vfs = Arc::new(MemoryVfs::new());
-        vfs.open("00000001.log", VfsOpen::create_truncate())
-            .unwrap()
-            .write_all(prefix)
-            .unwrap();
-        assert!(Wal::open(vfs, "", 0).is_err());
-    }
-}
-
-#[test]
-fn wal_in_range_truncated_closed_payload_trims_suffix_and_preserves_prefix() {
-    let vfs = Arc::new(MemoryVfs::new());
-    let mut wal = Wal::open(Arc::clone(&vfs) as Arc<dyn Vfs>, "wal", 0).unwrap();
-    append_n(&mut wal, 2);
-    wal.rotate().unwrap();
-    let path = "wal/00000001.log";
-    let committed = crate::vfs::read_to_vec(&*vfs, path).unwrap();
-
-    // A complete in-range header whose declared payload runs past physical EOF
-    // in a *closed* segment is a torn suffix (relaxed rotate), not bitrot.
-    write_header(&*vfs, path, 64); // Within the cap, beyond the closed file's end.
-    vfs.open(path, VfsOpen::append_create())
-        .unwrap()
-        .write_all(b"partial")
-        .unwrap();
-    let corrupted = crate::vfs::read_to_vec(&*vfs, path).unwrap();
-    assert!(corrupted.len() > committed.len());
-
-    // The existing handle neither errors nor treats the torn suffix as a
-    // commit: replay and a bounded record read both return the intact committed prefix.
-    assert_eq!(
-        wal.replay(0)
-            .unwrap()
-            .iter()
-            .map(|r| r.lsn)
-            .collect::<Vec<_>>(),
-        vec![1, 2]
-    );
-    assert_eq!(
-        wal.records_after(0, 2)
-            .unwrap()
-            .iter()
-            .map(|r| r.lsn)
-            .collect::<Vec<_>>(),
-        vec![1, 2]
-    );
-    drop(wal);
-
-    // Reopen succeeds and atomically trims the damaged suffix back to the
-    // committed prefix; the intact records still replay.
-    let recovered = Wal::open(Arc::clone(&vfs) as Arc<dyn Vfs>, "wal", 0).unwrap();
-    assert_eq!(
-        recovered
-            .replay(0)
-            .unwrap()
-            .iter()
-            .map(|r| r.lsn)
-            .collect::<Vec<_>>(),
-        vec![1, 2]
-    );
-    assert_eq!(crate::vfs::read_to_vec(&*vfs, path).unwrap(), committed);
-}
-
-#[test]
-fn wal_repairs_incomplete_active_tail_before_append_on_native_and_memory() {
-    fn check(vfs: Arc<dyn Vfs>) {
-        let mut wal = Wal::open(Arc::clone(&vfs), "wal", 0).unwrap();
-        append_n(&mut wal, 2);
-        drop(wal);
-        let path = "wal/00000001.log";
-        write_header(&*vfs, path, 12);
-        vfs.open(path, VfsOpen::append_create())
-            .unwrap()
-            .write_all(b"{")
-            .unwrap();
-        let mut reopened = Wal::open(Arc::clone(&vfs), "wal", 0).unwrap();
-        assert_eq!(reopened.replay(0).unwrap().len(), 2);
-        assert_eq!(reopened.append_commit(3, &[]).unwrap(), 3);
-        assert_eq!(
-            reopened
-                .replay(0)
-                .unwrap()
-                .iter()
-                .map(|r| r.lsn)
-                .collect::<Vec<_>>(),
-            vec![1, 2, 3]
-        );
-        assert_eq!(reopened.records_after(0, 10).unwrap().len(), 3);
-        drop(reopened);
-        assert_eq!(
-            Wal::open(vfs, "wal", 0).unwrap().replay(0).unwrap().len(),
-            3
-        );
-    }
-    check(Arc::new(MemoryVfs::new()));
-    let dir = tempfile::tempdir().unwrap();
-    check(Arc::new(NativeVfs::new(dir.path())));
-}
-
-/// ADR-0098: the shared atomic writer must never follow a pre-existing
-/// temp-path symlink.
-#[cfg(unix)]
-#[test]
-fn wal_repair_does_not_overwrite_temp_symlink_target() {
-    use std::os::unix::fs::symlink;
-
-    let dir = tempfile::tempdir().unwrap();
-    let vfs = Arc::new(NativeVfs::new(dir.path()));
-    let mut wal = Wal::open(Arc::clone(&vfs) as Arc<dyn Vfs>, "wal", 0).unwrap();
-    append_n(&mut wal, 2);
-    drop(wal);
-    let path = "wal/00000001.log";
-    write_header(&*vfs, path, 12);
-    vfs.open(path, VfsOpen::append_create())
-        .unwrap()
-        .write_all(b"{")
-        .unwrap();
-    let sentinel = dir.path().join("sentinel");
-    std::fs::write(&sentinel, b"do not truncate me").unwrap();
-    let tmp = dir.path().join("wal/00000001.log.tmp");
-    symlink(&sentinel, &tmp).unwrap();
-
-    let mut repaired = Wal::open(Arc::clone(&vfs) as Arc<dyn Vfs>, "wal", 0).unwrap();
-    assert_eq!(std::fs::read(&sentinel).unwrap(), b"do not truncate me");
-    assert_eq!(std::fs::read_link(&tmp).unwrap(), sentinel);
-    assert_eq!(repaired.replay(0).unwrap().len(), 2);
-    assert_eq!(repaired.append_commit(3, &[]).unwrap(), 3);
-    assert_eq!(repaired.replay(0).unwrap().len(), 3);
-}
-
-#[test]
 fn wal_short_active_header_replays_prefix_and_is_removed() {
     let vfs = Arc::new(MemoryVfs::new());
     let mut wal = Wal::open(Arc::clone(&vfs) as Arc<dyn Vfs>, "", 0).unwrap();
@@ -433,6 +333,22 @@ fn wal_short_active_header_replays_prefix_and_is_removed() {
     assert_eq!(wal.replay(0).unwrap().len(), 1);
     wal.append_commit(2, &[]).unwrap();
     assert_eq!(wal.replay(0).unwrap().len(), 2);
+}
+
+/// The WAL image two relaxed rotations leave when the second rotation's
+/// closed segment lost its contents: segment 1 holds record 1, closed
+/// segment 2 is empty, and active segment 3 is empty.
+fn wal_with_empty_closed_segment() -> Arc<MemoryVfs> {
+    let vfs = Arc::new(MemoryVfs::new());
+    let mut wal = Wal::open(Arc::clone(&vfs) as Arc<dyn Vfs>, "wal", 0).unwrap();
+    wal.append_record(1, &[]).unwrap();
+    wal.rotate_relaxed().unwrap();
+    wal.append_record(2, &[]).unwrap();
+    wal.rotate_relaxed().unwrap();
+    drop(wal);
+    vfs.open("wal/00000002.log", VfsOpen::create_truncate())
+        .unwrap();
+    vfs
 }
 
 struct AppendFaultVfs {
@@ -606,8 +522,8 @@ fn failed_rotate_short_magic_recovers_only_verified_highest_segment() {
         .unwrap_err()
         .to_string()
         .contains("partial frame"));
-    assert_eq!(wal.inner.seg_id, 1);
-    assert!(wal.inner.closed.is_empty());
+    assert_eq!(wal.active_seg_id(), Some(1));
+    assert!(!wal.has_closed_segments());
     assert_eq!(
         crate::vfs::read_to_vec(&vfs.inner, "wal/00000002.log").unwrap(),
         &MAGIC[..2]
@@ -629,94 +545,6 @@ fn failed_rotate_short_magic_recovers_only_verified_highest_segment() {
     assert_eq!(
         Wal::open(vfs, "wal", 0).unwrap().replay(0).unwrap().len(),
         2
-    );
-}
-
-#[test]
-fn every_short_highest_magic_prefix_recovers_on_memory_and_native() {
-    for native in [false, true] {
-        for size in 1..MAGIC.len() {
-            let dir = tempfile::tempdir().unwrap();
-            let vfs: Arc<dyn Vfs> = if native {
-                Arc::new(NativeVfs::new(dir.path()))
-            } else {
-                Arc::new(MemoryVfs::new())
-            };
-            let mut wal = Wal::open(Arc::clone(&vfs), "wal", 0).unwrap();
-            wal.append_commit(1, &[]).unwrap();
-            let first = crate::vfs::read_to_vec(&*vfs, "wal/00000001.log").unwrap();
-            drop(wal);
-            vfs.open("wal/00000002.log", VfsOpen::create_truncate())
-                .unwrap()
-                .write_all(&MAGIC[..size])
-                .unwrap();
-            let mut reopened = Wal::open(Arc::clone(&vfs), "wal", 0).unwrap();
-            assert_eq!(reopened.replay(0).unwrap().len(), 1);
-            assert_eq!(
-                crate::vfs::read_to_vec(&*vfs, "wal/00000001.log").unwrap(),
-                first
-            );
-            assert_eq!(reopened.append_commit(2, &[]).unwrap(), 2);
-            drop(reopened);
-            assert_eq!(
-                Wal::open(vfs, "wal", 0).unwrap().replay(0).unwrap().len(),
-                2
-            );
-        }
-    }
-}
-
-#[test]
-fn short_magic_repair_requires_valid_predecessor_and_exact_prefix() {
-    for (bad, corrupt_predecessor) in [
-        (b"MZ".as_slice(), false),
-        (b"".as_slice(), false),
-        (&MAGIC[..2], true),
-    ] {
-        let vfs = Arc::new(MemoryVfs::new());
-        vfs.create_dir_all("wal").unwrap();
-        write_magic(&*vfs, "wal/00000001.log", MAGIC, true).unwrap();
-        write_frame(
-            &*vfs,
-            "wal/00000001.log",
-            br#"{"lsn":1,"commit_ts":1,"ops":[]}"#,
-        );
-        vfs.open("wal/00000002.log", VfsOpen::create_truncate())
-            .unwrap()
-            .write_all(bad)
-            .unwrap();
-        if corrupt_predecessor {
-            // A bad CRC in the predecessor must be reported before touching
-            // even an otherwise repairable highest magic.
-            let mut corrupt = crate::vfs::read_to_vec(&*vfs, "wal/00000001.log").unwrap();
-            corrupt[8] ^= 1;
-            crate::vfs::atomic_write(&*vfs, "wal/00000001.log", &corrupt).unwrap();
-        }
-        assert!(Wal::open(Arc::clone(&vfs) as Arc<dyn Vfs>, "wal", 0).is_err());
-        assert_eq!(
-            crate::vfs::read_to_vec(&*vfs, "wal/00000002.log").unwrap(),
-            bad
-        );
-    }
-    let vfs = Arc::new(MemoryVfs::new());
-    vfs.open("00000001.log", VfsOpen::create_truncate())
-        .unwrap()
-        .write_all(&MAGIC[..2])
-        .unwrap();
-    assert!(
-        Wal::open(vfs, "", 0).is_err(),
-        "sole segment cannot be repaired"
-    );
-    let vfs = Arc::new(MemoryVfs::new());
-    vfs.create_dir_all("wal").unwrap();
-    vfs.open("wal/00000001.log", VfsOpen::create_truncate())
-        .unwrap()
-        .write_all(&MAGIC[..3])
-        .unwrap();
-    write_magic(&*vfs, "wal/00000002.log", MAGIC, true).unwrap();
-    assert!(
-        Wal::open(vfs, "wal", 0).is_err(),
-        "closed segment cannot be repaired"
     );
 }
 
@@ -873,6 +701,9 @@ impl Vfs for ReadFaultVfs {
         }
         self.inner.rename(from, to)
     }
+    fn sync_dir(&self, path: &str) -> Result<()> {
+        self.inner.sync_dir(path)
+    }
 }
 
 #[test]
@@ -972,17 +803,17 @@ fn wal_magic_header_and_payload_read_errors_are_not_eof_or_torn_tail() {
     // A read failure on the next frame is propagated even when the scan
     // begins at an otherwise valid cached offset.
     write_frame(
-        &*wal.inner.vfs,
+        &vfs.inner,
         "00000001.log",
         br#"{"lsn":2,"commit_ts":2,"ops":[]}"#,
     );
     wal.lsn = 2;
-    wal.inner.page_hint = Some(super::WalCursor {
+    wal.set_page_hint(Some(super::WalCursor {
         lsn: 1,
         seg_id: 1,
         offset: MAGIC.len() as u64 + 8 + payload.len() as u64,
         commit_ts: 1,
-    });
+    }));
     vfs.fail_on.store(1, Ordering::Relaxed); // hinted scan's header read
     let err = wal.records_after(1, 1).err().unwrap();
     assert!(format!("{err}").contains("injected WAL read failure"));
@@ -1009,416 +840,6 @@ fn append_n(wal: &mut Wal, n: usize) {
     }
 }
 
-#[test]
-fn records_after_limit_and_caught_up() {
-    let (_dir, mut wal) = file_wal();
-    append_n(&mut wal, 5);
-    assert!(wal.records_after(0, 0).unwrap().is_empty());
-    let page = wal.records_after(0, 2).unwrap();
-    assert_eq!(page.iter().map(|r| r.lsn).collect::<Vec<_>>(), vec![1, 2]);
-    let next = wal.records_after(2, 2).unwrap();
-    assert_eq!(next.iter().map(|r| r.lsn).collect::<Vec<_>>(), vec![3, 4]);
-    let last = wal.records_after(4, 8).unwrap();
-    assert_eq!(last.iter().map(|r| r.lsn).collect::<Vec<_>>(), vec![5]);
-    assert!(wal.records_after(5, 8).unwrap().is_empty());
-    assert!(wal.records_after(99, 8).unwrap().is_empty());
-}
-
-#[test]
-fn records_after_skips_closed_segments() {
-    let (dir, mut wal) = file_wal();
-    append_n(&mut wal, 4);
-    wal.rotate().unwrap();
-    append_n(&mut wal, 3);
-    assert!(dir.path().join("00000001.log").exists());
-    assert!(dir.path().join("00000002.log").exists());
-    let tail = wal.records_after(4, 16).unwrap();
-    assert_eq!(
-        tail.iter().map(|r| r.lsn).collect::<Vec<_>>(),
-        vec![5, 6, 7]
-    );
-    let mid = wal.records_after(2, 2).unwrap();
-    assert_eq!(mid.iter().map(|r| r.lsn).collect::<Vec<_>>(), vec![3, 4]);
-    let across = wal.records_after(3, 3).unwrap();
-    assert_eq!(
-        across.iter().map(|r| r.lsn).collect::<Vec<_>>(),
-        vec![4, 5, 6]
-    );
-}
-
-#[test]
-fn records_after_hint_survives_rotate() {
-    let (_dir, mut wal) = file_wal();
-    append_n(&mut wal, 3);
-    let first = wal.records_after(0, 3).unwrap();
-    assert_eq!(first.last().map(|r| r.lsn), Some(3));
-    wal.rotate().unwrap();
-    append_n(&mut wal, 2);
-    let next = wal.records_after(3, 16).unwrap();
-    assert_eq!(next.iter().map(|r| r.lsn).collect::<Vec<_>>(), vec![4, 5]);
-}
-
-#[test]
-fn records_after_after_recycle_of_hinted_segment() {
-    let (dir, mut wal) = file_wal();
-    append_n(&mut wal, 3);
-    let first = wal.records_after(0, 3).unwrap();
-    assert_eq!(first.last().map(|r| r.lsn), Some(3));
-    let cut = wal.rotate().unwrap();
-    append_n(&mut wal, 2);
-    wal.recycle(cut).unwrap();
-    assert!(!dir.path().join("00000001.log").exists());
-    let rest = wal.records_after(3, 16).unwrap();
-    assert_eq!(rest.iter().map(|r| r.lsn).collect::<Vec<_>>(), vec![4, 5]);
-}
-
-/// Durability barrier (ADR-0077): a synced record must survive the handle
-/// being dropped and the WAL directory reopened, replaying intact.
-#[test]
-fn sync_preserves_record_across_reopen() {
-    let dir = tempfile::tempdir().unwrap();
-    let ops = vec![RedoOp::DeleteNode { id: 7 }, RedoOp::DeleteRel { id: 9 }];
-    {
-        let vfs = Arc::new(NativeVfs::new(dir.path()));
-        let mut wal = Wal::open(vfs, "", 0).unwrap();
-        assert_eq!(wal.append_commit(42, &ops).unwrap(), 1);
-        wal.sync().unwrap();
-    } // handle closed here; only data flushed by the barrier can be replayed
-
-    let reopened = Wal::open(Arc::new(NativeVfs::new(dir.path())), "", 0).unwrap();
-    assert_eq!(reopened.lsn, 1);
-    let recs = reopened.replay(0).unwrap();
-    assert_eq!(recs.len(), 1);
-    assert_eq!(recs[0].lsn, 1);
-    assert_eq!(recs[0].commit_ts, 42);
-    assert_eq!(recs[0].ops, ops);
-}
-
-#[test]
-fn bundle_sync_preserves_record_across_reopen() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("graph.rl");
-    let ops = vec![RedoOp::DeleteNode { id: 7 }, RedoOp::DeleteRel { id: 9 }];
-    {
-        let vfs = Arc::new(BundleVfs::open_or_create(&path).unwrap());
-        let mut wal = Wal::open(vfs, "wal", 0).unwrap();
-        assert_eq!(wal.append_commit(42, &ops).unwrap(), 1);
-        wal.sync().unwrap();
-    }
-    let vfs = Arc::new(BundleVfs::open_or_create(&path).unwrap());
-    let reopened = Wal::open(vfs, "wal", 0).unwrap();
-    assert_eq!(reopened.lsn, 1);
-    let recs = reopened.replay(0).unwrap();
-    assert_eq!(recs.len(), 1);
-    assert_eq!(recs[0].ops, ops);
-}
-
-#[test]
-fn bundle_rotate_after_sync_does_not_add_a_second_barrier() {
-    let (_dir, _vfs, mut wal) = bundle_wal();
-    for i in 0..3 {
-        wal.append_record(i + 1, &[]).unwrap();
-    }
-    assert_eq!(wal.barrier_calls, 0);
-    wal.sync().unwrap();
-    let after_sync = wal.barrier_calls;
-    assert_eq!(after_sync, 1);
-    wal.rotate().unwrap();
-    assert_eq!(wal.barrier_calls, after_sync);
-}
-
-#[test]
-fn bundle_recycle_deletes_virtual_segment() {
-    let (_dir, vfs, mut wal) = bundle_wal();
-    wal.append_commit(7, &[]).unwrap();
-    let lsn = wal.rotate().unwrap();
-    assert!(vfs.exists("wal/00000001.log").unwrap());
-    assert!(vfs.exists("wal/00000002.log").unwrap());
-    wal.recycle(lsn).unwrap();
-    assert!(!vfs.exists("wal/00000001.log").unwrap());
-    assert!(vfs.exists("wal/00000002.log").unwrap());
-}
-
-/// `sync` reports the barrier's elapsed time for the file backend and is
-/// safe to call repeatedly (group commit syncs once per batch).
-#[test]
-fn file_sync_reports_timing() {
-    let (_dir, mut wal) = file_wal();
-    let stats = wal.append_commit_with_stats(1, &[]).unwrap();
-    let again = wal.sync().unwrap();
-    // A barrier with no new data is still legal and cheap; guard only
-    // against a runaway (busy-wait / doubled barrier) in the hundreds of
-    // seconds.
-    assert!(
-        stats.sync_ns < 600 * 1_000_000_000,
-        "commit sync took {} ns",
-        stats.sync_ns
-    );
-    assert!(again < 600 * 1_000_000_000, "sync took {again} ns");
-}
-
-#[test]
-fn open_trims_torn_final_record_before_append() {
-    use std::io::Write;
-
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("00000001.log");
-    {
-        let mut wal = Wal::open(Arc::new(NativeVfs::new(dir.path())), "", 0).unwrap();
-        wal.append_commit(1, &[RedoOp::DeleteNode { id: 7 }])
-            .unwrap();
-    }
-    let valid_len = std::fs::metadata(&path).unwrap().len();
-    {
-        let mut file = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&path)
-            .unwrap();
-        file.write_all(&123u32.to_le_bytes()).unwrap();
-        file.write_all(&100u32.to_le_bytes()).unwrap();
-        file.write_all(b"{\"").unwrap();
-    }
-
-    let mut wal = Wal::open(Arc::new(NativeVfs::new(dir.path())), "", 0).unwrap();
-    assert_eq!(wal.lsn, 1);
-    assert_eq!(std::fs::metadata(&path).unwrap().len(), valid_len);
-    assert_eq!(wal.append_commit(2, &[]).unwrap(), 2);
-    assert_eq!(wal.replay(0).unwrap().len(), 2);
-}
-
-/// A rotate that crashed after create-truncate, or one still in progress,
-/// leaves a highest segment shorter than its magic. The follower treats it
-/// as frameless and picks up the writer's frames once the segment is whole.
-#[test]
-fn poll_follow_tolerates_a_short_highest_segment() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut writer = Wal::open(Arc::new(NativeVfs::new(dir.path())), "", 0).unwrap();
-    writer
-        .append_commit(1, &[RedoOp::DeleteNode { id: 7 }])
-        .unwrap();
-    writer.sync().unwrap();
-    drop(writer);
-    let mut follower = Wal::open_readonly(Arc::new(NativeVfs::new(dir.path())), "", 0).unwrap();
-    assert!(matches!(follower.poll_follow(0).unwrap(), WalCatchUp::Idle));
-
-    let short = dir.path().join("00000002.log");
-    std::fs::write(&short, &MAGIC[..3]).unwrap();
-    assert!(matches!(follower.poll_follow(0).unwrap(), WalCatchUp::Idle));
-    assert_eq!(std::fs::metadata(&short).unwrap().len(), 3);
-
-    let mut writer = Wal::open(Arc::new(NativeVfs::new(dir.path())), "", 0).unwrap();
-    assert_eq!(writer.inner.seg_id, 2);
-    writer
-        .append_commit(2, &[RedoOp::DeleteNode { id: 8 }])
-        .unwrap();
-    writer.sync().unwrap();
-    match follower.poll_follow(0).unwrap() {
-        WalCatchUp::Records { records, cursor } => {
-            assert_eq!(records.len(), 1);
-            assert_eq!(records[0].lsn, 2);
-            assert_eq!(cursor.seg_id, 2);
-            follower.commit_follow_cursor(cursor);
-        }
-        WalCatchUp::Idle => panic!("frames in the repaired segment were not delivered"),
-        WalCatchUp::Gap => panic!("a repaired short segment is not a gap"),
-    }
-    assert!(matches!(follower.poll_follow(0).unwrap(), WalCatchUp::Idle));
-}
-
-/// A read-only open over an empty WAL whose highest segment is short must
-/// not leave a cursor under the magic, or every later poll fails the offset
-/// check even after the writer repairs the segment.
-#[test]
-fn readonly_open_on_short_highest_segment_polls_after_repair() {
-    let dir = tempfile::tempdir().unwrap();
-    drop(Wal::open(Arc::new(NativeVfs::new(dir.path())), "", 0).unwrap());
-    let short = dir.path().join("00000002.log");
-    std::fs::write(&short, &MAGIC[..3]).unwrap();
-
-    let mut follower = Wal::open_readonly(Arc::new(NativeVfs::new(dir.path())), "", 0).unwrap();
-    let cursor = follower.inner.follow_cursor.unwrap();
-    assert_eq!(cursor.seg_id, 2);
-    assert_eq!(cursor.offset, MAGIC.len() as u64);
-    assert!(matches!(follower.poll_follow(0).unwrap(), WalCatchUp::Idle));
-
-    let mut writer = Wal::open(Arc::new(NativeVfs::new(dir.path())), "", 0).unwrap();
-    assert_eq!(writer.inner.seg_id, 2);
-    writer
-        .append_commit(1, &[RedoOp::DeleteNode { id: 7 }])
-        .unwrap();
-    writer.sync().unwrap();
-    match follower.poll_follow(0).unwrap() {
-        WalCatchUp::Records { records, cursor } => {
-            assert_eq!(records.len(), 1);
-            assert_eq!(records[0].lsn, 1);
-            assert_eq!(cursor.seg_id, 2);
-        }
-        WalCatchUp::Idle => panic!("frames in the repaired segment were not delivered"),
-        WalCatchUp::Gap => panic!("a repaired short segment is not a gap"),
-    }
-}
-
-/// A read-only open over a WAL whose *sole* segment is shorter than its
-/// magic fails: with no verified predecessor the short header cannot be a
-/// fresh rotate's, so it is reported as truncation, not tolerated as
-/// frameless.
-#[test]
-fn readonly_open_rejects_a_short_sole_segment() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("00000001.log"), &MAGIC[..3]).unwrap();
-    match Wal::open_readonly(Arc::new(NativeVfs::new(dir.path())), "", 0) {
-        Err(err) => assert!(
-            err.to_string().contains("truncated WAL magic"),
-            "unexpected error: {err}"
-        ),
-        Ok(_) => panic!("a short sole segment must fail a read-only open"),
-    }
-}
-
-#[test]
-fn open_rejects_corruption_in_closed_segment() {
-    use std::io::{Seek, Write};
-
-    let dir = tempfile::tempdir().unwrap();
-    {
-        let mut wal = Wal::open(Arc::new(NativeVfs::new(dir.path())), "", 0).unwrap();
-        wal.append_commit(1, &[RedoOp::DeleteNode { id: 7 }])
-            .unwrap();
-        wal.rotate().unwrap();
-    }
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .open(dir.path().join("00000001.log"))
-        .unwrap();
-    file.seek(SeekFrom::Start(16)).unwrap();
-    file.write_all(b"!").unwrap();
-    let reopened = Wal::open(Arc::new(NativeVfs::new(dir.path())), "", 0);
-    assert!(matches!(reopened, Err(Error::Storage(_))));
-}
-
-/// `rotate_relaxed` does not barrier the rotated-out segment, so a crash
-/// can leave a torn frame on a *closed* file. Open must trim that suffix
-/// instead of failing the database.
-#[test]
-fn open_trims_torn_tail_on_closed_segment_after_relaxed_rotate() {
-    use std::io::Write;
-
-    let dir = tempfile::tempdir().unwrap();
-    let closed = dir.path().join("00000001.log");
-    {
-        let mut wal = Wal::open(Arc::new(NativeVfs::new(dir.path())), "", 0).unwrap();
-        wal.append_record(1, &[RedoOp::DeleteNode { id: 7 }])
-            .unwrap();
-        wal.rotate_relaxed().unwrap();
-        wal.append_record(2, &[]).unwrap();
-    }
-    let valid_len = std::fs::metadata(&closed).unwrap().len();
-    {
-        let mut file = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&closed)
-            .unwrap();
-        file.write_all(&123u32.to_le_bytes()).unwrap();
-        file.write_all(&100u32.to_le_bytes()).unwrap();
-        file.write_all(b"{\"").unwrap();
-    }
-
-    let wal = Wal::open(Arc::new(NativeVfs::new(dir.path())), "", 0).unwrap();
-    assert_eq!(wal.lsn, 2);
-    assert_eq!(std::fs::metadata(&closed).unwrap().len(), valid_len);
-    assert_eq!(wal.replay(0).unwrap().len(), 2);
-}
-
-/// Regression pin (ADR-0077, one barrier on the open data segment per group
-/// flush): group commit syncs once per batch and then rotates the segment
-/// under the same WAL mutex. The rotate must not add a second data-segment
-/// barrier for records the `sync` already made durable. `barrier_calls`
-/// counts `durability_barrier` invocations on the data segment only; the
-/// fresh segment's magic write syncs separately (header, not a data
-/// barrier) and is not counted.
-#[test]
-fn rotate_after_sync_does_not_add_a_second_barrier() {
-    let (_dir, mut wal) = file_wal();
-    // Group-commit appends: no barrier per record.
-    for i in 0..3 {
-        wal.append_record(i + 1, &[]).unwrap();
-    }
-    assert!(!wal.synced, "appends leave the open segment unsynced");
-    assert_eq!(wal.barrier_calls, 0);
-    wal.sync().unwrap();
-    assert!(wal.synced);
-    let after_sync = wal.barrier_calls;
-    assert_eq!(after_sync, 1, "the group's commit barrier");
-    wal.rotate().unwrap();
-    assert_eq!(
-        wal.barrier_calls, after_sync,
-        "rotate after sync must not issue a second barrier"
-    );
-    assert!(!wal.synced, "the fresh segment's magic is not yet durable");
-}
-
-/// A rotate with no intervening `sync` must still barrier: the
-/// checkpoint/manual-rotate paths do not sync first, so the segment's
-/// appended bytes must be flushed by the rotate itself.
-#[test]
-fn rotate_without_sync_still_barriers() {
-    let (_dir, mut wal) = file_wal();
-    wal.append_record(1, &[]).unwrap();
-    assert_eq!(wal.barrier_calls, 0);
-    wal.rotate().unwrap();
-    assert_eq!(wal.barrier_calls, 1);
-}
-
-/// Regression pin: the in-process WAL has no stable storage behind it, so
-/// `sync` must stay a free no-op reporting 0 ns.
-#[test]
-fn memory_sync_is_noop() {
-    let mut wal = Wal::memory();
-    let stats = wal
-        .append_commit_with_stats(1, &[RedoOp::DeleteNode { id: 1 }])
-        .unwrap();
-    assert_eq!(stats.sync_ns, 0);
-    assert_eq!(wal.sync().unwrap(), 0);
-    assert_eq!(wal.sync().unwrap(), 0);
-}
-
-/// Regression pin for the Windows checkpoint failures (os error 5):
-/// `recycle` must never delete a segment whose handle is still open.
-/// POSIX can't observe that failure mode (unlink of an open file
-/// succeeds), so pin the invariant directly: after `rotate`, no fd in
-/// this process references the rotated-out segment.
-#[cfg(target_os = "linux")]
-#[test]
-fn rotate_leaves_no_open_fd_on_closed_segment() {
-    let (dir, mut wal) = file_wal();
-    append_n(&mut wal, 3);
-    let seg1 = std::fs::canonicalize(dir.path().join("00000001.log")).unwrap();
-    let cut = wal.rotate().unwrap();
-    let still_open: Vec<_> = std::fs::read_dir("/proc/self/fd")
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .filter_map(|e| std::fs::read_link(e.path()).ok())
-        .filter(|target| *target == seg1)
-        .collect();
-    assert!(
-        still_open.is_empty(),
-        "rotated segment still has open fds: {still_open:?}"
-    );
-    wal.recycle(cut).unwrap();
-    assert!(!seg1.exists());
-}
-
-/// The on-disk WAL format must stay replayable across the typed-redo
-/// refactor (commit bd3836d made `RedoOp` carry typed values): a record
-/// written in the **old** shape — where `properties` / `value` were the
-/// tagged JSON produced by `redo::props_json` / `redo::value_json` — must
-/// decode through `read_seg_limited`'s
-/// `serde_json::from_slice::<WalRecord>` and replay identically.
-///
-/// The JSON is written out by hand and fed through the real segment-file
-/// read path, so the proof does not depend on the current serializer
-/// (`serde_json::to_vec(&WalRecordRef)`). If the new typed fields stopped
-/// decoding the old shape this test fails — that is the point.
 #[test]
 fn old_shape_wal_json_replays_on_typed_code() {
     use relate_core::Value;
@@ -1480,7 +901,7 @@ fn old_shape_wal_json_replays_on_typed_code() {
 #[test]
 fn a_writable_wal_refuses_to_release_its_source() {
     let mut wal = Wal::memory();
-    let err = wal.release_source(Arc::new(MemoryVfs::new())).unwrap_err();
+    let err = wal.release_source().unwrap_err();
     assert!(err.to_string().contains("only a read-only WAL"), "{err}");
 }
 
@@ -1490,6 +911,10 @@ fn a_writable_wal_refuses_to_release_its_source() {
 /// segment. Caught-up polls still answer empty: nothing can ever be
 /// appended to a released WAL.
 #[test]
+#[expect(
+    clippy::clone_on_ref_ptr,
+    reason = "unsizing coercion blocks Arc::clone"
+)]
 fn a_released_wal_refuses_record_reads_below_the_loaded_lsn() {
     let source = Arc::new(MemoryVfs::new());
     {
@@ -1504,10 +929,10 @@ fn a_released_wal_refuses_record_reads_below_the_loaded_lsn() {
         )
         .unwrap();
     }
-    let mut wal = Wal::open_readonly(source, "wal", 0).unwrap();
+    let mut wal = Wal::open_readonly(source, "wal", 0, Error::WAL_PAYLOAD_CAP_BYTES).unwrap();
     let lsn = wal.lsn;
     assert_eq!(wal.records_after(0, 10).unwrap().len(), 1);
-    wal.release_source(Arc::new(MemoryVfs::new())).unwrap();
+    wal.release_source().unwrap();
     let err = wal.records_after(0, 10).unwrap_err();
     assert!(
         err.to_string().contains("the WAL source was released"),

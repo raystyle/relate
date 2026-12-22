@@ -1,5 +1,7 @@
 //! The `push` command help page: the shared synopsis plus its flags.
 
+use super::ALLOW_PLAINTEXT_FLAG_HELP;
+
 /// The `push` synopsis, shared by its help page and its usage errors.
 pub(super) const PUSH_USAGE: &str = "\
 Usage: relate push --to CREDS --database PATH \
@@ -16,7 +18,9 @@ push copies a scoped subgraph of --database into a Neo4j/Aura remote over
 HTTP Query API v2 — pull's mirror, over the same client.
   --to CREDS   Env file (NEO4J_URI, NEO4J_USERNAME, NEO4J_PASSWORD, optional
                NEO4J_DATABASE), or a Query API URI (username/password then
-               come from the process environment)
+               come from the process environment). An env file may be
+               /dev/stdin, /dev/fd/N or <(...) (Unix); with --query - use
+               /dev/fd/N
   -d, --database PATH  Source store directory or .rl bundle (required; not :memory:)
   --query Q    Only what the statements RETURN (nodes/rels/paths; a `;`-list,
                file path, or `-` for stdin). One of --query/--labels/--types;
@@ -48,8 +52,7 @@ HTTP Query API v2 — pull's mirror, over the same client.
   --dry-run    Print the plan (counts, merge keys, statement shapes, batch
                counts, policies) without touching the remote
   --json       Print the run report as one JSON object instead of the table
-  --allow-plaintext  Permit Basic auth to a non-loopback http:// Query API
-                     (insecure; prints a warning); default off
+{ALLOW_PLAINTEXT_FLAG_HELP}
 
 Merge keys come from the store's uniqueness and node/relationship key
 constraints (composite keys included), overridable per label and per type;

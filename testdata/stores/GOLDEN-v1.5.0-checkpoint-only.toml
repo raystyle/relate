@@ -1,0 +1,56 @@
+# Record of the committed v1.5.0-checkpoint-only set (written beside it, not inside it:
+# the set is never modified). Answers recorded by the released v1.5.0 CLI, read-only, on a copy.
+
+[set]
+version = "v1.5.0"
+generation = "G1"
+producer_asset = "relate-darwin-arm64"
+producer_sha256 = "1f005bd8d1b7167446d6c95e4269905a331fa16197df86cb1476344fa1f03e5b"
+
+[queries.items]
+items = "MATCH (n:Item) RETURN n.i AS i ORDER BY i"
+next = "MATCH (a:Item)-[:NEXT]->(b:Item) RETURN a.i AS a, b.i AS b"
+
+[stores.directory]
+path = "directory"
+kind = "directory"
+format = "parquet"
+durability = "full"
+wal_tail = false
+queries = "items"
+preview = ""
+contains = "one CREATE (:Item {i: 1})-[:NEXT]->(:Item {i: 2}), closed cleanly: a checkpoint and a WAL segment with no commits"
+info = "{\"layout\":\"native_dir\",\"superblock_version\":null,\"codec\":\"parquet\",\"format_version\":5,\"checkpoint_lsn\":1,\"commit_ts\":1,\"total_bytes\":3530,\"wal_segments\":1,\"node_count\":2,\"rel_count\":1,\"indexes\":[],\"constraints\":[]}"
+
+[stores.directory.files]
+".relate/schema/schema.cypher" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+".relate.lock" = "167cc5ba1bc3047da09af0f2bb3ea27ed95bc577baf098e17d3390dc621b9b44"
+".relate.writer" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+"manifest.json" = "46d203619bd852c07df01750d145c81da13dccd65bb837bcbb33f44a1bf7a92e"
+"nodes/0-262144-534bbbccaa6730ae9a8d1607057d0c55.parquet" = "ae92b62db1eb099110fe647b6ed0e595befcdcdaf21825fa515d4e0d35de4a37"
+"relationships/0-262144-9f0545a146b961bbcbab448880acf485.parquet" = "346dd37d6d11d6b03b748c7507127910c6c9e099827a376fe94a919118618d82"
+"wal/.relate.lock" = "6f7155048af421128af9b3f26f2a5de1f72901e7a15303d08f2eb7ca2de5f74a"
+"wal/.relate.writer" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+"wal/00000002.log" = "065f292f6d94c928a96eadf2344ab9fa3c2a43f1d69af2541001e60d7da2a9c6"
+
+[stores.directory.answers]
+items = "{\"i\":1}\n{\"i\":2}"
+next = "{\"a\":1,\"b\":2}"
+
+[stores.bundle]
+path = "store.rl"
+kind = "bundle"
+format = "parquet"
+durability = "full"
+wal_tail = false
+queries = "items"
+preview = ""
+contains = "one CREATE (:Item {i: 1})-[:NEXT]->(:Item {i: 2}), closed cleanly: a checkpoint and a WAL segment with no commits"
+info = "{\"layout\":\"bundle\",\"superblock_version\":1,\"codec\":\"parquet\",\"format_version\":5,\"checkpoint_lsn\":1,\"commit_ts\":1,\"total_bytes\":36864,\"wal_segments\":1,\"node_count\":2,\"rel_count\":1,\"indexes\":[],\"constraints\":[]}"
+
+[stores.bundle.files]
+"store.rl" = "b08a9ee3c15ab9399483c586b38155fad3d3f143d01126d19dfb73c04681105f"
+
+[stores.bundle.answers]
+items = "{\"i\":1}\n{\"i\":2}"
+next = "{\"a\":1,\"b\":2}"

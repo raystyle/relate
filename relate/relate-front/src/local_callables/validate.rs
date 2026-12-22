@@ -1,4 +1,4 @@
-//! The CIP-231 define-time validators: the per-definition rules
+//! The CIP-231 validators: the define-time per-definition rules
 //! decidable before any call site exists (the CIP's authored 42I77/42NAF/
 //! 42NAG/42NAM/42NAI/42NAH/42N21-shaped errors and the
 //! REFERENCE-OUTER-DEFINITION-SCOPE-NO default-expression rule). Each
@@ -8,14 +8,17 @@
 use relate_core::{Error, Result};
 use relate_error::{EngineError, ErrorKind};
 use relate_parser::{
-    Clause, Expr, LocalCallableKind, LocalDefinition, LocalDefinitionBody, LocalOutput,
-    LocalOutputField, ReturnClause, Statement,
+    Clause, Expr, ExprKind, LocalCallableKind, LocalDefinition, LocalDefinitionBody, LocalOutput,
+    LocalOutputField, ReturnClause, ReturnItem, Statement,
 };
 
 use relate_names::SmallName;
 
-use super::walker_error;
+use crate::ast::naming::item_variable;
+use crate::ast::stmt_ref::StmtRef;
+use crate::ast::tree::walker_error;
 use crate::ast::tree::{walk_expr, walk_statement_tree};
+use crate::validate::CallSite;
 
 /// The body of a definition, validated: the CIP-231 authored define-time
 /// rules that are decidable before any call site exists. A procedure
@@ -55,12 +58,12 @@ pub(super) fn validate_definition(definition: &LocalDefinition) -> Result<()> {
 }
 
 /// A default expression sees the unit record only: no variable references
-/// anywhere in it (CIP-231 `<callable input signature>` SR 3). The error
+/// anywhere in it (the `<callable input signature>` constant-default rule). The error
 /// is raised at the detection point -- no defer-through-flag detour.
 fn check_default_is_constant(default: &Expr) -> Result<()> {
     let mut visit = |expr: &Expr| -> std::result::Result<(), EngineError> {
-        match expr {
-            Expr::Variable(name) => Err(rejection(format!(
+        match &expr.kind {
+            ExprKind::Variable(name) => Err(rejection(format!(
                 "default values of local callable parameters may not reference variables \
                  (found {name})"
             ))),
@@ -137,7 +140,7 @@ fn check_no_use(body: &Statement, kind: &str) -> Result<()> {
 
 /// NEXT stages inside a local callable body are not supported: the
 /// parameters bind once at the body's head, so a later stage could not
-/// see them (NOTES.md records the deferral).
+/// see them.
 fn check_no_next(body: &Statement) -> Result<()> {
     reject_link(
         body,
@@ -181,19 +184,23 @@ pub(super) fn chain_links(body: &Statement) -> Vec<&Statement> {
 /// would leave the per-arm selection with nothing to find.
 fn check_union_arms_export_head_names(body: &Statement) -> Result<()> {
     let links = chain_links(body);
-    // Fallible name derivation: a link without a terminal RETURN (the
-    // FINISH shape) or with an unnameable item is skipped, not panicked
-    // on -- the aliasing check owns the unnameable rejection.
-    // chain_links always pushes the head first, so the head's names are
-    // the body's own -- no identity Option layer.
-    let Some(head_names) = terminal_names(body) else {
-        // The emitting-RETURN shape is check_emitting_returns_aliased's
-        // and the call site's own gate (a FINISH body ends without one).
-        return Ok(());
+    // The head's terminal names carry the two facts separately: no
+    // terminal RETURN (the FINISH shape) leaves the arm check nothing
+    // to compare -- the emitting-RETURN gate and the call site's own
+    // rules own that shape; an unnameable item is the 42N21 gate's
+    // rejection, propagated. chain_links always pushes the head first, so the
+    // head's names are the body's own -- no identity Option layer.
+    let head_names = match terminal_names(body)? {
+        Some(names) => names,
+        None => return Ok(()),
     };
     for arm in &links[1..] {
-        let Some(arm_names) = terminal_names(arm) else {
-            continue;
+        let arm_names = match terminal_names(arm) {
+            Ok(Some(names)) => names,
+            // No terminal RETURN: nothing to compare.
+            Ok(None) => continue,
+            // An unnameable item is the 42N21 gate's rejection: surface it.
+            Err(error) => return Err(error),
         };
         if arm_names != head_names {
             // The engine-level twin's contract: the same semantic error
@@ -218,16 +225,37 @@ pub(super) fn terminal_return(stmt: &Statement) -> Option<&ReturnClause> {
     }
 }
 
-/// The terminal RETURN's items' effective names, in order -- `None` when
-/// the link has no terminal RETURN or any item is unnameable: the one
-/// derivation both the UNION-arm check and `body_export_names` consult.
-pub(super) fn terminal_names(stmt: &Statement) -> Option<Vec<SmallName>> {
-    terminal_return(stmt).and_then(|ret| {
-        ret.items
-            .iter()
-            .map(crate::ast::collect::effective_name)
-            .collect::<Option<Vec<SmallName>>>()
-    })
+/// [`terminal_return`]'s mutable twin: the same extraction for the
+/// rewrite's in-place final-item mapping -- one spelling of the
+/// terminal-RETURN position, both halves.
+pub(super) fn terminal_return_mut(stmt: &mut Statement) -> Option<&mut ReturnClause> {
+    match stmt.clauses.last_mut() {
+        Some(Clause::Return(ret)) => Some(ret),
+        _ => None,
+    }
+}
+
+/// The terminal RETURN's items' effective names, in order -- the two
+/// facts the derivation's old single `Option` conflated, returned
+/// separately: `Ok(None)` is the link's lack of a terminal RETURN (the
+/// FINISH shape); `Err` is a terminal-RETURN item the naming rule
+/// cannot name, carrying the authored rejection (the 42N21 aliasing
+/// gate owns it and runs first, so `Err` is the defensive arm at every
+/// caller -- each spells what it does with it, never merging the two
+/// facts back). The one derivation both the UNION-arm check,
+/// `body_export_names` and the rewrite's yield mapping consult.
+pub(super) fn terminal_names(stmt: &Statement) -> Result<Option<Vec<SmallName>>> {
+    let Some(ret) = terminal_return(stmt) else {
+        return Ok(None);
+    };
+    ret.items
+        .iter()
+        .map(crate::ast::naming::effective_name)
+        .collect::<Option<Vec<SmallName>>>()
+        .map(Some)
+        .ok_or_else(|| {
+            Error::syntax("a procedure body's terminal RETURN must name every item".to_string())
+        })
 }
 
 /// Every emitting RETURN of a procedure body shall be aliased (42N21):
@@ -251,7 +279,15 @@ fn check_emitting_returns_aliased(body: &Statement) -> Result<()> {
 
 fn check_items_aliased(ret: &ReturnClause) -> Result<()> {
     for item in &ret.items {
-        let aliased = item.alias.is_some() || matches!(item.expr, Expr::Variable(_));
+        // Paren-transparent through the one home (LABS-1615/1616): a
+        // `RETURN (v)` item is the bare variable `v` and carries its name.
+        // The member set is deliberately narrower than the CALL body's
+        // 42N21 vocabulary (which also exempts a map projection over a
+        // variable): a procedure body's unaliased exports bind its
+        // declared return columns, and only a bare variable names one —
+        // recorded here so the two gates' difference is a decision, not
+        // drift.
+        let aliased = item.alias.is_some() || item_variable(item).is_some();
         if item.all || !aliased {
             return Err(Error::syntax(
                 "Expression in DEFINE PROCEDURE ... { RETURN ... } must be aliased (use AS).",
@@ -297,9 +333,148 @@ fn check_output_signature(
     Ok(())
 }
 
+/// One UNION-chain link's scalar shape for the local-function body
+/// rule. The scalar/non-scalar partition is the type itself: a link
+/// either satisfies the rule alone (`Scalar`) or names its rejection
+/// shape (`NonScalar`) — one home for the partition, the classifier.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinkShape {
+    /// A shape that alone satisfies the scalar rule.
+    Scalar(ScalarShape),
+    /// A shape that alone violates it.
+    NonScalar(NonScalarShape),
+}
+
+/// The two shapes that alone satisfy the scalar rule.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScalarShape {
+    /// One projection item and a literal LIMIT 1.
+    LimitOne,
+    /// One projection item containing a total aggregation.
+    TotalAggregation,
+}
+
+/// The rejection shapes: how a single link violates the rule.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NonScalarShape {
+    /// No terminal RETURN at all.
+    NoReturn,
+    /// A terminal RETURN with more than one projection item.
+    NotSingleItem,
+    /// A terminal RETURN of `*`.
+    Star,
+    /// One projection item, neither LIMIT 1 nor aggregating.
+    Neither,
+}
+
+impl ScalarShape {
+    /// Why a UNION whose every arm has this shape still cannot
+    /// guarantee a single row.
+    fn uniform_union_reason(self) -> &'static str {
+        match self {
+            ScalarShape::LimitOne => "UNION over LIMIT 1s does not guarantee a single row result",
+            ScalarShape::TotalAggregation => {
+                "UNION over total aggregations does not guarantee a single row result"
+            }
+        }
+    }
+}
+
+impl NonScalarShape {
+    /// The complete Because-sentence for a single-link body of this
+    /// shape.
+    fn single_link_reason(self) -> &'static str {
+        match self {
+            NonScalarShape::NoReturn => "No RETURN clause in the query function definition body",
+            NonScalarShape::NotSingleItem => {
+                "More than one projection item in the query function definition body"
+            }
+            NonScalarShape::Star => "A star projection in the query function definition body",
+            NonScalarShape::Neither => {
+                "No LIMIT 1 or total aggregation in the query function definition body"
+            }
+        }
+    }
+}
+
+/// Whether a RETURN's `LIMIT` is the literal `1`: the one spelling of "one
+/// row" `link_shape` reads.
+fn limit_is_literal_one(limit: &Option<Expr>) -> bool {
+    matches!(
+        limit,
+        Some(Expr {
+            kind: ExprKind::Literal(relate_parser::LiteralValue::Integer(1)),
+            ..
+        })
+    )
+}
+
+/// The one item a RETURN projects, or why it is not exactly one: the shared
+/// first step of [`link_shape`] and [`plain_single_row`], so neither spells
+/// the one-item vocabulary itself.
+fn single_item(ret: &ReturnClause) -> std::result::Result<&ReturnItem, NonScalarShape> {
+    match ret.items.as_slice() {
+        [item] if item.all => Err(NonScalarShape::Star),
+        [item] => Ok(item),
+        _ => Err(NonScalarShape::NotSingleItem),
+    }
+}
+
+/// The item expression of a body that is a *plain* single row: exactly one
+/// `RETURN` clause and nothing else — no `UNION`, `NEXT`, nested or `VALUE`
+/// definition — projecting one non-`*` item under a literal `LIMIT 1`, with
+/// no `DISTINCT`, grouping, `ORDER BY` or `SKIP` and no aggregation in the
+/// item. Such a body emits exactly one row holding the item's value, so it
+/// is an expression ([`super::inline::as_expression_body`]). The one home of
+/// that whole shape; [`link_shape`] stays the authority for what a function
+/// body may be at all, and shares its one-item and `LIMIT 1` reads with this.
+pub(super) fn plain_single_row(body: &Statement) -> Option<&Expr> {
+    let node = StmtRef::Real(body);
+    if node.union().is_some()
+        || node.next().is_some()
+        || !node.definitions().is_empty()
+        || node.has_value_defs()
+    {
+        return None;
+    }
+    let [Clause::Return(ret)] = node.clauses() else {
+        return None;
+    };
+    let item = single_item(ret).ok()?;
+    let plain = limit_is_literal_one(&ret.limit)
+        && ret.group_by.is_none()
+        && !ret.distinct
+        && ret.order_by.is_empty()
+        && ret.skip.is_none()
+        && !crate::agg::contains_aggregation_anywhere(&item.expr);
+    plain.then_some(&item.expr)
+}
+
+/// The link's terminal RETURN decides it. The canonical aggregate
+/// predicate (`crate::agg`) covers `count(*)` and aggregate function
+/// calls, anywhere in the item's own scope.
+fn link_shape(link: &Statement) -> LinkShape {
+    let Some(ret) = terminal_return(link) else {
+        return LinkShape::NonScalar(NonScalarShape::NoReturn);
+    };
+    let item = match single_item(ret) {
+        Ok(item) => item,
+        Err(shape) => return LinkShape::NonScalar(shape),
+    };
+    if limit_is_literal_one(&ret.limit) {
+        return LinkShape::Scalar(ScalarShape::LimitOne);
+    }
+    if crate::agg::contains_aggregation_anywhere(&item.expr) {
+        return LinkShape::Scalar(ScalarShape::TotalAggregation);
+    }
+    LinkShape::NonScalar(NonScalarShape::Neither)
+}
+
 /// The 42NAM scalar-shape rule: every emitting RETURN of a function's
 /// query body has exactly one non-`*` item and either `LIMIT 1` or a
-/// total aggregation in that item.
+/// total aggregation in that item. A multi-link (UNION) body can never
+/// satisfy it -- however scalar each arm, every arm can emit its own
+/// row -- so the multi-link check decides before any per-arm shape.
 fn check_scalar_shape(body: &Statement, name: &SmallName) -> Result<()> {
     if matches!(body.clauses.as_slice(), [Clause::Conditional(_)]) {
         return Err(Error::syntax(format!(
@@ -307,58 +482,176 @@ fn check_scalar_shape(body: &Statement, name: &SmallName) -> Result<()> {
              function {name}()."
         )));
     }
-    for link in chain_links(body) {
-        let Some(ret) = terminal_return(link) else {
-            return Err(Error::syntax(non_scalar_message(
-                name,
-                "No RETURN clause in",
-            )));
+    let links = chain_links(body);
+    // One reason per body shape: a UNION body's reason (every arm can
+    // emit its own row), or the single link's own rejection shape.
+    let reason = if links.len() > 1 {
+        // chain_links order: the head link first, then each UNION arm.
+        union_body_reason(links[0], &links[1..])
+    } else if let LinkShape::NonScalar(shape) = link_shape(body) {
+        // No UNION: the body itself is the one link, and its own shape
+        // decides.
+        shape.single_link_reason()
+    } else {
+        return Ok(());
+    };
+    Err(Error::syntax(non_scalar_message(name, reason)))
+}
+
+/// A UNION body's Because-sentence (CIP-231's multi-link rule): every
+/// arm can emit its own row, so no per-arm scalar shape can save it.
+/// Uniform scalar arms name their shape in the reason; a non-scalar arm
+/// or a mix takes the generic reason. The head/arms split carries the
+/// multi-link contract -- `head` is the chain's head link, `arms` its
+/// UNION arms -- and the arm shapes come from the one classifier
+/// ([`link_shape`]), compared by variant -- never re-matched here.
+fn union_body_reason(head: &Statement, arms: &[&Statement]) -> &'static str {
+    const GENERIC: &str = "UNION does not guarantee a single row result";
+    let first = link_shape(head);
+    // Only a scalar head can name a uniform union reason; a non-scalar
+    // head takes the generic reason whether its arms match it or not.
+    let LinkShape::Scalar(shape) = first else {
+        return GENERIC;
+    };
+    if !arms.iter().copied().all(|link| link_shape(link) == first) {
+        return GENERIC;
+    }
+    shape.uniform_union_reason()
+}
+
+/// The non-scalar diagnostic's first sentence; both rejection paths share it.
+fn non_scalar_message_base(name: &SmallName) -> String {
+    format!(
+        "Non-scalar query result not supported in local function definitions. Query in \
+         local function definition {name} requires a RETURN clause with a single column \
+         and either a total aggregation or LIMIT 1."
+    )
+}
+
+/// The non-scalar diagnostic: the shared first sentence plus the
+/// complete Because-sentence naming the violated shape.
+fn non_scalar_message(name: &SmallName, reason: &str) -> String {
+    format!("{} Because: {reason}", non_scalar_message_base(name))
+}
+
+/// Whether a conditional (`WHEN`/`ELSE`) tail of `body` has an arm that
+/// returns result columns: such a body has one export set per arm, so no
+/// single set can be YIELDed or silently dropped (the call site rejects
+/// it). Unit-output conditional bodies (every arm ends without a RETURN)
+/// stay callable.
+pub(super) fn conditional_arms_return(body: &Statement) -> bool {
+    chain_links(body).into_iter().any(|link| {
+        let Some(Clause::Conditional(conditional)) = link.clauses.last() else {
+            return false;
         };
-        let single = ret.items.len() == 1 && !ret.items[0].all;
-        if !single {
-            return Err(Error::syntax(non_scalar_message(
-                name,
-                "More than one projection item in",
-            )));
+        conditional
+            .branches
+            .iter()
+            .map(|branch| &branch.body)
+            .chain(conditional.else_body.iter())
+            .any(|arm| terminal_return(arm).is_some() || conditional_arms_return(arm))
+    })
+}
+
+/// The columns a procedure body exports, in projection order: `None`
+/// when the body does not export (a FINISH/void body).
+/// The chain-aware export-name derivation of a procedure body, the two
+/// facts its rewrite-side readers need kept separate: `Ok(None)` is a
+/// body with no link whose terminal RETURN exports (the FINISH shape),
+/// `Ok(Some(names))` the export set in projection order, and `Err` a
+/// terminal-RETURN item the naming rule cannot name — the authored
+/// rejection the 42N21 aliasing gate owns (it runs first, so `Err` is
+/// the defensive arm here), riding out so the caller spells what it
+/// does with it, never merging the two facts back. The one derivation
+/// the rewrite's output classification and its yield mapping both read
+/// — never a second `terminal_names` walk beside it.
+pub(super) fn chain_export_names(body: &Statement) -> Result<Option<Vec<SmallName>>> {
+    let Some(set) = crate::output_vars::compute_subquery_output_vars(body) else {
+        return Ok(None);
+    };
+    for link in chain_links(body) {
+        match terminal_names(link) {
+            Ok(Some(names)) => {
+                if names.iter().all(|name| set.contains(name)) {
+                    return Ok(Some(names));
+                }
+                return Ok(None);
+            }
+            // No terminal RETURN on this link: a later one may still
+            // export.
+            Ok(None) => continue,
+            // An unnameable item is the 42N21 gate's rejection (it runs
+            // first, and its own walk covers every link); this link
+            // contributes no names.
+            Err(rejection) => return Err(rejection),
         }
-        let limit_one = matches!(
-            &ret.limit,
-            Some(Expr::Literal(relate_parser::LiteralValue::Integer(1)))
-        );
-        // The canonical aggregate predicate (`crate::agg`): `count(*)` and
-        // aggregate function calls, anywhere in the item's own scope --
-        // one definition, not a second spelling of the aggregate test.
-        let aggregating = crate::agg::contains_aggregation_anywhere(&ret.items[0].expr);
-        if !limit_one && !aggregating {
-            return Err(Error::syntax(non_scalar_message(
-                name,
-                "No LIMIT 1 or total aggregation in",
-            )));
+    }
+    Ok(None)
+}
+
+/// The validation-side export set: [`chain_export_names`]' derivation
+/// with the defensive `Err` arm read as "no export set" — the 42N21
+/// aliasing gate owns the unnameable-item rejection, runs first on the
+/// same body, and its own walk covers every link, so an `Err` here can
+/// only reach a body that gate already refused.
+pub(crate) fn body_export_names(body: &Statement) -> Option<Vec<SmallName>> {
+    chain_export_names(body).ok().flatten()
+}
+
+/// The call-site rules a local procedure call is judged by before the
+/// resolver rewrites it into a subquery (ADR-0382): the composition rules
+/// of registered procedures (missing parentheses, a query concluding with
+/// `CALL … YIELD`, a standalone call's `YIELD … WHERE`), the
+/// standalone-only `YIELD *`, and the no-aggregate-argument rule (the
+/// arguments move into a `WITH` prelude in the rewrite, where an aggregate
+/// would be legal).
+pub(super) fn validate_local_call_sites(clauses: &[Clause], site: CallSite) -> Result<()> {
+    crate::validate::validate_call_sites(clauses, site).map_err(walker_error)?;
+    for clause in clauses {
+        if let Clause::CallProcedure(call) = clause {
+            crate::validate::reject_aggregate_call_args(&call.args).map_err(walker_error)?;
         }
     }
     Ok(())
 }
 
-fn non_scalar_message(name: &SmallName, because: &str) -> String {
-    format!(
-        "Non-scalar query result not supported in local function definitions. Query in \
-         local function definition {name} requires a RETURN clause with a single column \
-         and either a total aggregation or LIMIT 1. Because: {because} the query function \
-         definition body"
-    )
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// The columns a procedure body exports, in projection order: `None`
-/// when the body does not export (a FINISH/void body or an unnamed item).
-pub(super) fn body_export_names(body: &Statement) -> Option<Vec<SmallName>> {
-    let set = crate::output_vars::compute_subquery_output_vars(body)?;
-    for link in chain_links(body) {
-        if let Some(names) = terminal_names(link) {
-            if names.iter().all(|name| set.contains(name)) {
-                return Some(names);
-            }
-            return None;
+    /// The body of the one function a statement defines.
+    fn lone_return_expression(query: &str) -> Option<Expr> {
+        let stmt = relate_parser::parse(query).expect("parses");
+        let LocalDefinitionBody::Query(body) = &stmt.definitions[0].body else {
+            panic!("`{query}` is not a braced body");
+        };
+        plain_single_row(body).cloned()
+    }
+
+    #[test]
+    fn only_a_lone_return_limit_one_is_an_expression_body() {
+        for query in [
+            "DEFINE FUNCTION f(x) { RETURN x + 1 AS v LIMIT 1 } RETURN f(1)",
+            "DEFINE FUNCTION f(x) { RETURN x + 1 LIMIT 1 } RETURN f(1)",
+        ] {
+            assert!(lone_return_expression(query).is_some(), "{query}");
+        }
+        for query in [
+            // another clause, a second item, `*`
+            "DEFINE FUNCTION f(x) { WITH x AS y RETURN y AS v LIMIT 1 } RETURN f(1)",
+            "DEFINE FUNCTION f(x) { RETURN x AS a, x AS b LIMIT 1 } RETURN f(1)",
+            "DEFINE FUNCTION f(x) { RETURN * LIMIT 1 } RETURN f(1)",
+            // DISTINCT, ORDER BY, SKIP, a limit that is not the literal 1
+            "DEFINE FUNCTION f(x) { RETURN DISTINCT x AS v LIMIT 1 } RETURN f(1)",
+            "DEFINE FUNCTION f(x) { RETURN x AS v ORDER BY v LIMIT 1 } RETURN f(1)",
+            "DEFINE FUNCTION f(x) { RETURN x AS v SKIP 0 LIMIT 1 } RETURN f(1)",
+            "DEFINE FUNCTION f(x) { RETURN x AS v LIMIT 2 } RETURN f(1)",
+            // a grouping subclause
+            "DEFINE FUNCTION f(x) { RETURN x AS v GROUP BY v LIMIT 1 } RETURN f(1)",
+            // an aggregate item
+            "DEFINE FUNCTION f(x) { RETURN max(x) AS v LIMIT 1 } RETURN f(1)",
+        ] {
+            assert!(lone_return_expression(query).is_none(), "{query}");
         }
     }
-    None
 }

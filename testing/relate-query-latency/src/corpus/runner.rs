@@ -5,7 +5,8 @@
 //! The lane reframe in one breath: [`build_lane`] matches the workload
 //! ONCE, each arm a one-line delegation into its lane module
 //! (`pathdb::PathdbLane`, `fraud::FraudGraphs`, `snbbi::SnbBiLane`,
-//! `ukrailway::UkrailwayLane`, `aggstress::AggStressLane`), which owns
+//! `ukrailway::UkrailwayLane`, the shared
+//! `oracle_store::RowsOracleStoreLane` the rows-oracle workloads build), which owns
 //! its own construction and routing policy — after which the run holds
 //! ONE [`CorpusLane`] and the entry loop is flat:
 //! [`CorpusLane::route`] resolves the entry's full disposition (one
@@ -17,21 +18,27 @@
 //! the lanes, never the reverse.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use relate::Connection;
 
+use relate_datasets::report::nanos_to_millis;
 use relate_test_support::sampling::process_peak_rss_bytes;
 
-use super::aggstress;
 use super::fraud;
 use super::graph::{CorpusLane, Routed, Target};
+use super::oracle_store;
+use super::outcome::{
+    CorpusEntry, EntryOutcome, ExecutedVerdict, PinOutcome, PlanOutcome, RepeatStats,
+};
 use super::pathdb;
 use super::report;
 use super::snbbi;
 use super::ukrailway;
-use super::{CorpusConfig, CorpusQuery, Lane};
+use super::{CorpusConfig, CorpusQuery, Lane, StoreWorkload};
 use crate::report::{build_kind, git_state, started_unix};
-use crate::run::{execute_with_params, Stats, Status, Watchdog};
+use crate::run::{execute_with_params, ExecuteFailure, Stats};
+use crate::watchdog::Watchdog;
 use crate::Result;
 
 /// Build the lane the run executes — the run's ONE workload match, each
@@ -46,14 +53,25 @@ fn build_lane(cfg: &CorpusConfig, queries: &[CorpusQuery]) -> Result<Box<dyn Cor
             Box::new(pathdb::PathdbLane::new(graph, *seed_policy, queries)?)
         }
         Lane::Fraud { fraud } => Box::new(fraud::FraudGraphs::new(fraud.clone(), queries)?),
-        Lane::SnbBi { graph } => Box::new(snbbi::SnbBiLane::new(graph, queries)?),
+        Lane::GraphStore { workload, graph } => match workload {
+            StoreWorkload::SnbBi => Box::new(snbbi::SnbBiLane::new(graph, queries)?),
+            // The rows-oracle workloads share the one lane: its own
+            // workload drives the oracle path; the workload modules own
+            // their facts and tests only.
+            StoreWorkload::AggStress | StoreWorkload::EquiJoin | StoreWorkload::NestedBodies => {
+                Box::new(oracle_store::RowsOracleStoreLane::new(
+                    workload.workload(),
+                    graph,
+                    queries,
+                )?)
+            }
+        },
         Lane::Ukrailway {
             data_root,
             download,
         } => Box::new(ukrailway::UkrailwayLane::new(
             data_root, *download, queries,
         )?),
-        Lane::AggStress { graph } => Box::new(aggstress::AggStressLane::new(graph, queries)?),
     })
 }
 
@@ -77,7 +95,7 @@ pub fn run_corpus(cfg: &CorpusConfig) -> Result<report::CorpusReport> {
             "query-latency: {:<22} {:<10} {:<8}",
             q.id,
             q.classification.as_str(),
-            entry.status
+            entry.facts().status
         );
         entries.push(entry);
     }
@@ -106,6 +124,33 @@ pub fn run_corpus(cfg: &CorpusConfig) -> Result<report::CorpusReport> {
     })
 }
 
+fn run_repeats(
+    conn: &mut Connection,
+    q: &CorpusQuery,
+    cfg: &CorpusConfig,
+    params: &BTreeMap<String, relate::Value>,
+    watchdog: &Watchdog,
+    first_wall: Duration,
+) -> Option<RepeatStats> {
+    if first_wall > super::REPEAT_LIMIT || cfg.repeats == 0 {
+        return None;
+    }
+    let mut samples = vec![first_wall];
+    let mut failed_repeats = 0;
+    for _ in 0..cfg.repeats {
+        match execute_with_params(conn, &q.text, params, cfg.timeout, watchdog) {
+            Ok((_, w)) => samples.push(w),
+            Err(_) => failed_repeats += 1,
+        }
+    }
+    let stats = Stats::of(&samples);
+    Some(RepeatStats {
+        min_ms: nanos_to_millis(stats.min_ns),
+        med_ms: nanos_to_millis(stats.p50_ns),
+        failed_repeats,
+    })
+}
+
 /// Execute an `ok` entry once (plus timed repeats of cheap queries) and
 /// answer-check it where the lane carries a check. The parameters it
 /// runs with arrive on the target — the lane resolved them at route.
@@ -114,7 +159,7 @@ fn run_entry(
     q: &CorpusQuery,
     cfg: &CorpusConfig,
     watchdog: &Watchdog,
-) -> report::CorpusEntry {
+) -> CorpusEntry {
     let Target {
         conn,
         params,
@@ -122,65 +167,51 @@ fn run_entry(
     } = target;
     let (first, wall) = match execute_with_params(conn, &q.text, &params, cfg.timeout, watchdog) {
         Ok((r, w)) => (r, w),
-        Err((status, msg)) => {
-            // A timeout is bounded by the timeout itself; any other
-            // failure measured nothing.
-            let first_ms = (status == Status::Timeout).then_some(cfg.timeout.as_secs_f64() * 1e3);
-            return report::CorpusEntry::of(q, status, None, first_ms, Some(msg));
+        Err(ExecuteFailure::TimedOut(detail)) => {
+            return CorpusEntry::new(
+                q,
+                EntryOutcome::TimedOut {
+                    bound_ms: cfg.timeout.as_secs_f64() * 1e3,
+                    detail,
+                },
+            );
+        }
+        Err(ExecuteFailure::Failed(detail)) => {
+            return CorpusEntry::new(q, EntryOutcome::Failed { detail });
         }
     };
     let rows = first.rows.len();
     let first_ms = wall.as_secs_f64() * 1e3;
-    // The lane's check, applied uniformly: the difference when the
-    // answer does not match, `None` when it does (or when the lane
-    // carries no check).
-    if let Some(diff) = check.as_deref().and_then(|check| check(&first)) {
-        return report::CorpusEntry::of(q, Status::Wrong, Some(rows), Some(first_ms), Some(diff));
-    }
+    let diff = check.as_deref().and_then(|check| check(&first));
     drop(first);
-    // Cheap successful queries repeat, for a min/median sample; slow
-    // ones ran once (the spike driver's rule, `REPEAT_LIMIT`).
-    if wall > super::REPEAT_LIMIT || cfg.repeats == 0 {
-        return report::CorpusEntry::of(q, Status::Ok, Some(rows), Some(first_ms), None);
-    }
-    let mut samples = vec![wall];
-    let mut failed_repeats = 0;
-    for _ in 0..cfg.repeats {
-        match execute_with_params(conn, &q.text, &params, cfg.timeout, watchdog) {
-            Ok((_, w)) => samples.push(w),
-            // A repeat that errors or times out is counted, never
-            // silently dropped: the median is over the samples that ran,
-            // and the report says how many did not.
-            Err(_) => failed_repeats += 1,
-        }
-    }
-    let stats = Stats::of(&samples);
-    let mut entry = report::CorpusEntry::of(q, Status::Ok, Some(rows), Some(first_ms), None);
-    entry.min_ms = Some(stats.min_ns as f64 / 1e6);
-    entry.med_ms = Some(stats.p50_ns as f64 / 1e6);
-    entry.failed_repeats = failed_repeats;
-    entry
+    let verdict = match diff {
+        Some(detail) => ExecutedVerdict::Wrong { detail },
+        None => ExecutedVerdict::Ok {
+            repeats: run_repeats(conn, q, cfg, &params, watchdog, wall),
+        },
+    };
+    CorpusEntry::new(
+        q,
+        EntryOutcome::Executed {
+            rows,
+            first_ms,
+            verdict,
+        },
+    )
 }
 
 /// A `kept` entry: parse and plan only — it must EXPLAIN, never execute.
 /// A plan failure is the entry's failure, not the run's.
-fn plan_entry(conn: &mut Connection, q: &CorpusQuery) -> report::CorpusEntry {
-    match conn.explain_plan(&q.text) {
-        Ok(plan) => report::CorpusEntry::of(
-            q,
-            Status::Ok,
-            None,
-            None,
-            Some(format!("planned ({})", plan.operator)),
-        ),
-        Err(e) => report::CorpusEntry::of(
-            q,
-            Status::Error,
-            None,
-            None,
-            Some(format!("EXPLAIN of a kept entry failed: {e}")),
-        ),
-    }
+fn plan_entry(conn: &mut Connection, q: &CorpusQuery) -> CorpusEntry {
+    let outcome = match conn.explain_plan(&q.text) {
+        Ok(plan) => PlanOutcome::Ok {
+            detail: format!("planned ({})", plan.operator),
+        },
+        Err(e) => PlanOutcome::Error {
+            detail: format!("EXPLAIN of a kept entry failed: {e}"),
+        },
+    };
+    CorpusEntry::new(q, EntryOutcome::Planned(outcome))
 }
 
 /// An `error-pin` entry: the query must fail, naming its authored error
@@ -192,43 +223,32 @@ fn pin_entry(
     cfg: &CorpusConfig,
     watchdog: &Watchdog,
     error: &str,
-) -> report::CorpusEntry {
+) -> CorpusEntry {
     let prefix = format!("{error}:");
-    let (status, detail) =
-        match execute_with_params(conn, &q.text, &BTreeMap::new(), cfg.timeout, watchdog) {
-            Ok(_) => (
-                Status::Ok,
-                Some(format!(
-                    "the query succeeded; the pin expects the authored {prefix} failure"
-                )),
-            ),
-            // The authored failure itself: met, no note.
-            Err((Status::Error, msg)) if super::pin_met(error, &msg) => (Status::Error, None),
-            // Any other failure misses the pin — an error that is not the
-            // authored one as much as a success: the authored name is the
-            // entry's oracle, and the ratchet counts the miss.
-            Err((Status::Error, msg)) => (
-                Status::Wrong,
-                Some(format!(
-                    "expected the authored {prefix} failure, got: {msg}"
-                )),
-            ),
-            Err((status, msg)) => (
-                status,
-                Some(format!(
-                    "expected the authored {prefix} failure, got: {msg}"
-                )),
-            ),
-        };
-    report::CorpusEntry::of(q, status, None, None, detail)
+    let outcome = match execute_with_params(conn, &q.text, &BTreeMap::new(), cfg.timeout, watchdog)
+    {
+        Ok(_) => PinOutcome::UnexpectedSuccess {
+            detail: format!("the query succeeded; the pin expects the authored {prefix} failure"),
+        },
+        Err(ExecuteFailure::Failed(msg)) if super::pin_met(error, &msg) => PinOutcome::Matched,
+        Err(ExecuteFailure::TimedOut(msg)) => PinOutcome::TimedOut {
+            bound_ms: cfg.timeout.as_secs_f64() * 1e3,
+            detail: format!("expected the authored {prefix} failure, got: {msg}"),
+        },
+        Err(ExecuteFailure::Failed(msg)) => PinOutcome::WrongError {
+            detail: format!("expected the authored {prefix} failure, got: {msg}"),
+        },
+    };
+    CorpusEntry::new(q, EntryOutcome::Pinned(outcome))
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::fixtures::{ok_query, pin_query};
     use super::super::fraud::{answer_diff, FraudCheck};
-    use super::super::{ok_query, pin_query};
     use super::*;
     use crate::answers::Expected;
+    use crate::run::Status;
     use relate::Database;
     use std::time::Duration;
 
@@ -268,13 +288,13 @@ mod tests {
         let (_db, mut conn) = seeded_conn();
         let q = ok_query("t1", "MATCH (n:N) RETURN count(n) AS c");
         let entry = run_entry(ok_target(&mut conn), &q, &config(2), &Watchdog::new());
-        assert_eq!(entry.status, Status::Ok, "{:?}", entry.detail);
-        assert_eq!(entry.rows, Some(1));
-        assert!(entry.first_ms.is_some(), "the execution was measured");
-        assert!(entry.min_ms.is_some(), "the repeats were measured");
-        assert!(entry.med_ms.is_some(), "the repeats were measured");
-        assert_eq!(entry.failed_repeats, 0);
-        assert!(entry.min_ms.unwrap() <= entry.med_ms.unwrap());
+        let f = entry.facts();
+        assert_eq!(f.status, Status::Ok, "{:?}", f.detail);
+        assert_eq!(f.rows, Some(1));
+        assert!(f.first_ms.is_some(), "the execution was measured");
+        let repeats = f.repeats.expect("the repeats were measured");
+        assert_eq!(repeats.failed_repeats, 0);
+        assert!(repeats.min_ms <= repeats.med_ms);
     }
 
     /// A run configured with no repeats measures once: no min/median,
@@ -285,11 +305,10 @@ mod tests {
         let (_db, mut conn) = seeded_conn();
         let q = ok_query("t2", "MATCH (n:N) RETURN count(n) AS c");
         let entry = run_entry(ok_target(&mut conn), &q, &config(0), &Watchdog::new());
-        assert_eq!(entry.status, Status::Ok);
-        assert_eq!(entry.rows, Some(1));
-        assert_eq!(entry.min_ms, None);
-        assert_eq!(entry.med_ms, None);
-        assert_eq!(entry.failed_repeats, 0);
+        let f = entry.facts();
+        assert_eq!(f.status, Status::Ok);
+        assert_eq!(f.rows, Some(1));
+        assert_eq!(f.repeats, None);
     }
 
     /// A `rows` check that misses is a `wrong` entry carrying the
@@ -315,9 +334,10 @@ mod tests {
             check: Some(Box::new(move |r| answer_diff(&check, &[], r))),
         };
         let entry = run_entry(target, &q, &config(0), &Watchdog::new());
-        assert_eq!(entry.status, Status::Wrong);
-        assert!(entry.detail.unwrap().contains("expected"), "the diff");
-        // The same check over the right answer stays ok.
+        let f = entry.facts();
+        assert_eq!(f.status, Status::Wrong);
+        assert!(f.detail.unwrap().contains("expected"), "the diff");
+        assert_eq!(f.repeats, None);
         let check = FraudCheck::Rows(Expected {
             rows: vec![serde_json::Map::from_iter([(
                 "c".into(),
@@ -327,6 +347,62 @@ mod tests {
         });
         let result = conn.query(&q.text).unwrap();
         assert_eq!(answer_diff(&check, &[], &result), None);
+    }
+
+    #[test]
+    fn failed_and_timed_out_and_planned_entries_produce_typed_outcomes() {
+        let (_db, mut conn) = seeded_conn();
+        let bad = ok_query("bad", "RETURN 1 +");
+        let failed = run_entry(ok_target(&mut conn), &bad, &config(0), &Watchdog::new());
+        assert!(matches!(failed.outcome, EntryOutcome::Failed { .. }));
+        let ff = failed.facts();
+        assert_eq!(ff.status, Status::Error);
+        assert_eq!(ff.first_ms, None);
+        assert_eq!(ff.timeout_ms, None);
+        assert!(!failed.expectation_met());
+
+        let slow = ok_query(
+            "slow",
+            "UNWIND range(1, 1000) AS a UNWIND range(1, 1000) AS b \
+             UNWIND range(1, 100) AS c RETURN count(c) AS c",
+        );
+        let short_cfg = CorpusConfig {
+            timeout: Duration::from_millis(50),
+            ..config(0)
+        };
+        let timed_out = run_entry(ok_target(&mut conn), &slow, &short_cfg, &Watchdog::new());
+        assert!(matches!(timed_out.outcome, EntryOutcome::TimedOut { .. }));
+        let tf = timed_out.facts();
+        assert_eq!(tf.status, Status::Timeout);
+        assert_eq!(tf.first_ms, None);
+        assert_eq!(tf.timeout_ms, Some(50.0));
+        assert!(!timed_out.expectation_met());
+
+        let kept_ok = CorpusQuery {
+            id: "k1".into(),
+            classification: super::super::Classification::Kept,
+            text: "RETURN 1".into(),
+            sha256: String::new(),
+        };
+        let planned = plan_entry(&mut conn, &kept_ok);
+        assert!(matches!(
+            planned.outcome,
+            EntryOutcome::Planned(PlanOutcome::Ok { .. })
+        ));
+        assert!(planned.expectation_met());
+
+        let kept_bad = CorpusQuery {
+            id: "k2".into(),
+            classification: super::super::Classification::Kept,
+            text: "RETURN 1 +".into(),
+            sha256: String::new(),
+        };
+        let plan_err = plan_entry(&mut conn, &kept_bad);
+        assert!(matches!(
+            plan_err.outcome,
+            EntryOutcome::Planned(PlanOutcome::Error { .. })
+        ));
+        assert!(!plan_err.expectation_met());
     }
 
     /// A pin that succeeds is the entry's failure; a pin failing with
@@ -344,7 +420,11 @@ mod tests {
             &Watchdog::new(),
             "UnsafeRepeatableElements",
         );
-        assert_eq!(entry.status, Status::Ok, "the query succeeded");
+        assert_eq!(entry.facts().status, Status::Ok, "the query succeeded");
+        assert!(matches!(
+            entry.outcome,
+            EntryOutcome::Pinned(PinOutcome::UnexpectedSuccess { .. })
+        ));
         assert!(!entry.expectation_met());
         let entry = pin_entry(
             &mut conn,
@@ -356,12 +436,15 @@ mod tests {
             &Watchdog::new(),
             "UnsafeRepeatableElements",
         );
-        assert_eq!(entry.status, Status::Error, "{:?}", entry.detail);
-        assert_eq!(entry.detail, None, "the authored error needs no note");
-        assert_eq!(entry.first_ms, None, "a pin that failed measured nothing");
+        let f = entry.facts();
+        assert_eq!(f.status, Status::Error, "{:?}", f.detail);
+        assert_eq!(f.detail, None, "the authored error needs no note");
+        assert_eq!(f.first_ms, None, "a pin that failed measured nothing");
+        assert!(matches!(
+            entry.outcome,
+            EntryOutcome::Pinned(PinOutcome::Matched)
+        ));
         assert!(entry.expectation_met());
-        // An error that is not the authored one is a missed pin, never
-        // a met one: the ratchet counts it.
         let entry = pin_entry(
             &mut conn,
             &pin_query("t6", "RETURN count(p)"),
@@ -369,7 +452,12 @@ mod tests {
             &Watchdog::new(),
             "UnsafeRepeatableElements",
         );
-        assert_eq!(entry.status, Status::Wrong, "{:?}", entry.detail);
+        let f = entry.facts();
+        assert_eq!(f.status, Status::Wrong, "{:?}", f.detail);
+        assert!(matches!(
+            entry.outcome,
+            EntryOutcome::Pinned(PinOutcome::WrongError { .. })
+        ));
         assert!(!entry.expectation_met(), "the wrong error misses the pin");
     }
 }

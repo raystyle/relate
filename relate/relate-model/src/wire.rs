@@ -25,7 +25,7 @@
 //! | `Null` | `null` |
 //! | `Bool` | `true` / `false` |
 //! | `Int` | JSON integer |
-//! | `Float` | JSON number (non-finite `NaN`/`±Inf` → `"NaN"`/`"Inf"`/`"-Inf"`, see below) |
+//! | `Float` | JSON number (non-finite `NaN`/`±Infinity` → `"NaN"`/`"Infinity"`/`"-Infinity"`, see below) |
 //! | `Str` | JSON string |
 //! | `List` | JSON array (elements recursively encoded) |
 //! | `Map` | JSON object (values recursively encoded) |
@@ -70,13 +70,12 @@
 //!
 //! ## Non-finite floats
 //!
-//! `NaN`, `+Inf`, and `-Inf` are not representable as standard JSON numbers
-//! and are encoded as the JSON strings `"NaN"`, `"Inf"`, and `"-Inf"` —
-//! exactly the `CypherValue` `Display` spellings, so the JSON surfaces agree
-//! with the table/CSV modes and a non-finite float is never
-//! indistinguishable from a genuine `null` (ADR-0280; a breaking wire
-//! change from the previous `null` encoding, acceptable pre-1.0/alpha per
-//! the precedent below, recorded in the CHANGELOG).
+//! `NaN`, `+Infinity`, and `-Infinity` are not representable as standard JSON
+//! numbers and are encoded as the JSON strings `"NaN"`, `"Infinity"`, and
+//! `"-Infinity"` — the canonical [`crate::value::float_text`] spellings
+//! (`CypherValue::Display` uses the same function), so the JSON surfaces agree
+//! with the table/CSV modes and a non-finite float is never indistinguishable
+//! from a genuine `null` (ADR-0280, updated by ADR-0858).
 //!
 //! # Stats encoding ([`stats_to_wire_json`])
 //!
@@ -102,8 +101,15 @@
 //! # Response envelope ([`response_envelope`] / [`error_envelope`])
 //!
 //! ```json
-//! { "columns": [ … ], "columnTypes": [ … ], "rows": [ { … }, … ], "stats": { … }, "notifications": [ … ], "elapsed_ms": 1.25, "parse_ms": 0.4, "plan_ms": 1.1, "execute_ms": 10.8, "plan": { … } | null, "error": null }
+//! { "columns": [ … ], "columnTypes": [ … ], "rows": [ { … }, … ], "stats": { … }, "notifications": [ … ], "elapsed_ms": 1.25, "parse_ms": 0.4, "plan_ms": 1.1, "execute_ms": 10.8, "plan_cache": "<outcome>", "error": null, "plan": { … } | null }
 //! ```
+//!
+//! Object members serialize in the construction order shown here
+//! (ADR-0634): a row object's keys follow the statement's column order,
+//! and every wire object follows its documented order. JSON objects are
+//! formally unordered — consumers match by key name, and `columns`
+//! stays the authoritative column order — but the byte stream no longer
+//! contradicts the documented shapes.
 //!
 //! `notifications` is always present and empty on a plain run (ADR-0363
 //! decision 9); its entries are the engine-native notification objects
@@ -135,6 +141,7 @@ use serde_json::{Map, Value};
 
 use crate::point::{is_geographic, point_axis_keys};
 use crate::value::{CypherValue, GeometryValue, PointValue};
+use crate::vector::coords::Coord;
 
 /// The `kind` discriminator of a wire node object (ADR-0223). Decoder sides
 /// match on these constants instead of re-typing the literals.
@@ -156,6 +163,8 @@ pub fn value_to_wire_json(val: &CypherValue) -> Value {
         CypherValue::Int(i) => Value::Number((*i).into()),
         CypherValue::Float(f) => json_f64(*f),
         CypherValue::Str(s) => Value::String(s.clone()),
+        // Standard padded base64 under the `BINARY` column type (ADR-0915).
+        CypherValue::Bytes(b) => Value::String(crate::bytes_to_base64(b)),
         CypherValue::List(items) => Value::Array(items.iter().map(value_to_wire_json).collect()),
         CypherValue::Map(map) => Value::Object(map_to_wire_json(map)),
         CypherValue::Node {
@@ -214,25 +223,43 @@ pub fn value_to_wire_json(val: &CypherValue) -> Value {
             }
             Value::Array(items)
         }
-        // Temporal values: canonical ISO-8601 Display strings (documented,
-        // stable, and tag-free). This is the one intentional "Display" arm.
+        // The bare-Display scalars — the temporals' canonical ISO-8601
+        // strings and a UUID's canonical hyphenated text (ADR-0747) —
+        // cross as plain strings. The variant list is spelled out because
+        // this match is exhaustively compile-forced: the POLICY is the
+        // model's `is_wire_scalar` (one enumeration, consulted by the
+        // non-exhaustive renderers), and this list is its wire arm. The
+        // plain JSON value carries no kind; the column type, the FFI kind
+        // and the typed-response tag do, so the recording format and every
+        // existing recording are unchanged.
         CypherValue::Date(_)
         | CypherValue::Time(_, _)
         | CypherValue::DateTime(_, _)
         | CypherValue::LocalDateTime(_)
-        | CypherValue::Duration(_) => Value::String(val.to_string()),
+        | CypherValue::Duration(_)
+        | CypherValue::Uuid(_) => Value::String(val.to_string()),
         CypherValue::Point(p) => point_to_wire_json(p),
         CypherValue::Geometry(g) => geometry_to_wire_json(g),
-        CypherValue::Vector { coord, dim, values } => {
+        CypherValue::Vector { coord, coords } => {
             let mut obj = Map::new();
             obj.insert(
                 "type".into(),
                 Value::String(coord.canonical_name().to_string()),
             );
-            obj.insert("dim".into(), Value::Number((*dim as u64).into()));
+            obj.insert("dim".into(), Value::Number((coords.len() as u64).into()));
             obj.insert(
                 "values".into(),
-                Value::Array(values.iter().map(value_to_wire_json).collect()),
+                Value::Array(
+                    // The packed read (ADR-0706): each coordinate encodes
+                    // exactly as the `Int`/`Float` value it replaced.
+                    coords
+                        .iter()
+                        .map(|c| match c {
+                            Coord::I(n) => Value::Number(n.into()),
+                            Coord::F(f) => json_f64(f),
+                        })
+                        .collect(),
+                ),
             );
             Value::Object(obj)
         }
@@ -248,12 +275,12 @@ fn map_to_wire_json(map: &IndexMap<String, CypherValue>) -> Map<String, Value> {
 }
 
 /// Encode an `f64` as wire JSON: a JSON number when finite, otherwise the
-/// JSON string of its `CypherValue` `Display` spelling (`"NaN"`/`"Inf"`/
-/// `"-Inf"`, ADR-0280).
+/// JSON string of its canonical [`crate::value::float_text`] spelling
+/// (`"NaN"`/`"Infinity"`/`"-Infinity"`, ADR-0858).
 pub fn json_f64(f: f64) -> Value {
     serde_json::Number::from_f64(f)
         .map(Value::Number)
-        .unwrap_or_else(|| Value::String(CypherValue::Float(f).to_string()))
+        .unwrap_or_else(|| Value::String(crate::value::float_text(f)))
 }
 
 /// The Neo4j CRS name for an SRID (used as the `crs` point marker) — the
@@ -350,6 +377,16 @@ pub fn row_to_wire_json(columns: &[String], row: &IndexMap<String, CypherValue>)
     Value::Object(obj)
 }
 
+/// Write-only rule slice projection: statements with no result columns report
+/// zero wire rows even when the engine emits driving rows.
+pub fn reported_rows<'a, T>(columns: &[String], rows: &'a [T]) -> &'a [T] {
+    if columns.is_empty() {
+        &[]
+    } else {
+        rows
+    }
+}
+
 /// Build the canonical wire `rows` array for a query result.
 ///
 /// This is the single, shared assembly point for the row container so the
@@ -366,13 +403,16 @@ pub fn row_to_wire_json(columns: &[String], row: &IndexMap<String, CypherValue>)
 /// makes that drift structurally impossible (pinned by
 /// [`golden::envelope_write_only`]).
 pub fn rows_for_result(columns: &[String], rows: &[IndexMap<String, CypherValue>]) -> Vec<Value> {
-    if columns.is_empty() {
-        Vec::new()
-    } else {
-        rows.iter()
-            .map(|row| row_to_wire_json(columns, row))
-            .collect()
-    }
+    reported_rows(columns, rows)
+        .iter()
+        .map(|row| row_to_wire_json(columns, row))
+        .collect()
+}
+
+/// The number of wire rows a statement reports, sharing [`reported_rows`] with
+/// [`rows_for_result`].
+pub fn reported_row_count<T>(columns: &[String], rows: &[T]) -> usize {
+    reported_rows(columns, rows).len()
 }
 
 /// The 11 canonical mutation counters, read as `u64`.
@@ -578,10 +618,9 @@ pub const STAT_COUNTERS: [StatCounter; 11] = [
 /// renamed or extended kind fails to compile at every mapping site instead
 /// of drifting into a second hand-maintained table.
 ///
-/// `Uuid` and `Binary` are reserved kinds: neither value enum has a
-/// distinct variant that classifies into them today (UUID values cross as
-/// `Str`/`String` and stamp `STRING`), so the names exist only to keep a
-/// future distinct value kind from renumbering the set.
+/// `Binary` went live with `CypherValue::Bytes` (ADR-0915), as `Uuid` did
+/// with `CypherValue::Uuid` (ADR-0747): both value taxonomies carry the
+/// variant and classify it here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColumnTypeKind {
     Any,
@@ -605,8 +644,10 @@ pub enum ColumnTypeKind {
 }
 
 impl ColumnTypeKind {
-    /// The canonical ADR-0224 type-name spelling of this kind.
-    pub fn name(self) -> &'static str {
+    /// The canonical ADR-0224 type-name spelling of this kind — `const` so
+    /// relate-core's kind-level wire constants derive from this one table
+    /// instead of re-spelling the names.
+    pub const fn name(self) -> &'static str {
         match self {
             Self::Any => "ANY",
             Self::String => "STRING",
@@ -642,6 +683,8 @@ pub fn column_type_kind(value: &CypherValue) -> ColumnTypeKind {
         CypherValue::Int(_) => ColumnTypeKind::Integer,
         CypherValue::Float(_) => ColumnTypeKind::Float,
         CypherValue::Str(_) => ColumnTypeKind::String,
+        CypherValue::Uuid(_) => ColumnTypeKind::Uuid,
+        CypherValue::Bytes(_) => ColumnTypeKind::Binary,
         CypherValue::List(_) => ColumnTypeKind::List,
         CypherValue::Map(_) => ColumnTypeKind::Map,
         CypherValue::Node { .. } => ColumnTypeKind::Node,
@@ -698,8 +741,38 @@ pub(crate) mod plan_test_fixtures;
 // `wire`.
 // ---------------------------------------------------------------------------
 
+// The plan args' scalar readers (the optional extraction policies and
+// the all-or-none group read) — their own module below the node accessor
+// and the fused-child parser, so both read it and neither reads the
+// other.
+
+#[path = "plan_args.rs"]
+mod plan_args;
+
 #[path = "plan_wire.rs"]
 mod plan_wire;
+
+// The PROFILE metric-wire family (ADR-0344 phase 2 + metric fields): the
+// metric set and every shape it composes — its own module beside the node
+// wire form that reads it, mirroring the fused-child and memo shapes'
+// placement; `wire::PlanMetricsWire` stays the one public path.
+
+#[path = "plan_metrics_wire.rs"]
+mod plan_metrics_wire;
+
+// The fused virtual child's wire shape (virtual plan operators) — its
+// own module beside the node accessor that reads it, mirroring the key
+// vocabulary's placement.
+
+#[path = "plan_fused.rs"]
+mod plan_fused;
+
+#[path = "plan_memo.rs"]
+mod plan_memo;
+
+// The COMBINE clause's PROFILE wire shapes and decoder (ADR-0897 §9).
+#[path = "plan_combine.rs"]
+mod plan_combine;
 
 // The plan wire form's key vocabulary, its own module beside the types and
 // decoder it names (`plan_keys.rs`); `wire::plan_keys` stays the one public
@@ -707,10 +780,20 @@ mod plan_wire;
 #[path = "plan_keys.rs"]
 pub mod plan_keys;
 
+pub use plan_args::{metric_i64, metric_u64, time_ns_ms};
+pub use plan_combine::{
+    CombineSourceKind, PlanCombineSourceScan, PlanCombineSourceWire, PlanCombineWire,
+};
+pub use plan_fused::{FusedChildWire, PlanFusedMetricsWire};
+pub use plan_memo::{MemoKindWire, MemoKindsWire, PlanMemoWire};
+pub use plan_metrics_wire::{
+    EstimateProvenance, KernelRungWire, PlanExpandIntoWire, PlanFulltextScanWire, PlanHashJoinWire,
+    PlanInTxWire, PlanMetricsWire, PlanPhasesWire, PlanProfiledFacts, PlanReadsWire,
+    PlanVectorScanWire,
+};
 pub use plan_wire::{
-    metric_i64, metric_u64, plan_node_wire, plan_subtree_totals, profiled_facts, time_ns_ms,
-    KernelRungWire, PlanMetricsWire, PlanNodeWire, PlanPhasesWire, PlanProfiledFacts,
-    PlanReadsWire, CYPHER_VERSION, NEO4J_PLANNER_IMPL, PLAN_UNAVAILABLE,
+    plan_node_wire, plan_subtree_totals, profiled_facts, PlanNodeRole, PlanNodeWire, RowEstimate,
+    CYPHER_VERSION, NEO4J_PLANNER_IMPL, PLAN_UNAVAILABLE,
 };
 
 // The typed plan-warning vocabulary (LABS-461: one warning type) — its
@@ -742,8 +825,8 @@ mod notification_wire;
 
 pub use notification_wire::{
     notification_keys, notification_to_neo4j_entries, notification_to_neo4j_json,
-    notification_to_wire_json, notifications_to_wire_json, Notification, NotificationCategory,
-    NotificationKind, NotificationSeverity,
+    notification_to_wire_json, notifications_to_wire_json, status_keys, GqlStatusClass,
+    Notification, NotificationCategory, NotificationKind, NotificationSeverity,
 };
 
 // ---------------------------------------------------------------------------
@@ -755,4 +838,8 @@ pub use notification_wire::{
 
 mod envelope;
 
-pub use envelope::{error_envelope, response_envelope, TimingStampMs};
+pub use envelope::{
+    error_envelope, rendered_row_bytes, response_envelope, write_response_envelope,
+    ResponseEnvelope, RowCapBy, RowCapRecord, StreamedResponseEnvelope, TimingStampMs,
+    COUNTERS_KEY, DEFAULT_MAX_BYTES, DEFAULT_MAX_ROWS, EFFECT_KEY, ROW_CAP_KEY,
+};

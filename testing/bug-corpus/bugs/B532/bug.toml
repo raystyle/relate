@@ -1,0 +1,12 @@
+id = "B532"
+prs = [1788]
+fix_sha = "dc2243ad489b674db0da4dad0210516d7f00a618"
+class = "RESOURCE-BOUND"
+components = ["relate-executor"]
+kind = "switch"
+base_sha = "ddaa520f288d26e4fe572915eb19dcd09c34c678"
+port_tier = 1
+witness = ["relate::combine_refuses_when_the_fused_map_exceeds_the_workspace_pool"]
+fix_tests = ["combine_results_are_identical_under_a_workspace_cap", "combine_refuses_when_the_fused_map_exceeds_the_workspace_pool"]
+predicate_kind = "guard"
+status = "verified"

@@ -1,0 +1,12 @@
+id = "B558"
+prs = [1925]
+fix_sha = "f3b3119faf883eca085a176f95f3a6525988c271"
+class = "DATA-LOSS"
+components = ["relate-storage"]
+kind = "switch"
+base_sha = "ddaa520f288d26e4fe572915eb19dcd09c34c678"
+port_tier = 1
+witness = ["relate-storage::a_snapshot_load_refuses_parts_without_a_manifest"]
+fix_tests = ["a_snapshot_load_refuses_parts_without_a_manifest", "a_writable_open_refuses_and_keeps_every_part", "a_read_only_open_refuses_parts_without_a_manifest", "the_orphan_sweep_never_deletes_beside_a_missing_manifest", "a_retired_monolith_without_a_manifest_is_refused_too", "a_manifest_naming_a_deleted_part_refuses_and_stays_unchanged"]
+predicate_kind = "guard"
+status = "verified"

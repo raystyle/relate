@@ -2,9 +2,11 @@
 //!
 //! This module owns the kinds that have no operator to hang on: an unknown
 //! label, relationship type or property key, a deprecated function or
-//! procedure, and the scope-less `CALL { … }` subquery. Derivation runs only
-//! where a plan tree is built — [`crate::explain::explain_result`] and
-//! [`crate::explain::profile_result`] — and [`merge`] joins the result with
+//! procedure, and the scope-less `CALL { … }` subquery. Derivation runs where
+//! a plan tree is built — [`crate::explain::explain_result`] and
+//! [`crate::explain::profile_result`] — supplemented by pre-rewrite
+//! complex-projection notices captured at admission ([`PreRewriteNotices`])
+//! before planner alias substitution runs, and [`merge`] joins the result with
 //! the tree's operator-scoped entries in the ADR-0363 decision 6 order:
 //!
 //! 1. the tree's pre-order entries (the `Id` column's order);
@@ -55,10 +57,20 @@
 //!   `deprecated_by` replacements behind `SHOW FUNCTIONS` and
 //!   `SHOW PROCEDURES` (`None` means not deprecated). A user-registered
 //!   procedure of the same name shadows the built-in exactly as
-//!   `validate_calls` does.
+//!   `validate_calls` does. An alias-resolved call site never reaches
+//!   either lookup through the expression walk: the lowering rewrote its
+//!   name to the alias table's display spelling, so those call sites are
+//!   read from the plan's `authored_alias_calls` record — the authored
+//!   spellings the lowering boundary preserved — and each takes the same
+//!   one lookup, its authored spelling against the same registry.
 //! - **The scope-less subquery** is the lowered `CallScope` without a scope
 //!   clause (`!CallScope::has_scope_clause()`); the scoped forms
 //!   (`CALL (n) { … }`, `CALL () { … }`) never fire.
+//! - **Undefined parameters** read the ADR-0308 predicate,
+//!   [`relate_planner::plan_missing_parameters`] — the planner's one spelling,
+//!   which the facade's admission gate calls too — so the notice and the
+//!   refusal can never disagree about which names are unbound. One `01N60`
+//!   per statement names every missing parameter.
 //!
 //! `DeprecatedFunction` and `DeprecatedProcedure` map to the vocabulary's
 //! `FeatureDeprecationWarning` 01N01 rows; a catalog entry is deprecated
@@ -75,19 +87,19 @@
 //! `USING JOIN ON` hint detectors report each hint no plan can serve
 //! (`01N31`/`01N30`), one row per hint.
 
+mod deprecation;
 mod dynamic_property;
 mod hints;
+mod redundant_optional;
+mod scope;
 mod shape;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
-use relate_executor::{
-    builtin_function_deprecation, builtin_procedure_deprecation, DeprecatedBy, DeprecationForm,
-    ExecGraph, IndexFacts,
-};
+use relate_executor::{ExecGraph, IndexFacts, Procedure};
 use relate_ir::{
-    expr_vars, walk_pattern_payloads, Clause, Expr, ExprRole, LabelExpr, MapProjectionItem,
-    NodePattern, PathPattern, PatternPayload, RelPattern,
+    walk_pattern_payloads, Clause, Expr, ExprRole, LabelExpr, MapProjectionItem, NodePattern,
+    PathPattern, PatternPayload, RelPattern, SearchSpec,
 };
 use relate_model::wire::{Notification, NotificationCategory, NotificationKind};
 use relate_names::{SmallName, Token};
@@ -95,6 +107,7 @@ use relate_planner::LogicalPlan;
 
 use crate::notifications::dedup_identical;
 use crate::plan_node::pattern_has_unbounded_expansion;
+use deprecation::DeprecationSurface;
 
 /// Merge the tree's operator-scoped entries with this module's
 /// statement-scoped entries (ADR-0363 decision 6): operator entries keep
@@ -114,13 +127,61 @@ pub(crate) fn merge(
     merged
 }
 
+/// One plan part with its visited clauses, each flagged nested or not.
+type StagedPart<'a> = (&'a [relate_ir::Clause], Vec<(&'a relate_ir::Clause, bool)>);
+
+/// Pre-rewrite statement notification inputs captured at admission before
+/// planner rewrites erase the authored syntax. `None` when the admission will
+/// not render notifications (zero allocation on plain `Execute` and cache
+/// hits); `Some` carries both the collected notices and the remaining shape
+/// [`shape::WorkMeter`] so pre-rewrite and post-rewrite detectors spend from
+/// the statement's one budget.
+#[derive(Default)]
+pub(crate) struct PreRewriteNotices(Option<Box<PreRewriteCaptured>>);
+
+struct PreRewriteCaptured {
+    notifications: Vec<Notification>,
+    meter: shape::WorkMeter,
+}
+
+impl PreRewriteNotices {
+    pub(crate) fn collect(query: &relate_ir::Query) -> Self {
+        let mut meter = shape::WorkMeter::default();
+        let notifications = shape::collect_complex_subclause_refs(query, &mut meter);
+        Self(Some(Box::new(PreRewriteCaptured {
+            notifications,
+            meter,
+        })))
+    }
+
+    fn meter(&self) -> shape::WorkMeter {
+        self.0
+            .as_deref()
+            .map_or_else(shape::WorkMeter::default, |captured| captured.meter)
+    }
+
+    fn notifications(&self) -> &[Notification] {
+        self.0
+            .as_deref()
+            .map_or(&[], |captured| captured.notifications.as_slice())
+    }
+}
+
 /// The statement-scoped entries of one planned statement (ADR-0363
 /// decision 5). The plan is walked through the planner's canonical
 /// part/stage walk and the IR's exhaustive clause-tree walk, so `NEXT`
 /// stages, `UNION` arms, `CALL { … }` bodies, `WHEN` branches, `FOREACH`
-/// bodies and expression subqueries all contribute.
+/// bodies and expression subqueries all contribute. Three sources are
+/// derived outside that walk: the alias-resolved calls' authored
+/// spellings, read from the plan's `authored_alias_calls` record (the
+/// lowering's rewrite erased them from the clauses), `pre_rewrite` (complex
+/// projection-subclause references captured before restated-projection
+/// rewriting), and the unbound-parameter notice, which reads
+/// [`relate_planner::plan_missing_parameters`], itself riding the
+/// planner's full-descent `walk_plan`.
 pub(crate) fn statement_notifications(
     plan: &LogicalPlan,
+    pre_rewrite: &PreRewriteNotices,
     view: &ExecGraph<'_>,
     params: &BTreeMap<String, relate_core::Value>,
 ) -> relate_core::Result<Vec<Notification>> {
@@ -128,9 +189,8 @@ pub(crate) fn statement_notifications(
     // expression roles first so the one `Facts` accumulator is borrowed by
     // a single fold below (no duplicated traversal, no interior mutability
     // just to split the two callback borrows).
-    let mut part_clauses: Vec<Vec<(&relate_ir::Clause, bool)>> = Vec::new();
+    let mut staged: Vec<StagedPart<'_>> = Vec::new();
     let mut exprs = Vec::new();
-    let mut parts = Vec::new();
     // A clause is nested when it sits inside a `CALL { … }` body, a `WHEN`
     // branch or an expression subquery. The walk reports that as data on its
     // clause callback (never inferred from callback order), so a walker
@@ -146,39 +206,74 @@ pub(crate) fn statement_notifications(
     // never by merging two scopes; the walk reports nesting, not body
     // identity, and importing a body-identity walk is deferred).
     relate_planner::walk_plan_parts(plan, &mut |part| {
-        parts.push(part);
         let mut group = Vec::new();
         relate_ir::walk_clauses_with_roles(
             part,
             &mut |clause, nested| group.push((clause, nested)),
             &mut |expr, role| exprs.push((expr, role)),
+            &mut |_| {},
         );
-        part_clauses.push(group);
+        staged.push((part, group));
     });
-    let mut facts = Facts::default();
-    shape::observe_subquery_scopes(&mut facts.notifications, &parts);
+    let mut facts = Facts {
+        meter: pre_rewrite.meter(),
+        ..Facts::default()
+    };
+    let parts: Vec<&[relate_ir::Clause]> = staged.iter().map(|(part, _)| *part).collect();
+    scope::observe_subquery_scopes(&mut facts.shape(), &parts);
     // One typed-index snapshot per statement (catalog state is
     // statement-scoped, not part- or clause-scoped): every part's fire
     // reads the same slice.
     let indexes = view.index_facts()?;
-    for group in part_clauses {
-        let mut previous_nested = false;
-        for (clause, nested) in group {
-            // A scope boundary: entering or leaving a nested body, or
-            // moving between two nested clauses (which the walk cannot
-            // tell apart as same or different bodies).
-            if nested != previous_nested || nested {
-                facts.flush_dynamic(&indexes);
-            }
-            previous_nested = nested;
-            facts.observe_clause(clause, view, nested, params, &indexes)?;
-        }
-        facts.flush_dynamic(&indexes);
+    for (_, group) in staged {
+        facts.observe_part(group, view, params, &indexes)?;
     }
     for (expr, role) in exprs {
         facts.observe_expr(expr, role);
     }
-    Ok(facts.finish(view))
+    let mut notifications = facts.finish(view);
+    // The alias-resolved calls' authored spellings: the lowering rewrote
+    // each to its display spelling inside the clauses, so the plan's
+    // record is the only place the authored text survives — the
+    // deprecation family's own observer maps each to its occurrence.
+    deprecation::observe_authored_alias_calls(&plan.authored_alias_calls, &mut notifications);
+    notifications.extend(pre_rewrite.notifications().iter().cloned());
+    // The unbound-parameter predicate is the planner's one spelling — the
+    // same call the ADR-0308 admission gate makes
+    // (`connection::dispatch::post_explain_gates`) — so the notice and the
+    // refusal cannot disagree about which *names* are unbound. They can still
+    // see different maps: the gate runs on the admission's effective map (the
+    // caller's plus the extracted auto-literal values), this reads the
+    // caller's.
+    let missing = relate_planner::plan_missing_parameters(plan, params);
+    if !missing.is_empty() {
+        notifications.push(Notification::new(
+            NotificationKind::ParameterMissing,
+            missing_parameters_description(&missing),
+        ));
+    }
+    Ok(notifications)
+}
+
+/// The schema-DDL notifications of a **plain** run (ADR-0876): the
+/// `00NA0`-`00NA2` entries a `CREATE`/`DROP` of an index or constraint
+/// raises, derived from the same create-gate verdicts the `EXPLAIN` path
+/// reads — the one [`relate_executor::ddl_notifications`] entry — and
+/// nothing else: a plain run builds no plan tree, so no read-side kind
+/// is derived. The caller runs it only after a statement that applied no
+/// schema change, so the catalog still holds the state the gate decided on.
+pub(crate) fn schema_statement_notifications(
+    plan: &LogicalPlan,
+    view: &ExecGraph<'_>,
+    params: &BTreeMap<String, relate_core::Value>,
+) -> relate_core::Result<Vec<Notification>> {
+    let mut clauses = Vec::new();
+    relate_planner::walk_plan_clauses(plan, &mut |clause| clauses.push(clause));
+    let mut notifications = Vec::new();
+    for clause in clauses {
+        notifications.extend(relate_executor::ddl_notifications(view, clause, params)?);
+    }
+    Ok(merge(Vec::new(), notifications))
 }
 
 /// The ADR-0363 decision 6 statement-scoped sort key: category rank,
@@ -191,10 +286,10 @@ fn statement_order_key(notification: &Notification) -> (u8, &'static str, &str) 
     )
 }
 
-/// `UNRECOGNIZED` before `DEPRECATION` before `SCHEMA` before `HINT`.
-/// Performance kinds are operator-scoped and never reach this list;
-/// ranking them last keeps the order total and deterministic if a future
-/// classification does.
+/// `UNRECOGNIZED` before `DEPRECATION` before `SCHEMA` before `HINT` before
+/// `PERFORMANCE`. Only the unbound-parameter notice is a performance kind
+/// here (the operator-scoped ones never reach this list), and ranking the
+/// category last keeps the order total and deterministic.
 fn category_rank(category: NotificationCategory) -> u8 {
     match category {
         NotificationCategory::Unrecognized => 0,
@@ -209,6 +304,8 @@ fn category_rank(category: NotificationCategory) -> u8 {
 /// the catalog/interner lookups decide which names are unknown.
 #[derive(Default)]
 struct Facts {
+    /// The shape pass's one work meter (see [`shape::WorkMeter`]).
+    meter: shape::WorkMeter,
     labels: BTreeSet<String>,
     rel_types: BTreeSet<String>,
     property_keys: BTreeSet<String>,
@@ -221,10 +318,43 @@ struct Facts {
 }
 
 impl Facts {
+    /// The shape pass's context over this accumulator's sink and meter: one
+    /// constructor for every detector entry, so the two are always handed
+    /// together.
+    fn shape(&mut self) -> shape::ShapeCtx<'_> {
+        shape::ShapeCtx::new(&mut self.notifications, &mut self.meter)
+    }
+
+    /// One plan part's clauses, with the 03N95 flush boundary owned here: a
+    /// scope boundary is entering or leaving a nested body, or moving
+    /// between two nested clauses (which the walk cannot tell apart as same
+    /// or different bodies); the part's end is the other. Each flush fires
+    /// the accumulator against the statement's one index snapshot.
+    fn observe_part(
+        &mut self,
+        clauses: Vec<(&Clause, bool)>,
+        view: &ExecGraph<'_>,
+        params: &BTreeMap<String, relate_core::Value>,
+        indexes: &[IndexFacts],
+    ) -> relate_core::Result<()> {
+        let mut previous_nested = false;
+        for (clause, nested) in clauses {
+            if nested || previous_nested {
+                self.flush_dynamic(indexes);
+            }
+            previous_nested = nested;
+            self.observe_clause(clause, view, nested, params, indexes)?;
+        }
+        self.flush_dynamic(indexes);
+        Ok(())
+    }
+
     /// One clause's contributions: a `MATCH` pattern's read payloads, a
-    /// `CALL` deprecation, and the scope-less `CALL { … }` subquery. A
-    /// `CREATE`/`MERGE` target pattern contributes nothing (ADR-0363
-    /// decision 13): its names are the write's own output.
+    /// `CALL` deprecation, the redundant-`OPTIONAL` kinds (`03N61` over a
+    /// void procedure, `03N62` over a unit subquery), and the scope-less
+    /// `CALL { … }` subquery. A `CREATE`/`MERGE` target pattern contributes
+    /// nothing (ADR-0363 decision 13): its names are the write's own
+    /// output.
     fn observe_clause(
         &mut self,
         clause: &Clause,
@@ -246,100 +376,68 @@ impl Facts {
                 where_clause,
                 using_index,
                 using_join,
+                search,
                 ..
             } => {
                 for pattern in patterns {
                     self.observe_pattern(pattern);
                 }
-                shape::observe_match(
-                    &mut self.notifications,
-                    patterns,
-                    where_clause.as_ref(),
-                    nested,
-                );
+                shape::observe_match(&mut self.shape(), patterns, where_clause.as_ref(), nested);
                 self.dynamic.observe_match(patterns, where_clause.as_ref());
                 // The hint kinds have no scope boundary to accumulate
                 // across (each hint is its own clause's own fact), so
                 // they fire here against the statement's index snapshot.
-                hints::observe(&mut self.notifications, using_index, using_join, indexes);
-            }
-            Clause::With {
-                distinct,
-                items,
-                order,
-                where_clause,
-                ..
-            } => shape::observe_projection(
-                &mut self.notifications,
-                items,
-                order,
-                where_clause.as_ref(),
-                *distinct,
-            ),
-            Clause::Return {
-                distinct,
-                items,
-                order,
-                ..
-            } => shape::observe_projection(&mut self.notifications, items, order, None, *distinct),
-            Clause::Create { patterns } => shape::observe_create(&mut self.notifications, patterns),
-            Clause::Call { name, .. } => self.observe_call(view, name),
-            // A MERGE property map reading the entity it merges
-            // (`MERGE (a {prop: a.prop})`) is the deprecated self-reference
-            // (MergeAcceptance [6]). The shape is a deprecation fact, not
-            // unknown-name evidence, so it is observed here even though a
-            // MERGE target pattern contributes no name evidence (decision
-            // 13).
-            Clause::Merge { pattern, .. } => {
-                if let Some(name) = Self::merge_self_reference(pattern) {
-                    self.notifications.push(Notification::new(
-                        NotificationKind::MergeSelfReference,
-                        format!(
-                            "Merging an entity (`{name}`) and referencing that entity in a \
-                             property definition in the same MERGE is deprecated."
-                        ),
-                    ));
+                hints::observe(
+                    &mut self.notifications,
+                    patterns,
+                    using_index,
+                    using_join,
+                    indexes,
+                );
+                if let Some(search) = search {
+                    self.observe_search_filter_callsites(&search.spec);
                 }
             }
-            Clause::CallSubquery { scope, .. } => {
-                if !scope.has_scope_clause() {
-                    self.notifications.push(Notification::new(
-                        NotificationKind::CallSubqueryWithoutScope,
-                        "The `CALL { … }` subquery has no variable scope clause.",
-                    ));
+            Clause::With { .. } | Clause::Return { .. } => {
+                shape::observe_projection(&mut self.shape(), clause);
+            }
+            Clause::Create { patterns, .. } => shape::observe_create(&mut self.shape(), patterns),
+            Clause::Call { name, optional, .. } => {
+                // One lookup serves both readers: the deprecation detector's
+                // shadow check and the redundant-`OPTIONAL` void check. Each
+                // `ExecGraph::procedure` is an owned clone, so the arm
+                // resolves the name once rather than twice.
+                let registered = name.with_str(|text| view.procedure(text));
+                self.observe_call(registered.as_ref(), name);
+                if *optional {
+                    redundant_optional::observe_call(
+                        &mut self.notifications,
+                        registered.as_ref(),
+                        name,
+                    );
+                }
+            }
+            // A MERGE property map reading the entity it merges is the
+            // deprecated self-reference (MergeAcceptance [6]). The shape is
+            // a deprecation fact, not unknown-name evidence, so it is
+            // observed here even though a MERGE target pattern contributes
+            // no name evidence (decision 13).
+            Clause::Merge { pattern, .. } => shape::observe_merge(&mut self.shape(), pattern),
+            Clause::CallSubquery {
+                scope,
+                optional,
+                query,
+                origin,
+                ..
+            } => {
+                shape::observe_call_subquery(&mut self.shape(), scope);
+                if *optional {
+                    redundant_optional::observe_subquery(&mut self.notifications, query, origin);
                 }
             }
             _ => {}
         }
         Ok(())
-    }
-
-    /// The variable a MERGE pattern reads from its own property map
-    /// (`MERGE (a {prop: a.prop})`), if any. MERGE patterns are simple,
-    /// non-quantified paths, so the compact node/relationship views hold
-    /// every payload exactly once.
-    fn merge_self_reference(pattern: &PathPattern) -> Option<String> {
-        let elements = pattern
-            .nodes
-            .iter()
-            .map(|node| (node.variable.as_ref(), node.properties.as_ref()))
-            .chain(
-                pattern
-                    .rels
-                    .iter()
-                    .map(|rel| (rel.variable.as_ref(), rel.properties.as_ref())),
-            );
-        for (variable, properties) in elements {
-            let (Some(variable), Some(properties)) = (variable, properties) else {
-                continue;
-            };
-            let mut vars = HashSet::new();
-            expr_vars(properties, &mut vars);
-            if variable.with_str(|text| vars.contains(text)) {
-                return Some(variable.to_string());
-            }
-        }
-        None
     }
 
     /// One expression's contributions. Unknown-name evidence — property
@@ -354,15 +452,9 @@ impl Facts {
                 self.property_keys.insert(key.to_string());
             }
             Expr::Function { name, .. } => {
-                if let Some(replacement) = name.with_str(builtin_function_deprecation) {
-                    self.notifications.push(
-                        Notification::new(
-                            NotificationKind::DeprecatedFunction,
-                            format!("The function `{name}()` is deprecated."),
-                        )
-                        .with_remedy(deprecation_remedy(replacement)),
-                    );
-                }
+                name.with_str(|text| {
+                    deprecation::push(&mut self.notifications, DeprecationSurface::Function, text);
+                });
             }
             // `expr { .key }` is a property access the expression walker
             // does not flatten into `Expr::Property`.
@@ -373,11 +465,7 @@ impl Facts {
                     }
                 }
             }
-            Expr::PatternPred { path } | Expr::PatternComp { path, .. }
-                if role == ExprRole::Read =>
-            {
-                self.observe_pattern(path)
-            }
+            Expr::PatternPred { path } if role == ExprRole::Read => self.observe_pattern(path),
             // `shortestPath(...)` used as an expression has no operator to
             // carry the unbounded-pattern warning the MATCH-pattern form
             // gets, so it is raised here.
@@ -398,20 +486,28 @@ impl Facts {
     /// built-in for validation and execution, so it shadows its
     /// deprecation fact too; a non-deprecated or unknown name contributes
     /// nothing.
-    fn observe_call(&mut self, view: &ExecGraph<'_>, name: &SmallName) {
-        if name.with_str(|text| view.procedure(text)).is_some() {
+    fn observe_call(&mut self, registered: Option<&Procedure>, name: &SmallName) {
+        if registered.is_some() {
             return;
         }
-        let Some(replacement) = name.with_str(builtin_procedure_deprecation) else {
-            return;
-        };
-        self.notifications.push(
-            Notification::new(
-                NotificationKind::DeprecatedProcedure,
-                format!("The procedure `{name}` is deprecated."),
-            )
-            .with_remedy(deprecation_remedy(replacement)),
-        );
+        name.with_str(|text| {
+            deprecation::push(&mut self.notifications, DeprecationSurface::Procedure, text);
+        });
+    }
+
+    /// One searching MATCH's decomposed filter call sites: the lowering
+    /// consumed each recognized left-hand call into its `IdInSet`
+    /// predicate shape, so those calls never reach the expression walk —
+    /// the spec carries the recognized names, and this observer maps
+    /// each to its deprecation occurrence, the same occurrence scope a
+    /// surviving `Expr::Function` call site gets (the corpus asserts one
+    /// notification per call).
+    fn observe_search_filter_callsites(&mut self, spec: &SearchSpec) {
+        for call in spec.consumed_function_calls() {
+            call.with_str(|text| {
+                deprecation::push(&mut self.notifications, DeprecationSurface::Function, text);
+            });
+        }
     }
 
     /// One read path pattern's node and relationship payloads, through the
@@ -472,6 +568,27 @@ impl Facts {
     }
 }
 
+/// The `01N60` description — the instance detail, naming every unbound
+/// parameter and the consequence (ADR-0363 decision 1: the kind supplies the
+/// metadata and the remedy, so this adds no title or action of its own).
+/// One notification covers the whole statement; the names keep
+/// [`relate_planner::plan_missing_parameters`]' order, and each renders
+/// through [`relate_model::identifier::parameter_reference`] — the one `$name`
+/// spelling. The list then joins exactly as `Error::parameters_missing` joins
+/// the refusal's, so the notice and the refusal list the same set in the same
+/// order. What the predicate reaches is the IR expression walks' coverage:
+/// the catalog/admin clause family is a leaf there (the documented
+/// over-approximation on `expr_vars`), so a parameter appearing only inside
+/// such a clause is left to the executor's own run-time refusal.
+fn missing_parameters_description(missing: &[&str]) -> String {
+    let list = missing
+        .iter()
+        .map(|name| relate_model::identifier::parameter_reference(name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("The undefined parameter(s) {list} prevent plan reuse.")
+}
+
 /// The three name classes the unknown-name loop resolves against the view's
 /// catalog: one row per predicate/kind/noun triple.
 #[derive(Clone, Copy)]
@@ -512,9 +629,9 @@ impl CatalogName {
 /// labels and relationship types, parameterized over the leaf collector —
 /// the mention set (`collect_label_names`) for the unknown-name detectors,
 /// the positive-evidence set for the 03N95 detector.
-fn resolve_names_with(
+fn resolve_names_with<K>(
     expr: Option<&LabelExpr>,
-    names: &[(SmallName, Token)],
+    names: &[(SmallName, Token<K>)],
     out: &mut BTreeSet<String>,
     collect: fn(&LabelExpr, &mut BTreeSet<String>),
 ) {
@@ -527,22 +644,12 @@ fn resolve_names_with(
 
 /// The mention-set spelling of [`resolve_names_with`] — the unknown-name
 /// detectors' form.
-fn resolve_names(
+fn resolve_names<K>(
     expr: Option<&LabelExpr>,
-    names: &[(SmallName, Token)],
+    names: &[(SmallName, Token<K>)],
     out: &mut BTreeSet<String>,
 ) {
     resolve_names_with(expr, names, out, collect_label_names);
-}
-
-/// The instance remedy for a catalog replacement: an identifier/call is
-/// rendered as code, a clause is named as a clause, and the catalog's
-/// display prose never reaches the backticks.
-fn deprecation_remedy(replacement: DeprecatedBy) -> String {
-    match replacement.form() {
-        DeprecationForm::Identifier(identifier) => format!("Use `{identifier}` instead."),
-        DeprecationForm::Clause(clause) => format!("Use the `{clause}` clause instead."),
-    }
 }
 
 /// Every static label name in a label/type expression, including the names
@@ -567,7 +674,7 @@ pub(super) fn collect_label_names(expr: &LabelExpr, out: &mut BTreeSet<String>) 
 /// names no static key and contributes nothing.
 fn collect_pattern_property_keys(properties: Option<&Expr>, out: &mut BTreeSet<String>) {
     if let Some(Expr::Map(items)) = properties {
-        out.extend(items.iter().map(|(key, _)| key.to_string()));
+        out.extend(items.iter().map(|(key, _)| key.clone()));
     }
 }
 
@@ -629,28 +736,6 @@ mod tests {
             merged.len(),
             2,
             "operator entries arrive deduplicated and are not re-scanned"
-        );
-    }
-
-    /// A replacement renders by its syntactic form: an identifier/call is
-    /// code, a clause is named as a clause, and catalog prose never reaches
-    /// the remedy.
-    #[test]
-    fn deprecation_remedy_renders_identifier_and_clause_forms() {
-        assert_eq!(
-            deprecation_remedy(DeprecatedBy::identified(
-                "elementId",
-                "elementId or consider using an application-generated id",
-            )),
-            "Use `elementId` instead."
-        );
-        assert_eq!(
-            deprecation_remedy(DeprecatedBy::identifier("db.cdc.current")),
-            "Use `db.cdc.current` instead."
-        );
-        assert_eq!(
-            deprecation_remedy(DeprecatedBy::clause("SEARCH")),
-            "Use the `SEARCH` clause instead."
         );
     }
 

@@ -18,7 +18,7 @@ use std::net::TcpListener;
 use crate::auth;
 use crate::cli_args::Args;
 use crate::protocol::{ConnConfig, ConnLimits};
-use crate::tls::{bind_is_loopback, load_tls_config, startup_plaintext_policy, StartupAction};
+use crate::tls::{bind_is_loopback, load_tls_config, startup_plaintext_policy, PlaintextPolicy};
 use crate::transport::{serve_conn, Transport};
 
 /// The connection thread's stack (ADR-0233): the engine query worker's
@@ -34,18 +34,25 @@ impl Args {
     fn conn_limits(&self) -> ConnLimits {
         let handshake_timeout = crate::protocol::secs_to_opt(self.handshake_timeout_secs);
         let idle_timeout = crate::protocol::secs_to_opt(self.idle_timeout_secs);
-        let query_timeout = crate::protocol::secs_to_opt(self.query_timeout_secs);
+        let timeout = relate_core::deadline::TimeoutPolicy::from_secs(
+            self.query_timeout_secs,
+            self.query_timeout_max_secs,
+        );
         ConnLimits {
             handshake_timeout,
             idle_timeout,
-            query_timeout,
+            timeout,
             max_result_bytes: self.max_result_bytes,
             max_connections: self.max_connections,
+            // A client that stops pulling is bounded by the same idle
+            // timeout the operator set for the connection (documented
+            // default of the library-level `pull_idle_timeout`).
+            pull_idle_timeout: idle_timeout,
             ..ConnLimits::default()
         }
     }
 
-    fn open_options(&self) -> OpenOptions {
+    fn open_options(&self, advertised_address: Option<String>) -> OpenOptions {
         OpenOptions {
             wal_dir: self.wal_dir.clone(),
             checkpoint_interval: self
@@ -53,26 +60,58 @@ impl Args {
                 .map(std::time::Duration::from_secs),
             durability_mode: self.durability_mode,
             logical_graph_size_limit: self.logical_graph_size_limit,
+            // The WAL payload cap resolves through RELATE_WAL_PAYLOAD_LIMIT
+            // (the open preflight, ADR-0650); the server Args carries no
+            // flag of its own.
+            wal_payload_limit: None,
             snapshot_codec: None,
             // The markdown body-property knob resolves through
             // RELATE_MARKDOWN_BODY_PROPERTIES (the open preflight);
             // the server Args carries no flag of its own.
             markdown_body_properties: None,
+            folder_codec: None,
             load_csv_dir: self.load_csv_dir.clone(),
-            load_csv_max_bytes: None,
+            load_csv_max_bytes: self.load_csv_max_bytes,
+            advertised_address,
+            // A network surface never fetches on a client's behalf: remote
+            // LOAD CSV is a CLI-process opt-in (ADR-0723), and the server
+            // Args carries no flag for it.
+            load_csv_remote: None,
+            load_threads: None,
             mode: if self.read_only {
                 relate::OpenMode::ReadOnly
             } else {
                 relate::OpenMode::Writable
             },
+            // ADR-0890: the standalone Bolt Args carries no create-mode
+            // flag of its own — the server opens with the default
+            // adopt-or-create, like the product serve path. A host
+            // embedding this server opts in through
+            // `OpenOptions::create` directly.
+            create: Default::default(),
             concurrent_logical_workspace_limit: self.concurrent_logical_workspace_limit,
             max_traversal_depth: self.max_traversal_depth,
             expression_memory_limit: self.expression_memory_limit,
+            // The memo budget resolves through RELATE_EXPRESSION_MEMO_BUDGET
+            // (the open preflight, ADR-0657); no flag of its own.
+            expression_memo_budget: None,
             // The standalone Bolt crate's Args has no safe-mode flag; the
             // product path (`relate serve --bolt --safe`) resolves it
             // in serve_cmd's own open. A host embedding this server opts in
             // through `OpenOptions::safe_mode` directly.
             safe_mode: false,
+            // ADR-0703: the experimental store's opt-in for a Bolt-served
+            // store is the environment row (RELATE_PREVIEW=vortex-store) —
+            // the standalone Args carries no flag of its own, like the
+            // product serve path's `--vortex-store` does.
+            vortex_store: false,
+            // ADR-0719: the typed preview opt-in for a Bolt-served store
+            // is the environment row and the store's `relate.yaml` (the
+            // open's union) — the standalone Args carries no flag of its
+            // own, like the product serve path's `--preview` does. A
+            // host embedding this server opts in through
+            // `OpenOptions::preview` directly.
+            preview: relate::PreviewFeatures::none(),
             follow_gap: Default::default(),
         }
     }
@@ -100,7 +139,8 @@ pub fn serve(args: &Args) -> Result<(), Box<dyn Error + Send + Sync>> {
 }
 
 /// [`serve`] on a listener the caller already bound. `None` binds `args.bind`
-/// at the same point `serve` always has. The e2e harness uses `Some` so it
+/// before the store opens, so the store advertises the bound address
+/// (ADR-0729). The e2e harness uses `Some` so it
 /// holds its port from boot to serve: a probed-then-dropped port can be taken
 /// by another process before the server binds, and the readiness probe would
 /// then talk to the wrong listener.
@@ -114,24 +154,27 @@ pub fn serve_on(
         args.tls_client_ca.as_deref(),
     )?;
     let bind_loopback = bind_is_loopback(&args.bind)?;
-    let policy = startup_plaintext_policy(bind_loopback, tls.is_some(), args.allow_plaintext);
-
-    match policy.action {
-        StartupAction::Refuse => {
+    let plaintext_allowed = match startup_plaintext_policy(
+        bind_loopback,
+        tls.is_some(),
+        args.allow_plaintext,
+    ) {
+        PlaintextPolicy::Refuse => {
             return Err(format!(
-                "refusing to serve plaintext Bolt on non-loopback bind {}: configure --tls-cert and --tls-key, or pass --allow-plaintext to accept the risk",
-                args.bind
-            )
-            .into());
+                    "refusing to serve plaintext Bolt on non-loopback bind {}: configure --tls-cert and --tls-key, or pass --allow-plaintext to accept the risk",
+                    args.bind
+                )
+                .into());
         }
-        StartupAction::WarnAndServe => {
+        PlaintextPolicy::WarnAndServePlaintext => {
             eprintln!(
-                "WARNING: serving plaintext Bolt on non-loopback bind {}; traffic is unencrypted (--allow-plaintext)",
-                args.bind
-            );
+                    "WARNING: serving plaintext Bolt on non-loopback bind {}; traffic is unencrypted (--allow-plaintext)",
+                    args.bind
+                );
+            true
         }
-        StartupAction::Serve => {}
-    }
+        PlaintextPolicy::Serve { plaintext_allowed } => plaintext_allowed,
+    };
     // The ADR-0333 unlimited-cap warning — the shared policy beside
     // `relate_serve::resolve_connection_cap` (round 2, F-2-1), its
     // one canonical line named with this server's bind description
@@ -151,13 +194,19 @@ pub fn serve_on(
     for line in banner {
         eprintln!("{line}");
     }
-    let db = Arc::new(Database::open_with(&args.uri, args.open_options())?);
+    // ADR-0729: bind before the open — the store advertises the bound
+    // address (an ephemeral `:0` bind resolves to its real port here).
     let listener = match listener {
         Some(listener) => listener,
         None => TcpListener::bind(&args.bind)?,
     };
+    let advertised = listener.local_addr()?.to_string();
+    let db = Arc::new(Database::open_with(
+        &args.uri,
+        args.open_options(Some(advertised)),
+    )?);
     let transport = Transport {
-        plaintext_allowed: policy.plaintext_allowed,
+        plaintext_allowed,
         websocket: args.ws_policy(auth_config.is_enabled()),
         tls,
     };

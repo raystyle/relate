@@ -198,7 +198,8 @@ fn profile_point_index_end_to_end() {
     // Incremental maintenance: 10k property updates drain on the next seek.
     g.begin_write().unwrap();
     for id in &ids[..10_000] {
-        g.set_property_node(*id, "loc", origin(-0.10, 51.52));
+        g.set_property_node(*id, "loc", origin(-0.10, 51.52))
+            .unwrap();
     }
     g.commit_write();
     let seek = SpatialSeek::Distance {

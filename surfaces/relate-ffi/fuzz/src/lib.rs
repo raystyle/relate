@@ -9,6 +9,10 @@
 
 use std::os::raw::c_char;
 
+// Link the FFI crate: the `extern "C"` declarations below resolve against its
+// `#[no_mangle]` exports, and a dependency nothing names is not linked.
+extern crate relate_ffi;
+
 /// The opaque builder handle (ADR-0502 §4).
 #[repr(C)]
 pub struct relate_params {
@@ -144,4 +148,16 @@ extern "C" {
         child: *mut *mut relate_params,
         error_json: *mut *mut c_char,
     ) -> relate_status;
+}
+
+/// Take the caller-owned error channel back: free the string if the call
+/// filled one, and reset the out-param — the one reclaim policy every
+/// site in this harness shares.
+pub fn reclaim(err: &mut *mut c_char) {
+    if !err.is_null() {
+        // SAFETY: a non-null error string was handed out by the ABI and is
+        // freed exactly once here before the out-param is reset.
+        unsafe { relate_free_string(*err) };
+        *err = std::ptr::null_mut();
+    }
 }

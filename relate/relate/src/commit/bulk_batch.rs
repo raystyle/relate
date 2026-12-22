@@ -1,69 +1,21 @@
-//! Batched write commits (ADR-0209, ADR-0210): the ADR-0210 per-batch
-//! commit sink for `CALL { … } IN TRANSACTIONS`, and the ADR-0209
-//! decide-then-execute bulk plan (`BulkBatchPlan::prepare` probes,
-//! `run` commits batch-by-batch through the group-commit pipeline).
+//! Batched bulk writes (ADR-0209): the decide-then-execute bulk plan
+//! (`BulkBatchPlan::prepare` probes, `run` commits batch-by-batch through the
+//! group-commit pipeline).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use relate_executor::{
     analyze_bulk_write, BulkCursor, BulkTargets, BulkWrite, ExecGraph, QueryResult as ExecResult,
-    RedoOp, StatementEffect,
+    StatementEffect,
 };
-use relate_planner::LogicalPlan;
 use web_time::Instant;
 
-use super::{acquire_guarded_pin, run_on_scratch, try_wal_commit, with_pinned_graph};
-use crate::commit_timing::elapsed_nanos;
+use super::{run_on_scratch, try_wal_commit, AdmittedRedo, CommitTicket};
+use crate::commit_timing::{elapsed_nanos, CommitTiming};
+use crate::plan_coherence::{AdmittedPlan, Coherent};
 use crate::{CancelToken, Error, Result, Shared, Value};
-
-/// ADR-0210 per-batch commit sink for `CALL { … } IN TRANSACTIONS`: each
-/// batch's redo ops go through the same group-commit pipeline as a whole
-/// statement (`try_wal_commit`), so every batch is WAL-logged and applied
-/// before the next one starts. `snapshot_ts` is the batch's base — the
-/// previous batch's commit (or the statement's start for the first).
-pub(super) struct GroupBatchCommit {
-    pub(super) shared: Arc<Shared>,
-    /// The last batch's assigned commit timestamp (ADR-0502 §7): the sink's
-    /// commits land mid-statement, so the statement's bookmark — when no
-    /// final redo follows — is this value, read by `commit_optimistic`
-    /// after execution. `None` until a batch commits.
-    last_commit_ts: Mutex<Option<u64>>,
-}
-
-impl relate_executor::BatchCommit for GroupBatchCommit {
-    fn commit_batch(&self, ops: Vec<RedoOp>, snapshot_ts: u64) -> Result<u64> {
-        let txn_id = self.shared.next_txn_id.fetch_add(1, Ordering::SeqCst);
-        // The batch's own assigned commit timestamp, handed back by the
-        // commit pipeline — never `graph.commit_ts()` re-read after the
-        // publication guard is released: a concurrent writer's commit
-        // landing in between would rebase the scratch past a foreign
-        // commit, letting later batches observe another transaction's
-        // mid-statement writes.
-        let commit_ts = try_wal_commit(&self.shared, snapshot_ts, txn_id, ops, 0, 0)?;
-        *self.last_commit_ts.lock()? = Some(commit_ts);
-        Ok(commit_ts)
-    }
-}
-
-impl GroupBatchCommit {
-    /// A sink over `shared` with no batch committed yet — the one
-    /// construction, so the tracker always starts `None`.
-    pub(super) fn new(shared: Arc<Shared>) -> Self {
-        Self {
-            shared,
-            last_commit_ts: Mutex::new(None),
-        }
-    }
-
-    /// The last batch's commit timestamp, or `None` when no batch committed
-    /// (ADR-0502 §7) — the statement's commit sequence when the statement's
-    /// final redo is empty.
-    pub(super) fn committed_sequence(&self) -> Result<Option<u64>> {
-        Ok(*self.last_commit_ts.lock()?)
-    }
-}
 
 /// A decided batched bulk write (ADR-0209): the plan's bulk shape plus the
 /// snapshotted target id space. `prepare` owns the whole probe —
@@ -75,33 +27,39 @@ pub(super) struct BulkBatchPlan {
 }
 
 impl BulkBatchPlan {
-    /// Decide whether `logical` runs batched: eligible bulk shape, a
+    /// Decide whether `admitted.logical` runs batched: eligible bulk shape, a
     /// collectable target id space, and enough work to clear the
-    /// threshold. `Ok(None)` declines to batch (the caller runs the
-    /// single-commit path).
-    pub(super) fn prepare(shared: &Arc<Shared>, logical: &LogicalPlan) -> Result<Option<Self>> {
-        let Some(bulk) = analyze_bulk_write(logical) else {
-            return Ok(None);
+    /// threshold. `Ok(Coherent::Ready(None))` declines to batch (the caller
+    /// runs the single-commit path).
+    pub(super) fn prepare(
+        shared: &Arc<Shared>,
+        admitted: &AdmittedPlan,
+    ) -> Result<Coherent<Option<Self>>> {
+        let Some(bulk) = analyze_bulk_write(&admitted.logical) else {
+            return Ok(Coherent::Ready(None));
         };
-        // Cheap gate first: an O(1) label-index estimate that can only
-        // overestimate. Without it every small bulk-shaped write pays an
-        // O(n) target collection before the threshold check — that is the
-        // loadtest-visible regression path.
-        let estimate = with_pinned_graph(shared, |graph, _| Ok(bulk.estimate_upper_bound(graph)))?;
-        if estimate.is_some_and(|ub| ub < shared.resolved.bulk_batch_threshold) {
-            return Ok(None);
+        let Coherent::Ready(crate::shared::Pinned {
+            guard: _read,
+            target,
+            pin,
+        }) = shared.acquire_coherent_pin(admitted, |s| &s.graph)?
+        else {
+            return Ok(Coherent::StalePlan);
+        };
+        if bulk
+            .estimate_upper_bound(target)
+            .is_some_and(|ub| ub < shared.resolved.bulk_batch_threshold)
+        {
+            return Ok(Coherent::Ready(None));
         }
-        // Phase 1: snapshot the matched entity id space under one pin.
-        let targets = with_pinned_graph(shared, |graph, snapshot_ts| {
-            bulk.collect_targets(graph, snapshot_ts)
-        })?;
-        let Some(targets) = targets else {
-            return Ok(None);
+        let Some(targets) = bulk.collect_targets(target, pin.ts())? else {
+            return Ok(Coherent::Ready(None));
         };
+        drop(pin);
         if targets.total_work() < shared.resolved.bulk_batch_threshold {
-            return Ok(None);
+            return Ok(Coherent::Ready(None));
         }
-        Ok(Some(Self { bulk, targets }))
+        Ok(Coherent::Ready(Some(Self { bulk, targets })))
     }
 
     /// Run the decided plan in bounded batches — each batch a fresh
@@ -124,12 +82,11 @@ impl BulkBatchPlan {
         let mut stats = relate_executor::QueryStats::default();
         // ADR-0402 Decision 2: a batched bulk write is a mutation by
         // construction (that is what made it eligible), and it applied a
-        // change iff any batch committed redo.
-        let mut applied = false;
+        // change iff any batch committed redo (`sequence` below is `Some`).
         let mut cursor = BulkCursor::default();
         // One-shot: the first *committed* batch carries the statement's
-        // parse/plan time; later batches take None and record 0.
-        let mut parse_plan_ns = Some(parse_plan_ns);
+        // parse/plan time; later batches attribute 0.
+        let mut unattributed_parse_ns = Some(parse_plan_ns);
         // The statement's commit sequence (ADR-0502 §7): the last
         // committed batch's timestamp — the position every batch's writes
         // are durable at.
@@ -138,9 +95,16 @@ impl BulkBatchPlan {
             if cancel.is_cancelled() {
                 return Err(Error::cancelled());
             }
+            // ADR-0837 §1: each batch is its own commit — it enters the
+            // commit gate before its pin and holds it through its append.
+            let ticket = shared.commit_gate.enter(cancel)?;
             let txn_id = shared.next_txn_id.fetch_add(1, Ordering::SeqCst);
-            let (snapshot_ts, (done, execute_ns), ops, workspace) =
-                run_on_pinned_scratch(shared, cancel, ontology_document.as_deref(), |view| {
+            let (snapshot_ts, (done, execute_ns), redo, workspace) = run_on_pinned_scratch(
+                shared,
+                cancel,
+                ontology_document.as_deref(),
+                &ticket,
+                |view| {
                     // Constraint validation is per-commit, which batching
                     // cannot honor: a constraint created after phase 1 fails
                     // the statement (earlier batches stay committed — the
@@ -162,16 +126,16 @@ impl BulkBatchPlan {
                     let execute_ns = elapsed_nanos(t_exec);
                     stats.merge(&view.stats());
                     Ok((done, execute_ns))
-                })?;
-            if !ops.is_empty() {
-                applied = true;
+                },
+            )?;
+            if !redo.is_empty() {
                 sequence = Some(try_wal_commit(
                     shared,
                     snapshot_ts,
                     txn_id,
-                    ops,
-                    parse_plan_ns.take().unwrap_or(0),
-                    execute_ns,
+                    redo,
+                    CommitTiming::new(unattributed_parse_ns.take().unwrap_or(0), execute_ns),
+                    None,
                 )?);
             }
             // Keep the batch's measured write workspace admitted until its
@@ -183,15 +147,16 @@ impl BulkBatchPlan {
         }
         shared.check_healthy()?;
         // The ADR-0209 batched bulk write is its own statement boundary (no
-        // clause loop runs): the batch loop pushed its own redo, so `applied`
-        // is the second fact and the attempt is structural — both go through
-        // the effect type's own constructor, never a literal.
+        // clause loop runs): the batch loop pushed its own redo, so a
+        // committed sequence is the applied fact and the attempt is
+        // structural — both go through the effect type's own constructor,
+        // never a literal.
         Ok((
             ExecResult::finished(
                 Vec::new(),
                 Vec::new(),
                 stats,
-                StatementEffect::from_applied(applied),
+                StatementEffect::from_applied(sequence.is_some()),
             ),
             sequence,
         ))
@@ -202,15 +167,23 @@ impl BulkBatchPlan {
 /// acquire the guard and pin, build a fresh `WriteScratch`, and run `f`
 /// on its write view. Returns the scratch's final snapshot timestamp
 /// (identical to the pin's for non-rebasing callers), `f`'s output, the
-/// scratch's redo, and its workspace reservation.
-fn run_on_pinned_scratch<T>(
+/// scratch's redo admitted through `ticket`, and its workspace reservation.
+fn run_on_pinned_scratch<'t, T>(
     shared: &Arc<Shared>,
     cancel: &CancelToken,
     ontology_document: Option<&str>,
+    ticket: &'t CommitTicket,
     f: impl FnOnce(&ExecGraph<'_>) -> Result<T>,
-) -> Result<(u64, T, Vec<RedoOp>, relate_core::tokens::WorkspaceCharge)> {
-    let (_read, pin) = acquire_guarded_pin(shared)?;
-    let out = run_on_scratch(shared, pin.ts(), cancel, ontology_document, f)?;
+) -> Result<(
+    u64,
+    T,
+    AdmittedRedo<'t>,
+    relate_core::tokens::WorkspaceCharge,
+)> {
+    let crate::shared::Pinned {
+        guard: _read, pin, ..
+    } = shared.acquire_guarded_pin(|s| &s.graph)?;
+    let out = run_on_scratch(shared, &pin, cancel, ontology_document, ticket, f)?;
     drop(pin);
     Ok(out)
 }

@@ -1,41 +1,63 @@
-//! The ontology document crate: parsing, validation and serialization for
-//! Neo4j's published Ontology Graph Spec 1.1.0 document format (ADR-0487,
-//! which supersedes ADR-0364's main pin, which superseded ADR-0227's
-//! pinned draft shape).
+//! The ontology document crate: the document engine of Neo4j's
+//! published Ontology Graph Spec, with Relate's syntax layer,
+//! envelopes and converter on top (ADR-0744 §4, which supersedes the
+//! hand-rolled model, structural walk and codec of ADR-0227/ADR-0364/
+//! ADR-0487 as revised by ADR-0667).
 //!
-//! `db.ontology.set` accepts a document in JSON or YAML 1.2. Both syntaxes
-//! are parsed into one ordered, JSON-equivalent value model ([`Value`]) —
-//! a strict-JSON sniff decides the syntax (ADR-0227 §3) — and validated by
-//! hand-rolled structural checks against the vendored schema
-//! (`schema/ontology-graph-spec.schema.json`, `neo4j/graph-spec` tag
-//! `release-spec/v1.1.0` @ `5ff2c20aa7e428e7c563b17f573157293959a009`;
-//! ADR-0487 §2). The root `schema` field is gated on exactly the tag's
-//! `$id`, `https://neo4j.com/docs/ontology-graph-spec/1.1.0/schema.json`,
-//! before structural validation (ADR-0487 §1). Accepted shapes are the
-//! published ones: string `version`, nullable property/constraint/index
-//! names with no node or relationship `name`, one closed constraint shape
-//! for both owners with the uppercase `type` enum, the closed 39-token
-//! `Neo4jType` enum, `must_exist`, closed per-element extension envelopes
-//! with deeply validated payloads, and `RelationshipTarget` endpoints with
-//! no required members.
+//! `db.ontology.set` accepts a document in JSON or YAML 1.2. The syntax
+//! layer is Relate's own: a strict-JSON sniff decides the syntax
+//! (ADR-0227 §3), both syntaxes parse into one ordered, JSON-equivalent
+//! value model ([`Value`]), and the construct policy — anchors and
+//! aliases, non-string keys, custom tags, non-finite floats,
+//! multi-document input, the 128-level depth cap — is enforced before
+//! anything else reads the text (ADR-0227 §4). The root `schema` field
+//! is then gated on the canonical URI of a released spec version —
+//! today 1.0.0, 1.1.0, 1.2.0 and 2.0.0, read with the published library's tolerance,
+//! the older ones accepted and re-stamped (ADR-0487 §1's exact-URI
+//! rule, widened to the released set by ADR-0744 §1/§2). The version
+//! facts are the crate's own (`ontology_graph_spec::model::version`),
+//! aliased in [`spec`] so the capability row cannot drift.
 //!
-//! The validated [`OntologyDocument`] exposes nodes, relationships,
-//! properties and constraints in document order and serializes
-//! canonically to JSON (compact) or YAML (block style, two-space
-//! indentation) with the document's key order preserved, for
-//! `db.ontology.get`'s format conversion. Extension payloads have no
-//! typed view: they are validated in place and carried only by the
-//! document's retained root [`Value`] tree (ADR-0364 §5.1).
+//! The document engine beyond the gate is the published library
+//! (`ontology-graph-spec`, the semantics the database's own ontology
+//! procedures run): its decode reads the original text leniently —
+//! unknown members dropped — and expands the shorthands (a node's
+//! `label` into `labels.identifier`, the `key`/`unique`/`must_exist`
+//! property flags into named constraint entries, an explicit `false`
+//! kept); its core validation checks the model; its compact encode is
+//! the canonical form. The typed model ([`GraphModel`] and the
+//! re-exported node/relationship/property/constraint types) is the
+//! library's.
 //!
-//! Of ADR-0226's mappings, only the ontology → graph-type converter ships
-//! (ADR-0229 §4): [`to_graph_type_body`] compiles a document into the
-//! CIP-176 graph-type body `db.ontology.apply` sets (the
+//! Two document paths, two policies over the same engine:
+//!
+//! - [`parse_ontology_document`] — the fail-fast typed path the facade's
+//!   `Database::commit_ontology_set` and the markdown vault's
+//!   committed-file gate run — adds the structural gate on top: the raw
+//!   document checked against the published JSON Schema the library
+//!   embeds (closed shapes, required members, enums), so unknown
+//!   members are rejected there. The first issue found is the failure.
+//! - [`canonicalize_ontology_document`] — the storage codec behind
+//!   `db.ontology.set` — drops unknown members instead (ADR-0667's Drop
+//!   policy), collects every issue, and stores the library's canonical
+//!   JSON. Its failures render the three user-facing envelopes.
+//!
+//! Two stored-document readers share the codec's parse and version gate
+//! (ADR-0667): [`parse_stored_ontology_document`] decodes and validates
+//! the stored bytes with every issue collected, and
+//! [`render_ontology_document`] re-serializes the parsed value tree in
+//! the requested format with no structural validation.
+//!
+//! Of ADR-0226's mappings, only the ontology → graph-type converter
+//! ships (ADR-0229 §4): [`to_graph_type_body`] compiles a document into
+//! the CIP-176 graph-type body `db.ontology.apply` sets together with
+//! the conversion's skip reports (ADR-0667) — the
 //! enforceable/descriptive split of ADR-0226 §2, re-based on main's
-//! shapes by ADR-0364 §5 and on the published 1.1.0 shapes by ADR-0487
-//! §3). The document → `system_ontologies` graph mapping
-//! (ADR-0226 §1) is deleted — the namespace is listed but not queryable
-//! (ADR-0229), so no graph is derived from a stored document; it is
-//! revived from git history when Neo4j publishes its mapping.
+//! shapes by ADR-0364 §5, on the published 1.1.0 shapes by ADR-0487
+//! §3, and on the library's model by ADR-0744 §4. The document →
+//! `system_ontologies` graph mapping (ADR-0226 §1) is deleted (ADR-0229;
+//! the namespace is hidden, ADR-0830), so no graph is derived from a
+//! stored document.
 //!
 //! ```
 //! let doc = relate_ontology::parse_ontology_document(
@@ -48,59 +70,67 @@
 //!                                     "to": {"node": "person"}}}}"#,
 //! )
 //! .unwrap();
-//! assert_eq!(doc.id(), "example");
-//! assert_eq!(doc.version(), "1");
-//! assert_eq!(doc.nodes()[0].identifying_label(), Some("Person"));
+//! assert_eq!(doc.id, "example");
+//! assert_eq!(doc.version, "1");
+//! assert_eq!(doc.nodes["person"].labels.identifier.as_deref(), Some("Person"));
 //!
-//! let body = relate_ontology::to_graph_type_body(&doc).unwrap();
-//! assert_eq!(body.edge_types.len(), 1);
+//! let mapping = relate_ontology::to_graph_type_body(&doc).unwrap();
+//! assert_eq!(mapping.body.edge_types.len(), 1);
 //! ```
 
+#![forbid(unsafe_code)]
+
+mod canonical;
+mod document;
 mod error;
 #[cfg(test)]
 mod fixtures;
 mod format;
 mod graph_type;
-mod model;
 mod parse;
 mod serialize;
+mod spec;
 #[cfg(test)]
 mod tests;
-mod validate;
+mod tools;
 mod value;
 
-pub use error::{OntologyError, MAX_SUPPORTED_SPEC_VERSION, PINNED_SCHEMA_URI};
-pub use format::DocumentFormat;
-pub use graph_type::to_graph_type_body;
-pub use model::{
-    Constraint, ConstraintType, Labels, Neo4jType, NodeType, OntologyDocument, Property,
-    RelationshipTarget, RelationshipType,
+pub use canonical::{
+    canonical_json, canonicalize_ontology_document, canonicalize_ontology_document_with_model,
+    parse_stored_ontology_document, render_ontology_document,
 };
-pub use parse::{detect_format, parse_document_value};
+pub use document::parse_ontology_document;
+pub use error::{Construct, OntologyError};
+pub use format::DocumentFormat;
+pub use graph_type::{to_graph_type_body, GraphTypeMapping, SkipKind, SkipReport, SkippedProperty};
+// The model types are the published spec library's (ADR-0744 §4),
+// re-exported where the hand-rolled ones were: `GraphModel` for the
+// document, `Node`/`Relationship` for the element entries.
+pub use ontology_graph_spec::model::constraint::Constraint;
+pub use ontology_graph_spec::model::custom::CustomValue;
+pub use ontology_graph_spec::model::index_option::IndexOption;
+pub use ontology_graph_spec::model::mapping::Mapping;
+pub use ontology_graph_spec::model::node::{Labels, Node, NodeIndex};
+pub use ontology_graph_spec::model::property::{Neo4jType, Property};
+pub use ontology_graph_spec::model::relationship::{
+    Relationship, RelationshipIndex, RelationshipTarget,
+};
+pub use ontology_graph_spec::model::tool::{Tool, ToolParameter};
+pub use ontology_graph_spec::model::types::{
+    ConstraintType, IndexType, ToolParameterType, ToolType,
+};
+pub use ontology_graph_spec::model::GraphModel;
+pub use parse::{detect_format, parse_document_value, ParsedSource};
 pub use serialize::{to_json_sorted_string, to_json_string, to_yaml_string};
+pub use spec::{MAX_SUPPORTED_SPEC_VERSION, PINNED_SCHEMA_URI};
+pub use tools::{
+    is_valid_tool_name_char, parse_tool_type, validate_tool_names, CatalogWarning, NameAdjustment,
+    OntologyToolCatalog, ParseToolScopeError, ParseToolTypeError, ReservedNameCollision,
+    ReservedToolNameError, ResolvedTool, ToolArgError, ToolScope, ToolScopeKind, ToolSearchQuery,
+    MAX_TOOL_NAME_LEN,
+};
 pub use value::Value;
 
-/// Parse and validate an ontology document from JSON or YAML bytes.
-///
-/// The syntax is detected by a strict JSON parse (ADR-0227 §3); the
-/// document is then parsed into the ordered value model, gated on the
-/// pinned 1.1.0 `schema` URI (ADR-0487 §1), and structurally validated
-/// against the vendored schema (ADR-0487 §2).
-///
-/// # Errors
-///
-/// - [`OntologyError::InvalidUtf8`] — the bytes are not UTF-8.
-/// - [`OntologyError::Syntax`] — the document is not well-formed in its
-///   detected syntax.
-/// - [`OntologyError::UnsupportedConstruct`] — the document uses a
-///   construct outside the JSON-equivalent value model (non-string mapping
-///   keys, custom tags, non-finite floats, multiple YAML documents).
-/// - [`OntologyError::UnsupportedSpecVersion`] — the `schema` URI is not
-///   the pinned 1.1.0 URI; the message names 1.1.0 as the highest
-///   supported version and the exact URI.
-/// - [`OntologyError::Validation`] — the document violates the schema;
-///   the error names the violated field/path.
-pub fn parse_ontology_document(bytes: &[u8]) -> Result<OntologyDocument, OntologyError> {
-    let (value, _) = parse_document_value(bytes)?;
-    validate::validate_document(value)
-}
+// The map behind `Value::Object` — the enum already publishes the
+// type; the re-export makes it nameable (relate-model's precedent).
+pub use indexmap::IndexMap;

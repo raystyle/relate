@@ -31,11 +31,17 @@ use relate_serve::origin::{Origin, OriginFlagValue, OriginMatch};
 use relate_serve::ConnectionCap;
 use tungstenite::handshake::machine::TryParse;
 use tungstenite::handshake::server::{create_response, write_response, Request};
-use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
-use tungstenite::{http, Bytes, Error as WsError, Message, WebSocket};
+use tungstenite::{http, Error as WsError, Message, WebSocket};
 
 use crate::protocol::{arm_phase, handle_conn, is_timeout, ConnConfig, SocketTimeouts};
+
+#[path = "websocket_state.rs"]
+pub(crate) mod state;
+
+use state::{
+    BufferedRead, WsClose, WsInbound, WsReadStep, WsShutdownDecision, WsState, WsWriteDecision,
+};
 
 /// Bound on the HTTP upgrade request (request line plus headers). A request
 /// that does not complete within this many bytes is answered with
@@ -408,23 +414,14 @@ fn write_status<S: Write>(stream: &mut S, status: http::StatusCode) -> Result<()
 /// is never yielded by the message-level tungstenite config used here.
 pub struct BoltWsStream<S: Read + Write> {
     ws: WebSocket<S>,
-    /// Inbound payload bytes not yet consumed by `read`.
-    read_buf: Bytes,
-    /// The read side is finished (close received, stream ended, or error).
-    read_done: bool,
-    /// A close frame was sent (the 1003 text-frame close, the auto-answered
-    /// close reply, or the shutdown close) — `shutdown` must not send a
-    /// second one.
-    close_sent: bool,
+    state: WsState,
 }
 
 impl<S: Read + Write> BoltWsStream<S> {
     pub fn new(ws: WebSocket<S>) -> Self {
         Self {
             ws,
-            read_buf: Bytes::new(),
-            read_done: false,
-            close_sent: false,
+            state: WsState::open(),
         }
     }
 
@@ -433,17 +430,19 @@ impl<S: Read + Write> BoltWsStream<S> {
     /// close reply) — and flush. Runs under the socket timeouts the caller
     /// armed; an error (including a timeout) ends the connection.
     pub fn shutdown(&mut self) -> io::Result<()> {
-        if !self.close_sent {
-            self.ws
-                .send(Message::Close(Some(CloseFrame {
-                    code: CloseCode::Normal,
-                    reason: "bye".into(),
-                })))
-                .map_err(ws_io_error)?;
-            self.close_sent = true;
-            return Ok(());
+        match self.state.on_shutdown() {
+            WsShutdownDecision::SendClose(close) => self.send_close_frame(close),
+            WsShutdownDecision::FlushOnly => self.flush_queued(),
         }
-        self.flush_queued()
+    }
+
+    fn send_close_frame(&mut self, close: WsClose) -> io::Result<()> {
+        self.ws
+            .send(Message::Close(Some(CloseFrame {
+                code: close.code,
+                reason: close.reason.into(),
+            })))
+            .map_err(ws_io_error)
     }
 
     /// Push out anything tungstenite queued (a pong reply, a close reply).
@@ -474,55 +473,27 @@ impl<S: Read + Write> Read for BoltWsStream<S> {
             return Ok(0);
         }
         loop {
-            if !self.read_buf.is_empty() {
-                let n = self.read_buf.len().min(out.len());
-                out[..n].copy_from_slice(&self.read_buf[..n]);
-                self.read_buf = self.read_buf.split_off(n);
-                return Ok(n);
+            match self.state.consume_buffered(out) {
+                BufferedRead::Bytes(n) => return Ok(n),
+                BufferedRead::Eof => return Ok(0),
+                BufferedRead::Empty => {}
             }
-            if self.read_done {
-                return Ok(0);
-            }
-            match self.ws.read() {
-                Ok(Message::Binary(data)) => {
-                    if data.is_empty() {
-                        continue;
-                    }
-                    self.read_buf = data;
-                }
-                // tungstenite queued the pong; flush it before reading
-                // more, so at most one pong is ever outstanding. A client
-                // that never reads stalls this flush — the backpressure
-                // that stops a ping flood from growing a buffer.
-                Ok(Message::Ping(_)) => self.flush_queued()?,
-                Ok(Message::Pong(_)) => continue,
-                Ok(Message::Text(_)) => {
-                    // Text is unsupported data: close with 1003.
-                    if !self.close_sent {
-                        self.ws
-                            .send(Message::Close(Some(CloseFrame {
-                                code: CloseCode::Unsupported,
-                                reason: "binary messages only".into(),
-                            })))
-                            .map_err(ws_io_error)?;
-                        self.close_sent = true;
-                    }
-                    self.read_done = true;
-                }
-                Ok(Message::Close(_)) => {
-                    // tungstenite queued the reply close; flush it, then the
-                    // read side ends at a clean EOF.
-                    self.flush_queued()?;
-                    self.close_sent = true;
-                    self.read_done = true;
-                }
-                // Raw frames only appear with a frame-level config; the
-                // message-level config above never yields them.
+            let inbound = match self.ws.read() {
+                Ok(Message::Binary(data)) => WsInbound::Binary(data),
+                Ok(Message::Ping(_)) => WsInbound::Ping,
+                Ok(Message::Pong(_)) => WsInbound::Pong,
+                Ok(Message::Text(_)) => WsInbound::Text,
+                Ok(Message::Close(_)) => WsInbound::Close,
                 Ok(Message::Frame(_)) => continue,
                 Err(e) => {
-                    self.read_done = true;
+                    self.state.on_read_error();
                     return Err(ws_io_error(e));
                 }
+            };
+            match self.state.on_inbound(inbound) {
+                WsReadStep::Continue => {}
+                WsReadStep::Flush => self.flush_queued()?,
+                WsReadStep::Close(close) => self.send_close_frame(close)?,
             }
         }
     }
@@ -532,13 +503,19 @@ impl<S: Read + Write> Write for BoltWsStream<S> {
     /// Send `buf` as one binary WebSocket message (ADR-0266: each outbound
     /// write maps to one binary message). An empty `buf` is a no-op `Ok(0)`.
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
+        match self.state.on_write() {
+            WsWriteDecision::RejectClosed => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "cannot write to a closed WebSocket",
+            )),
+            WsWriteDecision::SendBinary if buf.is_empty() => Ok(0),
+            WsWriteDecision::SendBinary => {
+                self.ws
+                    .send(Message::Binary(buf.to_vec().into()))
+                    .map_err(ws_io_error)?;
+                Ok(buf.len())
+            }
         }
-        self.ws
-            .send(Message::Binary(buf.to_vec().into()))
-            .map_err(ws_io_error)?;
-        Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {

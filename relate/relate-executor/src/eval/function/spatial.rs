@@ -85,11 +85,11 @@ mod tests {
         let id = g.create_node(vec!["L".to_string()], props).unwrap();
         let graph = ExecGraph::read(&g);
         // A stale Value::Node snapshot still resolves to the live properties.
-        let stale = Value::from_node(relate_core::Node {
+        let stale = Value::from_node(relate_core::Node::new(
             id,
-            labels: Arc::new(vec!["L".to_string()]),
-            properties: relate_core::PropertyMap::share(BTreeMap::new()),
-        });
+            Arc::new(vec!["L".to_string()]),
+            relate_core::PropertyMap::share(BTreeMap::new()),
+        ));
         let Value::Point(p) = bi_point(&graph, "point", vec![stale]).unwrap() else {
             panic!("expected point")
         };
@@ -103,11 +103,11 @@ mod tests {
     fn point_on_a_missing_entity_is_an_internal_error() {
         let g = Graph::default();
         let graph = ExecGraph::read(&g);
-        let missing = Value::from_node(relate_core::Node {
-            id: 4242,
-            labels: Arc::new(vec![]),
-            properties: relate_core::PropertyMap::share(BTreeMap::new()),
-        });
+        let missing = Value::from_node(relate_core::Node::new(
+            4242,
+            Arc::new(vec![]),
+            relate_core::PropertyMap::share(BTreeMap::new()),
+        ));
         let err = bi_point(&graph, "point", vec![missing])
             .unwrap_err()
             .to_string();

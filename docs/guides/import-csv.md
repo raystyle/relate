@@ -36,7 +36,8 @@ LOAD CSV FROM '/path/to/people.csv' AS row
 CREATE (:Person {name: row[0], age: row[1], city: row[2]});
 ```
 
-Each `row` is a list of string values accessed by index.
+Each `row` is a list of string values accessed by index. An empty field
+(`Alice,,NYC`) is `null`; a quoted empty field (`""`) is the empty string.
 
 ### Custom field separator
 
@@ -50,6 +51,54 @@ CREATE (:Record {id: row.id, value: row.value});
 The terminator must be exactly one character — a multi-character (or empty)
 `FIELDTERMINATOR` string fails with a type error instead of being truncated
 to its first character.
+
+### The CSV root and the per-file cap
+
+`LOAD CSV` reads local files only under a directory you opted in with
+(`--load-csv-dir PATH`, or `RELATE_LOAD_CSV_DIR`); a source outside that
+root fails with `LOAD CSV file unavailable`. Each file is bounded to 8 MiB
+by default: a larger file fails with `LOAD CSV file exceeds byte limit` —
+the refusal names the configured cap and the ways past it. Raise the cap
+with `--load-csv-max-bytes SIZE` (or `RELATE_LOAD_CSV_MAX_BYTES`), 1 byte
+through 64 MiB:
+
+```bash
+relate --load-csv-dir ./csv --load-csv-max-bytes 64mib -d ./data "
+  LOAD CSV WITH HEADERS FROM 'people.csv' AS row
+  CREATE (:Person {name: row.name})"
+```
+
+For bulk imports beyond the cap, `relate import` builds a new store from
+CSV or Parquet files in one streaming pass, with no per-file bound
+(`relate import --help`).
+
+## Import CSV from a URL
+
+`LOAD CSV` reads local files by default. With `--load-csv-remote` the CLI also
+reads `http://` and `https://` URLs:
+
+```bash
+relate --load-csv-remote -d ./data "
+  LOAD CSV WITH HEADERS FROM 'https://example.org/countries.csv' AS row
+  CREATE (:Country {name: trim(row.Country), region: trim(row.Region)})"
+```
+
+- Redirects are followed (up to 10 hops). An `https` URL never downgrades to
+  `http`: a redirect to plaintext fails with `LOAD CSV remote redirect refused`.
+- The per-file source limit applies (8 MiB default; raise it with
+  `--load-csv-max-bytes` / `RELATE_LOAD_CSV_MAX_BYTES`, 1 byte through
+  64 MiB); a larger body fails with `LOAD CSV file exceeds byte limit` —
+  the refusal names the configured cap and both raise-spellings — instead
+  of being truncated.
+- A query string is kept (presigned links work); a `#fragment` is dropped. A URL
+  with `user:password@` is refused.
+- Errors never name the URL: `remote source returned HTTP 404`, `timed out`,
+  `unreachable`.
+- The flag is off by default and `relate serve` does not accept it. There is no host
+  allowlist: enable it only for statements you wrote, since a URL can name an
+  internal address.
+
+Without the flag a URL fails with `LOAD CSV remote sources are not enabled`.
 
 ## Import CSV with dot-commands (withdrawn)
 

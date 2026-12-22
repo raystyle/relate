@@ -1,4 +1,4 @@
-//! `relate serve --database PATH [--http PORT] [--mcp PORT|stdio] [--bolt PORT] [--read-only[=FRESHNESS]] [--auth USER:PASSWORD] [--concurrent-logical-workspace-limit SIZE] [--max-traversal-depth N] [--logical-graph-size-limit SIZE] [--durability-mode MODE]`
+//! `relate serve [--database PATH] [--load SOURCE] [--http PORT] [--mcp PORT|stdio] [--bolt PORT] [--read-only[=FRESHNESS]] [--auth USER:PASSWORD] [--concurrent-logical-workspace-limit SIZE] [--max-traversal-depth N] [--logical-graph-size-limit SIZE] [--durability-mode MODE]`
 //! (ADR-0232): host Relate's network surfaces in-process on one open
 //! store until SIGINT/SIGTERM.
 //!
@@ -25,7 +25,7 @@
 //!   store; `=live` (the former `--follow`) tails the WAL beside a
 //!   writable open. Post-verb, the value attached only, and once-only; the
 //!   banner names a non-writable mode, and the MCP surface hides
-//!   `write-cypher` on a read-only handle.
+//!   `write_cypher` on a read-only handle.
 //! - `--load SOURCE` (LABS-903, ADR-0500) is the two-axis store grammar's
 //!   source half, resolved by the shared `crate::load` exactly as the
 //!   query session resolves it: a `:memory:` target turns the source into
@@ -48,7 +48,7 @@
 //! - `--max-traversal-depth N` (LABS-610, ADR-0466) is the served store's
 //!   traversal-depth admission limit: an explicit `*1..N` / `{1,N}` hop
 //!   bound above it fails the statement at admission. Values are 1 through
-//!   2000; unset uses `RELATE_MAX_TRAVERSAL_DEPTH`, then 500. The
+//!   10000; unset uses `RELATE_MAX_TRAVERSAL_DEPTH`, then 500. The
 //!   resolution is the query session's.
 //! - `--durability-mode MODE` (ADR-0470) is the served store's commit
 //!   durability policy (ADR-0077): `full`, `everysecond`, or `snapshot`.
@@ -74,19 +74,22 @@
 use std::net::TcpListener;
 use std::sync::Arc;
 
-#[cfg(feature = "mcp")]
-use crate::serve_args::McpMode;
 use crate::serve_args::ServeCmd;
+
+mod banner;
+#[cfg(feature = "mcp")]
+mod mcp;
 
 #[cfg(feature = "surface")]
 mod spawn;
 
+use banner::{kind_banner_lines, non_loopback_warning};
+#[cfg(feature = "mcp")]
+use mcp::{McpOptions, McpRole};
 #[cfg(feature = "bolt")]
 use spawn::BoltSurface;
 #[cfg(feature = "http")]
 use spawn::HttpSurface;
-#[cfg(feature = "mcp")]
-use spawn::{McpRole, McpSurface};
 
 /// True when `host` names a loopback interface — the shared
 /// `relate-serve` predicate (parse-based; a `127.0.0.1.evil.com`
@@ -94,52 +97,16 @@ use spawn::{McpRole, McpSurface};
 /// loopback postures cannot drift.
 use relate_serve::is_loopback_host;
 
-/// The ADR-0306 §5 startup banner line for a non-writable access mode:
-/// exactly one line naming the mode. `None` for a writable serve, which
-/// adds no banner line. [`setup`] fronts the line onto the banner Vec;
-/// [`run`]'s one banner loop prints it.
-fn access_banner_line(access: relate::OpenMode) -> Option<&'static str> {
-    match access {
-        relate::OpenMode::Writable => None,
-        relate::OpenMode::ReadOnly => Some(
-            "serve: opened the store read-only — no writer lease and \
-             never creates the store; every write fails",
-        ),
-        relate::OpenMode::Follow => Some(
-            "serve: opened the store read-only and following the WAL — \
-             the writer's committed frames appear as they land",
-        ),
-        // LABS-903 (ADR-0500): the `--load` memory turn-into — the source
-        // loaded into the in-memory store, released after the load.
-        relate::OpenMode::Ephemeral => Some(
-            "serve: loaded the store into memory — read-only, the source \
-             released after the load; every write fails",
-        ),
-    }
-}
-
-/// The loud plaintext-posture warning for a non-loopback `--host`
-/// (ADR-0248): `serve` has no TLS, so binding beyond loopback exposes the
-/// surfaces — under the one shared credential — to the network. `None` on
-/// loopback.
-fn non_loopback_warning(host: &str) -> Option<String> {
-    if is_loopback_host(host) {
-        return None;
-    }
-    Some(format!(
-        "serve: WARNING: --host {host} exposes the PLAINTEXT HTTP/MCP/Bolt surfaces to the network — \
-         serve has no TLS; anyone who can reach the ports can present credentials. \
-         Keep 127.0.0.1 or front the server with TLS."
-    ))
-}
-
-/// Render `--host` inside a URL — the three surface banner lines and the
-/// discovery document's `bolt_direct` endpoint: an IPv6 literal must be
-/// bracketed (`http://::1:7474` is not a URL; `http://[::1]:7474` is),
-/// while a hostname or IPv4 renders as-is. The bind itself takes the bare
-/// literal (`TcpListener::bind`), so only the rendering brackets. The
-/// `:` test is the URL rule, not a shape sniff: a registered name never
-/// contains a colon, and a scoped literal (`fe80::1%en0`) brackets too.
+/// Render `--host` beside a port — the surface startup lines (the
+/// Neo4j-format `Bolt enabled on host:port.` / `HTTP enabled on
+/// host:port.` of REL8-1762, and the MCP line's URL) and the discovery
+/// document's `bolt_direct` endpoint: an IPv6 literal must be bracketed
+/// (`http://::1:7474` is not a URL; `::1:7687` beside a port is
+/// ambiguous; `[::1]:7687` reads), while a hostname or IPv4 renders
+/// as-is. The bind itself takes the bare literal (`TcpListener::bind`),
+/// so only the rendering brackets. The `:` test is the render rule, not
+/// a shape sniff: a registered name never contains a colon, and a scoped
+/// literal (`fe80::1%en0`) brackets too.
 // Live only through a surface feature (the banner/discovery rendering is
 // surface code); a serve-only build compiles no caller (LABS-638).
 #[cfg(feature = "surface")]
@@ -188,6 +155,34 @@ fn bind(flag: &str, host: &str, port: u16) -> Result<(u16, TcpListener), i32> {
             Err(1)
         }
     }
+}
+
+/// A bound surface's `host:port` endpoint: the bound port beside `--host`,
+/// rendered the one way: the startup lines, the discovery document's
+/// `bolt_direct` and the store's advertised address (ADR-0729) all read it.
+#[cfg(feature = "surface")]
+fn endpoint(host: &str, port: u16) -> String {
+    format!("{}:{port}", url_host(host))
+}
+
+/// The `(bolt, http)` bound endpoints of this run, from each surface's bound
+/// port — each `None` when that surface was not requested or this build
+/// compiles none ([`endpoint`] per port), so setup reads each surface's endpoint once.
+#[cfg(any(feature = "bolt", feature = "http"))]
+fn bound_endpoints(
+    host: &str,
+    #[cfg(feature = "bolt")] bolt: Option<u16>,
+    #[cfg(feature = "http")] http: Option<u16>,
+) -> (Option<String>, Option<String>) {
+    #[cfg(feature = "bolt")]
+    let bolt = bolt.map(|port| endpoint(host, port));
+    #[cfg(not(feature = "bolt"))]
+    let bolt = None;
+    #[cfg(feature = "http")]
+    let http = http.map(|port| endpoint(host, port));
+    #[cfg(not(feature = "http"))]
+    let http = None;
+    (bolt, http)
 }
 
 /// Unwrap a setup step or print its error and return the exit code: the one
@@ -244,44 +239,35 @@ struct Ready {
 }
 
 /// The kind of serve [`setup`] prepared — the per-kind story beside
-/// [`Ready`]'s shared fields. The stdio-only kind holds nothing extra: no
-/// listener surface exists, so no auth, connection cap, or bound surface
-/// does. The Listening kind holds the resolved auth and the connection
-/// cap — non-optional, because every build that compiles a surface can
-/// bind a listener that admits connections, and setup resolved the cap
-/// before auth (a malformed RELATE_MAX_CONNECTIONS is a startup
-/// failure, never a silent unlimited) — beside the bound surfaces, each
-/// `None` when that surface was not requested. The bare-`serve` bundle
-/// is the recorded exception (LABS-638): no surface flag even parses
-/// there — parse_serve_args rejects every invocation with
-/// nothing-to-serve — so no serve-only run ever reaches this kind; the
-/// unconditional auth/admission fields and the named drop in [`run`]
-/// keep the no-surface combination typechecking under the serve clippy
-/// lane (LABS-648 records the now-vacuous auth question).
+/// [`Ready`]'s shared fields. The stdio-only kind carries its pre-validated
+/// [`relate_mcp::McpServer`] alone: no listener surface exists, so no auth or
+/// listener admission bundle does. The Listening kind holds the resolved auth,
+/// HTTP/Bolt admission limits, and bound surfaces (each `None` when not
+/// requested). The bare-`serve` bundle is the recorded exception (LABS-638):
+/// no surface flag even parses there — `parse_serve_args` rejects every
+/// invocation with nothing-to-serve — so no serve-only run ever reaches this
+/// kind.
 enum ReadyKind {
     /// A `--mcp stdio` serve with no listener surface
     /// ([`ServeCmd::is_stdio_only`]): the whole run is the foreground
     /// stdio transport — stdin EOF, not a signal, is the lifecycle — and
     /// the listener prologue (auth and the unlimited-cap warning) does not
-    /// exist for it. The admission knobs still resolve before this kind is
-    /// chosen, so their startup validation is run-kind independent.
+    /// exist for it. The stdio server is built and validated in [`setup`].
     #[cfg(feature = "mcp")]
-    StdioOnly,
+    StdioOnly(Box<relate_mcp::McpServer>),
     /// A serve with at least one listener surface bound. The auth and
-    /// admission configs compile only beside a surface (their every
-    /// reader is a listener spawner, LABS-638) — the bare `serve`
-    /// bundle typechecks the variant fieldless and config-less, and
-    /// never constructs it at runtime anyway: its parse rejects every
+    /// admission configs compile only beside the surfaces that read them
+    /// (LABS-638) — the bare `serve` bundle typechecks the variant fieldless
+    /// and never constructs it at runtime anyway: its parse rejects every
     /// invocation with nothing-to-serve.
     Listening {
-        #[cfg(feature = "surface")]
+        #[cfg(any(feature = "http", feature = "bolt"))]
         auth: relate_auth::AuthConfig,
-        /// The resolved connection cap, WebSocket session cap and
+        /// The resolved connection cap, WebSocket session cap, and
         /// header/body admission deadlines (ADR-0333, ADR-0451, ADR-0459),
-        /// carried to every listener spawner. Boxed so the resolved
-        /// admission bundle does not inflate this variant beside the
-        /// zero-sized [`Self::StdioOnly`].
-        #[cfg(feature = "surface")]
+        /// carried to the HTTP and Bolt listener spawners (MCP's server is
+        /// already constructed in [`setup`]).
+        #[cfg(any(feature = "http", feature = "bolt"))]
         admission: Box<Admission>,
         /// The resolved HTTP managed-transaction limits (ADR-0435 §4),
         /// carried from the pre-auth resolution in [`setup`] to the HTTP
@@ -321,6 +307,34 @@ struct Admission {
     header_deadline: std::time::Duration,
     #[cfg(any(feature = "http", feature = "mcp"))]
     body_deadline: std::time::Duration,
+    /// The statement deadline policy every surface enforces (ADR-0692).
+    #[cfg_attr(not(feature = "surface"), allow(dead_code))]
+    statement_timeout: relate::TimeoutPolicy,
+}
+
+/// The MCP result cap (ADR-0880) through the flag → environment → default
+/// ladder; `0` is unlimited, so a lifted bound is an explicit operator act.
+#[cfg(feature = "mcp")]
+pub(crate) fn resolve_result_cap(cmd: &ServeCmd) -> Result<relate_mcp::ResultCap, String> {
+    let bound = |flag: Option<u64>, var: &str, default: usize| -> Result<Option<usize>, String> {
+        let n = relate_serve::resolve_flag_or_env(flag, var, default as u64)?;
+        Ok(match n {
+            0 => None,
+            n => Some(relate_serve::count_cap_usize(var, n)?),
+        })
+    };
+    Ok(relate_mcp::ResultCap {
+        max_rows: bound(
+            cmd.max_rows,
+            "RELATE_MAX_ROWS",
+            relate_mcp::DEFAULT_MAX_ROWS,
+        )?,
+        max_bytes: bound(
+            cmd.max_output_bytes,
+            "RELATE_MAX_OUTPUT_BYTES",
+            relate_mcp::DEFAULT_MAX_BYTES,
+        )?,
+    })
 }
 
 impl Admission {
@@ -349,6 +363,17 @@ impl Admission {
             ))?,
             #[cfg(any(feature = "http", feature = "mcp"))]
             body_deadline: or_report(relate_serve::resolve_body_deadline(cmd.body_deadline_secs))?,
+            // `--query-timeout-secs` / `--query-timeout-max-secs`, else the
+            // environment, else 30 s with no ceiling (ADR-0692).
+            statement_timeout: relate::TimeoutPolicy::from_secs(
+                or_report(relate_serve::resolve_query_timeout_secs(
+                    cmd.query_timeout_secs,
+                    relate::DEFAULT_STATEMENT_TIMEOUT_SECS,
+                ))?,
+                or_report(relate_serve::resolve_query_timeout_max_secs(
+                    cmd.query_timeout_max_secs,
+                ))?,
+            ),
         })
     }
 }
@@ -368,56 +393,33 @@ impl Admission {
 /// built options directly.
 fn store_options(cmd: &ServeCmd) -> Result<relate::OpenOptions, i32> {
     let mut options = relate::OpenOptions::with_mode(cmd.access);
-    // ADR-0452: the workspace pool is the query path's flag, resolved the
-    // same way as the live-graph cap below — flag over env over off — so
-    // a bad value fails here (exit 2) rather than as a failed open.
-    options.concurrent_logical_workspace_limit = or_report_as(
+    // The six env-backed knobs resolve together through the one owner
+    // (`flags::env::resolve_open_knobs`), so serve and the query session cannot
+    // drift on the same store: `--…` over `RELATE_…` over the engine
+    // default/off, a bad value (flag or env) a usage error here (exit 2,
+    // via `or_report_as`) rather than a failed open. The storage flags the
+    // memory-shape loadtest's bolt cases (LABS-424) and the Jepsen matrix
+    // (LABS-653) pass ride the same ladder.
+    let knobs = or_report_as(
         2,
-        crate::flags::concurrent_logical_workspace_limit_from_env_checked(
-            cmd.concurrent_logical_workspace_limit,
-        ),
+        crate::flags::env::resolve_open_knobs(&crate::flags::env::OpenKnobFlags {
+            logical_graph_size_limit: cmd.logical_graph_size_limit,
+            expression_memory_limit: cmd.expression_memory_limit,
+            concurrent_logical_workspace_limit: cmd.concurrent_logical_workspace_limit,
+            max_traversal_depth: cmd.max_traversal_depth,
+            safe: cmd.safe,
+            durability_mode: cmd.durability_mode,
+        }),
     )?;
-    // ADR-0390 (the ADR-0368 follow-up): the served store takes the query
-    // path's logical-graph-size-limit flag with its shared resolution —
-    // `--logical-graph-size-limit` over `RELATE_LOGICAL_GRAPH_SIZE_LIMIT`
-    // over unlimited. The storage flag the memory-shape loadtest's bolt
-    // cases pass (LABS-424).
-    options.logical_graph_size_limit = or_report_as(
-        2,
-        crate::flags::logical_graph_size_limit_from_env_checked(cmd.logical_graph_size_limit),
-    )?;
-    // LABS-610: the traversal-depth admission limit resolves the same way
-    // (`--max-traversal-depth` over `RELATE_MAX_TRAVERSAL_DEPTH` over
-    // the engine default 500), so a bad value is a usage error here rather
-    // than a failed open.
-    options.max_traversal_depth = or_report_as(
-        2,
-        crate::flags::max_traversal_depth_from_env_checked(cmd.max_traversal_depth),
-    )?;
-    // ADR-0463: the per-allocation expression cap, the same open knob ladder
-    // as the live-graph limit (flag, then env, then the engine default).
-    options.expression_memory_limit = or_report_as(
-        2,
-        crate::flags::expression_memory_limit_from_env_checked(cmd.expression_memory_limit),
-    )?;
-    // LABS-680 (ADR-0477): safe mode resolves with the same ladder
-    // (`--safe`/`--no-safe` over `RELATE_SAFE_MODE` over off), so a bad
-    // environment value is a usage error here rather than a failed open.
-    options.safe_mode = or_report_as(2, crate::flags::safe_mode_from_env_checked(cmd.safe))?;
-    // ADR-0470: the commit durability policy resolves the same way
-    // (`--durability-mode` over `RELATE_DURABILITY_MODE` over the
-    // engine default `full`), so a bad value is a usage error here rather
-    // than a failed open — the storage flag the Jepsen matrix passes
-    // (LABS-653).
-    options.durability_mode = or_report_as(
-        2,
-        crate::flags::durability_mode_from_env_checked(cmd.durability_mode),
-    )?;
-    // ADR-0163: the served store's snapshot format — the same grammar
-    // the query session's flag parses, resolved onto the one open the
-    // served surfaces share. `None` leaves the engine's own resolution
-    // (`RELATE_SNAPSHOT_FORMAT`, then the build default).
-    options.snapshot_codec = cmd.snapshot_format;
+    knobs.apply(&mut options);
+    // ADR-0703: the experimental store's opt-in — the serve open's one
+    // flag-set field (the arm exists only in feature builds).
+    options.vortex_store = cmd.vortex_store;
+    // ADR-0719: the typed preview opt-in — the validated `--preview`
+    // list onto the one open the served surfaces share, unioned there
+    // with the variable and the store's `relate.yaml` declaration. An
+    // absent flag is the empty set, which adds nothing to that union.
+    options.preview = cmd.preview.features();
     Ok(options)
 }
 
@@ -439,7 +441,7 @@ fn store_options(cmd: &ServeCmd) -> Result<relate::OpenOptions, i32> {
 /// the open — no listener surface exists, so no bind or auth story does —
 /// and a Listening run carries the resolved listener prologue.
 fn setup(cmd: &ServeCmd) -> Result<Ready, i32> {
-    let options = store_options(cmd)?;
+    let mut options = store_options(cmd)?;
     // The admission limits (ADR-0333, ADR-0451) resolve beside the store
     // options, before the open: they do not depend on the store, so a
     // malformed cap or deadline variable fails before the store is opened
@@ -452,6 +454,8 @@ fn setup(cmd: &ServeCmd) -> Result<Ready, i32> {
     // the environment spelling is a startup contract in those builds, and
     // a valid value is simply unused by a bolt-only run.
     let admission = Admission::resolve(cmd)?;
+    #[cfg(feature = "mcp")]
+    let result_cap = or_report(resolve_result_cap(cmd))?;
     // Bind every listener before printing anything — before auth resolves,
     // and before the `--load` side effects below: a taken port fails
     // loudly instead of surfacing after a "listening" banner, leaves no
@@ -471,14 +475,7 @@ fn setup(cmd: &ServeCmd) -> Result<Ready, i32> {
     // [`ReadyKind::Listening`] as the typed [`McpRole`], never an
     // `Option<McpSurface>` plus a separate bool.
     #[cfg(feature = "mcp")]
-    let mcp = match cmd.mcp {
-        Some(McpMode::Http(port)) => {
-            let (port, listener) = bind("--mcp", &cmd.host, port)?;
-            McpRole::Listener(McpSurface { port, listener })
-        }
-        Some(McpMode::Stdio) => McpRole::StdioForeground,
-        None => McpRole::Absent,
-    };
+    let mcp_bound = cmd.mcp.map(|mode| mcp::bind(mode, &cmd.host)).transpose()?;
     #[cfg(feature = "bolt")]
     let bolt = cmd
         .bolt_port
@@ -508,32 +505,59 @@ fn setup(cmd: &ServeCmd) -> Result<Ready, i32> {
         }),
         None => None,
     };
-    // LABS-903 (ADR-0500): `--load SOURCE` resolves into the store this run
-    // opens — the same shared resolution the query session rides
-    // (`crate::load::resolve`): the memory turn-into for a `:memory:`
-    // target (a fetched copy is released after the load, so nothing is
-    // kept), a created-and-cloned store for a path target, opened
-    // normally. The load's announcements print inside the resolution; its
-    // errors keep their own exits through setup's `Err(code)` contract
-    // (usage 2, runtime 1) — the module's one print-and-return epilogue in
-    // its code-from-error form. A durable-target load creates the store
-    // with the codec knobs this run's own open carries (R-M2), so the
-    // created store and the open agree. It runs after the binds, so a
-    // taken port refuses before any fetch or target-store creation.
-    let create = crate::load::CreateCodecs {
-        to_snapshot_format: options.snapshot_codec,
-        markdown_body_properties: options.markdown_body_properties.clone(),
-    };
+    // ADR-0729: the store advertises the bound endpoint of the serving
+    // surface — Bolt, else HTTP — composed from the bound port `bind`
+    // already read and the `--host` the discovery document's `bolt_direct`
+    // also renders. MCP is an agent transport, not a Desktop/Browser
+    // connection target, so it never advertises. Resolved here, beside the
+    // binds and before the `--load` side effects, so it cannot fail late.
+    #[cfg(any(feature = "bolt", feature = "http"))]
+    let (bolt_endpoint, http_endpoint) = bound_endpoints(
+        &cmd.host,
+        #[cfg(feature = "bolt")]
+        bolt.as_ref().map(|surface| surface.port),
+        #[cfg(feature = "http")]
+        http.as_ref().map(|(port, _)| *port),
+    );
+    #[cfg(any(feature = "bolt", feature = "http"))]
+    {
+        options.advertised_address = bolt_endpoint.clone().or(http_endpoint);
+    }
+    #[cfg(feature = "mcp")]
+    if cmd.tools.is_some() {
+        mcp::preflight_tools_flag(cmd, &options)?;
+    }
+    // LABS-903 (ADR-0500), ADR-0163, ADR-0834: the open plan the query
+    // session rides (`crate::load::resolve`): the remote-URL target
+    // refusal, then `--snapshot-format` onto the one open the served
+    // surfaces share — a built-in codec, or a folder codec extension (the
+    // one a codec format names, else the one a folder store's sidecar
+    // records) whose child the served store keeps for its life — then
+    // `--load SOURCE` into the store this run opens: the memory turn-into
+    // for a `:memory:` target (a fetched copy is released after the load,
+    // so nothing is kept), a created-and-cloned store for a path target,
+    // opened normally. The load's announcements print inside the
+    // resolution; its errors keep their own exits through setup's
+    // `Err(code)` contract (usage 2, runtime 1) — the module's one
+    // print-and-return epilogue in its code-from-error form. A
+    // durable-target load creates the store with the run's codec (R-M2),
+    // so the created store and the open agree. It runs after the
+    // admission limits and the binds, so a malformed knob or a taken port
+    // refuses before any codec child starts, any fetch, or any
+    // target-store creation.
     let store_path = or_report_with(
         crate::load::resolve(
             &cmd.database,
             cmd.load.as_deref(),
-            options.safe_mode,
-            create,
+            cmd.snapshot_format.clone(),
+            &mut options,
         ),
         |e| e.code(),
     )?;
-    let db = relate::Database::open_with(&store_path, options).map_err(|e| {
+    // Declared before `db` so any post-open refusal drops `db` first (releasing
+    // file locks) and then rolls back a durable `--load` target automatically.
+    let mut created_target = crate::load::CreatedTarget::arm(&cmd.database, cmd.load.is_some());
+    let db = crate::open_cli_database(&store_path, options, Some(&cmd.preview)).map_err(|e| {
         crate::print_error(format_args!("Error: Failed to open Relate: {e}"));
         1
     })?;
@@ -543,6 +567,11 @@ fn setup(cmd: &ServeCmd) -> Result<Ready, i32> {
     // on the access this run opened with — the same key the query
     // session's post-open site uses.
     crate::load::release_source_after_open(cmd.access);
+    #[cfg(feature = "mcp")]
+    let mcp_options = McpOptions {
+        result_cap,
+        ontology_tools: mcp::resolve_tools_mode(db.preview_features(), cmd.tools)?,
+    };
     // A stdio-only serve ([`ServeCmd::is_stdio_only`], the parse's
     // stdio-only fact) has no listener surface, so the rest of the listener
     // prologue — the auth story, and with it the token-file side effect —
@@ -554,15 +583,17 @@ fn setup(cmd: &ServeCmd) -> Result<Ready, i32> {
     // arm takes it from here.
     #[cfg(feature = "mcp")]
     if cmd.is_stdio_only() {
-        // The stdio-only banner is the ADR-0306 §5 access-mode line
-        // alone, pushed directly (round 3, F-1-3): nothing binds, so no
-        // host warning and no listener prologue exist for this kind.
-        let mut banner = Vec::new();
-        banner.extend(access_banner_line(cmd.access).map(str::to_string));
+        // The stdio-only banner is the kind-invariant lines alone (round
+        // 3, F-1-3): nothing binds, so no host warning and no listener
+        // prologue exist for this kind.
+        let banner = kind_banner_lines(db.vortex_store_attached(), cmd.access);
+        let db = Arc::new(db);
+        let server = Box::new(mcp::build_stdio_server(&db, &admission, mcp_options)?);
+        created_target.disarm();
         return Ok(Ready {
-            db: Arc::new(db),
+            db,
             banner,
-            kind: ReadyKind::StdioOnly,
+            kind: ReadyKind::StdioOnly(server),
         });
     }
     // The HTTP surface's spawn input is one composed value (round 6,
@@ -578,9 +609,7 @@ fn setup(cmd: &ServeCmd) -> Result<Ready, i32> {
         port,
         listener,
         #[cfg(feature = "bolt")]
-        bolt_direct: bolt
-            .as_ref()
-            .map(|surface| format!("bolt://{}:{}", url_host(&cmd.host), surface.port)),
+        bolt_direct: bolt_endpoint.map(|endpoint| format!("bolt://{endpoint}")),
         #[cfg(not(feature = "bolt"))]
         bolt_direct: None,
     });
@@ -629,7 +658,8 @@ fn setup(cmd: &ServeCmd) -> Result<Ready, i32> {
     // plaintext-posture warning first — listener-prologue content (round
     // 3, F-1-3), pushed here where the listeners have bound, so a
     // stdio-only run, which binds nothing, never warns about exposing
-    // surfaces — then the ADR-0306 §5 access-mode line, then the auth
+    // surfaces — then the ADR-0306 §5 access-mode line, then the ADR-0703
+    // vortex-store note when a store attached, then the auth
     // lines, then the ADR-0333 unlimited-cap warning when it fires
     // (round 4, F-4-1/F-4-3), appended here where the cap is resolved, so
     // run's one banner print carries the whole prologue and never
@@ -640,8 +670,10 @@ fn setup(cmd: &ServeCmd) -> Result<Ready, i32> {
     let bind_loopback = is_loopback_host(&cmd.host);
     let bind_description = format!("--host {}", cmd.host);
     let mut banner = Vec::new();
-    banner.extend(non_loopback_warning(&cmd.host));
-    banner.extend(access_banner_line(cmd.access).map(str::to_string));
+    banner.extend(non_loopback_warning(bind_loopback, &bind_description));
+    // The kind-invariant lines (access mode, the ADR-0703 vortex-store
+    // note) share the stdio-only return's one home.
+    banner.extend(kind_banner_lines(db.vortex_store_attached(), cmd.access));
     banner.extend(auth_banner);
     banner.extend(relate_serve::unlimited_cap_warning(
         admission.connection_cap.max(),
@@ -660,13 +692,20 @@ fn setup(cmd: &ServeCmd) -> Result<Ready, i32> {
     banner.extend(http.as_ref().and_then(|_| {
         relate_http::unguarded_tx_registry_warning(&tx_limits, bind_loopback, &bind_description)
     }));
+    let db = Arc::new(db);
+    // Construct the MCP server in setup (after auth resolved, with admission
+    // deadlines and `--tools` already validated above) so every config check
+    // finishes before any surface spawns.
+    #[cfg(feature = "mcp")]
+    let mcp = mcp::role(mcp_bound, &db, &cmd.host, &auth, &admission, mcp_options)?;
+    created_target.disarm();
     Ok(Ready {
-        db: Arc::new(db),
+        db,
         banner,
         kind: ReadyKind::Listening {
-            #[cfg(feature = "surface")]
+            #[cfg(any(feature = "http", feature = "bolt"))]
             auth,
-            #[cfg(feature = "surface")]
+            #[cfg(any(feature = "http", feature = "bolt"))]
             admission: Box::new(admission),
             #[cfg(feature = "http")]
             tx_limits,
@@ -684,6 +723,48 @@ fn setup(cmd: &ServeCmd) -> Result<Ready, i32> {
 /// once, spawn the surfaces, then block until SIGINT/SIGTERM and shut down
 /// with the shared final-checkpoint policy. Returns the process exit code.
 pub(crate) fn run(cmd: ServeCmd) -> i32 {
+    // REL8-2067: before the store opens, so every large query buffer of the
+    // served process is an mmap allocation that goes back to the OS on free.
+    if let Err(refusal) = relate_serve::allocator::pin_mmap_threshold() {
+        crate::print_notice(format_args!("relate serve: {refusal}"));
+    }
+    // REL8-1884: arm the shutdown watcher BEFORE setup binds anything —
+    // every port a client can observe accepting is then already covered
+    // by a live handler, and a Ctrl-C during startup (open, binds, auth)
+    // is captured and delivered at the wait after the spawners instead
+    // of killing the process by default disposition with no clean
+    // shutdown and no final checkpoint.
+    //
+    // The arming predicate is the WAITING fact, not the network fact
+    // (round-4 blocker): a run whose continuation is the foreground
+    // stdio transport — stdio-only OR mixed (a listener beside
+    // `--mcp stdio`) — returns into stdio before the wait and never
+    // consumes the watcher, and signal-hook never restores the default
+    // disposition once an action is registered: an armed mixed run would
+    // swallow SIGINT/SIGTERM for its whole lifetime — immune to Ctrl-C
+    // and `docker stop`, worse than the default kill. Both stdio shapes
+    // keep the default disposition their stdin-EOF lifecycle already
+    // claims (ADR-0368); the guarantee covers exactly the runs that
+    // reach the wait.
+    #[cfg(feature = "mcp")]
+    let foreground_stdio = cmd.is_mcp_stdio();
+    #[cfg(not(feature = "mcp"))]
+    let foreground_stdio = false;
+    let mut shutdown = if foreground_stdio {
+        None
+    } else {
+        match relate_serve::signal::install_or_report("Error: serve") {
+            Ok(signals) => Some(signals),
+            Err(line) => {
+                // The ADR-0238 policy: a server that cannot watch for its
+                // shutdown signal must not run unwatched — a startup
+                // failure (exit 1) through run's own return, so the
+                // telemetry flush still runs.
+                crate::print_error(line);
+                return 1;
+            }
+        }
+    };
     let ready = match setup(&cmd) {
         Ok(ready) => ready,
         Err(code) => return code,
@@ -697,17 +778,17 @@ pub(crate) fn run(cmd: ServeCmd) -> i32 {
     for line in &banner {
         crate::print_error(line);
     }
+    let storage = crate::telemetry::StorageKind::for_uri(&cmd.database);
     match kind {
         // The stdio-only kind — the old fast path, now the type's own: no
-        // listener surface bound (no cap was resolved, no surface spawned),
-        // so stdin EOF, not a signal, is the whole lifecycle (LABS-381,
-        // ADR-0368).
+        // listener surface bound, so stdin EOF, not a signal, is the whole
+        // lifecycle (LABS-381, ADR-0368).
         #[cfg(feature = "mcp")]
-        ReadyKind::StdioOnly => run_mcp_stdio(&db, &cmd),
+        ReadyKind::StdioOnly(server) => run_mcp_stdio(storage, &server),
         ReadyKind::Listening {
-            #[cfg(feature = "surface")]
+            #[cfg(any(feature = "http", feature = "bolt"))]
             auth,
-            #[cfg(feature = "surface")]
+            #[cfg(any(feature = "http", feature = "bolt"))]
             admission,
             #[cfg(feature = "http")]
             tx_limits,
@@ -756,60 +837,49 @@ pub(crate) fn run(cmd: ServeCmd) -> i32 {
             #[cfg(feature = "mcp")]
             match mcp {
                 McpRole::Absent => {}
-                McpRole::Listener(surface) => {
-                    spawn::spawn_mcp(&db, surface, &auth, cmd.host.as_str(), &admission);
+                McpRole::Listener(surface) => spawn::spawn_mcp(*surface, cmd.host.as_str()),
+                McpRole::StdioForeground(server) => {
+                    return run_mcp_stdio(storage, &server);
                 }
-                McpRole::StdioForeground => return run_mcp_stdio(&db, &cmd),
             }
 
-            // The workspace's one shutdown-signal wait (ADR-0233, ADR-0238):
-            // signal-hook's blocking iterator on unix, a handler-notified
-            // condvar elsewhere. The main thread owns the shutdown, so the
-            // final checkpoint runs off the signal context.
-            // The shared wait-or-exit policy (ADR-0238): a
-            // handler-installation failure logs and exits 1 rather than
-            // serving unwatched.
-            relate_serve::signal::wait_or_exit("Error: serve");
+            // The workspace's one shutdown-signal wait (ADR-0233,
+            // ADR-0238), on the watcher [`run`] armed before setup
+            // (REL8-1884): the main thread owns the shutdown, so the
+            // final checkpoint runs off the signal context, and a signal
+            // captured mid-startup is delivered here — never by default
+            // disposition.
+            shutdown
+                .take()
+                .expect("a run that reaches the wait armed the watcher before setup")
+                .wait();
             crate::print_error("serve: shutting down");
-            let storage = crate::telemetry::StorageKind::for_uri(&cmd.database);
             crate::session::final_checkpoint(&db, storage, 0)
         }
     }
 }
 
-/// Run the MCP stdio transport in the foreground (LABS-381, ADR-0368): the
-/// [`mcp_config`] helper's default transport is `Transport::Stdio`, which
-/// is exactly the arm [`relate_mcp::serve_shared`] dispatches on — the
-/// stdio framing over the process's real stdin/stdout (the HTTP listener
-/// path, `spawn_mcp`, owns its transport separately through
-/// `serve_http_on`). Auth is skipped (ADR-0232 §1: the host spawned us, so
-/// there is no trust boundary to cross — `auth` is
-/// [`relate_auth::AuthConfig::None`]). Blocks until the host closes
-/// stdin, then the store takes its final checkpoint and the process exits
-/// with the transport's code.
+/// Run the pre-validated MCP stdio server in the foreground (LABS-381,
+/// ADR-0368): serves stdin/stdout until the host closes stdin, then takes the
+/// store's final checkpoint and returns the transport's exit code.
 #[cfg(feature = "mcp")]
-fn run_mcp_stdio(db: &Arc<relate::Database>, cmd: &ServeCmd) -> i32 {
+fn run_mcp_stdio(storage: crate::telemetry::StorageKind, server: &relate_mcp::McpServer) -> i32 {
     crate::print_error("serve: MCP (stdio) serving on stdin/stdout (auth: none)");
-    // The stdio transport has no sockets, so the admission deadlines are
-    // inert; the listener defaults still ride along from `Default`.
-    let config = relate_mcp::McpServerConfig {
-        auth: relate_auth::AuthConfig::None,
-        read_only: db.is_read_only(),
-        ..relate_mcp::McpServerConfig::default()
-    };
-    let storage = crate::telemetry::StorageKind::for_uri(&cmd.database);
-    match relate_mcp::serve_shared(Arc::clone(db), config) {
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let code = match relate_mcp::serve_stdio(server, stdin.lock(), stdout.lock()) {
         Ok(()) => {
             crate::print_error("serve: stdin closed, shutting down");
-            crate::session::final_checkpoint(db, storage, 0)
+            0
         }
         Err(e) => {
             crate::print_error(format_args!(
                 "Error: serve: MCP stdio transport failed: {e}"
             ));
-            crate::session::final_checkpoint(db, storage, 1)
+            1
         }
-    }
+    };
+    crate::session::final_checkpoint(server.database(), storage, code)
 }
 
 // serve_cmd's unit tests live in `tests.rs` (the skill_cmd dir-module

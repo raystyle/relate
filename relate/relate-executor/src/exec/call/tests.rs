@@ -1,300 +1,25 @@
-//! Engine-level `LOAD CSV` integration tests for the CALL-clause
-//! executor (`super::exec_load_csv`), kept in the exec layer beside the
-//! code they drive.
-
-use std::collections::BTreeMap;
-use std::fs;
+//! Engine-level integration tests for the CALL-clause executors — the
+//! subquery call arms and their transaction-error text — kept in the exec
+//! layer beside the code they drive. The `LOAD CSV` engine tests live in
+//! `exec::load_csv::tests` (the `unwind.rs` pattern).
 
 use relate_core::{Error, Value};
-use relate_ir::Expr;
-use relate_names::SmallName;
 
-use super::super::test_support::{exec_autocommit, exec_cypher_on, try_exec_cypher_on};
-use super::exec_load_csv;
-use crate::csv::{local_file_url, test_root, CsvPolicy};
-use crate::ctx::ExecCtx;
-use crate::row::Row;
+use super::super::test_support::{
+    assert_expression_cap, exec_autocommit, exec_cypher_on, try_exec_cypher_on,
+};
 use crate::{ExecGraph, Graph};
-
-#[test]
-fn load_csv_rejects_multi_char_field_terminator() {
-    let graph = Graph::default();
-    let view = ExecGraph::read(&graph);
-    let params = BTreeMap::new();
-    let url = Expr::String("rows.csv".into());
-    let err = exec_load_csv(
-        ExecCtx::new(&view, &params, None),
-        vec![Row::new()],
-        false,
-        &url,
-        &SmallName::from_name("row"),
-        Some("||"),
-    )
-    .unwrap_err();
-    assert_eq!(
-        err,
-        Error::ty("LOAD CSV FIELDTERMINATOR must be exactly one character")
-    );
-}
-
-fn csv_rooted_graph(root: &std::path::Path) -> Graph {
-    let mut graph = Graph::default();
-    graph.configure_load_csv(CsvPolicy::new(Some(root.to_path_buf()), None).unwrap());
-    graph
-}
-
-fn csv_row(value: &str) -> Vec<Value> {
-    vec![Value::List(vec![Value::String(value.into())].into())]
-}
-
-#[test]
-fn one_physical_read_per_statement() {
-    let dir = test_root();
-    let root = dir.path();
-    fs::write(root.join("rows.csv"), "a\nb\n").unwrap();
-    #[cfg(unix)]
-    std::os::unix::fs::symlink("rows.csv", root.join("alias.csv")).unwrap();
-    let graph = csv_rooted_graph(root);
-    let view = ExecGraph::read(&graph);
-    let result = exec_cypher_on(
-        &view,
-        "UNWIND [1,2,3] AS n LOAD CSV FROM 'rows.csv' AS row RETURN n, row",
-    );
-    assert_eq!(result.rows.len(), 6);
-    assert_eq!(
-        result.rows[0],
-        vec![
-            Value::Int(1),
-            Value::List(vec![Value::String("a".into())].into())
-        ]
-    );
-    assert_eq!(view.csv.read_count(), 1);
-    #[cfg(unix)]
-    assert_eq!(view.csv.load("alias.csv").unwrap().as_ref(), "a\nb\n");
-    assert_eq!(view.csv.read_count(), 1);
-    assert_eq!(
-        ExecGraph::read(&graph)
-            .csv
-            .load("rows.csv")
-            .unwrap()
-            .as_ref(),
-        "a\nb\n"
-    );
-    assert_eq!(view.csv.read_count(), 1);
-    // The CIP-202 fixture resolves from canned data, never a physical
-    // read, even with a local root configured.
-    assert_eq!(
-        view.csv
-            .load("https://data.neo4j.com/bands/artists.csv")
-            .unwrap()
-            .as_ref(),
-        "1,ABBA,1992\n2,Roxette,1986\n3,Europe,1979\n"
-    );
-    assert_eq!(view.csv.read_count(), 1);
-}
-
-#[test]
-fn load_csv_honors_rfc4180_quoting_across_lines() {
-    let dir = test_root();
-    let root = dir.path();
-    fs::write(
-        root.join("rows.csv"),
-        "id,title,owner\n1,\"Neo4j, graph\nand \"\"Cypher\"\"\",42\n2,plain,7\n",
-    )
-    .unwrap();
-    let graph = csv_rooted_graph(root);
-    let view = ExecGraph::read(&graph);
-    let result = exec_cypher_on(
-        &view,
-        "LOAD CSV WITH HEADERS FROM 'rows.csv' AS r RETURN r.id, r.title, r.owner",
-    );
-    let row = |id: &str, title: &str, owner: &str| {
-        vec![id, title, owner]
-            .into_iter()
-            .map(|s| Value::String(s.into()))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(
-        result.rows,
-        vec![
-            row("1", "Neo4j, graph\nand \"Cypher\"", "42"),
-            row("2", "plain", "7"),
-        ]
-    );
-}
-
-/// Neo4j-parity ragged-row rule: under WITH HEADERS a short record maps
-/// the missing names to null (an absent field is distinguishable from an
-/// empty one); extra cells past the header width are dropped; list rows
-/// keep their natural width.
-#[test]
-fn load_csv_with_headers_maps_missing_cells_to_null() {
-    let dir = test_root();
-    let root = dir.path();
-    fs::write(root.join("ragged.csv"), "a,b,c\n1,2\n3,4,5,6\n9,\n").unwrap();
-    let graph = csv_rooted_graph(root);
-    let view = ExecGraph::read(&graph);
-    let result = exec_cypher_on(
-        &view,
-        "LOAD CSV WITH HEADERS FROM 'ragged.csv' AS r RETURN r.a, r.b, r.c",
-    );
-    let s = |v: &str| Value::String(v.into());
-    assert_eq!(
-        result.rows,
-        vec![
-            vec![s("1"), s("2"), Value::Null],
-            vec![s("3"), s("4"), s("5")],
-            vec![s("9"), s(""), Value::Null],
-        ]
-    );
-    let lists = exec_cypher_on(&view, "LOAD CSV FROM 'ragged.csv' AS row RETURN row");
-    assert_eq!(
-        lists.rows,
-        vec![
-            vec![Value::List(vec![s("a"), s("b"), s("c")].into())],
-            vec![Value::List(vec![s("1"), s("2")].into())],
-            vec![Value::List(vec![s("3"), s("4"), s("5"), s("6")].into())],
-            vec![Value::List(vec![s("9"), s("")].into())],
-        ]
-    );
-}
-
-#[test]
-fn header_record_is_extracted_before_the_blank_line_policy() {
-    let dir = test_root();
-    let root = dir.path();
-    // A blank line after the header yields no row; the header is the
-    // file's first record.
-    fs::write(root.join("rows.csv"), "id,name\n\n1,abba\n").unwrap();
-    let graph = csv_rooted_graph(root);
-    let view = ExecGraph::read(&graph);
-    let result = exec_cypher_on(
-        &view,
-        "LOAD CSV WITH HEADERS FROM 'rows.csv' AS r RETURN r.id, r.name",
-    );
-    assert_eq!(
-        result.rows,
-        vec![vec![
-            Value::String("1".into()),
-            Value::String("abba".into()),
-        ]]
-    );
-    // A leading blank line is the header record (one empty name): the
-    // blank-line policy never runs ahead of header extraction, so map
-    // rows cannot silently degrade to list rows.
-    fs::write(root.join("leading.csv"), "\n1,2\n").unwrap();
-    let result = exec_cypher_on(
-        &view,
-        "LOAD CSV WITH HEADERS FROM 'leading.csv' AS r RETURN keys(r), r['']",
-    );
-    assert_eq!(
-        result.rows,
-        vec![vec![
-            Value::List(vec![Value::String("".into())].into()),
-            Value::String("1".into()),
-        ]]
-    );
-}
-
-#[test]
-fn reused_view_reads_edited_source_on_each_execute() {
-    let dir = test_root();
-    let root = dir.path();
-    let path = root.join("rows.csv");
-    fs::write(&path, "first\n").unwrap();
-    let graph = csv_rooted_graph(root);
-    let view = ExecGraph::read(&graph);
-    let query = "UNWIND [1,2,3] AS n LOAD CSV FROM 'rows.csv' AS row RETURN row";
-
-    assert_eq!(exec_cypher_on(&view, query).rows, vec![csv_row("first"); 3]);
-    assert_eq!(view.csv.read_count(), 1);
-    fs::write(&path, "second\n").unwrap();
-    assert_eq!(
-        exec_cypher_on(&view, query).rows,
-        vec![csv_row("second"); 3]
-    );
-    assert_eq!(view.csv.read_count(), 2);
-}
-
-#[test]
-fn reused_view_clears_canonical_memo_for_distinct_source_spellings() {
-    let dir = test_root();
-    let root = dir.path();
-    let path = root.join("rows.csv");
-    fs::write(&path, "first\n").unwrap();
-    let graph = csv_rooted_graph(root);
-    let view = ExecGraph::read(&graph);
-
-    let relative = "LOAD CSV FROM 'rows.csv' AS row RETURN row";
-    assert_eq!(exec_cypher_on(&view, relative).rows, vec![csv_row("first")]);
-    fs::write(&path, "second\n").unwrap();
-    let absolute = format!(
-        "LOAD CSV FROM '{}' AS row RETURN row",
-        local_file_url(&path)
-    );
-    assert_eq!(
-        exec_cypher_on(&view, &absolute).rows,
-        vec![csv_row("second")]
-    );
-    assert_eq!(view.csv.read_count(), 2);
-}
-
-#[test]
-fn reused_view_reports_removed_source_on_next_execute() {
-    let dir = test_root();
-    let root = dir.path();
-    let path = root.join("rows.csv");
-    fs::write(&path, "first\n").unwrap();
-    let graph = csv_rooted_graph(root);
-    let view = ExecGraph::read(&graph);
-    let query = "LOAD CSV FROM 'rows.csv' AS row RETURN row";
-
-    assert_eq!(exec_cypher_on(&view, query).rows, vec![csv_row("first")]);
-    fs::remove_file(path).unwrap();
-    assert_eq!(
-        try_exec_cypher_on(&view, query).err().unwrap(),
-        Error::execution("LOAD CSV file unavailable")
-    );
-    assert_eq!(view.csv.read_count(), 1);
-}
-
-#[cfg(unix)]
-#[test]
-fn reused_view_observes_in_root_symlink_retarget_next_execute() {
-    use std::os::unix::fs::symlink;
-
-    let dir = test_root();
-    let root = dir.path();
-    fs::write(root.join("first.csv"), "first\n").unwrap();
-    fs::write(root.join("second.csv"), "second\n").unwrap();
-    let alias = root.join("alias.csv");
-    symlink("first.csv", &alias).unwrap();
-    let graph = csv_rooted_graph(root);
-    let view = ExecGraph::read(&graph);
-    let first =
-        "UNWIND ['alias.csv','first.csv','alias.csv'] AS src LOAD CSV FROM src AS row RETURN row";
-    assert_eq!(exec_cypher_on(&view, first).rows, vec![csv_row("first"); 3]);
-    assert_eq!(view.csv.read_count(), 1);
-
-    fs::remove_file(&alias).unwrap();
-    symlink("second.csv", &alias).unwrap();
-    let second = "UNWIND ['alias.csv','second.csv'] AS src LOAD CSV FROM src AS row RETURN row";
-    assert_eq!(
-        exec_cypher_on(&view, second).rows,
-        vec![csv_row("second"); 2]
-    );
-    assert_eq!(view.csv.read_count(), 2);
-}
 
 #[test]
 fn transaction_error_message_keeps_the_pinned_uniqueness_wrapper() {
     // ADR-0172 pins the REPORT STATUS text byte-identical: the typed-detail
     // hand-over must not intercept the uniqueness violation's wrapper.
-    let error = Error::uniqueness_violation("p_id");
+    let error = Error::uniqueness_violation("p_id", "P", ["id"]);
     assert_eq!(
         super::transaction_error_message(&error),
         "A value already exists and violates a uniqueness constraint: \
-         semantic error: ConstraintValidationFailed: `p_id` uniqueness"
+         semantic error: ConstraintValidationFailed: `p_id` uniqueness \
+         (label `P`, properties `id`)"
     );
     // The other typed detail variants hand over the legacy bare inner text.
     let error = Error::type_error("schema name must be STRING");
@@ -322,6 +47,7 @@ mod shared_subquery {
 
     use super::super::shared::{import_invariant_body, shared_execution_plan};
     use super::*;
+    use crate::exec::call::SubquerySpec;
 
     fn call_body(cypher: &str) -> (Query, relate_ir::CallScope) {
         let query = relate_front::parse_and_lower(cypher).unwrap();
@@ -336,12 +62,22 @@ mod shared_subquery {
     }
 
     fn invariant(cypher: &str) -> bool {
+        let store = Graph::default();
+        let graph = ExecGraph::read(&store);
         let (body, scope) = call_body(cypher);
-        let rows = vec![crate::row::Row::from([
+        let first = crate::row::Row::from([
             ("i".to_string(), Value::Int(1)),
             ("p".to_string(), Value::Int(1)),
-        ])];
-        let plan = shared_execution_plan(&scope, &rows)
+        ]);
+        let spec = SubquerySpec {
+            query: &body,
+            optional: false,
+            scope: &scope,
+            origin: &relate_ir::CallOrigin::Written,
+            typed_imports: &[],
+            braced_block: false,
+        };
+        let plan = shared_execution_plan(&graph, &spec, &first)
             .expect("the fixture's imports are all in the outer row");
         let Some(plan) = plan else {
             panic!("fixture must admit the fast path: {cypher}");
@@ -391,16 +127,22 @@ mod shared_subquery {
         assert!(!invariant(
             "MATCH (p) CALL (p) { MATCH (p)-[:FRIEND]->(f) RETURN count(f) AS d } RETURN d"
         ));
+        // The same under the legacy importing WITH. Without the import the
+        // naked body's `i` is a *fresh* relationship variable (the naked
+        // form imports nothing, REL8-2023 issue 50), so that spelling is
+        // import-invariant — the leading WITH is what makes it correlated.
         assert!(!invariant(
-            "UNWIND range(1,5) AS i CALL { MATCH (n)-[i]->(m) RETURN count(*) AS c } RETURN c"
+            "UNWIND range(1,5) AS i CALL { WITH i MATCH (n)-[i]->(m) RETURN count(*) AS c } \
+             RETURN c"
         ));
         // Import inside an aggregate argument.
         assert!(!invariant(
             "UNWIND range(1,5) AS i CALL { WITH i MATCH (n) RETURN sum(i) AS s } RETURN s"
         ));
-        // Renamed pass-through would need per-row value patching.
+        // Renamed pass-through would need per-row value patching (the
+        // scope-clause form: a naked importing WITH cannot rename, 42I28).
         assert!(!invariant(
-            "UNWIND range(1,5) AS i CALL { WITH i AS j RETURN j } RETURN j"
+            "UNWIND range(1,5) AS i CALL (i) { WITH i AS j RETURN j } RETURN j"
         ));
         // Nondeterministic functions sample once under sharing — at any
         // spelling: the IR keeps the user's case and the temporal suffixes
@@ -492,7 +234,7 @@ mod shared_subquery {
                 vec![Value::Int(2), Value::Int(2)]
             ]
         );
-        // Rule 7 reinjection: an import referenced after a WITH dropped it
+        // Import stickiness: an import referenced after a WITH dropped it
         // still resolves to the outer binding (this shape computes from the
         // import, so it runs per-row — the pin is the semantics, not the
         // path taken).
@@ -670,4 +412,411 @@ fn all_unit_scoped_call_union_arms_need_no_column_agreement() {
     )
     .unwrap();
     assert_eq!(result.rows, vec![vec![Value::Int(2)]]);
+}
+
+/// REL8-1845 (ADR-0463): the subquery product's materializing form —
+/// a terminal `CALL { … }` with a plain projection over it — charges
+/// each outer row's staged body result, so 5_000 driving rows x a
+/// 200-row body refuses at the lowered cap instead of building the
+/// million rows. Parametrized over the body: an import-computing body
+/// pins the per-row path, an import-invariant one the shared fast path
+/// (its one body execution, then the first outer row's merged view
+/// crosses the cap).
+fn plain_projection_charges_the_product(body: &str, expected_shared_runs: u64) {
+    let mut graph = Graph::default();
+    graph.configure_expression_memory_limit(Some(1 << 20));
+    let view = ExecGraph::read(&graph);
+    let error = try_exec_cypher_on(
+        &view,
+        &format!(
+            "UNWIND range(1, 5_000) AS i \
+             CALL (i) {{ {body} }} \
+             RETURN v"
+        ),
+    )
+    .err()
+    .expect("a materialized subquery product must be refused at the lowered cap");
+    assert_expression_cap(&error, 1 << 20);
+    assert_eq!(
+        super::feed::take_shared_body_runs(),
+        expected_shared_runs,
+        "the mode the refusal pins"
+    );
+}
+
+#[test]
+fn a_plain_projection_over_the_subquery_product_charges_the_staged_rows() {
+    plain_projection_charges_the_product("UNWIND range(1, 200) AS j RETURN i * 1000 + j AS v", 0);
+}
+
+#[test]
+fn a_plain_projection_over_the_shared_product_charges_the_merged_rows() {
+    plain_projection_charges_the_product("UNWIND range(1, 200) AS j RETURN j AS v", 1);
+}
+
+/// REL8-1845 (ADR-0555): the same body, the same cap, the same clause —
+/// only the consumer differs. A folding consumer keeps the product's
+/// feed, so the million merged rows are never held and the answer is
+/// one integer. Parametrized over the body the same way: the shared
+/// member asserts the fast path ran the body once for all 5_000 outer
+/// rows, the per-row member that it never engaged — the statement's
+/// rows alone cannot tell the two modes apart.
+fn folding_consumer_streams_the_product(body: &str, expected_shared_runs: u64) {
+    let mut graph = Graph::default();
+    graph.configure_expression_memory_limit(Some(1 << 20));
+    let view = ExecGraph::read(&graph);
+    let result = exec_cypher_on(
+        &view,
+        &format!(
+            "UNWIND range(1, 5_000) AS i \
+             CALL (i) {{ {body} }} \
+             RETURN count(v) AS c"
+        ),
+    );
+    assert_eq!(result.rows, vec![vec![Value::Int(1_000_000)]]);
+    assert_eq!(
+        super::feed::take_shared_body_runs(),
+        expected_shared_runs,
+        "the mode the fold pinned"
+    );
+}
+
+#[test]
+fn a_folding_consumer_streams_the_subquery_product_whatever_its_size() {
+    folding_consumer_streams_the_product("UNWIND range(1, 200) AS j RETURN i * 1000 + j AS v", 0);
+}
+
+#[test]
+fn a_folding_consumer_streams_the_shared_execution_product() {
+    folding_consumer_streams_the_product("UNWIND range(1, 200) AS j RETURN j AS v", 1);
+}
+
+/// REL8-1845 (round 3): a writing body never parks, whatever its
+/// consumer — `call_product_parks`'s writes evidence is the
+/// by-construction guard, so a writing body's semantics never depend
+/// on when the consuming projection evaluates its items. The ordered
+/// window sits on the `WITH` — the CALL's direct follower, the clause
+/// `call_product_parks` consults — so the admission is reached and the
+/// guard is what holds this body. The asserted answer is the
+/// materializing order — every row's `COUNT { … }` sees all three
+/// writes; today's window evaluates its items after the feed drains, so
+/// the interleave the guard forecloses is not directly observable.
+#[test]
+fn a_writing_body_never_parks_whatever_its_consumer() {
+    let mut graph = Graph::default();
+    graph.configure_expression_memory_limit(Some(1 << 20));
+    let result = exec_autocommit(
+        &graph,
+        "UNWIND range(1, 3) AS i \
+         CALL (i) { WITH i CREATE (:N) } \
+         WITH i, COUNT { MATCH (m:N) RETURN m } AS c \
+         RETURN i, c ORDER BY c DESC, i LIMIT 2",
+    )
+    .unwrap();
+    let counts: Vec<i64> = result
+        .rows
+        .iter()
+        .map(|row| row[1].as_int().unwrap_or_default())
+        .collect();
+    assert_eq!(counts, vec![3, 3], "{:?}", result.rows);
+}
+
+/// ADR-0660's retain disposition, charged per batch (ADR-0463): each
+/// `CALL { … } IN TRANSACTIONS` batch's output is its own charged
+/// allocation, so a many-batch call is bounded by one batch's rows, not
+/// the accumulated product. The cap below sits between the two figures —
+/// one batch's output fits, every batch charged into one running total
+/// does not — and the folding consumer keeps the projection from charging
+/// rows of its own, so the accumulating form is what would refuse this
+/// call.
+#[test]
+fn the_in_transactions_output_is_charged_per_batch() {
+    const CAP: u64 = 64 * 1024;
+    const BATCHES: usize = 60;
+    const PER_BATCH: usize = 20;
+    // A batch's rows carry the imported `i` beside the exported `v`.
+    let one_batch = crate::workspace::retained_rows_bytes(PER_BATCH, 2);
+    let whole_product = crate::workspace::retained_rows_bytes(BATCHES * PER_BATCH, 2);
+    assert!(
+        one_batch < CAP && CAP < whole_product,
+        "the cap must admit one batch and refuse the accumulation: \
+         {one_batch} < {CAP} < {whole_product}"
+    );
+    let mut graph = Graph::default();
+    graph.configure_expression_memory_limit(Some(CAP));
+    let result = exec_autocommit(
+        &graph,
+        &format!(
+            "UNWIND range(1, {BATCHES}) AS i \
+             CALL (i) {{ WITH i UNWIND range(1, {PER_BATCH}) AS j \
+             RETURN i * 1000 + j AS v }} \
+             IN TRANSACTIONS OF 1 ROWS \
+             RETURN count(v) AS c"
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        result.rows,
+        vec![vec![Value::Int((BATCHES * PER_BATCH) as i64)]]
+    );
+}
+
+/// REL8-2370 / relatedb/relate#921: a unit `CALL (…) { … }` body whose
+/// last clause is another unit `CALL` is itself unit output — the outer
+/// row passes through unchanged, exactly like a write-only tail, instead
+/// of the nested call's pass-through inner rows being merged back (which
+/// dropped the outer row on an empty inner stream and duplicated it on a
+/// two-row one). The nested body's writes still run per inner row.
+#[test]
+fn a_unit_call_body_ending_in_a_nested_unit_call_passes_the_outer_rows_through() {
+    let graph = Graph::default();
+    let empty_inner = exec_autocommit(
+        &graph,
+        "CREATE (t:T {id:1}) WITH t \
+         CALL (t) { UNWIND [] AS x CALL (x) { CREATE (:C) } } \
+         RETURN t.id AS id",
+    )
+    .unwrap();
+    assert_eq!(empty_inner.columns, vec!["id".to_string()]);
+    assert_eq!(empty_inner.rows, vec![vec![Value::Int(1)]]);
+
+    let two_inner = exec_autocommit(
+        &graph,
+        "MATCH (t:T {id:1}) \
+         CALL (t) { UNWIND [1,2] AS x CALL (x) { CREATE (:C) } } \
+         RETURN t.id AS id",
+    )
+    .unwrap();
+    assert_eq!(two_inner.rows, vec![vec![Value::Int(1)]]);
+
+    // The nested unit call still ran its body per inner row: the second
+    // statement's `UNWIND [1,2]` created both `C` nodes.
+    let inner_writes = exec_autocommit(&graph, "MATCH (c:C) RETURN count(*) AS c").unwrap();
+    assert_eq!(inner_writes.rows, vec![vec![Value::Int(2)]]);
+}
+
+/// REL8-2370's conditional twin: a `WHEN` branch body ending in a nested
+/// unit `CALL` is unit output too — the branch classification
+/// (`body_projects_rows`) runs through the same concluding-clause
+/// refinement, so the taken branch passes the driving row through instead
+/// of dropping it on the branch's empty inner stream.
+#[test]
+fn a_when_branch_body_ending_in_a_nested_unit_call_is_unit_output() {
+    let graph = Graph::default();
+    let result = exec_autocommit(
+        &graph,
+        "CREATE (t:T {id:1}) WITH t \
+         CALL (t) { \
+           WHEN t.id = 1 THEN { UNWIND [] AS x CALL (x) { CREATE (:C) } } \
+           ELSE { SET t.seen = true } \
+         } \
+         RETURN t.id AS id",
+    )
+    .unwrap();
+    assert_eq!(result.rows, vec![vec![Value::Int(1)]]);
+
+    // The taken branch's nested body ran (over an empty stream, so it
+    // created nothing); the ELSE arm never did.
+    let inner_writes = exec_autocommit(&graph, "MATCH (c:C) RETURN count(*) AS c").unwrap();
+    assert_eq!(inner_writes.rows, vec![vec![Value::Int(0)]]);
+    let seen = exec_autocommit(&graph, "MATCH (t:T {seen: true}) RETURN count(*) AS c").unwrap();
+    assert_eq!(seen.rows, vec![vec![Value::Int(0)]]);
+}
+
+#[test]
+fn call_export_and_concluding_columns_derive_pre_call_scope() {
+    let store = Graph::default();
+    let graph = ExecGraph::read(&store);
+    let outer = crate::row::Row::from([("n".to_string(), Value::Int(7))]);
+
+    // Naked `CALL { MATCH (m:Missing) RETURN * }` has no leading importing WITH,
+    // so `call_export_columns` must exclude unimported outer `n` and export only `m`.
+    let naked = relate_front::parse_and_lower(
+        "MATCH (n:L1) OPTIONAL CALL { MATCH (m:Missing) RETURN * } RETURN n, m",
+    )
+    .unwrap();
+    let relate_ir::Clause::CallSubquery {
+        query,
+        scope,
+        origin,
+        ..
+    } = &naked.parts[0].clauses[1]
+    else {
+        panic!("expected CallSubquery clause");
+    };
+    assert_eq!(
+        super::call_export_columns(&graph, query, scope, origin, &outer).unwrap(),
+        vec!["m".to_string()]
+    );
+
+    // Concluding `CALL (*)` and naked `CALL` with post-CALL merged rows carrying
+    // both `n` and `m`: `concluding_call_columns` derives pre-CALL scope from
+    // preceding clauses, so `m` is exported (not suppressed by post-CALL `rows`)
+    // and unimported `n` never leaks.
+    let merged_rows = vec![crate::row::Row::from([
+        ("n".to_string(), Value::Int(1)),
+        ("m".to_string(), Value::Int(2)),
+    ])];
+    for cypher in [
+        "MATCH (n:L1) CALL (*) { MATCH (m:L2) RETURN * } IN TRANSACTIONS",
+        "MATCH (n:L1) CALL { MATCH (m:L2) RETURN * } IN TRANSACTIONS",
+    ] {
+        let q = relate_front::parse_and_lower(cypher).unwrap();
+        assert_eq!(
+            super::concluding_call_columns(&graph, &q.parts[0].clauses, &merged_rows, None)
+                .unwrap(),
+            vec!["m".to_string()],
+            "{cypher}"
+        );
+    }
+}
+
+/// A streamed naked input checks each row against the first row's schema as
+/// it opens (`SharedBody::admits`): a row with the same keys shares the
+/// first row's body result, a row with an extra or missing key does not.
+#[test]
+fn the_streamed_schema_check_admits_only_rows_of_the_first_rows_keys() {
+    use super::shared::same_schema;
+    use crate::row::Row;
+
+    let row = |keys: &[&str]| {
+        let mut row = Row::new();
+        for key in keys {
+            row.insert((*key).to_owned(), Value::Int(1));
+        }
+        row
+    };
+    let first = row(&["i", "j"]);
+    assert!(same_schema(&first, &row(&["j", "i"])));
+    assert!(!same_schema(&first, &row(&["i"])));
+    assert!(!same_schema(&first, &row(&["i", "k"])));
+    assert!(!same_schema(&first, &row(&["i", "j", "k"])));
+}
+
+mod importing_with {
+    use super::*;
+
+    #[test]
+    fn identity_aliases_preserve_outer_values() {
+        let store = Graph::default();
+        let graph = ExecGraph::read(&store);
+
+        let cases = [
+            (
+                "WITH 1 AS a CALL { WITH a AS a RETURN a + 10 AS x } RETURN a, x",
+                vec![vec![Value::Int(1), Value::Int(11)]],
+            ),
+            (
+                "WITH 1 AS a CALL { WITH a AS a WITH DISTINCT a AS a RETURN a + 1 AS x } RETURN a, x",
+                vec![vec![Value::Int(1), Value::Int(2)]],
+            ),
+            (
+                "WITH 1 AS a CALL { WITH a AS a WITH a AS a RETURN 1 AS x } RETURN a, x",
+                vec![vec![Value::Int(1), Value::Int(1)]],
+            ),
+            (
+                "WITH 1 AS x, 2 AS a \
+                 CALL { \
+                   WITH x AS x \
+                   WITH x AS x, 2 AS y \
+                   WITH x AS x, y AS y \
+                   RETURN x + y AS y \
+                 } \
+                 WITH a AS a, x AS x, y AS y \
+                 RETURN a, x, y",
+                vec![vec![Value::Int(2), Value::Int(1), Value::Int(3)]],
+            ),
+        ];
+
+        for (query, expected) in cases {
+            assert_eq!(exec_cypher_on(&graph, query).rows, expected, "{query}");
+        }
+    }
+
+    #[test]
+    fn nested_call_with_scope_clause() {
+        let store = Graph::default();
+        exec_autocommit(
+            &store,
+            "CREATE (:Item {prop: 'abcdef'}), (:Item {prop: 'hi'})",
+        )
+        .unwrap();
+        let graph = ExecGraph::read(&store);
+
+        let query = "WITH 5 AS lower \
+                     CALL (lower) { \
+                       UNWIND [1, 2] AS x \
+                       CALL { \
+                         WITH lower AS lower, x AS x \
+                         MATCH (label:Item) \
+                         WITH label AS label, lower AS lower, x AS x \
+                           WHERE size(label.prop) > lower \
+                         RETURN label.prop AS out \
+                       } \
+                       RETURN out AS out \
+                     } \
+                     RETURN out AS out";
+        assert_eq!(
+            exec_cypher_on(&graph, query).rows,
+            vec![
+                vec![Value::String("abcdef".into())],
+                vec![Value::String("abcdef".into())],
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_forms_rejected_at_engine_boundary() {
+        let store = Graph::default();
+        let graph = ExecGraph::read(&store);
+
+        let bad_queries = [
+            "WITH 1 AS a CALL { WITH a AS b RETURN b } RETURN a, b",
+            "WITH 1 AS a CALL { WITH a + 1 AS a RETURN a AS x } RETURN a, x",
+            "WITH 1 AS a CALL { WITH DISTINCT a AS a RETURN 1 AS x } RETURN a, x",
+        ];
+
+        for bad in bad_queries {
+            let err = try_exec_cypher_on(&graph, bad)
+                .err()
+                .unwrap_or_else(|| panic!("expected InvalidImportingWith for {bad}"));
+            assert!(
+                err.to_string().contains("InvalidImportingWith"),
+                "{bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn in_transactions_and_write_contexts() {
+        let store = Graph::default();
+
+        let cases = [
+            (
+                "UNWIND [1, 2, 3] AS a \
+                 CALL { WITH a AS a RETURN a * 10 AS x } IN TRANSACTIONS OF 2 ROWS ON ERROR CONTINUE \
+                 RETURN a, x ORDER BY a",
+                vec![
+                    vec![Value::Int(1), Value::Int(10)],
+                    vec![Value::Int(2), Value::Int(20)],
+                    vec![Value::Int(3), Value::Int(30)],
+                ],
+            ),
+            (
+                "WITH 4 AS a \
+                 FOREACH (i IN [1] | CREATE (:Seen {v: a})) \
+                 CALL { WITH a AS a RETURN a + 1 AS x } \
+                 RETURN a, x",
+                vec![vec![Value::Int(4), Value::Int(5)]],
+            ),
+        ];
+
+        for (query, expected) in cases {
+            assert_eq!(
+                exec_autocommit(&store, query).unwrap().rows,
+                expected,
+                "{query}"
+            );
+        }
+    }
 }

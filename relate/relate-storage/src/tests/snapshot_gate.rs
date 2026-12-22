@@ -56,18 +56,6 @@ fn assert_failed_open_preserves_wal(target: &StoreTarget, message: &str) {
     }
 }
 
-/// Read, edit, and write back a JSON snapshot object.
-fn rewrite_json_object(
-    target: &StoreTarget,
-    name: &str,
-    edit: impl FnOnce(&mut serde_json::Value),
-) {
-    let mut value: serde_json::Value =
-        serde_json::from_slice(&snapshot::get_object(target, name).unwrap()).unwrap();
-    edit(&mut value);
-    snapshot::put_object(target, name, &serde_json::to_vec(&value).unwrap()).unwrap();
-}
-
 fn json_stores(dir: &std::path::Path) -> Vec<StoreTarget> {
     vec![
         memory_store_with_codec(SnapshotCodecKind::Json).unwrap(),
@@ -89,12 +77,18 @@ fn json_stores(dir: &std::path::Path) -> Vec<StoreTarget> {
 #[test]
 fn json_value_encoding_gate_runs_before_wal_recovery() {
     let dir = tempfile::tempdir().unwrap();
+    // The first marker past the registry's declared vocabulary (a new
+    // marker never renumbers this test).
+    let unreadable = crate::version::value_encoding::BYTES_VERSION + 1;
     for target in json_stores(dir.path()) {
         checkpointed_store_with_torn_tail(&target);
         rewrite_json_object(&target, "graph.json", |v| {
-            v["value_encoding"] = serde_json::Value::from(4);
+            v["value_encoding"] = serde_json::Value::from(unreadable);
         });
-        assert_failed_open_preserves_wal(&target, "unsupported graph value encoding: 4");
+        assert_failed_open_preserves_wal(
+            &target,
+            &format!("unsupported graph value encoding: {unreadable}"),
+        );
     }
 }
 
@@ -134,7 +128,8 @@ fn unreadable_parquet_versions_gate_before_wal_recovery() {
     let dir = tempfile::tempdir().unwrap();
     for target in parquet_stores(dir.path()) {
         checkpointed_store_with_torn_tail(&target);
-        for version in [7, 99] {
+        let first_unreadable = crate::version::manifest::WIDE_ONTOLOGY_VERSION + 1;
+        for version in [first_unreadable, 99] {
             rewrite_manifest_version(&target, version);
             assert_failed_open_preserves_wal(
                 &target,
@@ -147,11 +142,16 @@ fn unreadable_parquet_versions_gate_before_wal_recovery() {
 #[test]
 fn unsupported_snapshot_without_wal_never_creates_wal_dir() {
     let dir = tempfile::tempdir().unwrap();
+    // The first marker past the registry's declared vocabulary — derived,
+    // never hand-written beside its own expectation.
+    let unreadable = crate::version::value_encoding::BYTES_VERSION + 1;
     let root = dir.path().join("db");
     std::fs::create_dir(&root).unwrap();
     std::fs::write(
         root.join("graph.json"),
-        br#"{"value_encoding":4,"nodes":[],"relationships":[],"next_node_id":0,"next_rel_id":0}"#,
+        format!(
+            "{{\"value_encoding\":{unreadable},\"nodes\":[],\"relationships\":[],\"next_node_id\":0,\"next_rel_id\":0}}"
+        ),
     )
     .unwrap();
     let wal = root.join("wal");
@@ -163,8 +163,7 @@ fn unsupported_snapshot_without_wal_never_creates_wal_dir() {
         wal_prefix: String::new(),
         native_root: Some(root.clone()),
         wal_native: Some(wal.clone()),
-        codec: SnapshotCodecKind::Json,
-        codec_config: None,
+        codec: TargetCodec::Json,
     };
     let err = open_store::<relate_executor::Graph>(&target)
         .err()
@@ -172,7 +171,7 @@ fn unsupported_snapshot_without_wal_never_creates_wal_dir() {
     assert!(matches!(err, Error::Storage(_)), "{err}");
     assert!(
         err.to_string()
-            .contains("unsupported graph value encoding: 4"),
+            .contains(&format!("unsupported graph value encoding: {unreadable}")),
         "{err}"
     );
     assert!(!wal.exists(), "failed open must not create the WAL dir");
@@ -197,4 +196,97 @@ fn fresh_stores_open_and_write_wal_magic() {
     open_store::<relate_executor::Graph>(&bundle).unwrap();
     let segment = vfs::read_to_vec(&*bundle.vfs, "wal/00000001.log").unwrap();
     assert!(segment.starts_with(MAGIC), "bundle segment magic");
+}
+
+#[test]
+fn caller_supplied_memory_vfs_opens_classic_codec_readonly_without_wal() {
+    let vfs: Arc<dyn Vfs> = Arc::new(MemoryVfs::new());
+    let target = StoreTarget::from_vfs_with_codec_opening(
+        Arc::clone(&vfs),
+        SnapshotCodecKind::Json,
+        OpenMode::ReadOnly,
+        None,
+    )
+    .unwrap();
+    assert!(target.wal_is_memory());
+
+    let (graph, wal) = open_store_readonly::<relate_executor::Graph>(&target).unwrap();
+    assert_eq!(graph.live_node_count(), 0);
+    assert_eq!(wal.lsn, 0);
+    assert!(
+        vfs.list_dir("").unwrap().is_empty(),
+        "read-only classic open over MemoryVfs must not mutate the caller's VFS"
+    );
+}
+
+/// A fully checkpointed store whose WAL has no segment (copied or restored
+/// without the empty trailing one) opens read-only with its checkpointed
+/// graph and creates nothing; a writable open recreates the segment.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn checkpointed_store_without_a_wal_segment_opens_readonly_and_creates_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let vfs: Arc<dyn Vfs> = Arc::new(NativeVfs::new(dir.path().to_path_buf()));
+    let target = StoreTarget::from_vfs_with_codec_opening(
+        Arc::clone(&vfs),
+        SnapshotCodecKind::Json,
+        OpenMode::OpenOrCreate,
+        None,
+    )
+    .unwrap();
+    let (vfs_wal, prefix) = target.wal_vfs();
+    let mut wal = Wal::open(Arc::clone(&vfs_wal), prefix, 0).unwrap();
+    let graph = Graph::default();
+    wal.append_commit(1, &[node(0)]).unwrap();
+    graph.apply_redo(vec![node(0)], 1).unwrap();
+    checkpoint_with_lsn(&target, &graph, wal.lsn, None).unwrap();
+    drop(wal);
+    for name in vfs_wal.list_dir(prefix).unwrap() {
+        if name.ends_with(".log") {
+            std::fs::remove_file(dir.path().join(prefix).join(&name)).unwrap();
+        }
+    }
+    let before = wal_dir_state(&*vfs_wal, prefix);
+
+    let ro = StoreTarget::from_vfs_with_codec_opening(
+        Arc::clone(&vfs),
+        SnapshotCodecKind::Json,
+        OpenMode::ReadOnly,
+        None,
+    )
+    .unwrap();
+    let (graph, _wal) =
+        open_store_readonly::<Graph>(&ro).expect("a checkpointed store opens read-only");
+    assert_eq!(graph.live_node_count(), 1);
+    assert_eq!(
+        wal_dir_state(&*vfs_wal, prefix),
+        before,
+        "read-only open created a file"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn caller_supplied_durable_vfs_refuses_classic_codec_readonly_without_checkpoint_or_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let vfs: Arc<dyn Vfs> = Arc::new(NativeVfs::new(dir.path().to_path_buf()));
+    let target = StoreTarget::from_vfs_with_codec_opening(
+        Arc::clone(&vfs),
+        SnapshotCodecKind::Json,
+        OpenMode::ReadOnly,
+        None,
+    )
+    .unwrap();
+    assert!(!target.wal_is_memory());
+
+    let err = open_store_readonly::<relate_executor::Graph>(&target)
+        .err()
+        .expect(
+            "durable classic VFS with neither checkpoint nor WAL still fails closed (ADR-0884 §2)",
+        );
+    assert!(
+        err.to_string()
+            .contains("read-only open requires an existing WAL"),
+        "{err}"
+    );
 }

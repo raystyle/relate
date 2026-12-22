@@ -160,6 +160,24 @@ fn read_cypher_rejects_a_writing_statement() {
     assert_eq!(node_count(&outcome.db), 0);
 }
 
+/// The gate classifies the statement as sent (`Connection::classify`): a
+/// PROFILE-prefixed write is refused as the write it wraps — a wrapped
+/// `EXPLAIN` never parsed it — and classification never executes.
+#[test]
+fn read_cypher_rejects_a_profiled_write() {
+    let mut input = opened();
+    input.push(call(
+        2,
+        mcp::READ_CYPHER,
+        json!({"statement": "PROFILE CREATE (n:Greet)"}),
+    ));
+    let outcome = run_with(input, "per-batch", caps());
+    let (code, message) = refusal(&outcome.responses[1]);
+    assert_eq!(code, mcp::INVALID_PARAMS);
+    assert_eq!(message, READ_ONLY_REJECTION);
+    assert_eq!(node_count(&outcome.db), 0);
+}
+
 /// LABS-888: the mount's `read_cypher` — the shared wire table's read tool
 /// — admits an OPTIONAL MATCH read. The repro classifies `r` (the access
 /// fold reads OPTIONAL MATCH as the read its plain MATCH counterpart is),
@@ -352,6 +370,32 @@ fn report_output_stores_the_summary_and_starters() {
     assert_eq!(summary.text, "imported 2 nodes");
     assert_eq!(summary.starters, ["MATCH (n:Greet) RETURN n"]);
     assert_eq!(tool_result(&outcome.responses[1]), json!({}));
+}
+
+/// `report_output` reads the same validated arguments the shared tools do: a
+/// non-object `arguments` answers the one shared wording, and a null
+/// `starters` is absent.
+#[test]
+fn report_output_shares_the_arguments_refusal_and_the_null_absence() {
+    let mut input = opened();
+    input.push(call(2, mcp::REPORT_OUTPUT, json!(4)));
+    let outcome = run_with(input, "per-batch", caps());
+    let (code, message) = refusal(&outcome.responses[1]);
+    assert_eq!(code, mcp::INVALID_PARAMS);
+    assert!(
+        message.ends_with("\"arguments\" must be an object"),
+        "{message}"
+    );
+
+    let mut input = opened();
+    input.push(call(
+        2,
+        mcp::REPORT_OUTPUT,
+        json!({"text": "t", "starters": null}),
+    ));
+    let outcome = run_with(input, "per-batch", caps());
+    let summary = outcome.result.unwrap().expect("a summary");
+    assert!(summary.starters.is_empty());
 }
 
 // ---------------------------------------------------------------------
@@ -566,16 +610,58 @@ fn the_record_cap_is_fatal() {
 }
 
 #[test]
-fn the_stream_cap_is_fatal() {
+fn a_call_at_the_rows_cap_runs() {
     let tight = Caps {
-        stream_bytes: 16,
+        rows_per_statement: 1,
         ..Caps::MOUNT
     };
     let mut input = opened();
-    input.push(request(2, mcp::METHOD_TOOLS_LIST, json!({})));
+    input.push(call(
+        2,
+        mcp::WRITE_CYPHER,
+        json!({
+            "statement": "UNWIND $rows AS row CREATE (n:Greet {id: row.id})",
+            "parameters": {"rows": [{"id": 1}]},
+        }),
+    ));
     let outcome = run_with(input, "per-batch", tight);
+    assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+    assert_eq!(node_count(&outcome.db), 1);
+}
+
+#[test]
+fn a_batch_at_the_statements_cap_runs() {
+    let tight = Caps {
+        statements: 1,
+        ..Caps::MOUNT
+    };
+    let mut input = opened();
+    input.push(call(
+        2,
+        mcp::BATCH_CYPHER,
+        json!({"statements": [{"statement": "CREATE (n:A)"}]}),
+    ));
+    let outcome = run_with(input, "per-batch", tight);
+    assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+    assert_eq!(node_count(&outcome.db), 1);
+}
+
+#[test]
+fn a_request_line_exactly_at_the_record_cap_is_framed() {
+    let tight = Caps {
+        statement_bytes: 256,
+        ..Caps::MOUNT
+    };
+    let limit = usize::try_from(tight.mcp_request_bytes()).expect("the cap fits in memory");
+    let request = call(2, mcp::READ_CYPHER, json!({"statement": "RETURN 1 AS s"})).to_string();
+    let padded = format!("{request}{}", " ".repeat(limit - request.len()));
+    assert_eq!(padded.len(), limit);
+    let mut lines: Vec<String> = opened().iter().map(Value::to_string).collect();
+    lines.push(padded);
+    let outcome = run_raw(lines, "per-batch", tight);
+    assert!(outcome.result.is_ok(), "{:?}", outcome.result);
     assert_eq!(
-        outcome.result.unwrap_err().to_string(),
-        "the extension MCP request stream exceeds the 16-byte stream cap"
+        tool_result(&outcome.responses[1])["rows"],
+        json!([{"s": 1}])
     );
 }

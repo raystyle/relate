@@ -206,6 +206,24 @@ fn dbms_components_over_bolt() {
     );
 }
 
+/// `SHOW DATABASES` on a Bolt-served store reports the listener's bound
+/// address in every row (ADR-0729): Desktop builds `name@address` from it.
+#[test]
+fn show_databases_reports_the_bound_bolt_address() {
+    let server = start_server(&["--uri", ":memory:", "--auth", "none"]);
+    let mut client = connect_and_hello(&server.addr);
+
+    let records = run_and_pull(&mut client, "SHOW DATABASES YIELD name, address", vec![]);
+    assert_eq!(records.len(), 2, "the two CE rows: {records:?}");
+    for row in &records {
+        assert_eq!(
+            row.get(1).and_then(Pack::as_str),
+            Some(server.addr.as_str()),
+            "address is the bound listener address: {row:?}"
+        );
+    }
+}
+
 /// `dbms.clientConfig()`: the 8-column ConfigResult shape, one row per
 /// allowlist key (ADR-0143).
 #[test]

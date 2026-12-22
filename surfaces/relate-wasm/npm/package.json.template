@@ -19,6 +19,10 @@
       "types": "./trap.d.ts",
       "default": "./trap.js"
     },
+    "./envelope.js": {
+      "types": "./envelope.d.ts",
+      "default": "./envelope.js"
+    },
     "./opfs.js": {
       "types": "./opfs.d.ts",
       "default": "./opfs.js"
@@ -32,10 +36,13 @@
     "relate_bg.wasm.d.ts",
     "trap.js",
     "trap.d.ts",
+    "envelope.js",
+    "envelope.d.ts",
     "opfs.js",
     "opfs.d.ts",
     "snippets/",
-    "README.md"
+    "README.md",
+    ".agents/skills/relate/SKILL.md"
   ],
   "sideEffects": false
 }

@@ -48,7 +48,10 @@ fn parses_the_canonical_combine_query() {
         panic!("expected a combined spec, got {:?}", search.spec);
     };
     assert_eq!(combine.sources.len(), 2);
-    let Expr::Literal(LiteralValue::Float(weight)) = combine.sources[0]
+    let Expr {
+        kind: ExprKind::Literal(LiteralValue::Float(weight)),
+        ..
+    } = combine.sources[0]
         .weight_expr
         .as_ref()
         .expect("weight literal")
@@ -118,8 +121,8 @@ fn parses_a_nested_combine_source() {
 
 #[test]
 fn a_single_source_fails_the_rule_5_parse_check() {
-    // Rule 5 / Example R5.1: the combined specification body must hold
-    // two or more weighted source clauses -- the cardinality is a parse
+    // The combined specification body must hold two or more weighted
+    // source clauses -- the cardinality is a parse
     // error at the list itself.
     let query = "MATCH (node) \
         SEARCH node IN ( \
@@ -139,7 +142,7 @@ fn a_single_source_fails_the_rule_5_parse_check() {
 
 #[test]
 fn combine_sources_keep_their_own_control_clauses() {
-    // The CIP-225 `<index for and control clause>` keeps its own inner
+    // The `<index for and control clause>` keeps its own inner
     // WHERE / SKIP / WITH ANALYZER slots inside a COMBINE source, exactly
     // as at the top level.
     let query = "MATCH (node) \
@@ -178,4 +181,52 @@ fn a_plain_index_search_still_parses_unchanged() {
     assert_eq!(index.kind, SearchKind::Vector);
     assert_eq!(index.index_name, "v");
     assert_eq!(search.score_var.as_ref(), Some(&SmallName::from_name("s")));
+}
+
+#[test]
+fn combine_sources_take_a_score_alias_before_their_weight() {
+    // ADR-0953: `SCORE AS <alias>` follows the source (an index source or a
+    // nested combination) and precedes its WEIGHT; the clause-level alias
+    // keeps its place after the closing paren.
+    let query = "MATCH (node) \
+        SEARCH node IN ( \
+          COMBINE ( \
+            VECTOR INDEX v FOR [1.0] LIMIT 10 SCORE AS vs WEIGHT 0.7, \
+            COMBINE ( \
+              FULLTEXT INDEX f FOR 'a' LIMIT 5 SCORE AS fa, \
+              FULLTEXT INDEX f FOR 'b' LIMIT 5 \
+            ) USING WRRF LIMIT 2 SCORE AS inner \
+          ) USING WRRF \
+        ) SCORE AS fused \
+        RETURN node";
+    let stmt = parsed(query);
+    let search = search_clause(&stmt);
+    let SearchSpec::Combine(combine) = &search.spec else {
+        panic!("expected a combined spec");
+    };
+    assert_eq!(
+        combine.sources[0].score_var,
+        Some(SmallName::from_name("vs"))
+    );
+    assert!(combine.sources[0].weight_expr.is_some());
+    assert_eq!(
+        combine.sources[1].score_var,
+        Some(SmallName::from_name("inner"))
+    );
+    let SearchSpec::Combine(inner) = &combine.sources[1].spec else {
+        panic!("expected a nested combined spec");
+    };
+    assert_eq!(inner.sources[0].score_var, Some(SmallName::from_name("fa")));
+    assert_eq!(inner.sources[1].score_var, None);
+    let names: Vec<String> = search.score_vars().map(ToString::to_string).collect();
+    assert_eq!(names, ["fused", "vs", "fa", "inner"]);
+}
+
+#[test]
+fn a_score_alias_outside_a_combine_source_is_a_parse_error() {
+    // The alias belongs to a weighted source: a bare index source's
+    // `SCORE AS` is not the clause-level alias (that one follows the paren).
+    let query = "MATCH (node) SEARCH node IN (VECTOR INDEX v FOR [1.0] LIMIT 3 SCORE AS s) \
+        RETURN node";
+    assert!(parse(query).is_err());
 }

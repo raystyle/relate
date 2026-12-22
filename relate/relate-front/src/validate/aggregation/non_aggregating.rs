@@ -1,8 +1,9 @@
 //! Aggregation in the expression positions that cannot aggregate.
 //!
-//! Neo4j rejects an aggregate in a list/map comprehension projection or
-//! filter, a quantifier predicate, a `reduce()` step expression, an `UNWIND`
-//! source, or a CIP-135 `WHEN` predicate at compile time (42I24 under top-
+//! Neo4j rejects an aggregate in a list/map/pattern comprehension
+//! projection or filter, a quantifier predicate, a `reduce()` step
+//! expression, an `UNWIND` source, or a `WHEN` predicate at compile
+//! time (42I24 under top-
 //! level 42001 — an `InvalidAggregation`/`SyntaxError` here). Relate used
 //! to let several of them reach the executor's scalar-eval backstop, which
 //! both mis-classified the error and (before that backstop ran) could matter
@@ -20,31 +21,43 @@
 //!   statement at every depth, so every clause's expressions (CREATE/MERGE
 //!   property maps, SET values, DELETE/REMOVE targets, CALL arguments, …) are
 //!   covered without a second clause enumeration here.
-//! - [`validate_clause_slots`] owns the two *clause-level*
-//!   slots — an `UNWIND` source and a CIP-135 `WHEN` predicate — which are
-//!   not expression-node slots, so the expression visitor cannot see them.
+//! - [`validate_clause_slots`] owns one statement node's clause-level
+//!   slots — the VALUE-definition binding expressions (through the one
+//!   VALUE-definition traversal), an `UNWIND` source and a CIP-135 `WHEN`
+//!   predicate — which are not expression-node slots, so the expression
+//!   visitor cannot see them.
 //!
 //! The reject test is [`contains_aggregation_anywhere`] (the full reach), so
 //! an aggregate nested in an `IN` operand, a literal, a `CASE` arm or a
 //! dynamic key is found too.
 
 use relate_error::{EngineError, ErrorKind};
-use relate_parser::{Clause, Expr};
+use relate_parser::{Clause, Expr, ExprKind};
 
 use crate::agg::contains_aggregation_anywhere;
+use crate::ast::stmt_ref::StmtRef;
+use crate::ast::tree::walk_value_def_exprs;
 
-/// The clause-level half: the `UNWIND` source and the CIP-135 `WHEN`
-/// predicate. Everything else is an expression-node slot judged by
-/// [`validate_expression_slots`].
-pub fn validate_clause_slots(clauses: &[Clause]) -> Result<(), EngineError> {
-    for clause in clauses {
+/// The clause-level half of the policy over one statement node — the
+/// pairing the per-statement battery reads once, here: every
+/// VALUE-definition binding's expression, the `UNWIND` source and the
+/// CIP-135 `WHEN` predicate (the two clause-level slots that are not
+/// expression-node slots, so the expression visitor cannot see them).
+pub fn validate_clause_slots(stmt: StmtRef<'_>) -> Result<(), EngineError> {
+    // The VALUE-definition expressions first (the historical battery
+    // order), through the one VALUE-definition traversal the
+    // find-and-check passes ride.
+    walk_value_def_exprs(stmt.all_value_defs(), &mut |e| {
+        reject_aggregate_in(e, "a VALUE definition")
+    })?;
+    for clause in stmt.clauses() {
         match clause {
             Clause::Unwind(unwind) => {
-                reject_aggregate_in(Some(&unwind.expr), "an UNWIND source")?;
+                reject_aggregate_in(&unwind.expr, "an UNWIND source")?;
             }
             Clause::Conditional(conditional) => {
                 for branch in &conditional.branches {
-                    reject_aggregate_in(Some(&branch.predicate), "a WHEN predicate")?;
+                    reject_aggregate_in(&branch.predicate, "a WHEN predicate")?;
                 }
             }
             _ => {}
@@ -56,28 +69,39 @@ pub fn validate_clause_slots(clauses: &[Clause]) -> Result<(), EngineError> {
 /// The expression-node half: judge one node's known non-aggregating slots.
 /// Called once per expression node by the whole-tree walk.
 pub fn validate_expression_slots(expr: &Expr) -> Result<(), EngineError> {
-    match expr {
-        Expr::ListComprehension(comprehension) => {
+    match &expr.kind {
+        ExprKind::ListComprehension(comprehension) => {
             let slot = "a list comprehension";
-            reject_aggregate_in(comprehension.map_expr.as_ref(), slot)?;
-            reject_aggregate_in(comprehension.where_expr.as_ref(), slot)
+            reject_optional_aggregate_in(comprehension.map_expr.as_ref(), slot)?;
+            reject_optional_aggregate_in(comprehension.where_expr.as_ref(), slot)
         }
-        Expr::MapComprehension(comprehension) => {
+        ExprKind::MapComprehension(comprehension) => {
             let slot = "a map comprehension";
-            reject_aggregate_in(Some(&comprehension.key_expr), slot)?;
-            reject_aggregate_in(Some(&comprehension.value_expr), slot)?;
-            reject_aggregate_in(comprehension.where_expr.as_ref(), slot)
+            reject_aggregate_in(&comprehension.key_expr, slot)?;
+            reject_aggregate_in(&comprehension.value_expr, slot)?;
+            reject_optional_aggregate_in(comprehension.where_expr.as_ref(), slot)
         }
-        Expr::Quantifier(quantifier) => {
-            reject_aggregate_in(quantifier.predicate.as_ref(), "a quantifier predicate")
+        ExprKind::PatternComprehension(comprehension) => {
+            // A pattern comprehension is the comprehension family's
+            // pattern form: its projection and WHERE evaluate per match,
+            // so an aggregate there is the same 42I24 the list and map
+            // forms reject (ADR-0685 lowers the form to its collect
+            // subquery, whose RETURN would otherwise fold the aggregate
+            // into one element instead of rejecting the spelling).
+            let slot = "a pattern comprehension";
+            reject_aggregate_in(&comprehension.map_expr, slot)?;
+            reject_optional_aggregate_in(comprehension.where_expr.as_ref(), slot)
         }
-        Expr::Reduce(reduce) => {
-            reject_aggregate_in(Some(&reduce.expression), "a reduce() expression")
+        ExprKind::Quantifier(quantifier) => {
+            reject_optional_aggregate_in(quantifier.predicate.as_ref(), "a quantifier predicate")
         }
-        Expr::AllReduce(reduce) => {
+        ExprKind::Reduce(reduce) => {
+            reject_aggregate_in(&reduce.expression, "a reduce() expression")
+        }
+        ExprKind::AllReduce(reduce) => {
             let slot = "a reduce() expression";
-            reject_aggregate_in(Some(&reduce.expression), slot)?;
-            reject_aggregate_in(Some(&reduce.predicate), slot)
+            reject_aggregate_in(&reduce.expression, slot)?;
+            reject_aggregate_in(&reduce.predicate, slot)
         }
         _ => Ok(()),
     }
@@ -93,12 +117,17 @@ fn reject_aggregation(context: &str) -> EngineError {
     )
 }
 
-/// Reject an aggregate anywhere in one non-aggregating slot.
-fn reject_aggregate_in(expr: Option<&Expr>, context: &str) -> Result<(), EngineError> {
-    match expr {
-        Some(expr) if contains_aggregation_anywhere(expr) => Err(reject_aggregation(context)),
-        _ => Ok(()),
+/// Reject an aggregate anywhere in one mandatory non-aggregating slot.
+fn reject_aggregate_in(expr: &Expr, context: &str) -> Result<(), EngineError> {
+    if contains_aggregation_anywhere(expr) {
+        return Err(reject_aggregation(context).located(expr.span));
     }
+    Ok(())
+}
+
+/// [`reject_aggregate_in`] for a slot the grammar makes optional.
+fn reject_optional_aggregate_in(expr: Option<&Expr>, context: &str) -> Result<(), EngineError> {
+    expr.map_or(Ok(()), |expr| reject_aggregate_in(expr, context))
 }
 
 #[cfg(test)]

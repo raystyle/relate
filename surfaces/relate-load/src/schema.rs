@@ -51,8 +51,8 @@ impl RowBase {
             name: required(row, "name")?,
             kind: required(row, "type")?,
             entity_type: required(row, "entityType")?,
-            labels: string_list_field(row, "labelsOrTypes"),
-            properties: string_list_field(row, "properties"),
+            labels: required_string_list(row, "labelsOrTypes")?,
+            properties: required_string_list(row, "properties")?,
         })
     }
 }
@@ -105,7 +105,7 @@ impl IndexRow {
             labels,
             properties,
             owning_constraint: opt_string_field(row, "owningConstraint"),
-            state: string_field(row, "state"),
+            state: required(row, "state")?,
         })
     }
 }
@@ -224,56 +224,69 @@ fn fetch_indexes(
 }
 
 /// `data.values` rows zipped with `data.fields` into per-row maps. A
-/// response without the expected envelope is a fetch error, not a panic.
+/// response without the expected envelope (or a non-string field name) is
+/// a fetch error, not a panic. A row that is not an array, or whose width
+/// differs from `data.fields`, is counted as malformed in the second
+/// return value — never zip-truncated into a shorter map.
 fn rows_as_maps(json: &Json) -> Result<(Vec<serde_json::Map<String, Json>>, usize), LoadError> {
     let fields = json["data"]["fields"]
         .as_array()
-        .ok_or_else(|| LoadError::Body("schema SHOW response has no data.fields".into()))?;
+        .ok_or_else(|| LoadError::Body("schema SHOW response has no data.fields".into()))?
+        .iter()
+        .map(|f| {
+            f.as_str().ok_or_else(|| {
+                LoadError::Body("schema SHOW response has a non-string data.fields entry".into())
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let values = json["data"]["values"]
         .as_array()
         .ok_or_else(|| LoadError::Body("schema SHOW response has no data.values".into()))?;
-    let malformed = values.iter().filter(|v| !v.is_array()).count();
-    Ok((
-        values
-            .iter()
-            .filter_map(Json::as_array)
-            .map(|row| {
+    let mut rows = Vec::with_capacity(values.len());
+    let mut malformed = 0usize;
+    for value in values {
+        match value.as_array() {
+            Some(row) if row.len() == fields.len() => rows.push(
                 fields
                     .iter()
-                    .filter_map(Json::as_str)
-                    .zip(row.iter().cloned())
-                    .map(|(f, v)| (f.to_string(), v))
-                    .collect()
-            })
-            .collect(),
-        malformed,
-    ))
-}
-
-fn string_field(row: &serde_json::Map<String, Json>, key: &str) -> String {
-    row.get(key)
-        .and_then(Json::as_str)
-        .unwrap_or("")
-        .to_string()
+                    .zip(row)
+                    .map(|(f, v)| (f.to_string(), v.clone()))
+                    .collect(),
+            ),
+            _ => malformed += 1,
+        }
+    }
+    Ok((rows, malformed))
 }
 
 /// The optional string column (`propertyType`, `owningConstraint`): the
-/// fourth accessor beside string_field/string_list_field (F-5-2).
+/// accessor beside `required`/`required_string_list` (F-5-2).
 fn opt_string_field(row: &serde_json::Map<String, Json>, key: &str) -> Option<String> {
     row.get(key).and_then(Json::as_str).map(str::to_string)
 }
 
-fn string_list_field(row: &serde_json::Map<String, Json>, key: &str) -> Vec<String> {
-    row.get(key)
-        .and_then(Json::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Json::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
+/// The required list-of-strings column (`labelsOrTypes`, `properties`),
+/// the sibling of `push/keys.rs::required_string_list`: an absent column,
+/// a non-array value or a non-string entry is the row's own error, never a
+/// silently narrowed list. An explicit JSON `null` is the source's "no
+/// list" (a LOOKUP index carries no labels or properties) and is the empty
+/// list.
+fn required_string_list(
+    row: &serde_json::Map<String, Json>,
+    key: &str,
+) -> Result<Vec<String>, String> {
+    match row.get(key) {
+        Some(Json::Null) => Ok(Vec::new()),
+        Some(Json::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| format!("column {key:?} has a non-string entry"))
+            })
+            .collect(),
+        _ => Err(format!("row is missing list column {key:?}")),
+    }
 }
 
 /// Schema tokens quote through the canonical formatter helper (F-1-2):
@@ -330,11 +343,22 @@ pub(crate) enum ConstraintShape {
 
 /// Parse a `SHOW CONSTRAINTS` `type` string — the
 /// `{NODE|RELATIONSHIP}_{shape}` cross-product — into its halves; `None`
-/// is an unsupported kind. The returned entity is the canonical
-/// `'static` spelling, so it can flow straight into the KEY rendering.
-/// Shared by the pull's DDL replay and the push's merge-key derivation
-/// (ADR-0401): the one parser of the SHOW-row kind vocabulary.
+/// is an unsupported kind. Cypher 5 (Neo4j 5.x) names the two uniqueness
+/// kinds `UNIQUENESS` / `RELATIONSHIP_UNIQUENESS`; Cypher 25 renamed them
+/// to the `…_PROPERTY_UNIQUENESS` spellings, and both map to the same
+/// shape. The returned entity is the canonical `'static` spelling, so it
+/// can flow straight into the KEY rendering. Shared by the pull's DDL
+/// replay and the push's merge-key derivation (ADR-0401): the one parser
+/// of the SHOW-row kind vocabulary.
 pub(crate) fn parse_constraint_kind(kind: &str) -> Option<(&'static str, ConstraintShape)> {
+    // The two Cypher 5 (Neo4j 5.x) spellings fold onto their Cypher 25
+    // names in one alias table; the split and both tables below stay pure
+    // Cypher 25 vocabulary.
+    let kind = match kind {
+        "UNIQUENESS" => "NODE_PROPERTY_UNIQUENESS",
+        "RELATIONSHIP_UNIQUENESS" => "RELATIONSHIP_PROPERTY_UNIQUENESS",
+        other => other,
+    };
     let (entity, shape) = kind.split_once('_')?;
     let entity = match entity {
         "NODE" => "NODE",
@@ -370,11 +394,10 @@ fn props_paren(var: &str, properties: &[String]) -> String {
 /// bare for the single-property form (`REQUIRE (n.a, n.b) IS UNIQUE` vs
 /// `REQUIRE n.a IS NOT NULL`). No mode flag — the shape computes it.
 fn props_list(var: &str, properties: &[String]) -> String {
-    let inner = props_inner(var, properties);
     if properties.len() > 1 {
-        format!("({inner})")
+        props_paren(var, properties)
     } else {
-        inner
+        props_inner(var, properties)
     }
 }
 
@@ -386,7 +409,8 @@ fn props_list(var: &str, properties: &[String]) -> String {
 enum DdlDecision {
     /// The standalone DDL to replay.
     Ddl(String),
-    /// A counted skip; the string is the complete parenthesized reason.
+    /// A counted skip; the string is the bare reason text — the apply loop
+    /// wraps it in parentheses when it reports the skip.
     Skip(String),
     /// Filtered (constraint-backing, offline, LOOKUP index): expected,
     /// dropped uncounted.
@@ -563,294 +587,4 @@ fn apply_indexes(conn: &mut Connection, rows: &[IndexRow], stats: &mut SchemaSta
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Test-side view of a mapper's outcome (F-1-7: production carries
-    /// the reason; tests only need the DDL or the failure).
-    fn ddl_of(d: DdlDecision) -> Option<String> {
-        match d {
-            DdlDecision::Ddl(s) => Some(s),
-            _ => None,
-        }
-    }
-
-    fn ddl(row: &ConstraintRow) -> Option<String> {
-        ddl_of(constraint_ddl(row))
-    }
-
-    fn index_ddl_str(row: &IndexRow) -> Option<String> {
-        ddl_of(index_ddl(row))
-    }
-    use serde_json::json;
-
-    fn constraint_row(
-        name: &str,
-        kind: &str,
-        entity: &str,
-        labels: &[&str],
-        props: &[&str],
-    ) -> ConstraintRow {
-        ConstraintRow {
-            name: name.into(),
-            kind: kind.into(),
-            entity_type: entity.into(),
-            labels: labels.iter().map(|s| s.to_string()).collect(),
-            properties: props.iter().map(|s| s.to_string()).collect(),
-            property_type: None,
-        }
-    }
-
-    fn index_row(
-        name: &str,
-        kind: &str,
-        entity: &str,
-        labels: &[&str],
-        props: &[&str],
-        owning: Option<&str>,
-        state: &str,
-    ) -> IndexRow {
-        IndexRow {
-            name: name.into(),
-            kind: kind.into(),
-            entity_type: entity.into(),
-            labels: labels.iter().map(|s| s.to_string()).collect(),
-            properties: props.iter().map(|s| s.to_string()).collect(),
-            owning_constraint: owning.map(str::to_string),
-            state: state.into(),
-        }
-    }
-
-    #[test]
-    fn uniqueness_constraint_maps_single_and_composite() {
-        assert_eq!(
-            ddl(&constraint_row(
-                "c1",
-                "NODE_PROPERTY_UNIQUENESS",
-                "NODE",
-                &["Person"],
-                &["email"]
-            ))
-            .as_deref(),
-            Some("CREATE CONSTRAINT c1 IF NOT EXISTS FOR (n:Person) REQUIRE n.email IS UNIQUE")
-        );
-        assert_eq!(
-            ddl(&constraint_row(
-                "c2",
-                "RELATIONSHIP_PROPERTY_UNIQUENESS",
-                "RELATIONSHIP",
-                &["KNOWS"],
-                &["a", "b"]
-            ))
-            .as_deref(),
-            Some(
-                "CREATE CONSTRAINT c2 IF NOT EXISTS FOR ()-[r:KNOWS]-() REQUIRE (r.a, r.b) IS UNIQUE"
-            )
-        );
-    }
-
-    #[test]
-    fn existence_and_key_constraints_map() {
-        assert_eq!(
-            ddl(&constraint_row(
-                "c3",
-                "NODE_PROPERTY_EXISTENCE",
-                "NODE",
-                &["Person"],
-                &["name"]
-            ))
-            .as_deref(),
-            Some("CREATE CONSTRAINT c3 IF NOT EXISTS FOR (n:Person) REQUIRE n.name IS NOT NULL")
-        );
-        assert_eq!(
-            ddl(&constraint_row(
-                "c4",
-                "RELATIONSHIP_PROPERTY_EXISTENCE",
-                "RELATIONSHIP",
-                &["KNOWS"],
-                &["since"]
-            ))
-            .as_deref(),
-            Some(
-                "CREATE CONSTRAINT c4 IF NOT EXISTS FOR ()-[r:KNOWS]-() REQUIRE r.since IS NOT NULL"
-            )
-        );
-        assert_eq!(
-            ddl(&constraint_row(
-                "c5",
-                "NODE_KEY",
-                "NODE",
-                &["Person"],
-                &["a", "b"]
-            ))
-            .as_deref(),
-            Some(
-                "CREATE CONSTRAINT c5 IF NOT EXISTS FOR (n:Person) REQUIRE (n.a, n.b) IS NODE KEY"
-            )
-        );
-        assert_eq!(
-            ddl(&constraint_row(
-                "c6",
-                "RELATIONSHIP_KEY",
-                "RELATIONSHIP",
-                &["KNOWS"],
-                &["id"]
-            ))
-            .as_deref(),
-            Some(
-                "CREATE CONSTRAINT c6 IF NOT EXISTS FOR ()-[r:KNOWS]-() REQUIRE (r.id) IS RELATIONSHIP KEY"
-            )
-        );
-    }
-
-    #[test]
-    fn property_type_constraint_needs_the_property_type_column() {
-        let mut row = constraint_row("c7", "NODE_PROPERTY_TYPE", "NODE", &["Person"], &["age"]);
-        assert!(ddl(&row).is_none());
-        row.property_type = Some("INTEGER".into());
-        assert_eq!(
-            ddl(&row).as_deref(),
-            Some(
-                "CREATE CONSTRAINT c7 IF NOT EXISTS FOR (n:Person) REQUIRE n.age IS TYPED INTEGER"
-            )
-        );
-    }
-
-    #[test]
-    fn unknown_constraint_kinds_and_bad_shapes_do_not_map() {
-        for row in [
-            constraint_row("x", "NODE_LABEL_EXISTENCE", "NODE", &["Person"], &["name"]),
-            // Existence is single-property; a multi-property row cannot map.
-            constraint_row(
-                "x",
-                "NODE_PROPERTY_EXISTENCE",
-                "NODE",
-                &["Person"],
-                &["a", "b"],
-            ),
-            // A node kind on a relationship entity (or vice versa).
-            constraint_row("x", "NODE_KEY", "RELATIONSHIP", &["KNOWS"], &["a"]),
-            // No label/type: no target.
-            constraint_row("x", "NODE_PROPERTY_UNIQUENESS", "NODE", &[], &["a"]),
-            // No properties: nothing to require.
-            constraint_row("x", "NODE_PROPERTY_UNIQUENESS", "NODE", &["Person"], &[]),
-        ] {
-            assert!(ddl(&row).is_none(), "{row:?}");
-        }
-    }
-
-    #[test]
-    fn names_labels_and_properties_are_quoted_when_needed() {
-        assert_eq!(
-            ddl(&constraint_row(
-                "my constraint",
-                "NODE_PROPERTY_UNIQUENESS",
-                "NODE",
-                &["Label With Space"],
-                &["weird`prop"]
-            ))
-            .as_deref(),
-            Some(
-                "CREATE CONSTRAINT `my constraint` IF NOT EXISTS FOR (n:`Label With Space`) REQUIRE n.`weird``prop` IS UNIQUE"
-            )
-        );
-        assert_eq!(quote("plain_1"), "plain_1");
-        assert_eq!(quote("1st"), "`1st`");
-        assert_eq!(quote(""), "``");
-    }
-
-    #[test]
-    fn index_kinds_map_and_filters_hold() {
-        assert_eq!(
-            index_ddl_str(&index_row(
-                "i1",
-                "RANGE",
-                "NODE",
-                &["Person"],
-                &["name"],
-                None,
-                "ONLINE"
-            ))
-            .as_deref(),
-            Some("CREATE INDEX i1 IF NOT EXISTS FOR (n:Person) ON (n.name)")
-        );
-        assert_eq!(
-            index_ddl_str(&index_row(
-                "i2",
-                "TEXT",
-                "RELATIONSHIP",
-                &["KNOWS"],
-                &["since"],
-                None,
-                "ONLINE"
-            ))
-            .as_deref(),
-            Some("CREATE TEXT INDEX i2 IF NOT EXISTS FOR ()-[r:KNOWS]-() ON (r.since)")
-        );
-        assert_eq!(
-            index_ddl_str(&index_row(
-                "i3",
-                "POINT",
-                "NODE",
-                &["Person"],
-                &["loc"],
-                None,
-                "ONLINE"
-            ))
-            .as_deref(),
-            Some("CREATE POINT INDEX i3 IF NOT EXISTS FOR (n:Person) ON (n.loc)")
-        );
-        // A composite range index keeps the property list order.
-        assert_eq!(
-            index_ddl_str(&index_row(
-                "i4",
-                "RANGE",
-                "NODE",
-                &["Person"],
-                &["a", "b"],
-                None,
-                "ONLINE"
-            ))
-            .as_deref(),
-            Some("CREATE INDEX i4 IF NOT EXISTS FOR (n:Person) ON (n.a, n.b)")
-        );
-        // Constraint-backing, offline, LOOKUP, FULLTEXT and VECTOR rows do
-        // not map.
-        for row in [
-            index_row("b", "RANGE", "NODE", &["P"], &["p"], Some("c1"), "ONLINE"),
-            index_row("b", "RANGE", "NODE", &["P"], &["p"], None, "POPULATING"),
-            index_row("b", "LOOKUP", "NODE", &[], &[], None, "ONLINE"),
-            index_row("b", "FULLTEXT", "NODE", &["P"], &["p"], None, "ONLINE"),
-            index_row("b", "VECTOR", "NODE", &["P"], &["p"], None, "ONLINE"),
-        ] {
-            assert!(index_ddl_str(&row).is_none(), "{row:?}");
-        }
-    }
-
-    #[test]
-    fn show_response_rows_parse_into_field_maps() {
-        let body = json!({
-            "data": {
-                "fields": ["name", "type", "labelsOrTypes", "properties"],
-                "values": [["c1", "NODE_PROPERTY_UNIQUENESS", ["Person"], ["email"]]],
-            },
-            "errors": [],
-        });
-        let (rows, malformed) = rows_as_maps(&body).unwrap();
-        assert_eq!(malformed, 0);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(string_field(&rows[0], "name"), "c1");
-        assert_eq!(string_list_field(&rows[0], "labelsOrTypes"), ["Person"]);
-        // A non-array row is counted as malformed (F-1-17), never silently
-        // dropped.
-        let mixed = json!({
-            "data": {"fields": ["name"], "values": [["ok"], {"not": "an array"}]},
-            "errors": [],
-        });
-        let (rows, malformed) = rows_as_maps(&mixed).unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(malformed, 1);
-        // A response without the envelope is an error, not a panic.
-        assert!(rows_as_maps(&json!({"unexpected": true})).is_err());
-    }
-}
+mod tests;

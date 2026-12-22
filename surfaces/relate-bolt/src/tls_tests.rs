@@ -349,47 +349,39 @@ fn startup_refuses_non_loopback_plaintext_and_names_remedies() {
 
 #[test]
 fn startup_plaintext_policy_covers_the_full_matrix() {
-    // Loopback serves silently with plaintext allowed, regardless of TLS
-    // / --allow-plaintext.
     for tls_configured in [false, true] {
         for allow_plaintext in [false, true] {
             let policy = startup_plaintext_policy(true, tls_configured, allow_plaintext);
             assert_eq!(
-                policy.action,
-                StartupAction::Serve,
-                "loopback must serve silently (tls={tls_configured}, allow={allow_plaintext})"
-            );
-            assert!(
-                policy.plaintext_allowed,
-                "loopback must allow plaintext (tls={tls_configured}, allow={allow_plaintext})"
+                policy,
+                PlaintextPolicy::Serve {
+                    plaintext_allowed: true,
+                },
+                "loopback must serve silently with plaintext allowed (tls={tls_configured}, allow={allow_plaintext})"
             );
         }
     }
 
-    // Non-loopback without TLS and without the opt-in refuses to start.
-    let policy = startup_plaintext_policy(false, false, false);
-    assert_eq!(policy.action, StartupAction::Refuse);
-    assert!(!policy.plaintext_allowed);
-
-    // Non-loopback with the opt-in warns, TLS configured or not.
-    let policy = startup_plaintext_policy(false, false, true);
-    assert_eq!(policy.action, StartupAction::WarnAndServe);
-    assert!(policy.plaintext_allowed);
-    // Regression: previously silent when TLS was configured.
-    let policy = startup_plaintext_policy(false, true, true);
     assert_eq!(
-        policy.action,
-        StartupAction::WarnAndServe,
+        startup_plaintext_policy(false, false, false),
+        PlaintextPolicy::Refuse
+    );
+
+    assert_eq!(
+        startup_plaintext_policy(false, false, true),
+        PlaintextPolicy::WarnAndServePlaintext
+    );
+    assert_eq!(
+        startup_plaintext_policy(false, true, true),
+        PlaintextPolicy::WarnAndServePlaintext,
         "non-loopback + TLS + --allow-plaintext must warn (previously silent)"
     );
-    assert!(policy.plaintext_allowed);
 
-    // Non-loopback with TLS and no opt-in serves; plaintext is refused
-    // per connection by serve_conn.
-    let policy = startup_plaintext_policy(false, true, false);
-    assert_eq!(policy.action, StartupAction::Serve);
-    assert!(
-        !policy.plaintext_allowed,
+    assert_eq!(
+        startup_plaintext_policy(false, true, false),
+        PlaintextPolicy::Serve {
+            plaintext_allowed: false,
+        },
         "non-loopback + TLS without the opt-in must refuse plaintext per connection"
     );
 }

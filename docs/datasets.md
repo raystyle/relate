@@ -558,6 +558,14 @@ Report JSON: schema 3 — `config.durability_mode`, `config.commit_timing`,
 `config.sample_dir`, and a per-entry `commit_timing` string (omitted when
 `--commit-timing` is off).
 
+Answer audit (ADR-1010): after each (op, size) measurement, outside every
+timed statement, the final repetition's graph is checked against what the op
+is defined to produce (`create`: `size` nodes; `merge-with-constraint`:
+`size` nodes with `size` distinct ids; `update`: every age one higher;
+`delete`: no nodes). A wrong graph marks that entry failed (its `error`
+names the check and both values), and any failed entry makes the run exit 1
+after the report is written.
+
 The `bulk-loadtest` workflow dispatch (Actions tab) runs the ladder
 across all three durability modes in the pinned ADR-0070 Docker
 environment on the loadtest runner class and uploads the per-mode
@@ -621,7 +629,7 @@ cargo run -p relate-datasets --bin benchmark-harness -- --help
 | ----------------------------- | ---------------- | ---------------------------------------------------------------------------------------- |
 | `--db <NAME=PATH>`            | none (repeatable) | Existing store to benchmark under `NAME`; opened read-only                               |
 | `--graph-examples-dir <DIR>`  | none (repeatable) | Benchmark every subdirectory of `DIR` that holds a `manifest.json`, named by directory   |
-| `--shape <NAME>`              | `ring`, `fanout` when absent | Synthetic memory shape: `ring`, `fanout`, `flat`, or `dense-ring` (repeatable)  |
+| `--shape <NAME>`              | `ring`, `fanout` when absent | Synthetic memory shape: `ring`, `fanout`, `flat`, `dense-ring`, or `mid-degree` (repeatable)  |
 | `--shape-logical-mb <N>`      | `8`              | Logical graph memory per synthetic shape, in MB (1024×1024 bytes)                        |
 | `--attributes <N>`            | `1`              | Integer properties on every synthetic node; the first is `id`                            |
 | `--rounds <N>`                | `3`              | Timed rounds per traversal after one warm-up; the best round is reported                 |
@@ -680,7 +688,7 @@ cargo run -p relate-datasets --bin codec-prototype -- --help
 | ----------------------------- | ----------------- | ---------------------------------------------------------------------------------------- |
 | `--db <NAME=PATH>`            | none (repeatable) | Existing store to measure under `NAME`; opened read-only                                 |
 | `--graph-examples-dir <DIR>`  | none (repeatable) | Measure every subdirectory of `DIR` that holds a `manifest.json`, named by directory     |
-| `--shape <NAME>`              | `ring`, `fanout`, `dense-ring` when absent | Synthetic memory shape: `ring`, `fanout`, `flat`, or `dense-ring` (repeatable) |
+| `--shape <NAME>`              | `ring`, `fanout`, `dense-ring` when absent | Synthetic memory shape: `ring`, `fanout`, `flat`, `dense-ring`, or `mid-degree` (repeatable) |
 | `--shape-logical-mb <N>`      | `8`               | Logical graph memory per synthetic shape, in MB (1024×1024 bytes)                        |
 | `--attributes <N>`            | `1`               | Integer properties on every synthetic node; the first is `id`                            |
 | `--rounds <N>`                | `5`               | Timed decode rounds per scheme after one warm-up; the best round is reported             |
@@ -845,7 +853,7 @@ GH_TOKEN="$TOKEN" bash scripts/update-pr-comment.sh "$PR_NUMBER"
 Fraud, identity, and checkpoint reports that are frozen or compared **must**
 come from the ADR-0070 Docker baseline environment (`make fraud-loadtest`,
 `make identity-loadtest`, `make fraud-checkpoint`, `make baseline-loadtests`:
-compile in `rust:1.88-bookworm`, run in `debian:bookworm-slim` with two CPUs
+compile in `rust:1.99-bookworm`, run in `debian:bookworm-slim` with two CPUs
 of CFS bandwidth on a 10 ms period and a 2 GB cap, stores on tmpfs). The
 freeze is a worst-of-`BASELINE_RUNS` (default 5) envelope, not a single run.
 Repo-root `baselines/` is the only comparison set; committed envelopes come
@@ -903,7 +911,7 @@ Env vars the compare path honors:
 Baseline-environment Make knobs (ADR-0070 / ADR-0071): `BASELINE_ENV` (`docker` /
 `host`), `BASELINE_CPUS` (`2`), `BASELINE_CPU_PERIOD_US` (`10000`),
 `BASELINE_CPU_QUOTA_US` (period x CPUs), `BASELINE_MEMORY` (`2g`),
-`BASELINE_RUNS` (`5`), `BASELINE_BUILD_IMAGE` (`rust:1.88-bookworm`),
+`BASELINE_RUNS` (`5`), `BASELINE_BUILD_IMAGE` (`rust:1.99-bookworm`),
 `BASELINE_RUN_IMAGE` (`debian:bookworm-slim`), `BASELINE_RUNNER`
 (`github-actions:ubuntu-24.04` in CI, else `local`),
 `BASELINE_FREEZE_SOURCE` (empty locally; `ci` writes repo `baselines/`).
@@ -1076,6 +1084,52 @@ loader <nodes> nodes <rels> rels: <seconds> s (<micros> us/element) nodes_new=<n
 cargo run --release -p relate-graph-examples --example pull_rca
 ```
 
+## Shape matrix (REL8-2242)
+
+`shape_matrix` (`testing/relate-query-latency`, a dev tool, not CI-gated)
+times one variable-length / quantified-path statement over a matrix of
+graph and query shapes, so a walker change (the QPP memo) is judged on more
+than the social-network Q3/Q4. It builds small synthetic graphs in
+`:memory:` (driver rows `:P` reach a start `:C` over `AT`; the walk under
+test runs over `E`), runs each cell's statement in interleaved rounds, and
+reports the median, a noise spread and the statement's heap peak per cell.
+
+The matrix is a baseline cell (tree, out-degree 3, 10 distinct starts,
+`*1..3`, typed, directed, `count(*)`) varied along one axis at a time, plus
+crossings of start distinctness against fan-out. Axes: start distinctness
+(1, 10, 1k, one per driver row), out-degree (1, 3, 10, 50), hops (`*1..2`,
+`*1..3`, `*2..4`, a QPP `{1,3}` with inner nodes), typing (typed, untyped,
+far-end label alternation), topology (divergent trees, a dense cycle core,
+the core with cubic-skewed start frequency), direction, and consumer (full
+rows, `LIMIT 10`, `count(*)`). A cell's id (`tree.f3.d10.h1-3.typed.dir.count`)
+names every axis. A cell's driver rows are cut to `--budget` divided by its
+path visits per start; a cell left under 4 rows is reported `skipped`.
+Memory is the counting allocator's peak over the live bytes before the
+statement (per cell); the process peak RSS only grows, so it is reported
+once per graph group.
+
+```bash
+cargo run --release -p relate-query-latency --bin shape_matrix -- --label baseline
+cargo run --release -p relate-query-latency --bin shape_matrix -- --filter qpp --list
+cargo run --release -p relate-query-latency --bin shape_matrix -- --compare \
+  target/query-latency/shape-matrix/baseline.json target/query-latency/shape-matrix/memo.json
+```
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--label <NAME>` | `baseline` | Name of the run; the report is `<OUT>/<NAME>.json` and `<OUT>/<NAME>.md` |
+| `--out <DIR>` | `target/query-latency/shape-matrix` | Report directory |
+| `--persons <N>` | 2000 | Most driver rows a statement fans out from |
+| `--rounds <N>` | 9 | Interleaved timed rounds per cell (at least 5) |
+| `--budget <V>` | 600000 | Path visits one statement may cost; cuts a cell's driver rows |
+| `--filter <TEXT>` | unset | Run only cells whose id contains the text |
+| `--list` | off | Print the cell ids and statements, run nothing |
+| `--compare <BEFORE> <AFTER>` | unset | Compare two report JSONs instead of running: ratio per cell, `SLOWER` beyond max(5%, half the larger spread), `ANSWER DIFFERS` on a changed answer |
+
+Exit 0 on success, 1 on a failed run, report write or compare read. Time it
+in a quiet window (the repo's measurement protocol); the full matrix takes
+about a minute. The report JSON carries every round's time (`times_ms`).
+
 ## Query latency: graph-benchmark-ldbc workload (ADR-0243)
 
 `testing/relate-query-latency` runs the 30 Cypher queries of
@@ -1205,6 +1259,12 @@ self-terminating process, printing wall time, total rows and a checksum per
 group. The fixture is deterministic, so identical checksums before and after
 a change are the correctness cross-check for a perf edit.
 
+Each group's query answers exactly one integer (the harness refuses any other
+shape), and the checksum folds those answers together with the round and
+start-id of every invocation. It therefore fingerprints the whole invocation,
+not the answers alone: compare checksums only between runs of the same
+fixture size, group, round count and start schedule.
+
 ```bash
 cargo run --profile profiling -p relate-query-latency --bin pokec_profile -- medium
 cargo run --profile profiling -p relate-query-latency --bin pokec_profile -- medium \
@@ -1216,15 +1276,94 @@ cargo run --profile profiling -p relate-query-latency --bin pokec_profile -- sma
 | Argument | Meaning |
 | --- | --- |
 | `small` \| `medium` (required, first) | Fixture shape: `small` = 10,000 users / 121,716 friendships (opens in seconds); `medium` = 100,000 users / 1,768,164 friendships. No default. |
-| `--group NAME` | Run one group: `count`, `scan_agg_global`, `expansion_3`, `scan_expand_2hop_filter`. All groups when omitted; an unknown name is a usage error before the fixture opens. |
+| `--group NAME` | Run one group: `count`, `scan_agg_global`, `expansion_3`, `expansion_3_unrolled`, `scan_expand_2hop_filter`, or a shortest-path group (below). All groups when omitted; an unknown name is a usage error before the fixture opens. |
 | `--sample DIR` | Run the selected groups under the in-process profiler (997 Hz, ADR-0244) and write `DIR/<group>/top.txt`, `folded.txt` and `flame.svg`, one directory per group. Conflicts with `--profile`; a failed round keeps its stacks. |
 | `--profile` | Print the `PROFILE` result of the group's query at start id 1 instead of timing it. Needs `--group`. |
+| `--profiled` | Time every round as `PROFILE <query>` instead of the bare query — the profiled arm of the expression-memo counters' memory A/B (ADR-0654), compared against an unprofiled run's `alloc_bytes`, `live_peak` and `rss_peak`. Conflicts with `--profile`. |
 | `--help` | The generated usage and flag list. |
+
+The expression-memo A/B groups (`memo_prop_read`, `memo_date_call`,
+`memo_datetime_call`, `memo_date_row`, `memo_datetime_row`, `memo_labels`, `memo_in_list`, `memo_regex`,
+`memo_hub_star`, `memo_site_where`, `memo_site_project`, `memo_site_order`)
+each push one expression class through a full `:User` scan (the hub-star group
+through a hub expansion). The bound-list groups `in_param_ints`
+(`n.age IN $ids`, 2000 distinct ints, ages 1-25 plus decoys: the young half of
+the users) and `in_param_strings` (`n.gender IN $names`, 2000 distinct
+strings, `man` mid-list plus decoys: the men) bind one client list per run and
+measure the `IN` membership index; their answer is a count over the `:User`
+scan (about half of the fixture's users per round). A timed line also prints `alloc_bytes`, the bytes
+the counting allocator saw requested during the measured rounds. The
+branch-only `.github/workflows/memo-ab.yml` (inputs `base_ref`, `head_ref`,
+`groups`, `rounds`) builds the binary at two refs, runs each group in a fresh
+process per revision, interleaved, and reports per group the median ms,
+checksum equality, peak RSS and `alloc_bytes`:
+
+```bash
+gh workflow run memo-ab.yml --ref perf/expression-memo-tiers \
+  -f base_ref=main -f head_ref=perf/expression-memo-tiers
+```
+
+The memory groups (`memmemo_*`) stress what the memo tiers
+([ADR-0640](adr/0640-executor-expression-memo-tiers.md)) retain, not how fast
+they answer. A timed line ends with four extra columns, appended after
+`alloc_bytes`: `live_peak` (the counting allocator's high-water live heap
+bytes during the measured rounds, minus the live bytes before them),
+`live_end` (the same delta after the rounds; about 0, since memo tables die
+with the statement), and `rss_base` / `rss_peak` (the process's peak RSS in
+bytes before and after the rounds; the peak is process-wide and monotonic, so
+run one group per process with `--group`). The memo's own retained bytes are
+not exported (its stats are test-only); read them as `live_peak` against the
+`_control` twin or the group's input floor. All run on `small`.
+
+| Group | What it stresses | Intended regime |
+| --- | --- | --- |
+| `memmemo_datetime_distinct` | 300,000 distinct `datetime(text)` inputs in a `WHERE` | the hashed memo fills its 8 MiB table ceiling, then keeps missing |
+| `memmemo_datetime_control` | the same statement through `localdatetime` (no memo) | the floor `memmemo_datetime_distinct` is read against |
+| `memmemo_regex_distinct` | a distinct regex per row (10,000 patterns) | the 8-pattern regex cache evicts and recompiles every probe |
+| `memmemo_in_ints_64k` | `n.age IN $ids`, 65,536 ints | the IN index at its member cap |
+| `memmemo_in_strings_64k` | `n.gender IN $names`, 65,536 short strings | the IN index at its member cap, under the 1 MiB string-byte cap |
+| `memmemo_in_strings_overcap` | `IN $names`, 40,000 38-byte strings (1.5 MiB) | over the string-byte cap: no index, the scan answers |
+| `memmemo_sites_combined` | regex, 64k IN list and per-edge distinct `datetime` in one hub-star statement | several memo sites sharing the 16 MiB per-query budget |
+| `memmemo_with_chain` | three `WITH ... WHERE` stages, each a distinct `datetime` memo (100,000 texts) | several tables under one budget (one connection: no concurrent statements) |
+| `memmemo_invariant_heavy` | `toUpper($p) + toString(1 + 2)` in `WHERE` and `RETURN` over every row | the row-invariant baseline a future hoist is compared against |
+| `memmemo_invariant_heavy_x4` | the same sub-expression four times | the baseline at higher repetition |
+
+The `UNWIND range(...)` groups hold the range itself live (tens of MB), so
+their `live_peak` has a large floor; subtract the control.
+
+`scan_agg_global` is `MATCH (n:User) RETURN n.age, count(*) ORDER BY n.age`,
+the grouped shape the index-backed aggregate shortcut recognizes
+([ADR-0611](adr/0611-index-backed-aggregates.md)); the fixture’s `user_age`
+range index serves it, so the group times the index path, not a label scan
+plus aggregation. PROFILE keeps the scan’s plan, so the group’s plan line is
+unchanged.
+
+The shortest-path groups time the forms ADR-0556, ADR-0567 and ADR-0568 route
+onto the shortest route, each over start ids `1..=N` and, for the pair groups,
+the end `start + 5000` (a mid-range user on both shapes):
+
+| Group | Query shape | Start ids |
+| --- | --- | --- |
+| `shortest_pair` | `SHORTEST 1` selector, both endpoints seeked by `id`, `*..6`, undirected | 64 |
+| `shortest_path_fn` | `shortestPath()` in `MATCH`, same pair | 64 |
+| `shortest_expr` | `count(shortestPath())` in `RETURN` position over two bound users | 64 |
+| `all_shortest_paths` | `allShortestPaths()` over the same pair | 64 |
+| `shortest_postfix` | `SHORTEST 1` over the postfix-quantified relationship `-[:Friend]-{1,6}`, same pair | 64 |
+| `shortest_fan` | `SHORTEST 1` from one seeked start to every user within `*..3` | 16 |
+| `shortest_all_pairs` | 8 x 8 bound users (`range()` lists), then `SHORTEST 1 ... *..6` | 16 |
+
+A timed run prints, per group and before its timing line, `<group>: plan
+<operator [kernel rows db_hits hops walks node_reads]> > ...`: the PROFILE plan
+evidence of the group's query at start id 1 (`[no metrics]` marks an operator the engine folded into its child). The engine's PROFILE does not
+name the shortest route (it runs inside the walker's `MATCH` operator, so the
+rung reads `kernel=walker`, and the search's own reads are not counted), so a
+regression to enumerate-then-select shows as a changed operator or rung, or as
+a group whose timed rounds stop finishing.
 
 No environment variables beyond cargo's own. A bad argument exits 2 with the
 generated usage error.
 
-## QPP/LDBC corpus: PathDB, SNB BI, fraud-qpp, the UK railway graph and agg-stress (ADR-0479)
+## QPP/LDBC corpus: PathDB, SNB BI, fraud-qpp, the UK railway graph, agg-stress and equi-join (ADR-0479)
 
 `query-latency corpus` (LABS-646) runs the corpora that live beside the
 graph-benchmark-ldbc lane in `testing/relate-query-latency/workloads/`:
@@ -1275,9 +1414,9 @@ graph-benchmark-ldbc lane in `testing/relate-query-latency/workloads/`:
   changeoverStations (two-leg NEXT quantified pattern), r03 15 hops and
   the 16-station Brighton main line list (ANY SHORTEST over LINK) — both
   `ok` with machine-readable rows oracles in
-  `workloads/ukrailway/oracle.json`. r02 is minutes-scale (213.8 s
-  measured in the lane, release), so the lane's default per-entry
-  timeout (`Lane::default_timeout`) is its own 600 s, never the
+  `workloads/ukrailway/oracle.json`. r02 ran 213.8 s when the lane landed and
+  about 0.65 s since the GPM walk refactor, so the lane's default per-entry
+  timeout (`Lane::default_timeout`) is its own flat 30 s, never the
   scale-factor-scaled default the graph-benchmark-ldbc-store lanes carry.
 - **agg-stress** — five IN-HOUSE aggregation-stress queries over the
   SAME pinned graph-benchmark-ldbc store (LABS-733, landed 2026-11-02): bounded `knows`
@@ -1298,6 +1437,45 @@ graph-benchmark-ldbc lane in `testing/relate-query-latency/workloads/`:
   materialized fold streams — the exact target shape), so the gated
   lane test is a local invocation, not a CI one.
 
+- **equi-join** — three IN-HOUSE equi-join queries over the SAME pinned
+  graph-benchmark-ldbc store (LABS-1531, landed 2026-11-13): two MATCH
+  patterns sharing no anchor, joined by a WHERE equality on a shared
+  property — the shape the engine today multiplies as a cross product
+  inside the Expand (the `CartesianProduct` notification, 03N90), the
+  measuring net for the planned hash-join operator. No parameters
+  (constants inline), no seed policy; the oracle is engine-self — the
+  answers this build returns over the pinned data, verified by
+  execution 2026-11-13 and recorded in
+  `workloads/equi-join/oracle-sf<SF>.json` (recorded at SF0.1 only —
+  `--sf 1` fails loudly until an SF1 oracle exists). The three entries
+  share the ladder: e01/e02 the same 2.33M-row Person x Person product
+  with 2,184 selective vs 723,576 fan-out output pairs, e03 the
+  cross-product headline (11.6M-row `length > 100` Comment x Person
+  product, 3.5M output pairs, 7.2 s measured) — the README records the
+  measured ladder behind the bound (`length > 50` at 59.6 s and the
+  unbounded form at 102 s sit past the timeout budget). Run-and-report
+  like every corpus lane, with the same ratchet; the lane's own flat
+  30 s per-entry timeout replaces the graph-benchmark-ldbc-store lanes' 10 s
+  SF0.1 default.
+
+- **nested-bodies** — five IN-HOUSE queries over the SAME pinned
+  graph-benchmark-ldbc store (REL8-3031), the measuring net for the
+  nested-body path (`CALL` subqueries and local callables, ADR-0382,
+  ADR-0813): each computes one sum over the same 151,043-row `Comment`
+  stream (`sum(m.length * 2 + 1)`) through a different call shape — the
+  expression written inline, an expression-bodied local function, a plain
+  `CALL` subquery, a query-bodied local function and a local procedure —
+  so the five answer the same row (10,205,169) and their timings read as
+  the cost of each call shape against the inline control. The lane opens
+  its store with the `local-callables` preview (a typed open option, the
+  one workload that needs one). No parameters, no seed policy; the oracle
+  is engine-self, recorded in `workloads/nested-bodies/oracle-sf<SF>.json`
+  (SF0.1 only). Run-and-report like every corpus lane, with the same
+  ratchet; the lane's own flat 60 s per-entry timeout replaces the
+  graph-benchmark-ldbc-store lanes' 10 s SF0.1 default. The lane reports
+  timings and never gates on them; the ratio guard over the same five
+  shapes is `relate/relate/tests/integration/nested_body_shapes.rs`.
+
 Every query file carries one machine-read `// status:` marker that the
 run gates on:
 
@@ -1317,12 +1495,14 @@ latency number gates a PR (ADR-0289 memory-shape precedent): the report
 records timings and row counts, the ratchet and the pins gate.
 
 ```bash
-cargo run --release -p relate-query-latency -- corpus --workload pathdb --sf 0.1
-cargo run --release -p relate-query-latency -- corpus --workload pathdb --sf 1 --timeout 20
-cargo run --release -p relate-query-latency -- corpus --workload snb-bi --sf 0.1
-cargo run --release -p relate-query-latency -- corpus --workload fraud-qpp
-cargo run --release -p relate-query-latency -- corpus --workload ukrailway
-cargo run --release -p relate-query-latency -- corpus --workload agg-stress --sf 0.1
+cargo run --release -p relate-query-latency -- corpus pathdb --sf 0.1
+cargo run --release -p relate-query-latency -- corpus pathdb --sf 1 --timeout 20
+cargo run --release -p relate-query-latency -- corpus snb-bi --sf 0.1
+cargo run --release -p relate-query-latency -- corpus fraud-qpp
+cargo run --release -p relate-query-latency -- corpus ukrailway
+cargo run --release -p relate-query-latency -- corpus agg-stress --sf 0.1
+cargo run --release -p relate-query-latency -- corpus equi-join --sf 0.1
+cargo run --release -p relate-query-latency -- corpus nested-bodies --sf 0.1
 # the gated SF0.1 pathdb and snb-bi corpus tests (load the graph-benchmark-ldbc SF0.1 graph):
 RELATE_QUERY_LATENCY=1 cargo test --profile corpus -p relate-query-latency --test corpus pathdb
 RELATE_QUERY_LATENCY=1 cargo test --profile corpus -p relate-query-latency --test corpus snb_bi
@@ -1330,38 +1510,57 @@ RELATE_QUERY_LATENCY=1 cargo test --profile corpus -p relate-query-latency --tes
 RELATE_QUERY_LATENCY=1 cargo test --profile corpus -p relate-query-latency --test corpus ukrailway
 # the gated agg-stress corpus test (loads the graph-benchmark-ldbc SF0.1 graph; needs ~11 GB RAM):
 RELATE_QUERY_LATENCY=1 cargo test --profile corpus -p relate-query-latency --test corpus agg_stress
+# the gated equi-join corpus test (same graph; the lane run peaks under ~1 GB):
+RELATE_QUERY_LATENCY=1 cargo test --profile corpus -p relate-query-latency --test corpus equi_join
+# the gated nested-bodies corpus test (same graph; the lane opens its store with the local-callables preview):
+RELATE_QUERY_LATENCY=1 cargo test --profile corpus -p relate-query-latency --test corpus nested_bodies
 # every corpus file plans, no data needed (normal test lane):
 cargo test -p relate-query-latency --test corpus
 ```
 
-`query-latency corpus` (exit 0 when every entry meets its expectation,
-1 when any misses, 2 when the run could not happen):
+`query-latency corpus <WORKLOAD>` (exit 0 when every entry meets its
+expectation, 1 when any misses, 2 when the run could not happen) takes
+one subcommand per workload, and each subcommand accepts only the flags
+its lane runs — a flag of another lane is a clap usage error, never a
+silently ignored knob. The workload is required (there is no default).
+
+| Workload | Meaning | Lane flags |
+| --- | --- | --- |
+| `pathdb` | The PathDB RPQ corpus over the graph-benchmark-ldbc store | `--sf`, `--store`, `--data`, `--offline`, `--seed-policy` |
+| `snb-bi` | The LDBC SNB BI analytics queries over the graph-benchmark-ldbc store | `--sf`, `--store`, `--data`, `--offline` |
+| `fraud-qpp` | The in-house fraud suite over generated and fixture graphs | `--fraud-scale`, `--fraud-seed` |
+| `ukrailway` | The two verified UK railway graph queries over the workload's own imported graph | `--data`, `--offline` |
+| `agg-stress` | The five in-house aggregation-stress queries over the graph-benchmark-ldbc store (LABS-733) | `--sf`, `--store`, `--data`, `--offline` |
+| `equi-join` | The three in-house equi-join queries over the graph-benchmark-ldbc store (LABS-1531) | `--sf`, `--store`, `--data`, `--offline` |
+| `nested-bodies` | The five in-house nested-body queries (inline expression, expression function, `CALL` subquery, query function, procedure) over the graph-benchmark-ldbc store | `--sf`, `--store`, `--data`, `--offline` |
+
+Flags every workload takes:
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--workload <NAME>` | `pathdb` | `pathdb`: the PathDB RPQ corpus over the graph-benchmark-ldbc store; `snb-bi`: the LDBC SNB BI analytics queries over the graph-benchmark-ldbc store; `fraud-qpp`: the in-house fraud suite over generated and fixture graphs; `ukrailway`: the two verified UK railway graph queries over the workload's own imported graph; `agg-stress`: the five in-house aggregation-stress queries over the graph-benchmark-ldbc store (LABS-733) |
-| `--timeout <SECS>` | `10` s at SF0.1 and `20` s at SF1 for pathdb and snb-bi, `10` s for fraud-qpp, `600` s for ukrailway, `60` s for agg-stress | Per-entry timeout; a timed-out `ok` entry fails the run (the ratchet), a timeout of anything else is a recorded outcome. ukrailway's r02 entry is minutes-scale (~3.5 min measured) and agg-stress's slowest entry is tens-of-seconds (a02, 15.3 s), so their lane defaults are their own |
+| `--timeout <SECS>` | `10` s at SF0.1 and `20` s at SF1 for pathdb and snb-bi, `10` s for fraud-qpp, `30` s for ukrailway, `60` s for agg-stress, `30` s for equi-join, `60` s for nested-bodies | Per-entry timeout; a timed-out `ok` entry fails the run (the ratchet), a timeout of anything else is a recorded outcome. ukrailway's r02 entry runs in about 0.65 s (it was ~3.5 min before the GPM walk refactor), agg-stress's slowest entry is tens-of-seconds (a02, 15.3 s) and equi-join's headline is product-dominated and machine-sensitive (e03, 7.2 s measured, the same shape's next bound at 59.6 s), so their lane defaults are their own |
 | `--repeats <N>` | `2` | Extra timed executions of entries faster than 1.5 s, for the `min_ms`/`med_ms` columns (`0` measures once) |
-| `--sf <SF>` | `0.1` | Scale factor (pathdb, snb-bi and agg-stress only): `0.1` or `1` — pathdb's params file and the store it loads (SF1 runs the 26-query subset recorded for it), snb-bi's params file and store, and agg-stress's oracle file and store (the last two recorded at SF0.1 only — SF1 fails loudly until their SF1 files exist). A passed `--sf` on a fraud-qpp or ukrailway run is refused: neither lane runs a scale factor (the ukrailway data set has one size, the fraud graphs are generator-sized); an unpassed one stays the default |
-| `--store <PATH>` | unset (`:memory:`, loaded every run) | Reuse the graph-benchmark-ldbc store at `PATH` (pathdb, snb-bi and agg-stress only), opened read-only; when `PATH` does not exist, load into it, checkpoint it and mark it complete for the next run — same marker rules as `run` |
-| `--data <DIR>` | `RELATE_QUERY_LATENCY_DATA`, else `target/query-latency/data` | Data cache directory the data sets fetch and load from (pathdb, snb-bi, ukrailway and agg-stress only) |
-| `--offline` | off | Fail instead of downloading a data set that is not cached (pathdb, snb-bi, ukrailway and agg-stress only) |
-| `--seed-policy <POLICY>` | `median` | Seed policy (pathdb only): `median`: re-resolves every seed key with the degree-median policy and report the diffs from the recorded seeds (the regeneration rule after a data re-freeze; a diff is expected, never a failure); `recorded`: run the pinned params file as-is |
-| `--fraud-scale <F64>` | the datasets crate's env-gated scale (`RELATE_FULL_DATA=1` → `1.0`, else the CI scale `0.05`) | Fraud generator scale (fraud-qpp only; `1.0` = 10,000 accounts) |
-| `--fraud-seed <U64>` | the datasets crate's CI seed (`42`) | Fraud generator seed; planted ids are stable per seed |
 | `--out <PATH>` | `target/query-latency/report-corpus-<workload>[-sf<SF>].json` | Report JSON path; the table always prints to stdout |
 
-Lane-scoped flags are refused on a workload that does not run that
-lane (a `--store` or `--sf` on a fraud-qpp or ukrailway run — fraud graphs are
-generated and fixture graphs and the ukrailway lane imports its own
-`:memory:` graph, no graph-benchmark-ldbc store is reused, and neither lane runs a scale
-factor; a `--data` or `--offline` on
-a fraud-qpp run, no data set is read; a `--seed-policy` on a snb-bi,
-fraud-qpp, ukrailway or agg-stress run, a `--fraud-scale` on pathdb,
-snb-bi, ukrailway or agg-stress): a mistyped command line fails
-loudly, never a silently ignored knob.
+Flags of the lanes named in the workload table above:
 
-The report (`schema` 2) records the workload, the lane-scoped facts of
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--sf <SF>` | `0.1` | Scale factor: `0.1` or `1` — pathdb's params file and the store it loads (SF1 runs the 26-query subset recorded for it), snb-bi's params file and store, and agg-stress's and equi-join's oracle files and stores (the last three recorded at SF0.1 only — SF1 fails loudly until their SF1 files exist). fraud-qpp and ukrailway run no scale factor (the ukrailway data set has one size, the fraud graphs are generator-sized), so they refuse the flag |
+| `--store <PATH>` | unset (`:memory:`, loaded every run) | Reuse the graph-benchmark-ldbc store at `PATH`, opened read-only; when `PATH` does not exist, load into it, checkpoint it and mark it complete for the next run — same marker rules as `run` |
+| `--data <DIR>` | `RELATE_QUERY_LATENCY_DATA`, else `target/query-latency/data` | Data cache directory the data sets fetch and load from |
+| `--offline` | off | Fail instead of downloading a data set that is not cached |
+| `--seed-policy <POLICY>` | `median` | pathdb only: `median` re-resolves every seed key with the degree-median policy and reports the diffs from the recorded seeds (the regeneration rule after a data re-freeze; a diff is expected, never a failure); `recorded` runs the pinned params file as-is |
+| `--fraud-scale <F64>` | the datasets crate's env-gated scale (`RELATE_FULL_DATA=1` → `1.0`, else the CI scale `0.05`) | fraud-qpp only: fraud generator scale (`1.0` = 10,000 accounts) |
+| `--fraud-seed <U64>` | the datasets crate's CI seed (`42`) | fraud-qpp only: fraud generator seed; planted ids are stable per seed |
+
+Fraud graphs are generated and fixture graphs and the ukrailway lane
+imports its own `:memory:` graph, so neither reuses a
+graph-benchmark-ldbc store (`--store`); fraud-qpp reads no data set
+(`--data`, `--offline`). Passing a flag to a workload that does not
+serve it fails loudly with clap's usage error.
+
+The report (`schema` 3) records the workload, the lane-scoped facts of
 the lane that ran (a pathdb report carries its scale factor and seed
 policy — and the seed policy's diffs; a snb-bi report carries its scale
 factor but no seed policy, which it does not run; a fraud report
@@ -1369,14 +1568,12 @@ carries neither, only its generator knobs; a ukrailway report carries
 neither — one data size, nothing seeded), the run config, git state, where the graph
 came from, the process's peak RSS, and per
 entry: the `// status:` classification, the outcome `status`
-(`ok`/`wrong`/`error`/`timeout`), `rows` (null for planned-never-executed
-entries), `first_ms` (null for every entry that never completed an
-execution — planned, pinned or failed before measuring; a timed-out
-entry carries the timeout itself as its bound, not a measurement), the repeat
-statistics (`min_ms`/`med_ms` over the timed repeats, and
-`failed_repeats` when a repeat errored or timed out, so a degraded
-median is visible rather than silently smaller), the statement's sha256,
-and the diff, error or plan note as `detail`.
+(`ok`/`wrong`/`error`/`timeout`), `rows` and `first_ms` (omitted when
+the entry did not complete an execution), `timeout_ms` (present only
+when timed out, naming the timeout bound separately from measured
+latency), the repeat statistics (`min_ms`/`med_ms`/`failed_repeats`,
+omitted when repeats did not run), the statement's sha256, and the diff,
+error or plan note as `detail` (omitted when none).
 
 | Env | Meaning |
 | --- | --- |

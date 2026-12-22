@@ -1,8 +1,21 @@
+---
+type: adr
+area: engine
+claim: f3796c220bc3a44b36bebfc94dd9942309399261
+name: 0503-template-keyed-plan-cache
+status: proposed
+tags:
+  - perf
+  - planner
+title: Template-keyed plan cache with stats-generation replanning
+REFERENCES:
+  - "[[adr/0162-query-type-on-result-and-bolt]]"
+  - "[[adr/0169-keywords-as-label-and-type-names]]"
+  - "[[adr/0218-stats-based-match-orientation]]"
+  - "[[adr/0308-absent-parameter-fails-before-execution]]"
+---
+
 # ADR-0503: Template-keyed plan cache with stats-generation replanning
-
-Status: Proposed
-
-Claim: f3796c220bc3a44b36bebfc94dd9942309399261
 
 ## Context
 
@@ -29,7 +42,7 @@ them rather than from a blank page:
   anchoring). A raw-string key only hits exact retries — the rare case;
   agents emit literals, not parameters.
 - **Plans are stats-coupled.** `plan_with_stats` reads live cardinalities
-  under the publication read guard at plan time (ADR-0218), so a cached
+ under the publication read guard at plan time ([ADR-0218](./0218-stats-based-match-orientation.md)), so a cached
   plan is a plan for the graph *as it was* when it was planned.
 - **Last-N ≤ 16, not single-element** — agents interleave a couple of
   shapes (introspection + data reads).
@@ -38,7 +51,7 @@ them rather than from a blank page:
   `$__AUTO_INT_3__` positional-typed-key precedent); no variable renaming,
   no size threshold. Token-level is grammar-aware where a regexp is not.
 - **Read-only classified statements only** — the query-type classification
-  that already exists for result metadata (ADR-0162) is the gate; writes
+ that already exists for result metadata ([ADR-0162](./0162-query-type-on-result-and-bolt.md)) is the gate; writes
   are excluded because they self-invalidate (every commit bumps the
   generation) and import streams would poison the cache.
 - The result metadata (namespace, query type) is derived per statement —
@@ -65,7 +78,7 @@ statement, lexed with the same `ParseOptions` the real parse would use):
   keyword-only case-folding constraint is **narrowed to nothing at token
   level**, for correctness: the dialect keeps keyword spellings as
   case-sensitive *names* — `(o:Order)` parses with the name as written
-  (ADR-0169), `n.match` and `{match: 1}` bind by spelling, and the token
+ ([ADR-0169](./0169-keywords-as-label-and-type-names.md)), `n.match` and `{match: 1}` bind by spelling, and the token
   stream cannot prove a keyword sits in a clause position rather than a
   name position. Folding `:order` onto `:Order` would serve one label's
   plan for the other (found in review: a critical wrong-rows collision),
@@ -97,7 +110,7 @@ statement, lexed with the same `ParseOptions` the real parse would use):
   folding (a temporal constructor's argument, string, list or map form
   alike, folds to a constant at lowering; a parameter there stays a
   per-row call, measured 3.5× slower on the GBL q8 shape before the
-  guard). A statement carrying a CIP-261 interpolated string bails
+  guard). A statement carrying an interpolated string bails
   whole: its payload embeds expressions — including parameter
   references the token-level reserved-name check cannot see, which
   could collide with the rewritten text's own placeholders (found in
@@ -157,7 +170,7 @@ reader through the advance.
 result metadata still derive per statement, from the cached plan under the
 read guard: call-name collection, the preview gate, compile-time `CALL`
 validation, the namespace and ontology gates, the query-type and
-write-route classification, the ADR-0308 parameter-completeness check, the
+write-route classification, the [ADR-0308](./0308-absent-parameter-fails-before-execution.md) parameter-completeness check, the
 statement-scoped notifications. The statement's extracted literal values
 are merged into its parameter map before any of them run, so every
 consumer downstream of admission (validation, dispatch, the PROFILE
@@ -279,3 +292,27 @@ observe.
   normalizer, stats-generation replanning, read-only gating — as one
   concern. The session's fallback (tokenizer/AST-level caching one level
   below the plan) is not needed.
+
+## Later references
+
+- Extended by [[adr/0718-authored-spellings-ride-the-normalization]]: the
+  normalizer's outputs now include the per-placeholder authored
+  spellings, and the raw-string fast path's record (text + values) grows
+  the spellings beside them — the same text-extracts-the-same-data
+  invariant, charged by the entry's logical-byte accounting.
+
+- Refined by [[adr/0651-plan-cache-hit-verification-without-front-reparse]]:
+  the cache-hit admission no longer re-runs the front end per hit. The
+  verification the re-parse provided is covered by the insert gate's
+  dynamic-operand exclusion, the typed auto-parameter names, the payload
+  boundary's value-depth guard, the bound float/integer site walk, and a
+  single uncached retry on type-error-class execution failures.
+- Extended by [[adr/0687-plan-cache-token-footprint-invalidation]]: a plan no
+  longer re-plans on every commit. An entry carries its token footprint and a
+  per-token last-changed table over the interner ids, with a full-invalidation
+  epoch for schema DDL and graph replacement; cardinality drift past 2x marks
+  it dirty and its measured plan grade decides the re-plan.
+  `PlanCacheOutcome::ReplanGenerationMismatch` becomes
+  `PlanCacheOutcome::Replan` on every surface.
+
+- Refined by [[adr/0820-call-subquery-classified-by-body]]: [ADR-0820](./0820-call-subquery-classified-by-body.md): a top-level `CALL { … }` is now classified by its body (read-only body → `r`; `IN TRANSACTIONS` stays a write), superseding the outright write classification this record describes.

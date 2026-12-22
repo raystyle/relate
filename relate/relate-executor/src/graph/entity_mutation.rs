@@ -6,9 +6,12 @@
 //! (ids, pins, charging, catalog reads); the seams that install a version,
 //! maintain the indexes/adjacency/counts, and push redo live here.
 
-use super::adjacency::adj_tombstone_deleted;
 use super::id_vec::IdVec;
+use relate_engine_api::ValueShape;
+use relate_names::PropKeyId;
+
 use super::*;
+use crate::adjacency::Supersede;
 
 impl Graph {
     pub fn create_node(
@@ -25,9 +28,11 @@ impl Graph {
         &self,
         id: NodeId,
         labels: Vec<String>,
-        properties: BTreeMap<String, Value>,
+        mut properties: BTreeMap<String, Value>,
     ) -> Result<()> {
         let next = checked_persisted_id(id, "node")?;
+        crate::props::drop_absent_properties(&mut properties);
+        crate::props::ensure_survives_stored_form(format_args!("node {id}"), &properties)?;
         self.next_node_id.fetch_max(next, Ordering::Relaxed);
         self.catalog
             .lock()
@@ -47,31 +52,61 @@ impl Graph {
         }
         let xmin = self.xmin_for_install();
         let live = LiveNode::from_parts(&self.interner, labels, properties);
+        // ADR-0687: a create's report rule — its label ids only, the
+        // property keys covered by the label stamp (`token_changes`'s
+        // "what a seam reports").
+        self.note_changed_labels(live.label_ids(&self.interner).iter().copied());
         let charge =
             crate::memory::live_node_account_live(&live, &self.interner, &self.index_charge());
         // LABS-370 (v1 follow-up) / LABS-851: the exact label counts
         // and the total node count follow every create, before the
         // version owns the live set — the node-liveness seam's one
         // call.
-        self.bump_node_population_stats(&live.labels, CountDelta::Add);
+        self.bump_node_population_stats(live.label_ids(&self.interner), CountDelta::Add);
         // ADR-0439: a created node introduces its constrained tuple(s); a
         // replay that re-creates an id frees the previous live tuple first.
         // The map's scope decides whether the node can change any tuple.
         let edit = self.tracked_node_edit(id, |scope| {
-            scope.touches_node(&live.labels, live.props.iter().map(|(kid, _)| kid))
+            scope.touches_node(
+                live.label_ids(&self.interner),
+                live.props.view().iter().map(|(kid, _)| kid),
+            )
         });
-        self.finish_node_edit(edit, id, Some(&live));
+        self.finish_node_edit(edit, Some(&live));
         let before_shape = self.node_chain_shape(id);
+        // ADR-0864: the row and its property values enter the key counts,
+        // replacing a still-live row of the same id (a replayed re-create).
+        let recreated = before_shape != crate::memory::ChainShape::Absent;
+        self.node_row_installed(id, &live, recreated);
+        // The id already owns a version slot only on a replayed re-create
+        // (hops retained from its earlier incarnation can exist only then):
+        // the label ids are taken for that path alone, so a fresh id pays
+        // neither a clone, an adjacency walk nor the histogram lock.
+        let retained_labels = recreated.then(|| live.label_ids(&self.interner).to_vec());
         let before_array = self.nodes.array_bytes();
         install(&self.nodes, id, xmin, live);
+        // A node id re-created over a deleted rel's retained out-adjacency
+        // hops is born carrying its labels with chunks already in place:
+        // its labels enter those degree histograms here, the pairing
+        // `unbucket_removed_labels` releases against.
+        if let Some(label_ids) = retained_labels {
+            self.rebucket_added_labels(id, &label_ids);
+        }
         self.index_add(id);
+        // ADR-0781: dirty-mark cached node fulltext slots strictly after
+        // install (apply-before-dirty).
+        self.fulltext_note_node_write(id, FulltextWriteScope::Population);
         self.mark_node_dirty(id);
         // ADR-0063: lazy string postings — just dirty-mark built pairs, and
         // only after the version is installed (apply-before-dirty ordering).
         self.string_dirty_mark_node(id);
         self.charge(
-            charge as i64 + crate::memory::node_chain_bytes(self.node_chain_shape(id)) as i64
-                - crate::memory::node_chain_bytes(before_shape) as i64
+            charge as i64
+                + crate::memory::chain_growth(
+                    before_shape,
+                    self.node_chain_shape(id),
+                    node_version_stride(),
+                )
                 + self.nodes.array_bytes() as i64
                 - before_array as i64,
         );
@@ -112,9 +147,11 @@ impl Graph {
         start: NodeId,
         end: NodeId,
         rel_type: String,
-        properties: BTreeMap<String, Value>,
+        mut properties: BTreeMap<String, Value>,
     ) -> Result<()> {
         let next = checked_persisted_id(id, "relationship")?;
+        crate::props::drop_absent_properties(&mut properties);
+        crate::props::ensure_survives_stored_form(format_args!("relationship {id}"), &properties)?;
         self.validate_rel_endpoints(start, end)?;
         self.next_rel_id.fetch_max(next, Ordering::Relaxed);
         self.catalog
@@ -131,39 +168,70 @@ impl Graph {
         }
         let xmin = self.xmin_for_install();
         let live = LiveRel::from_parts(&self.interner, start, end, &rel_type, properties);
+        // ADR-0687: a create's report rule — its type id only, the
+        // property keys covered by the type stamp (`token_changes`'s
+        // "what a seam reports").
+        self.note_changed_rel_types(std::iter::once(live.type_id));
         let charge = crate::memory::live_rel_account_live(&live);
-        let ts = live.payload.ts(&self.interner);
-        let out_before = adj_floor(&self.out_adj, &self.sealed_out, start);
-        let in_before = adj_floor(&self.in_adj, &self.sealed_in, end);
-        let adj_arrays = self.out_adj.array_bytes() + self.in_adj.array_bytes();
-        let degree_before = self.out_chunk_len(start, live.type_id);
-        adj_insert(&self.out_adj, start, live.type_id, id, ts);
-        adj_insert(&self.in_adj, end, live.type_id, id, ts);
-        self.bump_degree_histograms(start, live.type_id, degree_before);
+        let ts = live.props.ts(&self.interner);
+        let (out_side, in_side) = (self.out_side(), self.in_side());
+        let out_before = out_side.floor(start);
+        let in_before = in_side.floor(end);
+        let adj_arrays = out_side.delta().array_bytes() + in_side.delta().array_bytes();
+        let out_degree_before = self.out_chunk_len(start, live.type_id);
+        let in_degree_before = self.in_chunk_len(end, live.type_id);
+        out_side.insert(start, live.type_id, id, ts);
+        in_side.insert(end, live.type_id, id, ts);
+        self.bump_degree_histograms(
+            start,
+            end,
+            live.type_id,
+            out_degree_before,
+            in_degree_before,
+        );
         self.bump_rel_stats(start, live.type_id, end, CountDelta::Add);
-        let adj = adj_floor(&self.out_adj, &self.sealed_out, start) as i64 - out_before as i64
-            + adj_floor(&self.in_adj, &self.sealed_in, end) as i64
+        let adj = out_side.floor(start) as i64 - out_before as i64 + in_side.floor(end) as i64
             - in_before as i64
-            + (self.out_adj.array_bytes() + self.in_adj.array_bytes()) as i64
+            + (out_side.delta().array_bytes() + in_side.delta().array_bytes()) as i64
             - adj_arrays as i64;
         // ADR-0439: a created relationship introduces its constrained
         // tuple(s); relationship constraints have no backing-index postings.
         // The map's scope decides whether the relationship can change one.
-        // Its key ids resolve before the scope probe takes the map lock
-        // (interner shard read, then map lock — never the reverse).
-        let key_ids = live.payload.key_ids(&self.interner);
-        let edit = self.tracked_rel_edit(id, |scope| scope.touches_rel(live.type_id, &key_ids));
-        self.finish_rel_edit(edit, id, Some(&live));
+        // `live.props` holds interned key ids directly (no interner read).
+        let edit = self.tracked_rel_edit(id, |scope| {
+            scope.touches_rel(live.type_id, live.props.iter().map(|(kid, _)| kid))
+        });
+        self.finish_rel_edit(edit, Some(&live));
         let before_shape = self.rel_chain_shape(id);
+        let reused_rel_id = before_shape != crate::memory::ChainShape::Absent;
+        // ADR-0864: the row and its property values enter the key counts,
+        // replacing a still-live row of the same id (a replayed re-create).
+        self.rel_row_installed(id, &live, reused_rel_id);
         let before_array = self.rels.array_bytes();
+        let live_type_id = live.type_id;
         install(&self.rels, id, xmin, live);
+        if reused_rel_id {
+            self.mark_adj_type_dirty(live_type_id);
+        }
         self.mark_rel_dirty(id);
         // ADR-0185: lazy relationship postings — dirty-mark built pairs, and
         // only after the version is installed (apply-before-dirty ordering).
         self.rel_index_add(id);
+        // ADR-0781: dirty-mark cached relationship fulltext slots covering this
+        // type, strictly after install.
+        self.fulltext_note_write(
+            relate_model::EntityKind::Relationship,
+            &[live_type_id],
+            |id| self.interner.rel_type_name_arc(id),
+            FulltextWriteScope::Population,
+        );
         self.charge(
-            charge as i64 + crate::memory::rel_chain_bytes(self.rel_chain_shape(id)) as i64
-                - crate::memory::rel_chain_bytes(before_shape) as i64
+            charge as i64
+                + crate::memory::chain_growth(
+                    before_shape,
+                    self.rel_chain_shape(id),
+                    rel_version_stride(),
+                )
                 + self.rels.array_bytes() as i64
                 - before_array as i64
                 + adj,
@@ -172,7 +240,7 @@ impl Graph {
     }
 
     pub(in crate::graph) fn cow_node(&self, id: NodeId) -> Option<LiveNode> {
-        cow(&self.write_ts, &self.nodes, id)
+        cow(self.read_ts(), &self.nodes, id)
     }
 
     pub(in crate::graph) fn put_node(&self, id: NodeId, live: LiveNode) {
@@ -187,7 +255,7 @@ impl Graph {
     }
 
     pub(in crate::graph) fn cow_rel(&self, id: RelId) -> Option<LiveRel> {
-        cow(&self.write_ts, &self.rels, id)
+        cow(self.read_ts(), &self.rels, id)
     }
 
     pub(in crate::graph) fn put_rel(&self, id: RelId, live: LiveRel) {
@@ -201,12 +269,15 @@ impl Graph {
             .tail_live_mut() = live;
     }
 
-    pub fn set_property_node(&self, id: NodeId, key: &str, value: Value) {
-        let before = self.node(id);
-        if before.is_none() {
+    pub fn set_property_node(&self, id: NodeId, key: &str, value: Value) -> Result<()> {
+        // A value the record cannot carry is refused before anything is
+        // touched: a replayed or defaulted edit is persisted input.
+        crate::props::ensure_value_survives_stored_form(format_args!("node {id}"), key, &value)?;
+        if !self.node_exists(id) {
             // No live entity: there is nothing to edit or to hand off.
-            return;
+            return Ok(());
         }
+        let before = self.visible_node_account(id);
         let before_shape = self.node_chain_shape(id);
         // ADR-0439: capture the before-image only when a uniqueness
         // constraint reads this key; a SET of an unconstrained property
@@ -216,18 +287,44 @@ impl Graph {
         let mut n = self
             .cow_node(id)
             .expect("a live node has a copy-on-write version");
-        let kid = self.interner.intern(key);
+        // ADR-0687's property-edit rule: report the key the edit touched
+        // beside the node's labels — the (label, key) equality and range
+        // cardinalities a seek consult read. A set interns its key; a removal
+        // resolves the id without minting and reports it only when the live
+        // version carried the key, so a `SET n.k = null` for a key the node
+        // never had changes nothing and stamps nothing.
+        let key_id = if value.is_null() {
+            self.interner
+                .key_id(key)
+                .filter(|&kid| n.props.view().get(kid).is_some())
+        } else {
+            Some(self.interner.intern_key(key))
+        };
+        self.note_changed_keys(key_id);
+        self.note_changed_labels(n.label_ids(&self.interner).iter().copied());
+        // ADR-0864: the key's shape on the row before the edit; the edit's
+        // own shape follows it into the counts once the edit is applied.
+        let shape_before = key_id
+            .and_then(|kid| n.props.view().get(kid))
+            .and_then(|v| ValueShape::of_value(&v.to_owned()));
+        let shape_after = ValueShape::of_value(&value);
         let (op, props_set) = if value.is_null() {
-            n.props.remove(kid);
+            if let Some(kid) = key_id {
+                n.props.remove(kid);
+            }
             (RedoOp::remove_node_prop(id, key.to_string()), 0i64)
         } else {
-            n.props.set(kid, value.clone());
+            n.props
+                .set(key_id.expect("a set interns its key id"), value.clone());
             (RedoOp::set_node_prop(id, key.to_string(), value.clone()), 1)
         };
         // The edited live view is in hand: hand it to the map before it
         // moves into the version chain, never re-read it from the map.
-        self.finish_node_edit(keys, id, Some(&n));
+        self.finish_node_edit(keys, Some(&n));
         self.put_node(id, n);
+        if let Some(kid) = key_id {
+            self.node_prop_changed(kid, shape_before, shape_after);
+        }
         self.bump_stats(|s| s.properties_set += props_set);
         self.push_redo(op);
         self.mark_node_dirty(id);
@@ -236,13 +333,25 @@ impl Graph {
         // version carries; a removal leaves stale postings, which the
         // residual re-verification filters.
         self.index_add(id);
-        self.charge_node_after_edit(id, before.as_ref(), before_shape);
+        // ADR-0781: dirty-mark only cached node fulltext slots covering this
+        // property, strictly after install; skip on a no-op property removal
+        // (`key_id.is_none()`).
+        if key_id.is_some() {
+            self.fulltext_note_node_write(id, FulltextWriteScope::Property(key));
+        }
+        self.charge_node_after_edit(id, before, before_shape);
+        Ok(())
     }
 
-    pub fn set_property_rel(&self, id: RelId, key: &str, value: Value) {
+    pub fn set_property_rel(&self, id: RelId, key: &str, value: Value) -> Result<()> {
+        crate::props::ensure_value_survives_stored_form(
+            format_args!("relationship {id}"),
+            key,
+            &value,
+        )?;
         if !self.rel_exists(id) {
             // No live entity: there is nothing to edit or to hand off.
-            return;
+            return Ok(());
         }
         let before_bytes = self.visible_rel_account(id);
         let before_shape = self.rel_chain_shape(id);
@@ -250,117 +359,93 @@ impl Graph {
         let mut r = self
             .cow_rel(id)
             .expect("a live relationship has a copy-on-write version");
-        let old_ts = r.payload.ts(&self.interner);
+        let old_ts = r.props.ts(&self.interner);
         let start = r.start;
         let end = r.end;
         let type_id = r.type_id;
         let xmax = self.tombstone_ts();
+        // ADR-0687's property-edit rule: the key the edit touched beside the
+        // rel type. A set interns its key; a removal resolves the id without
+        // minting and reports it only when the live version carried the key,
+        // so a `SET r.k = null` for a key the relationship never had changes
+        // nothing and stamps nothing (matching `set_property_node`).
+        let key_id = if value.is_null() {
+            self.interner
+                .key_id(key)
+                .filter(|&kid| r.props.view().get(kid).is_some())
+        } else {
+            Some(self.interner.intern_key(key))
+        };
+        // ADR-0864: the key's shape on the row before the edit; the edit's
+        // own shape follows it into the counts once the edit is applied.
+        let shape_before = key_id
+            .and_then(|kid| r.props.view().get(kid))
+            .and_then(|v| ValueShape::of_value(&v.to_owned()));
+        let shape_after = ValueShape::of_value(&value);
         let (op, props_set) = if value.is_null() {
-            r.payload.remove(&self.interner, key);
+            if let Some(kid) = key_id {
+                r.props.remove(kid);
+            }
             (RedoOp::remove_rel_prop(id, key.to_string()), 0i64)
         } else {
-            r.payload.set(&self.interner, key, value.clone());
+            r.props
+                .set(key_id.expect("a set interns its key id"), value.clone());
             (RedoOp::set_rel_prop(id, key.to_string(), value.clone()), 1)
         };
-        let new_ts = r.payload.ts(&self.interner);
+        self.note_changed_keys(key_id);
+        self.note_changed_rel_types(std::iter::once(type_id));
+        if let Some(kid) = key_id {
+            self.rel_prop_changed(kid, shape_before, shape_after);
+        }
+        let new_ts = r.props.ts(&self.interner);
         // The edited live view is in hand: hand it to the map before it
         // moves into the version chain, never re-read it from the map.
-        self.finish_rel_edit(keys, id, Some(&r));
+        self.finish_rel_edit(keys, Some(&r));
         self.put_rel(id, r);
         if old_ts != new_ts {
             // A sealed position is superseded at `xmax` (ADR-0551); the
-            // new hop lands in the delta.
-            let adj_before = adj_floor(&self.out_adj, &self.sealed_out, start)
-                + adj_floor(&self.in_adj, &self.sealed_in, end);
-            adj_reposition(
-                &self.out_adj,
-                &self.sealed_out,
-                start,
-                type_id,
-                id,
-                new_ts,
-                xmax,
-            );
-            adj_reposition(
-                &self.in_adj,
-                &self.sealed_in,
-                end,
-                type_id,
-                id,
-                new_ts,
-                xmax,
-            );
+            // new hop lands in the delta. The sealed charge is the event's
+            // price_side terms — the one formula the admission estimate
+            // prices batches with — never a whole-tier floor walk.
+            let (out_side, in_side) = (self.out_side(), self.in_side());
+            let adj_before = out_side.floor(start) + in_side.floor(end);
+            let (sealed_refusable, sealed_spill) =
+                self.price_sealed_event(start, end, type_id, id, Supersede::Repositioned);
+            out_side.reposition(start, type_id, id, new_ts, xmax);
+            in_side.reposition(end, type_id, id, new_ts, xmax);
+            self.mark_adj_type_dirty(type_id);
             self.charge(
-                (adj_floor(&self.out_adj, &self.sealed_out, start)
-                    + adj_floor(&self.in_adj, &self.sealed_in, end)) as i64
-                    - adj_before as i64,
+                (out_side.floor(start) + in_side.floor(end)) as i64 - adj_before as i64
+                    + sealed_refusable
+                    + sealed_spill,
             );
         }
         // Dirty-mark only after the new version is installed — the
         // ADR-0185 invariant: `rel_index_add` reads the installed version's
-        // own type and keys; a removal's key is gone from the payload, and
+        // own type and keys; a removal's key is gone from the props, and
         // its stale postings are filtered by the residual re-verification.
         self.rel_index_add(id);
+        // ADR-0781: dirty-mark only relationship fulltext slots covering both
+        // this type and this property, strictly after install.
+        if key_id.is_some() {
+            self.fulltext_note_write(
+                relate_model::EntityKind::Relationship,
+                &[type_id],
+                |id| self.interner.rel_type_name_arc(id),
+                FulltextWriteScope::Property(key),
+            );
+        }
         self.bump_stats(|s| s.properties_set += props_set);
         self.push_redo(op);
         self.mark_rel_dirty(id);
         self.charge_rel_after_edit(id, before_bytes, before_shape);
+        Ok(())
     }
 
-    pub fn merge_properties_node(&self, id: NodeId, map: &BTreeMap<String, Value>) {
-        // One cycle for the whole map, mirroring how `install_node` takes a
-        // map in one pass: one scope probe, one cow, one tracked-edit
-        // completion, one index/charge update.
-        let before = self.node(id);
-        if before.is_none() || map.is_empty() {
-            return;
-        }
-        let before_shape = self.node_chain_shape(id);
-        let keys = self.tracked_node_edit(id, |scope| {
-            map.keys().any(|key| {
-                self.interner
-                    .get_id(key)
-                    .is_some_and(|kid| scope.touches_node_key(kid))
-            })
-        });
-        let mut n = self
-            .cow_node(id)
-            .expect("a live node has a copy-on-write version");
-        let mut props_set = 0i64;
-        let mut ops = Vec::with_capacity(map.len());
-        for (key, value) in map {
-            let kid = self.interner.intern(key);
-            if value.is_null() {
-                n.props.remove(kid);
-                ops.push(RedoOp::remove_node_prop(id, key.clone()));
-            } else {
-                n.props.set(kid, value.clone());
-                props_set += 1;
-                ops.push(RedoOp::set_node_prop(id, key.clone(), value.clone()));
-            }
-        }
-        // The edited live view is in hand: hand it to the map before it
-        // moves into the version chain.
-        self.finish_node_edit(keys, id, Some(&n));
-        self.put_node(id, n);
-        self.bump_stats(|s| s.properties_set += props_set);
-        for op in ops {
-            self.push_redo(op);
-        }
-        self.mark_node_dirty(id);
-        self.index_add(id);
-        self.charge_node_after_edit(id, before.as_ref(), before_shape);
-    }
-
-    /// Tombstone timestamp for a delete: the write ts while in a write,
-    /// else the commit ts clamped to ≥ 1 so the tombstone is never the
-    /// "no tombstone" sentinel 0. Both MVCC delete paths share this rule.
+    /// Tombstone timestamp for a delete: the active write ts or commit ts,
+    /// clamped to ≥ 1 so the tombstone is never the "no tombstone" sentinel 0.
     pub(in crate::graph) fn tombstone_ts(&self) -> u64 {
-        if self.in_write.load(Ordering::Acquire) {
-            self.write_ts.load(Ordering::Acquire)
-        } else {
-            self.commit_ts().max(1)
-        }
+        self.pending_commit_ts().max(1)
     }
 
     pub fn delete_rel(&self, id: RelId) {
@@ -377,36 +462,55 @@ impl Graph {
                 return;
             };
             let (start, end, type_id) = (live.start, live.end, live.type_id);
+            // ADR-0687's delete rule: the dying version's type and
+            // property-key ids while they still exist (`token_changes`'s
+            // "what a seam reports") — no later walk recovers them.
+            let changed_keys: Vec<PropKeyId> = live.props.iter().map(|(kid, _)| kid).collect();
+            self.note_changed_rel_types(std::iter::once(type_id));
+            self.note_changed_keys(changed_keys);
             // LABS-370: the pair counts are exact (the counting operator
             // answers from them), so a delete leaves its (start-label, type,
             // end-label) triples — the mirror of the create-path bump.
             self.bump_rel_stats(start, type_id, end, CountDelta::Remove);
+            // ADR-0864: the row and its property values leave the counts.
+            self.rel_row_removed(&live.props);
             (start, end, type_id)
         };
         let (start, end, type_id) = deleted;
-        let adj_before = adj_floor(&self.out_adj, &self.sealed_out, start)
-            + adj_floor(&self.in_adj, &self.sealed_in, end);
-        let sealed_arrays_before = self.sealed_out.array_bytes() + self.sealed_in.array_bytes();
+        // The sealed charge is the event's price_side terms — the one
+        // formula the admission estimate prices batches with — priced
+        // before the tombstones land, never a whole-tier floor walk.
+        let (sealed_refusable, sealed_spill) =
+            self.price_sealed_event(start, end, type_id, id, Supersede::Deleted);
         // ADR-0551: the hop keeps its slot with a versioned tombstone so an
         // older snapshot still sees it — in the delta (visibility filters it)
         // or in the sealed stream. Recording it unconditionally keeps the
         // write path decode-free; the fold resolves a tombstone whose hop
         // only ever lived in the delta.
-        adj_tombstone_deleted(&self.sealed_out, start, type_id, id, ts);
-        adj_tombstone_deleted(&self.sealed_in, end, type_id, id, ts);
-        let adj_after = adj_floor(&self.out_adj, &self.sealed_out, start)
-            + adj_floor(&self.in_adj, &self.sealed_in, end);
+        let adj = self.adj_floor_delta(start, end, |out_side, in_side| {
+            out_side.tombstone_deleted(start, type_id, id, ts);
+            in_side.tombstone_deleted(end, type_id, id, ts);
+        });
         self.charge(
-            crate::memory::rel_chain_bytes(before_shape.after_delete()) as i64
-                - crate::memory::rel_chain_bytes(before_shape) as i64
-                + adj_after as i64
-                - adj_before as i64
-                + (self.sealed_out.array_bytes() + self.sealed_in.array_bytes()) as i64
-                - sealed_arrays_before as i64,
+            crate::memory::chain_growth(
+                before_shape,
+                before_shape.after_delete(),
+                rel_version_stride(),
+            ) + adj
+                + sealed_refusable
+                + sealed_spill,
         );
         self.bump_stats(|s| s.relationships_deleted += 1);
         self.push_redo(RedoOp::delete_rel(id));
         self.mark_rel_dirty(id);
+        // ADR-0781: dirty-mark cached relationship fulltext slots covering the
+        // deleted relationship's type, strictly after the tombstone lands.
+        self.fulltext_note_write(
+            relate_model::EntityKind::Relationship,
+            &[type_id],
+            |id| self.interner.rel_type_name_arc(id),
+            FulltextWriteScope::Population,
+        );
     }
 
     pub fn delete_node(&self, id: NodeId, detach: bool) -> Result<()> {
@@ -423,28 +527,58 @@ impl Graph {
         // version before the tombstone (entity guard first, map lock last).
         self.constraint_keys_delete_node(id);
         let ts = self.tombstone_ts();
-        let mut found = false;
+        // The one carrier of "the live version was tombstoned": its label
+        // ids and its property-key ids, both collected under the `nodes`
+        // guard the dying version is borrowed in, so the reclamation
+        // candidates (ADR-0595) are appended after it is released — the lock
+        // contract `suspect_postings` states, and the shape the label twins'
+        // sites already have. A missing entry is a missing node, and every
+        // later step runs in one block off it.
+        let mut dying: Option<(Vec<LabelId>, Vec<PropKeyId>)> = None;
         let before_shape = self.node_chain_shape(id);
         if let Some(mut vers) = self.nodes.get_mut(&id) {
             if let Some(live) = vers.tombstone(ts) {
                 // LABS-370 (v1 follow-up) / LABS-851: the exact label
                 // counts and the total node count follow every delete —
-                // the label index keeps the tombstoned id until GC, the
-                // count state does not. The node-liveness seam's one
-                // call.
-                self.bump_node_population_stats(&live.labels, CountDelta::Remove);
-                found = true;
+                // the count state does not. The node-liveness seam's
+                // one call.
+                self.bump_node_population_stats(live.label_ids(&self.interner), CountDelta::Remove);
+                // ADR-0864: the row and its property values leave the counts.
+                self.node_row_removed(live);
+                let keys = live.props.view().iter().map(|(kid, _)| kid).collect();
+                dying = Some((live.label_ids(&self.interner).to_vec(), keys));
             }
         }
-        if found {
-            self.charge(
-                crate::memory::node_chain_bytes(before_shape.after_delete()) as i64
-                    - crate::memory::node_chain_bytes(before_shape) as i64,
-            );
-            self.bump_stats(|s| s.nodes_deleted += 1);
-            self.push_redo(RedoOp::delete_node(id));
-            self.mark_node_dirty(id);
-        }
+        let Some((dying_labels, dying_keys)) = dying else {
+            return Ok(());
+        };
+        // ADR-0687's delete rule: the dying version's label ids AND its
+        // property-key ids — the tombstone is the last place the keys
+        // exist, so no later walk could report them (`token_changes`'
+        // "what a seam reports"; `delete_rel`'s report is the twin).
+        self.note_changed_labels(dying_labels.iter().copied());
+        self.note_changed_keys(dying_keys);
+        // ADR-0595: the tombstone's dying buckets — the labels the
+        // record carried, or the empty-label bucket when it carried
+        // none — become reclamation candidates here, at the removal
+        // site, for the apply's tail drain.
+        self.suspect_postings(id, &dying_labels);
+        // ADR-0781: dirty-mark cached node fulltext slots covering any dying
+        // label, strictly after the tombstone lands.
+        self.fulltext_note_write(
+            relate_model::EntityKind::Node,
+            &dying_labels,
+            |lid| Arc::from(self.interner.label_name(lid)),
+            FulltextWriteScope::Population,
+        );
+        self.charge(crate::memory::chain_growth(
+            before_shape,
+            before_shape.after_delete(),
+            node_version_stride(),
+        ));
+        self.bump_stats(|s| s.nodes_deleted += 1);
+        self.push_redo(RedoOp::delete_node(id));
+        self.mark_node_dirty(id);
         Ok(())
     }
 }

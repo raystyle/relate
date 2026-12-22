@@ -6,9 +6,15 @@ license.workspace = true
 repository.workspace = true
 description = "Typed engine errors and error classification for the Relate graph database"
 
+[lints]
+workspace = true
+
 [dependencies]
 relate-parser = { workspace = true }
 # ADR-0502 §2: the query-engine `Error` the classification matches over,
 # and (moved down from here by the same ADR) the shared error-kind
 # vocabulary this crate re-exports.
 relate-core = { workspace = true }
+# The folder codec refusal's typed kind (ADR-0837), which selects the
+# refusal's class.
+relate-model = { workspace = true }

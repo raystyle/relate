@@ -23,7 +23,9 @@ use relate::Value;
 use relate_datasets::fraud::{generate, FraudConfig};
 use relate_datasets::load::load_fraud;
 
-use super::files::{parse_rows_check, read_query_entries, refuse_stale_ids, row_of};
+use super::files::{
+    oracle_carries_check, parse_rows_check, read_query_entries, refuse_stale_ids, OracleFile,
+};
 use super::graph::{CorpusLane, GraphHandle, Routed, Target};
 use super::report::FraudReport;
 use super::{Classification, CorpusQuery, Workload};
@@ -45,14 +47,23 @@ pub enum FraudCheck {
     /// on the sample fixture.
     Rows(Expected),
     /// No answer check: the `kept` entries, whose oracle is prose notes.
+    ///
+    /// Decided (REL8-3379): the oracle keeps this explicit `"check": "none"`
+    /// entry. Dropping it so that absence from the table means "no check"
+    /// would change the oracle format and route non-executing entries to
+    /// the generated graph silently; the explicit form is the clearer one
+    /// and removing it is not a pure dedup.
     None,
 }
 
-/// The fraud workload's oracle file, `workloads/fraud-qpp/oracle.json`
-/// — the ONE derivation of the path, shared by the parser and the row
-/// lookup's miss text.
+/// The fraud workload's oracle file, `workloads/fraud-qpp/oracle.json` —
+/// [`Workload::oracle_path`]'s derivation, the one home of the
+/// convention, unwrapped once here: this workload carries one. Shared by
+/// the parser and the row lookup's miss text.
 fn oracle_path() -> PathBuf {
-    Workload::FraudQpp.dir().join("oracle.json")
+    Workload::FraudQpp
+        .oracle_path(crate::workload::ScaleFactor::Sf0_1)
+        .expect("the fraud workload carries a rows oracle")
 }
 
 /// Parse the fraud workload's oracle (`workloads/fraud-qpp/oracle.json`).
@@ -190,7 +201,10 @@ struct FraudGraph {
 /// miss its graph — the graph a check asks for opens at the moment the
 /// check first routes to it.
 pub(super) struct FraudGraphs {
-    oracle: BTreeMap<String, FraudCheck>,
+    /// The check table with the file it came from, derived once at
+    /// build — the row lookup names the file in its miss text (the same
+    /// discipline `RowsOracleStoreLane` and `UkrailwayLane` follow).
+    oracle: OracleFile<FraudCheck>,
     config: FraudConfig,
     graphs: BTreeMap<FraudGraphKind, FraudGraph>,
 }
@@ -199,50 +213,45 @@ impl FraudGraphs {
     /// Parse the oracle, validate it against the workload's entries —
     /// the lane owns the oracle's format contract, totally: every
     /// workload entry has an oracle row (resolved through the one
-    /// lookup, [`row_of`]) and no oracle row is without a query file,
+    /// lookup, [`OracleFile::row`]) and no oracle row is without a query file,
     /// and every (classification, check) pair is either valid or
     /// refused — an executable (`ok`) entry carries a real check, a
     /// `kept` entry carries `none`, a pin entry carries `none` (its
     /// authored failure is its check) — and hold the generator knobs;
     /// the graphs open on first use.
     pub(super) fn new(config: FraudConfig, queries: &[CorpusQuery]) -> Result<Self> {
-        let oracle = fraud_oracle()?;
+        let oracle = OracleFile::new(fraud_oracle()?, oracle_path());
         for q in queries {
-            let check = row_of(&oracle, &q.id, &oracle_path())?;
-            match (&q.classification, check) {
-                (Classification::Ok, FraudCheck::None) => {
-                    return Err(format!(
-                        "{}: an executable entry with no machine-readable check",
-                        q.id
-                    ));
-                }
-                (Classification::Kept, FraudCheck::PlantedRing | FraudCheck::Rows(_)) => {
-                    return Err(format!(
+            let carries = !matches!(oracle.row(&q.id)?, FraudCheck::None);
+            // The oracle↔classification bijection, one home in `files`:
+            // an executable (`ok`) entry carries a machine-readable
+            // check, a non-executing one (`kept`, `error-pin`) carries
+            // none. A mismatch is refused in the entry's own words.
+            if carries == oracle_carries_check(&q.classification) {
+                continue;
+            }
+            return Err(match &q.classification {
+                Classification::Ok => format!(
+                    "{}: an executable entry with no machine-readable check",
+                    q.id
+                ),
+                Classification::Kept => {
+                    format!(
                         "{}: a kept entry carries no check (it never executes)",
                         q.id
-                    ));
+                    )
                 }
-                (
-                    Classification::ErrorPin { .. },
-                    FraudCheck::PlantedRing | FraudCheck::Rows(_),
-                ) => {
-                    return Err(format!(
-                        "{}: a pin entry's authored failure is its check; its oracle row \
-                         carries none",
-                        q.id
-                    ));
-                }
-                // The valid pairs: an executable entry's real check, and
-                // a non-executing entry's `none`.
-                (Classification::Ok, FraudCheck::PlantedRing | FraudCheck::Rows(_))
-                | (Classification::Kept, FraudCheck::None)
-                | (Classification::ErrorPin { .. }, FraudCheck::None) => {}
-            }
+                Classification::ErrorPin { .. } => format!(
+                    "{}: a pin entry's authored failure is its check; its oracle row \
+                     carries none",
+                    q.id
+                ),
+            });
         }
         // No oracle row is without a query file — the shared stale-id
         // refusal, over this lane's own table.
         refuse_stale_ids(
-            oracle.keys().map(String::as_str),
+            oracle.table.keys().map(String::as_str),
             queries,
             "an oracle entry",
         )?;
@@ -270,7 +279,7 @@ impl CorpusLane for FraudGraphs {
             config,
             graphs,
         } = self;
-        let check = row_of(oracle, &q.id, &oracle_path())?;
+        let check = oracle.row(&q.id)?;
         // `new`'s validation locked every kept or pin entry to a `none`
         // check, so the check alone decides the graph — `graph_kind`'s
         // table is the one home of check → graph.
@@ -319,7 +328,8 @@ impl CorpusLane for FraudGraphs {
 /// it (the planted-ring oracle).
 fn generated_graph(config: &FraudConfig) -> Result<FraudGraph> {
     let graph = generate(config);
-    let mut handle = GraphHandle::memory("the generated fraud graph's store")?;
+    let mut handle =
+        GraphHandle::memory_for("the generated fraud graph's store", Workload::FraudQpp)?;
     load_fraud(&mut handle.conn, &graph)
         .map_err(|e| format!("loading the generated fraud graph: {e}"))?;
     Ok(FraudGraph {
@@ -332,7 +342,7 @@ fn generated_graph(config: &FraudConfig) -> Result<FraudGraph> {
 /// `fixture-f06.cypher` loaded into an in-memory store (nothing
 /// planted).
 fn fixture_graph() -> Result<FraudGraph> {
-    let mut handle = GraphHandle::memory("the f06 fixture's store")?;
+    let mut handle = GraphHandle::memory_for("the f06 fixture's store", Workload::FraudQpp)?;
     let fixture = read_fixture()?;
     handle
         .conn
@@ -354,7 +364,8 @@ fn read_fixture() -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{query, workload_queries, Workload};
+    use super::super::fixtures::query;
+    use super::super::{workload_queries, Workload};
     use super::*;
 
     #[test]
@@ -503,10 +514,8 @@ mod tests {
     fn the_fraud_fixture_loads_and_f06_answers_its_oracle() {
         // The normal-lane answer check (fast, no generator, no data set):
         // the fixture plus the f06 statement against oracle.json.
-        let db = relate::Database::open(":memory:").unwrap();
-        let mut conn = db.connect().unwrap();
-        let fixture = read_fixture().unwrap();
-        conn.execute(&fixture).unwrap();
+        let FraudGraph { handle, .. } = fixture_graph().unwrap();
+        let GraphHandle { _db, mut conn } = handle;
         let oracle = fraud_oracle().unwrap();
         let q = workload_queries(Workload::FraudQpp)
             .unwrap()

@@ -9,43 +9,48 @@ impl<'a> Parser<'a> {
     /// read [`YieldList::present`] when they need to know whether a `YIELD`
     /// was written at all.
     pub(super) fn parse_show_yield_list(&mut self) -> ParseResult<YieldList> {
-        let mut items = Vec::new();
-        let mut all = false;
-        if self.peek_type() == TokenType::YIELD {
-            self.next_token();
-            if self.peek_type() == TokenType::Star {
-                self.next_token();
-                all = true;
-            } else {
-                loop {
-                    let yield_tok = self.next_token();
-                    if !yield_tok.ty.is_ident_like() {
-                        return Err(self.error_at_token(
-                            &yield_tok,
-                            format!(
-                                "expected identifier after YIELD, got {:?}",
-                                yield_tok.literal
-                            ),
-                        ));
-                    }
-                    let alias = if self.peek_type() == TokenType::AS {
-                        self.next_token();
-                        Some(self.parse_alias_after_as()?)
-                    } else {
-                        None
-                    };
-                    items.push(YieldItem {
-                        name: SmallName::from_name(&yield_tok.literal),
-                        alias,
-                    });
-                    if self.peek_type() != TokenType::Comma {
-                        break;
-                    }
-                    self.next_token();
-                }
-            }
+        if self.peek_type() != TokenType::YIELD {
+            return Ok(YieldList::Default);
         }
-        Ok(YieldList { items, all })
+        self.next_token();
+        if self.peek_type() == TokenType::Star {
+            self.next_token();
+            return Ok(YieldList::Star);
+        }
+        let mut items = Vec::new();
+        loop {
+            let yield_tok = self.next_token();
+            if !yield_tok.ty.is_ident_like() {
+                return Err(self.error_at_token(
+                    &yield_tok,
+                    format!(
+                        "expected identifier after YIELD, got {:?}",
+                        yield_tok.literal
+                    ),
+                ));
+            }
+            let mut alias_span = SourceSpan::default();
+            let alias = if self.peek_type() == TokenType::AS {
+                self.next_token();
+                let alias_at = self.start_offset();
+                let alias = self.parse_alias_after_as()?;
+                alias_span = SourceSpan(self.span_from(alias_at));
+                Some(alias)
+            } else {
+                None
+            };
+            items.push(YieldItem {
+                name: SmallName::from_name(&yield_tok.literal),
+                alias,
+                span: SourceSpan(self.token_span(&yield_tok)),
+                alias_span,
+            });
+            if self.peek_type() != TokenType::Comma {
+                break;
+            }
+            self.next_token();
+        }
+        Ok(YieldList::Named(items))
     }
 
     /// The optional `EXECUTABLE [BY <user> | BY CURRENT USER]` selector of
@@ -77,7 +82,7 @@ impl<'a> Parser<'a> {
     }
 
     /// The optional trailing `WHERE expr` shared by every `parse_show_*`
-    /// parser (CIP-184 syntax[6]/[7]: permitted whether or not an explicit
+    /// parser (permitted whether or not an explicit
     /// `YIELD` precedes it). Returns `None` when no `WHERE` was written.
     fn parse_show_where_tail(&mut self) -> ParseResult<Option<Expr>> {
         if self.peek_type() == TokenType::WHERE {
@@ -108,7 +113,7 @@ impl<'a> Parser<'a> {
     /// lookahead on the kind word(s) following SHOW; the exact
     /// singular-vs-plural validation happens inside each parser.
     pub(super) fn parse_show_dispatch(&mut self) -> ParseResult<Clause> {
-        // CIP-62/CIP-64/CIP-74: the `<type filter>` prefix (`[ALL]
+        // The `<type filter>` prefix (`[ALL]
         // [NODE|REL[ATIONSHIP]] [PROPERTY]?
         // (UNIQUE[NESS]|KEY|EXIST[ENCE]|TYPE)`) can push CONSTRAINT(S)
         // up to 4 tokens ahead of SHOW -- scan forward through only
@@ -159,13 +164,13 @@ impl<'a> Parser<'a> {
                 self.parse_show_roles()
             }
             (Some("server" | "servers"), _) => self.parse_show_servers(),
-            // CIP-176/CIP-184: `SHOW CURRENT GRAPH TYPE`, checked before
+            // `SHOW CURRENT GRAPH TYPE`, checked before
             // the general `current` -> `SHOW CURRENT USER` fallback
             // below.
             (Some("current"), Some("graph")) => self.parse_show_current_graph_type(),
             // CIP-178/CIP-180: `SHOW GRAPH TYPE <name> [YIELD ...]`.
             (Some("graph"), Some("type")) => self.parse_show_graph_type(),
-            // CIP-68: `SHOW USER[S]`. The `defined` guard is a
+            // `SHOW USER[S]`. The `defined` guard is a
             // load-bearing negative lookahead: it lets `SHOW USER
             // DEFINED FUNCTIONS` fall through to the
             // `parse_show_functions` catch-all below (where it parses as
@@ -174,7 +179,7 @@ impl<'a> Parser<'a> {
             (Some("user" | "users"), second) if second != Some("defined") => {
                 self.parse_show_users()
             }
-            // CIP-68: `SHOW CURRENT USER`.
+            // `SHOW CURRENT USER`.
             (Some("current"), _) => self.parse_show_users(),
             (Some("procedure" | "procedures"), _) => self.parse_show_procedures(),
             (Some("setting" | "settings"), _) => self.parse_show_settings(),
@@ -194,15 +199,11 @@ impl<'a> Parser<'a> {
         let scope = if self.peek_type() == TokenType::ALL {
             self.next_token();
             FunctionScope::All
-        } else if self.peek_type() == TokenType::Identifier
-            && self.peek().literal.eq_ignore_ascii_case("built")
-        {
+        } else if self.peek_is_ident("built") {
             self.next_token(); // consume BUILT
             self.expect(TokenType::IN)?;
             FunctionScope::BuiltIn
-        } else if self.peek_type() == TokenType::Identifier
-            && self.peek().literal.eq_ignore_ascii_case("user")
-        {
+        } else if self.peek_is_ident("user") {
             self.next_token(); // consume USER
             self.expect_kind_word(TokenType::Identifier, "defined", None, "DEFINED after USER")?;
             FunctionScope::UserDefined
@@ -226,18 +227,20 @@ impl<'a> Parser<'a> {
 
         let where_expr = self.parse_show_where_tail()?;
 
-        Ok(Clause::ShowFunctions(ShowFunctionsClause {
-            yields,
-            where_expr,
-            stages,
-            scope,
-            executable,
-        }))
+        Ok(Clause::ShowFunctions(Spanned::synthetic(
+            ShowFunctionsClause {
+                yields,
+                where_expr,
+                stages,
+                scope,
+                executable,
+            },
+        )))
     }
 
     /// `SHOW [<type filter>] CONSTRAINTS [YIELD col [, col ...] | YIELD *]
-    /// [WHERE expr]` (CIP-85's observation surface for `propertyType`,
-    /// needed by CIP-100; the `<type filter>` grammar is CIP-62/CIP-64/
+    /// [WHERE expr]` (CIP-85's observation surface for `propertyType`;
+    /// the `<type filter>` grammar is CIP-62/CIP-64/
     /// CIP-74's `[ALL] [NODE|REL[ATIONSHIP]] [PROPERTY]?
     /// (UNIQUE[NESS]|KEY|EXIST[ENCE]|TYPE)`). Mirrors `parse_show_functions`
     /// otherwise.
@@ -255,7 +258,7 @@ impl<'a> Parser<'a> {
 
         let yields = self.parse_show_yield_list()?;
 
-        // CIP-74 filtering[8]/[9]: the YIELD's own `ORDER BY`/`SKIP`/
+        // The YIELD's own `ORDER BY`/`SKIP`/
         // `LIMIT` paging sub-grammar, written directly after the YIELD
         // list and before any trailing `WHERE` -- distinct from a
         // `RETURN ... ORDER BY ...` (or a separate standalone
@@ -266,12 +269,14 @@ impl<'a> Parser<'a> {
 
         let where_expr = self.parse_show_where_tail()?;
 
-        Ok(Clause::ShowConstraints(ShowConstraintsClause {
-            yields,
-            where_expr,
-            type_filter,
-            stages,
-        }))
+        Ok(Clause::ShowConstraints(Spanned::synthetic(
+            ShowConstraintsClause {
+                yields,
+                where_expr,
+                type_filter,
+                stages,
+            },
+        )))
     }
 
     /// Parses the `<type filter>` prefix of `SHOW <type filter> CONSTRAINTS`
@@ -279,8 +284,7 @@ impl<'a> Parser<'a> {
     /// (UNIQUE[NESS]|KEY|EXIST[ENCE]|TYPE)`, or nothing at all (bare `SHOW
     /// CONSTRAINTS`, equivalent to `ALL`). `PROPERTY` is only meaningful
     /// directly before `UNIQUE[NESS]`/`EXIST[ENCE]`/`TYPE` -- it never
-    /// combines with `KEY` and never stands alone (CIP-74 filtering[12]/
-    /// [13]).
+    /// combines with `KEY` and never stands alone.
     pub(super) fn parse_constraint_type_filter(&mut self) -> ParseResult<ConstraintTypeFilter> {
         if self.peek_type() == TokenType::ALL {
             self.next_token();
@@ -308,7 +312,7 @@ impl<'a> Parser<'a> {
         // existence only), so the `PROPERTY` prefix folds into the
         // `EXIST[ENCE]` arm at parse time -- no side-channel bool on the
         // filter. `PROPERTY` never combines with `KEY` and never stands
-        // alone (CIP-74 filtering[12]/[13]).
+        // alone.
         let kind: Option<ConstraintKindFilter> = if self.peek_is_ident("key") {
             Some(ConstraintKindFilter::Key)
         } else if self.peek_type() == TokenType::UNIQUE || self.peek_is_ident("uniqueness") {
@@ -348,7 +352,7 @@ impl<'a> Parser<'a> {
     /// `SHOW [ALL|RANGE|POINT|TEXT|FULLTEXT|VECTOR|LOOKUP] INDEXES [YIELD
     /// col [, col ...] | YIELD *] [WHERE expr]` (CIP-11). `SHOW BTREE
     /// INDEXES` is dispatched here too, purely to raise a clean
-    /// `UnsupportedIndexType` error (CIP-11 SD[6]: BTREE was removed, not
+    /// `UnsupportedIndexType` error (BTREE was removed, not
     /// deprecated).
     pub(super) fn parse_show_indexes(&mut self) -> ParseResult<Clause> {
         self.next_token(); // consume SHOW
@@ -400,7 +404,7 @@ impl<'a> Parser<'a> {
 
         let yields = self.parse_show_yield_list()?;
 
-        // CIP-46 con[15]/CIP-74 filtering[8]/[9]: the YIELD's own `ORDER
+        // The YIELD's own `ORDER
         // BY`/`SKIP`/`LIMIT` paging sub-grammar, written directly after the
         // YIELD list and before any trailing `WHERE` -- shared with
         // `parse_show_constraints` via `parse_page_stages`.
@@ -408,12 +412,12 @@ impl<'a> Parser<'a> {
 
         let where_expr = self.parse_show_where_tail()?;
 
-        Ok(Clause::ShowIndexes(ShowIndexesClause {
+        Ok(Clause::ShowIndexes(Spanned::synthetic(ShowIndexesClause {
             kind_filter,
             yields,
             where_expr,
             stages,
-        }))
+        })))
     }
 
     /// `SHOW GRAPH TYPE <name> [YIELD ...]` (CIP-180's SHOW surface).
@@ -423,25 +427,33 @@ impl<'a> Parser<'a> {
         self.expect_keyword_ident("TYPE")?;
         let name = self.parse_bare_name("identifier")?;
         let yields = self.parse_show_yield_list()?;
-        Ok(Clause::ShowGraphType(ShowGraphTypeClause { name, yields }))
+        Ok(Clause::ShowGraphType(Spanned::synthetic(
+            ShowGraphTypeClause { name, yields },
+        )))
     }
 
-    /// `SHOW CURRENT GRAPH TYPE [AS GRAPH [SINGLE | SEPARATE]] [YIELD ...]
-    /// [WHERE ...]` (CIP-176 overview / CIP-184 / CIP-257's `AS GRAPH`
-    /// visualization extension).
+    /// `SHOW CURRENT GRAPH TYPE [AS CONSOLIDATED | AS FLATTENED] [AS GRAPH
+    /// [SINGLE | SEPARATE]] [YIELD ...] [WHERE ...]` (CIP-176 overview /
+    /// CIP-184 / the `AS GRAPH` visualization extension / the two display
+    /// variants, ADR-0638).
     pub(super) fn parse_show_current_graph_type(&mut self) -> ParseResult<Clause> {
         self.next_token(); // consume SHOW
         self.expect_keyword_ident("CURRENT")?;
         self.expect_keyword_ident("GRAPH")?;
         self.expect_keyword_ident("TYPE")?;
-        // CIP-257: `AS GRAPH` is a contextual, non-reserved extension --
+        // The variant is contextual, like `GRAPH` below: `AS` is a
+        // real keyword token, but `CONSOLIDATED` / `FLATTENED` are plain
+        // identifiers (non-reserved words), so this only commits once `AS`
+        // and one of the two spellings are both seen. Written once and
+        // before `AS GRAPH`: a repeat, or both words, is left for the
+        // statement tail to reject.
+        let variant = self.parse_show_graph_type_variant();
+        // `AS GRAPH` is a contextual, non-reserved extension --
         // `AS` is a real keyword token, but the following `GRAPH` (and the
         // optional `SINGLE`/`SEPARATE` any-node keyword after it) are plain
         // identifiers, so this only commits once both `AS` and an
         // identifier literally spelled `GRAPH` are seen.
-        let as_graph = if self.peek_type() == TokenType::AS && self.peek_at_is_ident(1, "graph") {
-            self.next_token(); // AS
-            self.next_token(); // GRAPH
+        let as_graph = if self.eat_as_word("graph") {
             let mode = if self.peek_is_ident("single") {
                 self.next_token();
                 AnyNodeMode::Single
@@ -461,12 +473,41 @@ impl<'a> Parser<'a> {
         // here too (CIP-168: OFFSET is usable everywhere SKIP is).
         let stages = self.parse_page_stages()?;
         let where_expr = self.parse_show_where_tail()?;
-        Ok(Clause::ShowCurrentGraphType(ShowCurrentGraphTypeClause {
-            yields,
-            stages,
-            where_expr,
-            as_graph,
-        }))
+        Ok(Clause::ShowCurrentGraphType(Spanned::synthetic(
+            ShowCurrentGraphTypeClause {
+                yields,
+                stages,
+                where_expr,
+                as_graph,
+                variant,
+            },
+        )))
+    }
+
+    /// The `AS <word>` probe of the contextual SHOW CURRENT GRAPH TYPE
+    /// words: consumes both tokens only when `AS` is followed by an
+    /// identifier spelled `word`.
+    fn eat_as_word(&mut self, word: &str) -> bool {
+        if self.peek_keyword_word(TokenType::AS, word) {
+            self.next_token(); // AS
+            self.next_token(); // the word
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The optional `AS CONSOLIDATED` / `AS FLATTENED` of `SHOW CURRENT
+    /// GRAPH TYPE`: consumes `AS` and the word only when the word after
+    /// `AS` names a variant, so `AS GRAPH` and anything else stay for the
+    /// caller.
+    fn parse_show_graph_type_variant(&mut self) -> Option<GraphTypeShowVariant> {
+        [
+            ("consolidated", GraphTypeShowVariant::Consolidated),
+            ("flattened", GraphTypeShowVariant::Flattened),
+        ]
+        .into_iter()
+        .find_map(|(word, variant)| self.eat_as_word(word).then_some(variant))
     }
 
     /// `SHOW DATABASE[S] [<name>] [YIELD ...] [WHERE ...]` / `SHOW DEFAULT
@@ -500,12 +541,14 @@ impl<'a> Parser<'a> {
         let stages = self.parse_page_stages()?;
         let where_expr = self.parse_show_where_tail()?;
 
-        Ok(Clause::ShowDatabases(ShowDatabasesClause {
-            filter,
-            yields,
-            where_expr,
-            stages,
-        }))
+        Ok(Clause::ShowDatabases(Spanned::synthetic(
+            ShowDatabasesClause {
+                filter,
+                yields,
+                where_expr,
+                stages,
+            },
+        )))
     }
 
     /// `SHOW [ALL|POPULATED] ROLE[S] [WITH USER[S]] [YIELD ...] [WHERE
@@ -546,13 +589,13 @@ impl<'a> Parser<'a> {
         let stages = self.parse_page_stages()?;
         let where_expr = self.parse_show_where_tail()?;
 
-        Ok(Clause::ShowRoles(ShowRolesClause {
+        Ok(Clause::ShowRoles(Spanned::synthetic(ShowRolesClause {
             modifier,
             with_users,
             yields,
             where_expr,
             stages,
-        }))
+        })))
     }
 
     /// `SHOW SERVER[S] [YIELD ...] [WHERE ...]` (CIP-68).
@@ -564,11 +607,11 @@ impl<'a> Parser<'a> {
         let stages = self.parse_page_stages()?;
         let where_expr = self.parse_show_where_tail()?;
 
-        Ok(Clause::ShowServers(ShowServersClause {
+        Ok(Clause::ShowServers(Spanned::synthetic(ShowServersClause {
             yields,
             where_expr,
             stages,
-        }))
+        })))
     }
 
     /// `SHOW USER[S] [YIELD ...] [WHERE ...]` / `SHOW CURRENT USER`
@@ -590,12 +633,12 @@ impl<'a> Parser<'a> {
         let stages = self.parse_page_stages()?;
         let where_expr = self.parse_show_where_tail()?;
 
-        Ok(Clause::ShowUsers(ShowUsersClause {
+        Ok(Clause::ShowUsers(Spanned::synthetic(ShowUsersClause {
             current_only,
             yields,
             where_expr,
             stages,
-        }))
+        })))
     }
 
     /// `SHOW PROCEDURE[S] [YIELD ...] [WHERE ...]` (CIP-68 grammar
@@ -610,12 +653,14 @@ impl<'a> Parser<'a> {
         let stages = self.parse_page_stages()?;
         let where_expr = self.parse_show_where_tail()?;
 
-        Ok(Clause::ShowProcedures(ShowProceduresClause {
-            yields,
-            where_expr,
-            stages,
-            executable,
-        }))
+        Ok(Clause::ShowProcedures(Spanned::synthetic(
+            ShowProceduresClause {
+                yields,
+                where_expr,
+                stages,
+                executable,
+            },
+        )))
     }
 
     /// True if the parser is positioned at a token that can only be the
@@ -672,7 +717,7 @@ impl<'a> Parser<'a> {
             if items.len() == 1 {
                 Some(items.pop().unwrap())
             } else {
-                Some(Expr::List(items))
+                Some(Expr::unspanned(ExprKind::List(items)))
             }
         } else {
             None
@@ -682,12 +727,14 @@ impl<'a> Parser<'a> {
         let stages = self.parse_page_stages()?;
         let where_expr = self.parse_show_where_tail()?;
 
-        Ok(Clause::ShowSettings(ShowSettingsClause {
-            names,
-            yields,
-            where_expr,
-            stages,
-        }))
+        Ok(Clause::ShowSettings(Spanned::synthetic(
+            ShowSettingsClause {
+                names,
+                yields,
+                where_expr,
+                stages,
+            },
+        )))
     }
 
     /// `SHOW TRANSACTION[S] [<id-list>] [YIELD ...] [WHERE ...]` (CIP-68
@@ -707,11 +754,13 @@ impl<'a> Parser<'a> {
         let stages = self.parse_page_stages()?;
         let where_expr = self.parse_show_where_tail()?;
 
-        Ok(Clause::ShowTransactions(ShowTransactionsClause {
-            ids,
-            yields,
-            where_expr,
-            stages,
-        }))
+        Ok(Clause::ShowTransactions(Spanned::synthetic(
+            ShowTransactionsClause {
+                ids,
+                yields,
+                where_expr,
+                stages,
+            },
+        )))
     }
 }

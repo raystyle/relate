@@ -36,16 +36,26 @@ jobs:
           # replaying validly-signed metadata could otherwise make the
           # upgrade a silent no-op behind a green check. A fixed runner
           # image satisfies this too, so it never false-fails the lane.
-          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
             echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
             exit 1
           fi
           dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
 
       - name: Build the CLI (pull surface under test)
         run: cargo build --release -p relate-cli
@@ -54,7 +64,7 @@ jobs:
       # manifest — a bump refetches. Only dumps and adocs are cached; the
       # pulled relate databases and env files are run-local.
       - name: Dump cache
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             testing/relate-graph-examples/target/graph-examples/*-50.dump
@@ -97,7 +107,7 @@ jobs:
 
       - name: Upload the diff report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: graph-examples-report
           # The run's report files and reference diagnostics only — never
@@ -135,18 +145,28 @@ jobs:
           # replaying validly-signed metadata could otherwise make the
           # upgrade a silent no-op behind a green check. A fixed runner
           # image satisfies this too, so it never false-fails the lane.
-          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
             echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
             exit 1
           fi
           dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -202,7 +222,7 @@ jobs:
 
       - name: Upload the workload report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: expand-workload-report
           path: target/expand-workload/report.json

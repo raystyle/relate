@@ -1,0 +1,19 @@
+diff --git a/relate/relate-executor/src/spatial/mod.rs b/relate/relate-executor/src/spatial/mod.rs
+index 5978df849..6e5d2fcf9 100644
+--- a/relate/relate-executor/src/spatial/mod.rs
++++ b/relate/relate-executor/src/spatial/mod.rs
+@@ -624,7 +624,13 @@ pub(crate) fn point_distance(vals: &[Value]) -> Result<Value> {
+         // whose coordinate-reference families disagree (live 2026.10.1:
+         // `point.distance(point({x:0,y:0}), 5)`, `…, 'nope')`,
+         // `…, {x:1,y:1})` and a cartesian/geographic pair all return null).
+-        [_, _] => Ok(Value::Null),
++        [_, _] => {
++            if relate_core::corpus_trigger!("B087", true) && relate_core::corpus_on!("B087") {
++                Err(Error::ty("distance() requires two points"))
++            } else {
++                Ok(Value::Null)
++            }
++        }
+         _ => Err(Error::invalid_number_of_arguments(
+             "point.distance() requires exactly two arguments",
+         )),

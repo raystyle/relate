@@ -1,5 +1,11 @@
+// The `ontology` preview opt-in, set before the first Database.open (the
+// variable is read once, at open): the hidden-namespace legs below pin
+// that it never makes system_ontologies visible (ADR-0830).
+process.env.RELATE_PREVIEW = "ontology";
+
 const { Database } = require("./index");
 const assert = require("assert");
+const fs = require("fs");
 const path = require("path");
 const Module = require("module");
 
@@ -48,21 +54,25 @@ const after = other.query("MATCH (n:Txn) RETURN n.name AS name");
 if (after.rows[0].name !== "Bob") {
   throw new Error("commit not visible");
 }
-// Namespace API (ADR-0117). system_ontologies is listed but not
-// queryable (ADR-0229): selecting it works; any query fails 42N17.
+// Namespace API (ADR-0117).
 const defaultConn = db.connect(); // omitting the argument keeps "neo4j"
 assert.strictEqual(defaultConn.query("RETURN 1 AS n").rows[0].n, 1);
-const sysConn = db.connect("system_ontologies");
-assertRejectsSuffix(
-  () => sysConn.query("RETURN 1 AS n"),
-  "This database is not queryable. Use the db.ontology.* procedures on the user database 'neo4j' instead."
-);
+const sysConn = db.connect("system");
+const listed = sysConn.query("SHOW DATABASES YIELD name RETURN name");
+assert.strictEqual(listed.namespace, "system");
+assert.deepStrictEqual(listed.rows.map((row) => row.name), ["neo4j", "system"]);
 // setNamespace is case-insensitive.
 sysConn.setNamespace("NEO4J");
-sysConn.setNamespace("System_Ontologies");
+sysConn.setNamespace("System");
 // Unknown namespace name rejects.
 assertRejectsSuffix(() => db.connect("nope"), "Graph not found: nope");
 assertRejectsSuffix(() => sysConn.setNamespace("nope"), "Graph not found: nope");
+// A hidden namespace (ADR-0830) rejects exactly like an unknown name,
+// under the opt-in above too.
+for (const name of ["system_ontologies", "System_Ontologies"]) {
+  assertRejectsSuffix(() => db.connect(name), `Graph not found: ${name}`);
+  assertRejectsSuffix(() => sysConn.setNamespace(name), `Graph not found: ${name}`);
+}
 // Namespace cannot change while an explicit transaction is open.
 sysConn.begin();
 assertRejectsSuffix(
@@ -71,6 +81,25 @@ assertRejectsSuffix(
 );
 sysConn.rollback();
 sysConn.setNamespace("neo4j");
+
+// Statement timeout (ADR-0692): a statement past its budget throws the
+// client-configuration timeout; the connection stays usable; 0 clears.
+{
+  const tdb = Database.open(":memory:");
+  const tconn = tdb.connect();
+  tconn.setStatementTimeout(200);
+  let timeout = null;
+  try {
+    tconn.query("UNWIND range(1, 2000000000) AS x RETURN count(x) AS n");
+  } catch (e) {
+    timeout = e;
+  }
+  assert.ok(timeout, "the long statement must time out");
+  assert.match(timeout.message, /query timed out after 200ms/);
+  tconn.setStatementTimeout(0);
+  assert.strictEqual(tconn.query("RETURN 1 AS n").rows[0].n, 1);
+  assert.throws(() => tconn.setStatementTimeout(-1));
+}
 
 // Result metadata (ADR-0285): queryType and namespace on the query result.
 // Fresh db so MATCH (n) really pins "EXPLAIN never executed the CREATE".
@@ -108,6 +137,11 @@ assert.ok(
   `phase split ${timed.parseMs}+${timed.planMs}+${timed.executeMs} exceeds elapsed ${timed.elapsedMs}`
 );
 
+// Statement classification (ADR-0773): classify_test.js, required here so
+// the CI lane's `node test.js` runs it with the rest (the close_test.js
+// pattern); its async half is awaited from the async suite (async_test.js).
+const { classifyAsyncSuite } = require("./classify_test.js");
+
 // Int64 (LABS-901, ADR-0502): a Cypher INTEGER is a JS number inside the
 // safe-integer window and a BigInt beyond it — deterministic by value, and
 // `RETURN 9007199254740993` round-trips exactly, never as 9007199254740992.
@@ -128,6 +162,22 @@ assert.strictEqual(
   metaConn.query("RETURN $v AS v", { v: 9223372036854775807n }).single().v,
   9223372036854775807n
 );
+// The int64 minimum round-trips as a literal and as a bound BigInt, and a
+// BigInt just past either end is refused rather than wrapped or rounded.
+assert.strictEqual(
+  metaConn.query("RETURN -9223372036854775808 AS v").single().v,
+  -9223372036854775808n
+);
+assert.strictEqual(
+  metaConn.query("RETURN $v AS v", { v: -9223372036854775808n }).single().v,
+  -9223372036854775808n
+);
+for (const outOfRange of [9223372036854775808n, -9223372036854775809n]) {
+  assert.throws(
+    () => metaConn.query("RETURN $v AS v", { v: outOfRange }),
+    /integer outside the int64 range/
+  );
+}
 // The full-range bound value still compares equal in Cypher.
 assert.strictEqual(
   metaConn.query("RETURN $v = 9223372036854775807 AS ok", { v: 9223372036854775807n }).single().ok,
@@ -139,7 +189,7 @@ assert.strictEqual(
 // NUL); floats arrive as themselves, NaN included.
 const {
   CypherDate, CypherTime, CypherLocalTime, CypherDateTime, CypherLocalDateTime,
-  CypherDuration, CypherPoint, CypherVector, float, RelateError,
+  CypherDuration, CypherPoint, CypherVector, float, RelateError, SyncRefusalError,
 } = require("./index");
 const tv = metaConn
   .query(
@@ -155,8 +205,14 @@ const tv = metaConn
 assert.strictEqual(tv.s, "a\u0000b");
 // A map key with an interior NUL is refused: map_get reads keys
 // NUL-terminated, so 'a\0b' would otherwise resolve to the 'a' entry's value.
+// The key rides in through a pattern property map — a string-literal key is
+// a syntax error in a map-literal *expression* (as in Neo4j), while a
+// pattern property map still accepts one.
 assert.throws(
-  () => metaConn.query("RETURN {'a\\u0000b': 1, a: 2} AS m").single(),
+  () =>
+    metaConn
+      .query("CREATE (n {'a\\u0000b': 1, a: 2}) RETURN properties(n) AS m")
+      .single(),
   /interior NUL/
 );
 // An integer-valued Number beyond int64 is refused, not wrapped (the BigInt
@@ -284,12 +340,14 @@ try {
 // a RelateError with fabricated null fields (a missing "retryable"
 // would silently decode as false and a retry loop would decline to
 // retry). The Go and Swift clients hold the same contract.
-const { errorFromJson, decodeQueryType, decodeNamespace } = require("./errors");
+const { errorFromJson, ERROR_STAGES } = require("./errors");
+const { QUERY_TYPES, NAMESPACES, decodeQueryType, decodeNamespace } = require("./metadata");
 const shape = (over = {}) => JSON.stringify({
   code: "Neo.ClientError.Statement.ArithmeticError",
   gql_status: "22G03",
   stage: "runtime",
   retryable: false,
+  kind: "ArithmeticError",
   message: "division by zero",
   ...over,
 });
@@ -300,25 +358,69 @@ assert.strictEqual(parsed.code, "Neo.ClientError.Statement.ArithmeticError");
 assert.strictEqual(parsed.gqlStatus, "22G03");
 assert.strictEqual(parsed.stage, "runtime");
 assert.strictEqual(parsed.retryable, false);
+assert.strictEqual(parsed.kind, "ArithmeticError");
+// A located statement error carries its position from the engine (ADR-0824).
+assert.throws(
+  () => conn.query("MATCH (n)\nRETURN 1 AND 2"),
+  (e) => e.position.line === 2 && e.position.column === 8 && e.position.offset === 17
+);
+assert.throws(() => conn.query("CREATE DATABASE foo"), (e) => e.position === null);
+// The optional position group (ADR-0824): absent is null, all three is the
+// place, a partial or mistyped set is an ABI contract violation.
+assert.strictEqual(parsed.position, null);
+assert.deepStrictEqual(
+  { ...errorFromJson(shape({ line: 2, column: 7, offset: 19 })).position },
+  { line: 2, column: 7, offset: 19 }
+);
+assert.throws(() => errorFromJson(shape({ line: 2, column: 7 })), /ABI contract violated: .*partial position/);
+assert.throws(
+  () => errorFromJson(shape({ line: "2", column: 7, offset: 19 })),
+  /ABI contract violated: .*"line" must be an integer/
+);
 assert.strictEqual(parsed.isRetriable, false);
 // A retryable one keeps its flag end to end.
 const transient = errorFromJson(shape({
   code: "Neo.TransientError.Transaction.Outdated",
   retryable: true,
+  kind: "WriteConflict",
   message: "write-write conflict",
 }));
 assert.strictEqual(transient.isRetriable, true);
 // The closed result-metadata vocabularies (ADR-0162, ADR-0117): every listed
 // value passes through, anything else is an ABI contract violation.
-for (const qt of ["r", "w", "rw", "s"]) assert.strictEqual(decodeQueryType(qt), qt);
-for (const ns of ["neo4j", "system", "system_ontologies"]) {
+for (const qt of QUERY_TYPES) assert.strictEqual(decodeQueryType(qt), qt);
+for (const ns of NAMESPACES) {
   assert.strictEqual(decodeNamespace(ns), ns);
 }
 for (const bad of ["", "R", "x", null]) {
   assert.throws(() => decodeQueryType(bad), /ABI contract violated: query type/);
 }
-for (const bad of ["", "Neo4j", "other", null]) {
+// A hidden namespace's name (ADR-0830) is as unknown as any other.
+for (const bad of ["", "Neo4j", "other", "system_ontologies", null]) {
   assert.throws(() => decodeNamespace(bad), /ABI contract violated: namespace/);
+}
+// The runtime tables and the d.ts unions are one vocabulary: pin each
+// against the declared union so neither can drift. Membership, not order —
+// the table and the union may list the same values in any order.
+{
+  const dts = fs.readFileSync(path.join(__dirname, "index.d.ts"), "utf8");
+  const union = (name) => {
+    const m = dts.match(new RegExp(`export type ${name} = ([^;]+);`));
+    assert.ok(m, `index.d.ts declares ${name}`);
+    return [...m[1].matchAll(/"([^"]+)"/g)].map((x) => x[1]);
+  };
+  const closedVocabularies = [
+    [QUERY_TYPES, "QueryType"],
+    [NAMESPACES, "Namespace"],
+    [ERROR_STAGES, "ErrorStage"],
+  ];
+  for (const [values, name] of closedVocabularies) {
+    assert.deepStrictEqual(
+      [...values].sort(),
+      union(name).sort(),
+      `the ${name} table matches its d.ts union`
+    );
+  }
 }
 // Every violation names itself: not JSON, not an object, a missing field,
 // a mistyped field, an off-vocabulary stage.
@@ -328,6 +430,10 @@ assert.throws(() => errorFromJson("[1]"), /ABI contract violated: .*not an objec
 assert.throws(
   () => errorFromJson('{"code":"c","gql_status":"22G03","stage":"runtime","retryable":false}'),
   /ABI contract violated: .*missing "message"/
+);
+assert.throws(
+  () => errorFromJson(shape({ kind: undefined })),
+  /ABI contract violated: .*missing "kind"/
 );
 assert.throws(
   () => errorFromJson(shape({ retryable: "yes" })),
@@ -374,6 +480,8 @@ require("../../docs/api/javascript/examples/namespace.js");
 require("../../docs/api/javascript/examples/result_metadata.js");
 // Doc example for result ergonomics.
 require("../../docs/api/javascript/examples/result_ergonomics.js");
+// Doc example for the one-transaction-per-connection model.
+require("../../docs/api/javascript/examples/two_connections.js");
 
 const readOnly = Database.open(":memory:", { readOnly: true });
 const readConn = readOnly.connect();
@@ -490,7 +598,7 @@ assert.deepStrictEqual(lookAlikeRow.m, lookAlike);
 // Symbol.for spelling never matches, so no user code can forge or probe
 // entity-ness, and a look-alike map reads as no entity through the one
 // reader.
-const { decodedEntityKind } = require("./graph");
+const { decodedEntityKind } = require("./entity");
 assert.strictEqual(decodedEntityKind(lookAlikeRow.m), undefined);
 assert.strictEqual(lookAlikeRow.m[Symbol.for("relate.decoded")], undefined);
 // A real decoded entity carries the marker, invisibly to Object.keys.
@@ -624,10 +732,146 @@ const nullProto = Object.create(null); // null-prototype objects are plain too
 nullProto.v = 7;
 assert.strictEqual(tag.query("RETURN $v AS v", nullProto).single().v, 7);
 
+// Well-formed UTF-16: a lone surrogate — unpaired low, unpaired high, or
+// a reversed pair — has no Unicode scalar value, and every crossing
+// (Buffer.from for a value, koffi's str for a name or the statement text)
+// would silently substitute U+FFFD. Every string input rejects with the
+// builder's TypeError instead; a valid surrogate pair round-trips through
+// a write.
+{
+  const lone = ["a\udcffb", "a\ud800b", "\udc00\ud800"];
+  // A template fragment carrying a surrogate gates like the string form.
+  // Loop-invariant (the fragment text is fixed), so it runs once here.
+  assert.throws(() => tag.query`RETURN '\udcff' AS v`, TypeError);
+  for (const bad of lone) {
+    // A value, nested in a list and in a map, and the same value in a
+    // write: the binding refuses before any putter runs.
+    assert.throws(() => tag.query("RETURN $v AS v", { v: bad }), TypeError);
+    assert.throws(() => tag.query("CREATE (f:Lone {name: $v})", { v: bad }), TypeError);
+    assert.throws(() => tag.query("RETURN $v AS v", { v: [bad] }), TypeError);
+    assert.throws(() => tag.query("RETURN $v AS v", { v: { [bad]: 1 } }), TypeError);
+    // A name crosses as a koffi str: a top-level parameter name refuses
+    // even when the statement never references it.
+    assert.throws(() => tag.query("RETURN 1 AS n", { [bad]: 1 }), TypeError);
+    // The tag form interpolates values as parameters: the same refusal.
+    assert.throws(() => tag.query`RETURN ${bad} AS v`, TypeError);
+    // The statement text is a string crossing too — the string form with
+    // the surrogate in a literal (the tag-fragment form runs once above).
+    assert.throws(() => tag.query(`RETURN '${bad}' AS v`), TypeError);
+    // classify shares the exact path.
+    assert.throws(() => tag.classify("RETURN $v AS v", { v: bad }), TypeError);
+  }
+  // The refusals name what was wrong: the value's path, the name, the
+  // key, the text (JSON.stringify spelling keeps the message printable).
+  assert.throws(
+    () => tag.query("RETURN $v AS v", { v: "a\udcffb" }),
+    /query params: "v" is not well-formed UTF-16: a lone surrogate/
+  );
+  assert.throws(
+    () => tag.query("RETURN $v AS v", { v: ["a\ud800b"] }),
+    /query params: "v"\[0\] is not well-formed UTF-16/
+  );
+  assert.throws(
+    () => tag.query("RETURN 1 AS n", { ["a\udcffb"]: 1 }),
+    /the parameter name "a\\udcffb" is not well-formed UTF-16/
+  );
+  assert.throws(
+    () => tag.query("RETURN $v AS v", { v: { ["\udc00\ud800"]: 1 } }),
+    /the map key "\\udc00\\ud800" of query params: "v" is not well-formed/
+  );
+  assert.throws(
+    () => tag.query("RETURN '\udcff' AS v"),
+    /the query text is not well-formed UTF-16/
+  );
+  // The typed str components cross like any string: a zone id and a
+  // vector dtype gate with the parameter's path named.
+  assert.throws(
+    () => tag.query("RETURN $v AS v", { v: new CypherDateTime(2026, 12, 10, 12, 0, 0, 0, 0, "a\udcffb") }),
+    /the zone of query params: "v" is not well-formed UTF-16/
+  );
+  assert.throws(
+    () => tag.query("RETURN $v AS v", { v: new CypherVector("a\ud800b", [1]) }),
+    /the dtype of query params: "v" is not well-formed UTF-16/
+  );
+  // The identifier crossings — a namespace name (both setters), a
+  // database URI, a clone destination — refuse before the FFI call.
+  assert.throws(() => db.connect("a\udcffb"), TypeError);
+  assert.throws(() => tag.setNamespace("a\udcffb"), TypeError);
+  assert.throws(() => Database.open("a\udcffb"), TypeError);
+  assert.throws(() => Database.cloneFromBytes(new Uint8Array(4), "a\udcffb"), TypeError);
+  // setNamespace's name is required where connect's is optional: null
+  // and non-strings keep their String() spelling and the engine's
+  // unknown-name refusal — the shared crossing helper must not turn
+  // them into the ABI's NULL default or a type refusal.
+  assertRejectsSuffix(() => tag.setNamespace(null), "Graph not found: null");
+  assertRejectsSuffix(() => tag.setNamespace(123), "Graph not found: 123");
+  // The gate is typed: a non-string identifier or str component refuses
+  // as a caller bug — koffi aborts the process marshalling a non-string
+  // through str, never a catchable error, so the refusal is also the
+  // crash guard. Null/undefined keep the ABI's own boundary refusal
+  // (the "null pointer" InternalError cloneFromBytes's suite pins).
+  assert.throws(() => Database.open(42), /the database URI must be a string, got number/);
+  assert.throws(
+    () => Database.open({}),
+    /the database URI must be a string, got object/
+  );
+  assert.throws(
+    () => Database.cloneFromBytes(new Uint8Array(4), 42),
+    /the clone destination must be a string, got number/
+  );
+  assert.throws(
+    () => Database.cloneFromBytes(new Uint8Array(4), {}),
+    /the clone destination must be a string, got object/
+  );
+  assertRejectsSuffix(() => Database.open(), "null pointer");
+  assert.throws(
+    () => tag.query("RETURN $v AS v", { v: new CypherVector(42, [1]) }),
+    /the dtype of query params: "v" must be a string, got number/
+  );
+  assert.throws(
+    () => tag.query("RETURN $v AS v", { v: new CypherDateTime(2026, 12, 10, 12, 0, 0, 0, 0, 42) }),
+    /the zone of query params: "v" must be a string, got number/
+  );
+  // No refused write landed, and the connection is unharmed.
+  assert.strictEqual(tag.query("MATCH (f:Lone) RETURN count(f) AS n").single().n, 0);
+  assert.strictEqual(tag.query("RETURN 1 AS n").single().n, 1);
+  // Valid str components still bind: a zoned datetime and a typed vector
+  // round-trip their zone and dtype.
+  const zoned = tag
+    .query("RETURN $v AS v", { v: new CypherDateTime(2026, 12, 10, 12, 0, 0, 0, 3600, "Europe/Berlin") })
+    .single().v;
+  assert.strictEqual(zoned.zone, "Europe/Berlin");
+  assert.strictEqual(
+    tag.query("RETURN $v AS v", { v: new CypherVector("FLOAT32", [1.5]) }).single().v.dtype,
+    "FLOAT32"
+  );
+  // A valid surrogate pair (an emoji) binds and round-trips through a
+  // write, in both call shapes.
+  const pair = "a\ud83d\ude00b";
+  assert.strictEqual(
+    tag.query("CREATE (f:Lone {name: $n}) RETURN f.name AS n", { n: pair }).single().n,
+    pair
+  );
+  assert.strictEqual(tag.query`RETURN ${pair} AS v`.single().v, pair);
+}
+
 // Doc example for tagged templates.
 require("../../docs/api/javascript/examples/tagged_templates.js");
 
 console.log("tagged templates ok");
+
+// Handle lifecycle (close): close_test.js, required here so the CI
+// lane's `node test.js` runs it with the rest (the Go client's
+// close_test.go is the sibling suite).
+require("./close_test.js");
+
+// The bundle-bytes grammars (ADR-0835): bundle_bytes_test.js, the same
+// required-here pattern — the FFI suite's boundary contract asserted one
+// layer higher, through the client's own API.
+require("./bundle_bytes_test.js");
+
+// Byte arrays (ADR-0915): bytes_test.js.
+require("./bytes_test.js");
 
 // The structured plan (LABS-418, ADR-0381): a relate.plan/v1 document on
 // EXPLAIN/PROFILE, null on a plain run. Each node's warnings carry the
@@ -659,6 +903,17 @@ const scan = planWalk(planProfiled.root).find((n) => n.operator === "NodeByLabel
 assert.strictEqual(scan.actual.rows, 1);
 assert.strictEqual(scan.actual.node_reads, 1, "one store read per candidate");
 assert.strictEqual(scan.actual.start.reason, "index-0");
+
+// An existence probe stops at the first match and cannot count the rows it
+// matched: the operator's `actual.rows` is null, not the folded row (ADR-0866).
+planConn.query("CREATE (:Q)-[:R]->(:Q)");
+const probeProfiled = planConn.query(
+  "PROFILE MATCH (a:Q)-[:R]->(b:Q) RETURN count(DISTINCT b) > 0 AS any"
+).plan;
+assert.ok(
+  planWalk(probeProfiled.root).some((n) => n.actual && n.actual.rows === null),
+  "an uncounted operator reports rows: null"
+);
 
 // A warning carries the action, joined by operator id.
 const planWarned = planConn.query("EXPLAIN MATCH (a:Person), (c:City) RETURN a, c").plan;
@@ -725,88 +980,25 @@ assert.throws(
 bmConn.rollback();
 
 // --- Async queries (the koffi async form, ADR-0502) ----------------------
+// async_test.js (its own suite file, the classify_test.js pattern), required
+// here so the CI lane's `node test.js` runs it with the rest; its suite is
+// awaited below.
 
-async function asyncSuite() {
-  const db = Database.open(":memory:");
-  const conn = db.connect();
-  conn.query("CREATE (:Async {n: 1})");
-
-  // The happy path: the same Result, resolved.
-  const found = await conn.queryAsync("MATCH (n:Async) RETURN n.n AS n");
-  assert.strictEqual(found.single().n, 1);
-
-  // THE v1 loss, recovered (LABS-901's sibling): a failing statement's
-  // error rides the result handle back from the worker thread, so the
-  // rejected promise carries the Neo4j code — v1 read a thread-local slot
-  // on the wrong thread and lost it.
-  await assert.rejects(
-    conn.queryAsync("RETURN 1/0"),
-    (e) =>
-      e instanceof RelateError &&
-      e.code === "Neo.ClientError.Statement.ArithmeticError" &&
-      e.gqlStatus === "22G03" &&
-      e.stage === "runtime" &&
-      e.retryable === false
-  );
-
-  // Both call shapes, parameters included: the tag form and the string
-  // form with typed values and a lossless int64.
-  const tagged = await conn.queryAsync`RETURN ${41} + 1 AS n`;
-  assert.strictEqual(tagged.single().n, 42);
-  const bound = await conn.queryAsync("RETURN $v AS v", { v: 9007199254740993n });
-  assert.strictEqual(bound.single().v, 9007199254740993n);
-
-  // The serial executor: overlapping awaits on one connection queue —
-  // one call at a time is the ABI's connection contract — and every
-  // result is its own.
-  const queued = await Promise.all([
-    conn.queryAsync("RETURN 1 AS n"),
-    conn.queryAsync("RETURN 2 AS n"),
-    conn.queryAsync("RETURN 3 AS n"),
-  ]);
-  assert.deepStrictEqual(queued.map((r) => r.single().n), [1, 2, 3]);
-
-  // Distinct connections need no queue between themselves.
-  const other = db.connect();
-  const [a, b] = await Promise.all([
-    conn.queryAsync("RETURN 'a' AS x"),
-    other.queryAsync("RETURN 'b' AS x"),
-  ]);
-  assert.strictEqual(a.single().x, "a");
-  assert.strictEqual(b.single().x, "b");
-
-  // A sync query while an async query is in flight on the same connection
-  // refuses definedly (the guard), and works again once the flight lands.
-  // The window is synchronized, not raced: one microtask hop drains the
-  // queued task's start (the window's opening edge — the FFI dispatch)
-  // first, and the koffi callback can only be delivered on a later
-  // event-loop turn, so the assertions run inside the window however fast
-  // the worker finishes the count.
-  const inFlight = conn.queryAsync("UNWIND range(1, 500000) AS i RETURN count(i) AS n");
-  await Promise.resolve();
-  assert.throws(() => conn.query("RETURN 1 AS n"), /synchronous query .*in flight/);
-  // Every synchronous FFI call on the connection follows the same policy:
-  // begin, commit, rollback and setNamespace refuse during the flight too.
-  assert.throws(() => conn.begin(), /synchronous begin .*in flight/);
-  assert.throws(() => conn.commit(), /synchronous commit .*in flight/);
-  assert.throws(() => conn.rollback(), /synchronous rollback .*in flight/);
-  assert.throws(() => conn.setNamespace("neo4j"), /synchronous setNamespace .*in flight/);
-  await inFlight;
-  assert.strictEqual(conn.query("RETURN 1 AS n").single().n, 1);
-  conn.setNamespace("neo4j"); // the flight landed: the connection is free again
-
-  // Transactions stay synchronous calls; a commit bookmark reads the same
-  // from either form.
-  conn.begin();
-  conn.query("CREATE (:Async {n: 2})");
-  const tx = await conn.queryAsync("MATCH (n:Async) RETURN count(n) AS n");
-  assert.strictEqual(tx.single().n, 2);
-  assert.ok(/^relate:\d+$/.test(conn.commit()));
-}
+const { asyncSuite } = require("./async_test.js");
+const { accessModeSuite } = require("./access_mode_test.js");
+const { cancelSuite } = require("./cancel_test.js");
 
 asyncSuite()
   .then(() => {
     console.log("async ok");
+    return accessModeSuite();
+  })
+  .then(() => {
+    console.log("access mode ok");
+    return cancelSuite();
+  })
+  .then(() => {
+    console.log("cancel ok");
     console.log("v2 ok");
   })
   .catch((e) => {

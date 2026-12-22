@@ -1,70 +1,78 @@
 use super::super::*;
 use super::host_bytes;
 
+/// The read-error harness the torn-read tests share: a bundle carrying
+/// `seed` bytes in `data`, then the host handle swapped for a write-only
+/// one — still seekable and writable, but every read fails — with the
+/// pre-swap host bytes kept for the unchanged-host assert.
+struct SwappedWriteOnly {
+    path: std::path::PathBuf,
+    vfs: BundleVfs,
+    file: Box<dyn VfsFile>,
+    before: Vec<u8>,
+    // Declared last so it drops after the handles above; never read.
+    _dir: tempfile::TempDir,
+}
+
+fn swapped_write_only(name: &str, seed: &[u8]) -> SwappedWriteOnly {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(name);
+    let vfs = BundleVfs::open_or_create(&path).unwrap();
+    let mut file = vfs.open("data", VfsOpen::create_truncate()).unwrap();
+    file.write_all(seed).unwrap();
+    file.sync_all().unwrap();
+    let before = host_bytes(&vfs);
+    vfs.lock()
+        .access
+        .replace_writable_file(OpenOptions::new().write(true).open(&path).unwrap())
+        .unwrap();
+    SwappedWriteOnly {
+        path,
+        vfs,
+        file,
+        before,
+        _dir: dir,
+    }
+}
+
 #[test]
 fn bundle_existing_page_read_error_preserves_host_bytes() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("read-error.rl");
-    let vfs = BundleVfs::open_or_create(&path).unwrap();
-    let mut f = vfs.open("data", VfsOpen::create_truncate()).unwrap();
-    f.write_all(b"original live bytes").unwrap();
-    f.sync_all().unwrap();
-    let before = host_bytes(&vfs);
-    // Host file is still seekable/writable, but every read fails.
-    vfs.lock().file = OpenOptions::new().write(true).open(&path).unwrap();
-    f.seek(SeekFrom::Start(4)).unwrap();
-    assert!(f.write_all(b"change").is_err());
-    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let mut h = swapped_write_only("read-error.rl", b"original live bytes");
+    h.file.seek(SeekFrom::Start(4)).unwrap();
+    assert!(h.file.write_all(b"change").is_err());
+    assert_eq!(std::fs::read(&h.path).unwrap(), h.before);
 }
 
 #[test]
 fn bundle_growth_read_error_does_not_extend_host_or_inode() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("growth-read-error.rl");
-    let vfs = BundleVfs::open_or_create(&path).unwrap();
-    let mut f = vfs.open("data", VfsOpen::create_truncate()).unwrap();
-    f.write_all(b"old bytes").unwrap();
-    f.sync_all().unwrap();
-    let before = host_bytes(&vfs);
-    let next_page = vfs.lock().next_page;
-    vfs.lock().file = OpenOptions::new().write(true).open(&path).unwrap();
-    f.seek(SeekFrom::Start(3)).unwrap();
-    assert!(f.write_all(&vec![b'X'; PAGE]).is_err());
-    assert_eq!(std::fs::read(&path).unwrap(), before);
-    assert_eq!(f.len().unwrap(), 9);
-    assert_eq!(vfs.lock().next_page, next_page);
+    let mut h = swapped_write_only("growth-read-error.rl", b"old bytes");
+    let next_page = h.vfs.lock().next_page;
+    h.file.seek(SeekFrom::Start(3)).unwrap();
+    assert!(h.file.write_all(&vec![b'X'; PAGE]).is_err());
+    assert_eq!(std::fs::read(&h.path).unwrap(), h.before);
+    assert_eq!(h.file.len().unwrap(), 9);
+    assert_eq!(h.vfs.lock().next_page, next_page);
 }
 
 #[test]
 fn bundle_crossing_eof_read_error_preserves_host_and_inode() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("crossing-eof.rl");
-    let vfs = BundleVfs::open_or_create(&path).unwrap();
-    let mut f = vfs.open("data", VfsOpen::create_truncate()).unwrap();
-    f.write_all(b"old bytes").unwrap();
-    f.sync_all().unwrap();
-    let before = host_bytes(&vfs);
-    let next_page = vfs.lock().next_page;
-    vfs.lock().file = OpenOptions::new().write(true).open(&path).unwrap();
-    f.seek(SeekFrom::Start(9)).unwrap();
-    assert!(f.write_all(&vec![b'X'; PAGE]).is_err());
-    assert_eq!(std::fs::read(&path).unwrap(), before);
-    assert_eq!(f.len().unwrap(), 9);
-    assert_eq!(vfs.lock().next_page, next_page);
+    let mut h = swapped_write_only("crossing-eof.rl", b"old bytes");
+    let next_page = h.vfs.lock().next_page;
+    h.file.seek(SeekFrom::Start(9)).unwrap();
+    assert!(h.file.write_all(&vec![b'X'; PAGE]).is_err());
+    assert_eq!(std::fs::read(&h.path).unwrap(), h.before);
+    assert_eq!(h.file.len().unwrap(), 9);
+    assert_eq!(h.vfs.lock().next_page, next_page);
 }
 
 #[test]
 fn bundle_full_page_overwrite_does_not_require_read() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("full-overwrite.rl");
-    let vfs = BundleVfs::open_or_create(&path).unwrap();
-    let mut f = vfs.open("data", VfsOpen::create_truncate()).unwrap();
-    f.write_all(&vec![b'A'; PAGE]).unwrap();
-    f.sync_all().unwrap();
-    vfs.lock().file = OpenOptions::new().write(true).open(&path).unwrap();
-    f.seek(SeekFrom::Start(0)).unwrap();
-    f.write_all(&vec![b'B'; PAGE]).unwrap();
-    drop((f, vfs));
+    let mut h = swapped_write_only("full-overwrite.rl", &vec![b'A'; PAGE]);
+    h.file.seek(SeekFrom::Start(0)).unwrap();
+    h.file.write_all(&vec![b'B'; PAGE]).unwrap();
+    let path = h.path;
+    let _dir = h._dir;
+    drop((h.file, h.vfs));
     let reopened = BundleVfs::open_or_create(&path).unwrap();
     assert_eq!(
         super::super::super::read_to_vec(&reopened, "data").unwrap(),

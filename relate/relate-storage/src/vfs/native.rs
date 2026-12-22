@@ -9,7 +9,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use relate_core::file_identity::nofollow;
 use relate_core::{Error, Result};
 
-use super::{Vfs, VfsFile, VfsMeta, VfsOpen};
+use super::{removal_segments, Vfs, VfsFile, VfsMeta, VfsOpen};
 
 pub(crate) mod lease;
 
@@ -83,6 +83,8 @@ pub(crate) fn plain_entry(meta: &fs::Metadata) -> bool {
 /// one regular-file check over an open handle, expressed through the
 /// [`native_entry_kind`] classifier (symlink, directory, reparse point,
 /// and any other shape all refuse identically).
+/// Validate an opened handle is a regular file (symlinks refused —
+/// the kind is the handle's own stat, never the path's).
 pub(crate) fn regular_handle(file: &File, path: &Path) -> Result<()> {
     let meta = file.metadata()?;
     if native_entry_kind(&meta) != NativeEntryKind::File {
@@ -211,17 +213,8 @@ impl NativeVfs {
     }
 
     fn resolve(&self, virt: &str) -> Result<PathBuf> {
-        if virt.is_empty() {
-            return Ok(self.root.clone());
-        }
         let mut out = self.root.clone();
-        for part in virt.split('/') {
-            if part.is_empty() || part == "." {
-                continue;
-            }
-            if part == ".." || part.contains('\\') {
-                return Err(Error::storage(format!("invalid virtual path {virt}")));
-            }
+        for part in super::virtual_segments(virt)? {
             out.push(part);
         }
         Ok(out)
@@ -338,7 +331,11 @@ impl Vfs for NativeVfs {
     }
 
     fn exists(&self, path: &str) -> Result<bool> {
-        Ok(self.resolve(path)?.exists())
+        match fs::metadata(self.resolve(path)?) {
+            Ok(_) => Ok(true),
+            Err(err) if crate::codec::benign_absence(&err) => Ok(false),
+            Err(err) => Err(err.into()),
+        }
     }
 
     fn metadata(&self, path: &str) -> Result<VfsMeta> {
@@ -419,20 +416,44 @@ impl Vfs for NativeVfs {
     }
 
     fn remove_file(&self, path: &str) -> Result<()> {
-        match fs::remove_file(self.resolve(path)?) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.into()),
-        }
+        absent_ok(fs::remove_file(self.resolve(path)?))
     }
 
     fn remove_dir_all(&self, path: &str) -> Result<()> {
+        // The root refuses through the canonical decision; the host path
+        // resolves through the same canonical policy (`resolve` folds
+        // the segments), so no spelling is split twice.
+        removal_segments(path)?;
         let p = self.resolve(path)?;
-        match fs::remove_dir_all(&p) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.into()),
+        // The entry-or-family contract: a file entry is removed as a
+        // file (`fs::remove_dir_all` refuses one with NotADirectory),
+        // classified without following so a symlink is removed as the
+        // file it is and its target is untouched.
+        let removal = match fs::symlink_metadata(&p) {
+            Ok(meta) if meta.is_dir() => fs::remove_dir_all(&p),
+            Ok(_) => fs::remove_file(&p),
+            Err(e) => return absent_ok(Err(e)),
+        };
+        absent_ok(removal)
+    }
+
+    /// The default's spelling, over real paths: the host filesystem's
+    /// entry names need no string round-trip (a non-UTF-8 name would
+    /// not survive one), and each entry is classified without
+    /// following — a symlink is removed as the file it is, its target
+    /// untouched.
+    fn empty_namespace(&self) -> Result<()> {
+        for entry in fs::read_dir(&self.root)? {
+            let p = entry?.path();
+            let removal = match fs::symlink_metadata(&p) {
+                Ok(meta) if meta.is_dir() => fs::remove_dir_all(&p),
+                Ok(_) => fs::remove_file(&p),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            absent_ok(removal)?;
         }
+        Ok(())
     }
 
     fn rename(&self, from: &str, to: &str) -> Result<()> {
@@ -510,8 +531,24 @@ impl VfsFile for NativeFile {
         Ok(())
     }
 
+    // Live on purpose: the changed-length re-prove defenses
+    // (`read_bounded_object`'s after-read comparison, the Parquet
+    // chunk reader's verify) exist to catch a file that moves under a
+    // retained handle — a cached open-time length would make them
+    // tautological on this VFS.
     fn len(&self) -> Result<u64> {
         Ok(self.file.metadata()?.len())
+    }
+}
+
+/// The one NotFound fold for a host removal (ADR-0161's cleanup
+/// discipline): an entry that is already gone is the wanted state, so
+/// the removal reads as success and any other failure propagates.
+fn absent_ok(removal: std::io::Result<()>) -> Result<()> {
+    match removal {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
     }
 }
 

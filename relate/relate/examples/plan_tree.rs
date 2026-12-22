@@ -30,8 +30,9 @@ fn main() -> Result<()> {
     assert_eq!(
         tree.children[0].details,
         // The WHERE pushed down into the pattern itself, so no tail
-        // filter is named; the subject is the pattern text alone.
-        "(p:Person)-[k:KNOWS]->(f:Person)"
+        // filter is named; the subject carries the pattern text and the
+        // planner-selected physical strategy (ADR-0737).
+        "(p:Person)-[k:KNOWS]->(f:Person), strategy: MorselPipeline"
     );
     let count = conn.query("MATCH (n) RETURN count(n) AS c")?;
     assert_eq!(count.rows[0][0], relate::Value::Int(2)); // untouched
@@ -69,7 +70,7 @@ fn main() -> Result<()> {
     let Some(relate::Value::String(representation)) = args.get("string-representation") else {
         panic!("the root args carry string-representation");
     };
-    assert!(representation.starts_with("Cypher 5\n\nPlanner relate\n\nRuntime relate\n"));
+    assert!(representation.starts_with("Cypher 25\n\nPlanner relate\n\nRuntime relate\n"));
     assert!(representation.ends_with("Query: RETURN 1\nPlan:\nProduceResults"));
     assert_eq!(
         args.get("planner-impl"),
@@ -77,16 +78,14 @@ fn main() -> Result<()> {
     );
 
     // Typed warnings (typed node warnings): a label-less scan on a store
-    // that carries a property index carries the `AllNodesScan` warning naming
-    // the existing index — rendered beside the affected operator in the
+    // that carries a property index carries the `AllNodesScan` warning advising
+    // a label (it names no index) — rendered beside the affected operator in the
     // `Warnings` column and footer by the boundary's plan table.
     conn.query("CREATE INDEX person_name FOR (n:Person) ON (n.name)")?;
     let scan = conn.explain_plan("MATCH (n) RETURN n")?;
     assert_eq!(
         scan.children[0].warnings,
-        [relate::PlanWarning::AllNodesScan {
-            index: ":Person(name)".to_string()
-        }]
+        [relate::PlanWarning::AllNodesScan]
     );
 
     // The PROFILE tree: every executed clause operator carries its
@@ -99,8 +98,8 @@ fn main() -> Result<()> {
     let profiled_tree = profiled.plan_root().expect("PROFILE stamps the plan");
     assert!(profiled_tree.is_profiled());
     let scan = &profiled_tree.children[0];
-    let scan_metrics = scan.metrics.expect("the scan operator's metrics");
-    assert_eq!(scan_metrics.rows, 1, "{scan_metrics:?}");
+    let scan_metrics = scan.metrics.as_ref().expect("the scan operator's metrics");
+    assert_eq!(scan_metrics.rows, Some(1), "{scan_metrics:?}");
     assert!(scan_metrics.time_ns > 0, "{scan_metrics:?}");
     // LABS-375: a node scan counts one store read per candidate it
     // examined, so an indexed-label scan reports its reads (never 0).
@@ -108,7 +107,10 @@ fn main() -> Result<()> {
         scan_metrics.db_hits > 0,
         "a scan of an indexed label reads the store: {scan_metrics:?}"
     );
-    let projection = profiled_tree.metrics.expect("the projection's metrics");
+    let projection = profiled_tree
+        .metrics
+        .as_ref()
+        .expect("the projection's metrics");
     assert_eq!(projection.db_hits, 0, "{projection:?}");
     assert_eq!(
         scan.warnings,

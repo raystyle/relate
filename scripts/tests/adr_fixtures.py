@@ -1,6 +1,7 @@
 """Shared fixtures for the ADR-number script suites.
 
-The ADR suites (`test_adr_mint.py`, `test_check_adr_numbers.py`) drive
+The ADR suites (`test_adr_mint.py`, `test_check_adr_numbers.py`,
+`test_check_adr_merge_gate.py`) drive
 fixture git repos and run the script under test as a subprocess. They
 previously carried per-file copies of the asserting git runner (the same
 `assert result.returncode == 0` policy line), the script-subprocess
@@ -12,7 +13,7 @@ init-plus-push in the other — so a policy change had to land in two
 copies to keep the suites from drifting apart. The shared pieces now live
 here, exactly once:
 
-- `AdrFixture` — the one fixture construction, used by both suites: a
+- `AdrFixture` — the one fixture construction, used by every suite: a
   bare `origin` remote plus one work repo whose seeded `main` is pushed
   to it, and the `feature` branch forked from main for the checker suite.
   The work repo is seeded in place (the old seed-repo-plus-clone round
@@ -24,6 +25,12 @@ here, exactly once:
   checker's change and ledger, and `counter_tip`/`counter_log`/
   `counter_next`/`write_counter`/`install_hook` drive the mint's remote
   ledger.
+- `adr_body` — the one ADR-file builder for the suites' fixture bodies:
+  the vault frontmatter form with the codec's canonical key order,
+  emitting `claim:`/`status:` only when the caller passes them (None
+  omits the key — the shapes a checker must report as missing).
+- `FixtureTestBase` — the one per-test fixture base: setUp builds the
+  AdrFixture every test method starts from, cleanup removes it.
 - `run_git` — the one asserting git runner. env is a required keyword
   argument (pass GIT_ENV), so the deterministic identity is enforced at
   the boundary. check=True (the default) asserts success, naming the
@@ -60,6 +67,8 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import tempfile
+import unittest
 from pathlib import Path
 
 from child_env import child_env
@@ -126,7 +135,10 @@ def run_git(
 
 
 def run_script(
-    script: Path, *args: str, cwd: Path
+    script: Path,
+    *args: str,
+    cwd: Path,
+    extra_env: dict[str, str | None] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run one scripts/ file under test as a subprocess in cwd.
 
@@ -134,7 +146,11 @@ def run_script(
     minus the per-invocation git variables a surrounding git hook would
     leak (GIT_SCRUB), so the script sees the environment a caller's shell
     would give it. The scrub policy is child_env's, the one home shared
-    with the reporting-env suites.
+    with the reporting-env suites. extra_env — the update-pr-comment
+    suite's convention, so the two runners cannot drift — lands on top
+    of the scrubbed environment through child_env's overrides (values
+    nullable, applied last): the one way a case puts a stub binary
+    first on the subject's PATH.
     """
     return subprocess.run(
         [sys.executable, str(script), *args],
@@ -142,7 +158,7 @@ def run_script(
         text=True,
         capture_output=True,
         check=False,
-        env=child_env(GIT_SCRUB),
+        env=child_env(GIT_SCRUB, extra_env),
     )
 
 
@@ -248,29 +264,40 @@ class AdrFixture:
         return run_script(MINT_SCRIPT, *args, cwd=cwd or self.work)
 
     def run(
-        self, *args: str, cwd: Path | None = None
+        self,
+        *args: str,
+        cwd: Path | None = None,
+        extra_env: dict[str, str | None] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         """Run scripts/check_adr_numbers.py in the work repo, as a caller would."""
-        return run_script(CHECK_SCRIPT, *args, cwd=cwd or self.work)
+        return run_script(
+            CHECK_SCRIPT, *args, cwd=cwd or self.work, extra_env=extra_env
+        )
 
-    def commit(self, branch: str, files: dict[str, str | None]) -> None:
-        """Check out branch and commit files onto it (the checker suite).
+    def commit(
+        self, branch: str, writes: dict[str, str], deletes: tuple[str, ...] = ()
+    ) -> None:
+        """Check out branch and commit writes (and deletes) onto it.
 
-        A ``None`` value deletes the path, so one call carries the mixed
-        add+delete change a re-slotting rename is — no suite re-rolls the
-        git ceremony beside the fixture's own.
+        Writes and deletions are separate arguments — a ``None`` value in
+        the write map would overload the write path with a nullable
+        delete mode, and every caller would have to decode it. One call
+        still carries the mixed add+delete change a re-slotting rename
+        is, so no suite re-rolls the git ceremony beside the fixture's
+        own.
         """
         run_git(self.work, "checkout", "-q", branch, env=GIT_ENV)
-        self._write_and_commit(files)
+        self._write_and_commit(writes, deletes)
 
-    def _write_and_commit(self, files: dict[str, str | None]) -> None:
-        for rel, text in files.items():
+    def _write_and_commit(
+        self, writes: dict[str, str], deletes: tuple[str, ...]
+    ) -> None:
+        for rel, text in writes.items():
             path = self.work / rel
-            if text is None:
-                path.unlink()
-                continue
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
+        for rel in deletes:
+            (self.work / rel).unlink()
         run_git(self.work, "add", "-A", env=GIT_ENV)
         run_git(self.work, "commit", "-q", "-m", "fixture commit", env=GIT_ENV)
 
@@ -318,3 +345,47 @@ class AdrFixture:
         hook = self.remote / "hooks" / name
         hook.write_text(body)
         hook.chmod(0o755)
+
+
+def adr_body(
+    number: str,
+    claim: str | None,
+    context: str = "fixture",
+    status: str | None = "proposed",
+) -> str:
+    """An ADR file in the migrated vault form: the frontmatter fence
+    with the codec's canonical key order (type, claim when present,
+    name, status when present, title), the closing fence, a blank
+    line, then the body — the H1 title heading and one section.
+
+    ``status=None`` emits no status key at all — the shape a checker
+    must report as missing rather than default, the same modeling
+    ``claim=None`` gives the mint proof.
+    """
+    lines = ["---", "type: adr"]
+    if claim is not None:
+        lines.append(f"claim: {claim}")
+    lines.append(f"name: {number}-fixture-decision")
+    if status is not None:
+        lines.append(f"status: {status}")
+    lines += [
+        "title: fixture decision",
+        "---",
+        "",
+        f"# ADR-{number}: fixture decision",
+        "",
+        "## Context",
+        "",
+        context,
+        "",
+    ]
+    return "\n".join(lines)
+
+
+class FixtureTestBase(unittest.TestCase):
+    """One shared fixture repo per test, seeded with the existing ADR."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.fx = AdrFixture(Path(self._tmp.name), ("0001-existing-decision.md",))

@@ -1,6 +1,7 @@
 use super::super::*;
 use super::one_col;
 use crate::from_arrow::record_batch_to_rows;
+use crate::test_support::{collection, wrap_in_collections};
 use relate_model::value::{GeometryValue, PointValue};
 
 fn line(srid: i32) -> GeometryValue {
@@ -8,17 +9,6 @@ fn line(srid: i32) -> GeometryValue {
         coordinates: vec![[1.25, -2.5], [3.0, 4.75]],
         srid,
     }
-}
-
-fn collection(geometries: Vec<GeometryValue>, srid: i32) -> GeometryValue {
-    GeometryValue::GeometryCollection { geometries, srid }
-}
-
-fn wrap_in_collections(mut geometry: GeometryValue, count: usize) -> GeometryValue {
-    for _ in 0..count {
-        geometry = collection(vec![geometry], 4326);
-    }
-    geometry
 }
 
 #[test]
@@ -367,24 +357,15 @@ fn native_wkb_preflight_rejects_nonfinite_coordinates_at_every_depth() {
 }
 
 #[test]
-fn spatial_plan_requires_srid_and_always_emits_metadata() {
+fn spatial_plan_always_emits_metadata() {
     let (cols, rows) = one_col(
         "p",
         vec![CypherValue::Point(PointValue::cartesian_2d(1.0, 2.0))],
     );
-    let mut plan = ColPlan {
+    let plan = ColPlan {
         name: cols[0].clone(),
-        kind: ColType::Spatial,
-        srid: None,
-        tz: None,
+        kind: PlannedColumn::Spatial(7203),
     };
-    let err = build_column(&plan, &rows, 0).unwrap_err();
-    assert!(matches!(err, ArrowError::InvalidArgumentError(_)));
-    assert!(err.to_string().contains("column 'p'"), "{err}");
-    assert!(err.to_string().contains("missing its SRID"), "{err}");
-    assert!(spatial_srid("p", &[IndexMap::new()]).is_err());
-
-    plan.srid = Some(7203);
     let (_, field) = build_column(&plan, &rows, 0).unwrap();
     assert_eq!(
         field.metadata().get(RELATE_SRID_KEY).map(String::as_str),

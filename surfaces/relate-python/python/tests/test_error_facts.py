@@ -50,6 +50,22 @@ def test_runtime_error_stage(db):
     assert err.retryable is False
 
 
+def test_located_error_carries_its_position(db):
+    with pytest.raises(relate.Error) as info:
+        db.execute("MATCH (n)\nRETURN 1 AND 2")
+    err = info.value
+    assert (err.line, err.column, err.offset) == (2, 8, 17)
+    # The message is the unlocated text; the position is data.
+    assert "line" not in str(err)
+    # A parse error is located too: end of input points past the last token.
+    with pytest.raises(relate.Error) as info:
+        db.execute("RETURN 1 +")
+    assert (info.value.line, info.value.column, info.value.offset) == (1, 11, 10)
+    with pytest.raises(relate.Error) as info:
+        db.execute("CREATE DATABASE foo")
+    assert info.value.line is None and info.value.offset is None
+
+
 def test_binding_level_failure_has_no_engine_facts(native_db):
     # A foreign-thread access is refused by the binding; the engine never
     # classified it, so the four facts are None, never fabricated.
@@ -78,7 +94,7 @@ def test_python_raised_error_has_no_engine_facts(db):
 
 
 def test_error_fact_vocabulary_is_one_source():
-    """The six error-fact names live in ``NATIVE_ERROR_ATTRS`` only
+    """The nine error-fact names live in ``NATIVE_ERROR_ATTRS`` only
     (LABS-944): ``Error``'s class defaults are derived from that tuple, and
     connection.py's native-error mapping reads the same tuple — there is no
     second list to drift."""
@@ -89,6 +105,9 @@ def test_error_fact_vocabulary_is_one_source():
         "gql_status",
         "stage",
         "retryable",
+        "line",
+        "column",
+        "offset",
     }
     for name in NATIVE_ERROR_ATTRS:
         assert getattr(Error, name) is None

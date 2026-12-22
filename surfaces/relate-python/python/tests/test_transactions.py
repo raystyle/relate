@@ -13,14 +13,25 @@ def _count(db):
 
 class _FakeDb:
     """Duck-typed native ``Database`` stand-in: ``transaction_active``
-    raises ``probe_error`` when one is given (else reports an open
-    transaction), ``rollback_transaction`` raises ``error`` when one is
-    given, and ``close`` only records that it ran."""
+    raises ``probe_error`` when given (else reports an open transaction),
+    ``rollback_transaction`` raises ``rollback_error`` when given, and
+    ``close`` records invocation (``close_called``), raising ``close_error``
+    before closing or ``close_error_after_teardown`` after marking ``closed``."""
 
-    def __init__(self, error=None, probe_error=None):
+    def __init__(
+        self,
+        rollback_error=None,
+        probe_error=None,
+        close_error=None,
+        close_error_after_teardown=None,
+    ):
+        assert not (close_error is not None and close_error_after_teardown is not None)
         self.closed = False
-        self._error = error
+        self.close_called = False
+        self._rollback_error = rollback_error
         self._probe_error = probe_error
+        self._close_error = close_error
+        self._close_error_after_teardown = close_error_after_teardown
 
     def transaction_active(self):
         if self._probe_error is not None:
@@ -28,11 +39,16 @@ class _FakeDb:
         return True
 
     def rollback_transaction(self):
-        if self._error is not None:
-            raise self._error
+        if self._rollback_error is not None:
+            raise self._rollback_error
 
     def close(self):
+        self.close_called = True
+        if self._close_error is not None:
+            raise self._close_error
         self.closed = True
+        if self._close_error_after_teardown is not None:
+            raise self._close_error_after_teardown
 
 
 def _conn_with(fake):
@@ -212,5 +228,62 @@ def test_close_runs_on_runtime_error_rollback():
     conn = _conn_with(fake)
     with pytest.raises(relate.OperationalError):
         conn.close()
+    assert fake.closed
+    assert conn.closed
+
+
+def _native_err(message, kind, tck_class=None):
+    err = RelateNativeError(message)
+    err.kind = kind
+    err.tck_class = tck_class
+    return err
+
+
+def test_close_chains_close_error_when_rollback_and_close_both_fail():
+    fake = _FakeDb(
+        rollback_error=RelateNativeError("rollback boom"),
+        close_error_after_teardown=_native_err(
+            "checkpoint failed", "StorageError", "SemanticError"
+        ),
+    )
+    conn = _conn_with(fake)
+    with pytest.raises(relate.DatabaseError, match="rollback boom") as excinfo:
+        conn.close()
+    assert isinstance(excinfo.value.__cause__, relate.OperationalError)
+    assert excinfo.value.__cause__.kind == "StorageError"
+    assert fake.close_called
+    assert conn.closed
+
+
+def test_close_keeps_connection_open_when_native_close_refuses_wrong_thread():
+    fake = _FakeDb(close_error=_native_err("wrong thread", "WrongThread"))
+    conn = _conn_with(fake)
+    with pytest.raises(relate.ProgrammingError) as excinfo:
+        conn.close()
+    assert excinfo.value.kind == "WrongThread"
+    assert fake.close_called
+    assert not conn.closed
+
+
+def test_close_keeps_connection_open_when_native_close_refuses_borrow():
+    fake = _FakeDb(close_error=RuntimeError("Already borrowed"))
+    conn = _conn_with(fake)
+    with pytest.raises(relate.OperationalError):
+        conn.close()
+    assert fake.close_called
+    assert not conn.closed
+
+
+def test_close_marks_closed_when_checkpoint_fails_after_teardown():
+    fake = _FakeDb(
+        close_error_after_teardown=_native_err(
+            "checkpoint failed", "StorageError", "SemanticError"
+        )
+    )
+    conn = _conn_with(fake)
+    with pytest.raises(relate.OperationalError) as excinfo:
+        conn.close()
+    assert excinfo.value.kind == "StorageError"
+    assert fake.close_called
     assert fake.closed
     assert conn.closed

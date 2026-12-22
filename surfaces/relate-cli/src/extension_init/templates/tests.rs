@@ -58,7 +58,9 @@ fn every_language_scaffolds_a_decodable_command_manifest() {
         );
         let manifest: Manifest = serde_json::from_str(&manifest_file[0].contents)
             .unwrap_or_else(|err| panic!("{}: manifest does not decode: {err}", language.as_str()));
-        let Manifest::Command(command) = &manifest;
+        let Manifest::Command(command) = &manifest else {
+            panic!("a command manifest");
+        };
         assert_eq!(command.name, "my-ext");
         assert_eq!(command.version, "0.1.0");
         assert_eq!(command.protocol, MCP_PROTOCOL_VERSION);

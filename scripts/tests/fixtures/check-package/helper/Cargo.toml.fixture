@@ -1,0 +1,6 @@
+[package]
+name = "relate-fixture-helper"
+version = "0.0.0"
+edition = "2021"
+description = "Path dependency of the fixture crate (the unversioned case)"
+license = "Apache-2.0"

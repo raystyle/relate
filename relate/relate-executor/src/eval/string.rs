@@ -18,49 +18,21 @@ pub(crate) fn string_arg(vals: &[Value], i: usize) -> Result<Option<&str>> {
 /// The characters `r` of `s` (character indices, not bytes) as a slice of
 /// `s`, found in one walk without copying. Both bounds clamp to the end of
 /// the string, and an end before the start selects nothing.
+///
+/// A character index below the first non-ASCII character is its own byte
+/// offset, so the walk is replaced by one word-at-a-time `is_ascii` scan of
+/// the prefix (memory speed, no per-character decode): `substring(s, i, 1)`
+/// over a long ASCII string reads `i` bytes in bulk instead of decoding `i`
+/// characters.
 pub(crate) fn char_range(s: &str, r: Range<usize>) -> &str {
-    let byte = |s: &str, c: usize| s.char_indices().nth(c).map_or(s.len(), |(b, _)| b);
+    let byte = |s: &str, c: usize| match s.as_bytes().get(..c) {
+        // Past the byte length, no string has `c` characters: the end.
+        None => s.len(),
+        Some(prefix) if prefix.is_ascii() => c,
+        Some(_) => s.char_indices().nth(c).map_or(s.len(), |(b, _)| b),
+    };
     let rest = &s[byte(s, r.start)..];
     &rest[..byte(rest, r.end.saturating_sub(r.start))]
-}
-
-/// The conservative byte-expansion factor for Unicode normalization
-/// (`NFC`/`NFD`/`NFKC`/`NFKD`) and case mapping (`toLower`/`toUpper`):
-/// compatibility decomposition and SpecialCasing can expand each input byte
-/// into several output bytes (combining marks, ligature and case expansions),
-/// and Unicode's data puts the worst observed expansion at about 12 output
-/// bytes per input byte. Charging `len × 12` before the allocation is the
-/// sound upper bound the ADR-0463 seam needs; the actual allocation is then
-/// checked against the cap rather than the allocator.
-pub(crate) const UNICODE_EXPANSION_BYTES_PER_INPUT_BYTE: u64 = 12;
-
-/// Charge the conservative upper bound of a Unicode normalize/case-map
-/// allocation before it is built.
-pub(crate) fn charge_unicode_expansion(
-    graph: &crate::overlay::ExecGraph<'_>,
-    input: &str,
-) -> Result<()> {
-    graph.charge_expression(
-        (input.len() as u64).saturating_mul(UNICODE_EXPANSION_BYTES_PER_INPUT_BYTE),
-    )
-}
-
-/// [`str_unary`] for the Unicode-expanding transforms: charge the
-/// conservative expansion bound from the arm that extracts the string, then
-/// build once — no second probe of `vals.first()`.
-pub(crate) fn str_unary_charged(
-    graph: &crate::overlay::ExecGraph<'_>,
-    vals: &[Value],
-    f: impl Fn(&str) -> String,
-) -> Result<Value> {
-    Ok(match vals.first() {
-        Some(Value::String(s)) => {
-            charge_unicode_expansion(graph, s)?;
-            Value::String(f(s).into())
-        }
-        Some(Value::Null) | None => Value::Null,
-        _ => return Err(Error::ty("expected string")),
-    })
 }
 
 #[derive(Clone, Copy)]
@@ -206,6 +178,35 @@ mod tests {
         assert_eq!(char_range(s, usize::MAX..usize::MAX), "");
         assert_eq!(char_range(s, Range { start: 3, end: 1 }), "");
         assert_eq!(char_range("", 0..1), "");
+    }
+
+    #[test]
+    fn char_range_ascii_prefix_fast_path_agrees_with_the_character_walk() {
+        // Mixed strings put the first non-ASCII character at every offset, so
+        // the prefix check flips from the fast path to the walk mid-range.
+        // One overshoot bound (`0..=n + 2`) serves start and end: it covers
+        // each bound at, one past and two past the character count (clamp).
+        for s in [
+            "",
+            "abcdef",
+            "añcdef",
+            "abñdef",
+            "abcdeñ",
+            "😀bcdef",
+            "abcd😀f",
+        ] {
+            let n = s.chars().count();
+            for start in 0..=n + 2 {
+                for end in 0..=n + 2 {
+                    let walked: String = s
+                        .chars()
+                        .skip(start)
+                        .take(end.saturating_sub(start))
+                        .collect();
+                    assert_eq!(char_range(s, start..end), walked, "{s:?} {start}..{end}");
+                }
+            }
+        }
     }
 
     #[test]

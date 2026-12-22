@@ -4,7 +4,8 @@
 # extensions.json served beside releases.json at the website root,
 # written only by the release pipeline. The document is a full
 # snapshot of the live release list — one row per package
-# (sorted by name, `hidden: false`), one entry per published version
+# (sorted by name, `hidden` from the manifest, false when the manifest
+# carries no such key), one entry per published version
 # (newest first, the contract the default install's newest- pick
 # relies on), one asset row per platform tarball (os/arch in the
 # channel scope, the tag it rides, the asset name, its SHA256, the
@@ -52,6 +53,12 @@ EMPTY_FIXTURE="${FIXTURES_DIR}/publish-extensions-json-releases-empty.json"
 BAD_ASSET_FIXTURE="${FIXTURES_DIR}/publish-extensions-json-releases-bad-asset.json"
 BAD_TAG_FIXTURE="${FIXTURES_DIR}/publish-extensions-json-releases-bad-tag.json"
 MISMATCH_FIXTURE="${FIXTURES_DIR}/publish-extensions-json-releases-mismatch.json"
+HIDDEN_FIXTURE="${FIXTURES_DIR}/publish-extensions-json-releases-hidden.json"
+BAD_HIDDEN_FIXTURE="${FIXTURES_DIR}/publish-extensions-json-releases-badhide.json"
+NULL_HIDDEN_FIXTURE="${FIXTURES_DIR}/publish-extensions-json-releases-nullhide.json"
+INDEX_ONLY_FIXTURE="${FIXTURES_DIR}/publish-extensions-json-releases-indexonly.json"
+SPLIT_PROTOCOL_FIXTURE="${FIXTURES_DIR}/publish-extensions-json-releases-splitproto.json"
+SPLIT_HIDDEN_FIXTURE="${FIXTURES_DIR}/publish-extensions-json-releases-splithide.json"
 
 # ADR-0431 §1 / ADR-0250 §3: the assets are downloaded through the
 # non-API route; this is the template every generated asset name
@@ -213,7 +220,7 @@ canonical() {
   [ "$output" = "${FIXED_GENERATED_AT}" ]
 }
 
-@test "one row per package with hidden spelled false, sorted by name" {
+@test "one row per package with hidden spelled out, sorted by name" {
   run run_publisher "${RELEASES_FIXTURE}"
   echo "$output"
   [ "$status" -eq 0 ]
@@ -227,6 +234,52 @@ canonical() {
   [ "$status" -eq 0 ]
   run jq -e 'all(.packages[]; .hidden == false)' "${OUT_JSON}"
   [ "$status" -eq 0 ]
+}
+
+@test "a package row carries the manifest's hidden flag, false only where the manifest has none" {
+  run run_publisher "${HIDDEN_FIXTURE}"
+  echo "$output"
+  [ "$status" -eq 0 ]
+
+  # `shy`'s manifests say hidden:true; `greet`'s carry no hidden key.
+  run jq -c '[.packages[] | {name, hidden}]' "${OUT_JSON}"
+  [ "$output" = '[{"name":"greet","hidden":false},{"name":"shy","hidden":true}]' ]
+}
+
+@test "a manifest whose hidden is not a boolean is refused" {
+  for fixture in "${BAD_HIDDEN_FIXTURE}" "${NULL_HIDDEN_FIXTURE}"; do
+    run run_publisher "${fixture}"
+    echo "$output"
+    [ "$status" -eq 1 ]
+    grep -qF "hidden a boolean when present" <<< "$output"
+    [ ! -e "${OUT_JSON}" ]
+    [ ! -e "${OUT_SIG}" ]
+  done
+}
+
+@test "the assets of one release disagreeing on protocol are refused" {
+  run run_publisher "${SPLIT_PROTOCOL_FIXTURE}"
+  echo "$output"
+  [ "$status" -eq 1 ]
+  grep -qF "disagree on the manifest protocol (2025-03-26 vs 2025-06-18)" <<< "$output"
+  [ ! -e "${OUT_JSON}" ]
+}
+
+@test "the assets of one release disagreeing on hidden are refused" {
+  run run_publisher "${SPLIT_HIDDEN_FIXTURE}"
+  echo "$output"
+  [ "$status" -eq 1 ]
+  grep -qF "disagree on the manifest hidden (false vs true)" <<< "$output"
+  [ ! -e "${OUT_JSON}" ]
+  [ ! -e "${OUT_SIG}" ]
+}
+
+@test "a package release carrying only the channel's index files is refused with an authored error" {
+  run run_publisher "${INDEX_ONLY_FIXTURE}"
+  echo "$output"
+  [ "$status" -eq 1 ]
+  grep -qF "::error::release 'relate-extensions-idxonly-0.1.0' carries no platform tarball" <<< "$output"
+  [ ! -e "${OUT_JSON}" ]
 }
 
 @test "versions are newest first and every entry carries the manifest's protocol" {

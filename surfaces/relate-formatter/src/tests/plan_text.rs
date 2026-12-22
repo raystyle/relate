@@ -1,23 +1,17 @@
 //! The plan-text rendering tests (ADR-0359): the boundary's one rendering
 //! of an `EXPLAIN`/`PROFILE` plan — `plan_text_lines` / `plan_header_lines`
 //! over a real engine plan tree (built through the canonical producer
-//! `PlanNode::to_value` + `value_to_cypher`, never hand-copied wire forms).
+//! `PlanNode::to_value` + `plan_value_to_cypher`, never hand-copied wire
+//! forms).
 //! These pin the text-layout facts the engine tests used to own before the
 //! engine's own renderer was deleted: the header echo (preamble stripped,
-//! `CYPHER 5` preserved), the boxed operator table, the estimate column's
+//! `CYPHER 25` preserved), the boxed operator table, the estimate column's
 //! gate, the PROFILE ratio column with its `!` marker and unavailable
 //! spelling, the never-executed marker, and the warnings column and footer.
 
 use super::*;
 use relate::PlanWarning;
-
-/// A fresh in-memory connection — the one fixture entry these tests need.
-fn conn() -> relate::Connection {
-    relate::Database::open(":memory:")
-        .unwrap()
-        .connect()
-        .unwrap()
-}
+use relate_model::wire::plan_keys;
 
 /// The plan text lines of `statement` — the canonical producer pipeline the
 /// CLI, Bolt and the HTTP Query API all run: the engine's own wire form,
@@ -26,7 +20,11 @@ fn text_of(conn: &mut relate::Connection, statement: &str) -> Vec<String> {
     let result = conn.query(statement).unwrap();
     let tree = result.plan_root().expect("EXPLAIN/PROFILE stamps the plan");
     let echo = tree.statement_echo();
-    plan_text_lines(&relate::value_to_cypher(&tree.to_value()), echo)
+    plan_text_lines(
+        &relate::plan_value_to_cypher(&tree.to_value())
+            .expect("these plans sit far under the budget"),
+        echo,
+    )
 }
 
 /// The header (ADR-0359): `echo` is the ENGINE-stamped statement echo —
@@ -45,8 +43,8 @@ fn header_heads_the_engine_echo_and_collapses_whitespace() {
         ["Query: MATCH (n) RETURN n", "Plan:"]
     );
     assert_eq!(
-        plan_header_lines("CYPHER 5 RETURN 1 AS n"),
-        ["Query: CYPHER 5 RETURN 1 AS n", "Plan:"]
+        plan_header_lines("CYPHER 25 RETURN 1 AS n"),
+        ["Query: CYPHER 25 RETURN 1 AS n", "Plan:"]
     );
 }
 
@@ -69,10 +67,7 @@ fn operator_table_names_each_operator_with_its_subject() {
         "{lines:?}"
     );
     // The next-chain stage link names its stage.
-    let chained = text_of(
-        &mut conn,
-        "EXPLAIN RETURN 1 AS x NEXT MATCH (n) RETURN x, n",
-    );
+    let chained = text_of(&mut conn, "EXPLAIN CREATE (:Z) NEXT MATCH (n) RETURN n");
     assert!(
         chained
             .iter()
@@ -129,13 +124,10 @@ fn estimate_column_appears_only_when_a_node_carries_an_estimate() {
         estimated.iter().any(|l| l.contains("Estimated Rows")),
         "the scan's estimate fills the column: {estimated:?}"
     );
-    let unestimated = text_of(
-        &mut conn,
-        "EXPLAIN MATCH (:Person)-[:KNOWS*1..2]->(:Person) RETURN 1",
-    );
+    let unestimated = text_of(&mut conn, "EXPLAIN MATCH ()-[:KNOWS]->() RETURN 1");
     assert!(
         !unestimated.iter().any(|l| l.contains("Estimated Rows")),
-        "labeled endpoints narrow past the type count: {unestimated:?}"
+        "a bare start has no ladder count: {unestimated:?}"
     );
 }
 
@@ -166,16 +158,14 @@ fn typed_warnings_render_beside_the_operator_and_in_the_footer() {
     let labelless = text_of(&mut conn, "EXPLAIN MATCH (n) RETURN n");
     assert!(
         labelless.iter().any(|l| l.contains("AllNodesScan")
-            && l.contains(
-                "the scan matches every node; consider the property index (:Person(name))"
-            )),
-        "the AllNodesScan warning names the existing property index: {labelless:?}"
+            && l.contains("the scan matches every node; add a label to narrow it")),
+        "the AllNodesScan warning advises a label: {labelless:?}"
     );
     assert!(
         labelless
             .iter()
-            .any(|l| l.starts_with("Warnings: Id ") && l.contains(":Person(name)")),
-        "the footer names the suggested index: {labelless:?}"
+            .any(|l| l.starts_with("Warnings: Id ") && l.contains("add a label to narrow it")),
+        "the footer names the affected operator's advice: {labelless:?}"
     );
 }
 
@@ -334,7 +324,8 @@ fn warnings_footer_line_names_each_affected_id() {
         "the engine tree carries the typed warning the text renders"
     );
     let lines = plan_text_lines(
-        &relate::value_to_cypher(&tree.to_value()),
+        &relate::plan_value_to_cypher(&tree.to_value())
+            .expect("this plan sits far under the budget"),
         "PROFILE MATCH (n:Person) WHERE n.flag RETURN n",
     );
     assert!(
@@ -535,7 +526,8 @@ fn the_frontier_kernel_marks_the_clause_it_ran() {
         text.lines().any(|l| l.contains("[kernel frontier-nfa]")),
         "the frontier rung names itself on the served row (LABS-1117): {text}"
     );
-    // The full enumeration the family declined carries no mark.
+    // The full enumeration the family declined carries no run counters,
+    // and names the gate that declined it (LABS-1437).
     let plain = text_of(
         &mut conn,
         "PROFILE MATCH (x:Geo {id:'n0'})-[:LINK*1..3]-(y:Geo) \
@@ -543,8 +535,14 @@ fn the_frontier_kernel_marks_the_clause_it_ran() {
     )
     .join("\n");
     assert!(
-        !plain.contains("[frontier"),
-        "a declined clause carries no mark: {plain}"
+        !plain.contains("[frontier edges="),
+        "a declined clause carries no run counters: {plain}"
+    );
+    assert!(
+        plain
+            .lines()
+            .any(|l| l.contains("[frontier-declined full-enumeration]")),
+        "the plan-time decline names its gate on the walker's row: {plain}"
     );
 }
 
@@ -586,5 +584,88 @@ fn the_kernel_rung_marks_the_clause_it_served() {
             .lines()
             .any(|l| l.contains("ProduceResults") && l.contains("[kernel")),
         "a non-MATCH operator carries no rung: {walked}"
+    );
+}
+
+/// ADR-0628: a plan tree deeper than the ADR-0462 data-value cap — the
+/// 251-clause CREATE chain (~502 container levels, the shared `deep_plan`
+/// fixture the engine's plan-wire test also pins) — crosses through
+/// `StatementKind::of` in both its forms (the decorated `wire` value
+/// and the engine `tree` form) and renders through the one layout without
+/// panicking. The count is the fixture's published CREATE total, asserted
+/// exactly on both forms — every clause renders its own row and the
+/// decorated chain walks to the same leaf, so any level lost at the
+/// crossing fails here.
+#[test]
+fn a_past_cap_plan_tree_renders_through_the_presentation() {
+    let mut conn = conn();
+    let statement = format!(
+        "EXPLAIN {}",
+        relate_test_support::deep_plan::long_create_chain()
+    );
+
+    let result = conn.query(&statement).unwrap();
+    let tree = result.plan_root().expect("EXPLAIN stamps the plan");
+    let StatementKind::Explain(presentation) =
+        StatementKind::of(&result).expect("the chain sits far under the budget")
+    else {
+        panic!("EXPLAIN stamps an Explain presentation");
+    };
+    let lines = plan_text_lines(&presentation.tree, tree.statement_echo());
+
+    assert!(
+        lines.iter().any(|l| l.contains("ProduceResults")),
+        "the root renders: {lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("NodeByLabelScan") && l.contains("(r:L1)")),
+        "the chain's leaf — the MATCH's label scan — renders: {lines:?}"
+    );
+    // `Create` is the one operator name both CREATE kinds render under (the
+    // engine has no separate relationship spelling), so one predicate
+    // counts every CREATE row — never a disjunct whose second arm matches
+    // nothing.
+    let create_rows = lines.iter().filter(|l| l.contains("Create")).count();
+    assert_eq!(
+        create_rows,
+        relate_test_support::deep_plan::NODE_CREATES + relate_test_support::deep_plan::REL_CREATES,
+        "every CREATE clause renders its own row: {lines:?}"
+    );
+
+    // The decorated `wire` form carries the same chain (the "both its
+    // forms" claim, made true): the same single-child walk over the wire
+    // value, exactly as deep, landing on the same leaf operator.
+    let mut node = &presentation.wire;
+    let mut wire_operators = 1usize;
+    loop {
+        let CypherValue::Map(map) = node else {
+            panic!("a decorated wire node is a map, got {node:?}")
+        };
+        let Some(CypherValue::List(children)) = map.get(plan_keys::CHILDREN) else {
+            match map.get(plan_keys::OPERATOR_TYPE) {
+                Some(CypherValue::Str(op)) => assert_eq!(
+                    op.as_str(),
+                    "NodeByLabelScan",
+                    "the wire chain's leaf is the MATCH's label scan, same \
+                     as the engine form's walk: {node:?}"
+                ),
+                other => panic!("a wire node names its operator, got {other:?}"),
+            }
+            break;
+        };
+        assert!(
+            !children.is_empty(),
+            "a wire node's children list is never empty: {node:?}"
+        );
+        node = &children[0];
+        wire_operators += 1;
+    }
+    assert_eq!(
+        wire_operators,
+        relate_test_support::deep_plan::CLAUSES,
+        "the decorated wire form carries the same operator chain: \
+         {wire_operators}"
     );
 }

@@ -24,12 +24,14 @@
 
 use serde::Deserialize;
 
+use relate_codec_host::protocol::ProtocolMismatch;
 use relate_formatter::sanitize_error_text;
 
 use crate::release_channel::http::{download_asset, AssetRequest, DownloadError};
 use crate::release_channel::signing::verify;
 
 use super::install::error::InstallError;
+use super::manifest::Manifest;
 
 /// Canonical channel-index URL: the static `extensions.json` published to
 /// the project website root, beside `releases.json` (ADR-0431 §1).
@@ -63,7 +65,8 @@ struct ChannelPackage {
 }
 
 /// One published version: its own version string, the protocol it speaks
-/// (the MCP revision, ADR-0447), and the per-platform assets.
+/// (the MCP revision for `command` packages, ADR-0447; `relate-codec/1`
+/// for `codec` packages, ADR-0834 §5), and the per-platform assets.
 #[derive(Debug, Clone, Deserialize)]
 struct ChannelVersion {
     version: String,
@@ -273,16 +276,22 @@ pub(crate) fn resolve_row<'a>(
         None => &package.versions[0],
     };
     // §8, pre-download: the index's protocol column lets the refusal fire
-    // before the tarball download (ADR-0447: the column names the MCP
-    // revision the package speaks).
-    if version.protocol != relate_wire::mcp::MCP_PROTOCOL_VERSION {
-        return Err(InstallError::Runtime(format!(
-            "package '{name}' {} speaks protocol '{}', but this host speaks '{}'",
-            version.version,
-            version.protocol,
-            relate_wire::mcp::MCP_PROTOCOL_VERSION
-        )));
-    }
+    // before the tarball download (ADR-0447: the MCP revision for command
+    // packages; ADR-0834 §5: `relate-codec/1` for folder codecs). The index
+    // carries `protocol` without `kind`, so any protocol this host serves
+    // passes here through the shared `ProtocolMismatch` check; post-unpack
+    // `check_manifest` pins the exact protocol for the decoded manifest's
+    // kind (exit 2), while channel resolution stays `InstallError::Runtime`
+    // (exit 1).
+    let [first_served, ref other_served @ ..] = Manifest::SERVED_PROTOCOLS;
+    ProtocolMismatch::check(
+        name,
+        &version.version,
+        &version.protocol,
+        first_served,
+        other_served,
+    )
+    .map_err(|mismatch| InstallError::Runtime(mismatch.to_string()))?;
     let Some(platform) = crate::release_channel::host_platform() else {
         return Err(InstallError::Runtime(format!(
             "the extension channel serves macOS and Linux only; this host is {}/{}",
@@ -548,19 +557,47 @@ mod tests {
     #[test]
     fn resolve_row_refuses_a_protocol_this_host_does_not_speak() {
         // §8 pre-download: the index's protocol column lets the refusal
-        // fire before the tarball download, naming both numbers.
-        let text = index_text().replacen(
-            "\"version\": \"1.1.0\",\n          \"protocol\": \"2025-06-18\",",
-            "\"version\": \"1.1.0\",\n          \"protocol\": \"1999-01-01\",",
-            1,
+        // fire before the tarball download, naming every served protocol.
+        let sha = "a".repeat(64);
+        let text = crate::extensions::testkit::channel_index_json(
+            "git-to-graph",
+            &[("1.1.0", "1999-01-01", &sha)],
         );
-        assert_ne!(text, index_text());
         let document = decode_index(text.as_bytes()).unwrap();
         let err = resolve_row(&document, "git-to-graph", None).unwrap_err();
+        assert_eq!(err.exit_code(), 1, "{err}");
+        let served = Manifest::SERVED_PROTOCOLS
+            .iter()
+            .map(|protocol| format!("'{protocol}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
         assert_eq!(
             err.to_string(),
-            "package 'git-to-graph' 1.1.0 speaks protocol '1999-01-01', but this host speaks '2025-06-18'"
+            format!(
+                "package 'git-to-graph' 1.1.0 speaks protocol '1999-01-01', \
+                 but this host speaks {served}"
+            )
         );
+    }
+
+    #[test]
+    fn resolve_row_accepts_a_codec_protocol_package() {
+        // Folder codec packages speak `relate-codec/1` (ADR-0834 §5): the
+        // channel index carries `protocol` without `kind`, so pre-download
+        // resolution accepts `relate-codec/1` alongside the MCP revision.
+        let sha = "a".repeat(64);
+        let text = crate::extensions::testkit::channel_index_json(
+            "storage-codec-structured",
+            &[
+                ("1.1.0", relate_wire::codec::CODEC_PROTOCOL, &sha),
+                ("1.0.0", relate_wire::codec::CODEC_PROTOCOL, &sha),
+            ],
+        );
+        let document = decode_index(text.as_bytes()).unwrap();
+        let row = resolve_row(&document, "storage-codec-structured", None).unwrap();
+        assert_eq!(row.tag, "relate-extensions-storage-codec-structured-1.1.0");
+        let row = resolve_row(&document, "storage-codec-structured", Some("1.0.0")).unwrap();
+        assert_eq!(row.tag, "relate-extensions-storage-codec-structured-1.0.0");
     }
 
     #[test]

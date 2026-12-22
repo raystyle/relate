@@ -1,26 +1,49 @@
 //! The pattern model: [`PathPattern`] and the element vocabulary it is
-//! built from ([`NodePattern`], [`RelPattern`], [`QuantifiedPathPattern`],
-//! [`PatternElement`]), the match/path modes and selectors, and the label
-//! and type expression families ([`LabelExpr`], [`TypeExpr`]). Split from
-//! [`super`] so the statement/clause vocabulary and the pattern vocabulary
-//! stay one concern per file; [`super`] re-exports every item, so the
-//! public path is unchanged (`ast::call` and `ast::expr` set the same
+//! built from ([`NodePattern`], [`RelPattern`],
+//! [`QuantifiedPathPattern`], [`PatternElement`]) and the match/path
+//! modes and selectors; the label expression vocabulary
+//! ([`LabelExpr`]) lives in [`super::label_expr`] and the type
+//! expressions ([`TypeExpr`]) in [`super::expr`], beside the `Expr`
+//! variants that carry them. Split from [`super`] so the
+//! statement/clause vocabulary and the pattern vocabulary stay one
+//! concern per file; [`super`] re-exports every item, so the public
+//! path is unchanged (`ast::call` and `ast::expr` set the same
 //! precedent).
 
-use relate_names::{NamedToken, SmallName, Token};
+use relate_names::{LabelId, NamedToken, PropKeyId, RelTypeId, SmallName};
 
+use super::label_expr::{DisjunctionArms, LabelExpr};
+use super::quantification::RelQuantification;
 use super::Expr;
 
-/// The token of the pattern-map key `name` from a pattern's `prop_keys`;
-/// a key the plan did not spell reads by name (`Token::Unresolved`).
-pub fn pattern_prop_key(keys: &[NamedToken], name: &str) -> NamedToken {
-    keys.iter()
+/// The entry of `name` in a [`NamedToken`] list (a pattern's labels, types
+/// or `prop_keys`); a name the list does not spell reads by name
+/// (`Token::Unresolved`).
+pub fn named_token<K: Clone>(list: &[NamedToken<K>], name: &str) -> NamedToken<K> {
+    list.iter()
         .find(|(known, _)| *known == name)
         .cloned()
-        .unwrap_or_else(|| (SmallName::from_name(name), Token::Unresolved))
+        .unwrap_or_else(|| relate_names::unresolved(SmallName::from_name(name)))
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// The token of the pattern-map key `name` from a pattern's `prop_keys`
+/// ([`named_token`] over that list).
+pub fn pattern_prop_key(keys: &[NamedToken<PropKeyId>], name: &str) -> NamedToken<PropKeyId> {
+    named_token(keys, name)
+}
+
+/// `first` followed by the entries of `second` it does not already hold.
+fn union_missing<T: PartialEq + Clone>(first: &[T], second: &[T]) -> Vec<T> {
+    let mut out = first.to_vec();
+    for item in second {
+        if !out.contains(item) {
+            out.push(item.clone());
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct PathPattern {
     /// Named path: `MATCH p = (a)-[]->(b)`.
     pub variable: Option<SmallName>,
@@ -28,6 +51,11 @@ pub struct PathPattern {
     /// is a named parenthesized group (`MATCH p = ANY SHORTEST
     /// (q = (a)-[]->(b))`). The executor binds it beside [`Self::variable`].
     pub subpath_variable: Option<SmallName>,
+    /// Synthetic integer variable bound to the path's traversed hop count when
+    /// the planner proves only `length(p)` / `size(relationships(p))` /
+    /// `size(nodes(p))` is ever read from the path. Boxed to keep `PathPattern`
+    /// (and `Expr` variants carrying it) compact.
+    pub length_variable: Option<Box<SmallName>>,
     /// Lossless GPM element sequence. Empty only for legacy callers that
     /// construct the compact `nodes`/`rels` representation directly.
     pub elements: Vec<PatternElement>,
@@ -46,7 +74,55 @@ pub enum PatternElement {
     Quantified(QuantifiedPathPattern),
 }
 
+impl PatternElement {
+    /// Whether this element expands into multiple hops (a variable-length
+    /// relationship or a quantified group).
+    pub fn unrolls(&self) -> bool {
+        match self {
+            Self::Relationship(rel) => rel.quantification.is_var_length(),
+            Self::Quantified(_) => true,
+            Self::Node(_) => false,
+        }
+    }
+
+    /// The element's inline `WHERE` predicate (`Node` or `Relationship`), or
+    /// `None` for a quantified group (whose predicate is group-level).
+    pub fn inline_where(&self) -> Option<&Expr> {
+        match self {
+            Self::Node(node) => node.where_clause.as_ref(),
+            Self::Relationship(rel) => rel.where_clause.as_ref(),
+            Self::Quantified(_) => None,
+        }
+    }
+}
+
 impl PathPattern {
+    /// Replace node `index` of a compact alternating pattern, keeping the
+    /// lossless `elements` view in step (node `k` is element `2k`; an empty
+    /// `elements` view stays empty). The one write both views share —
+    /// callers never poke the parallel vectors. Panics unless the pattern
+    /// [`has_compact_alternating_elements`](Self::has_compact_alternating_elements):
+    /// node `k` is element `2k` only then.
+    pub fn replace_node(&mut self, index: usize, node: NodePattern) {
+        assert!(
+            self.has_compact_alternating_elements(),
+            "replace_node needs the compact alternating element view"
+        );
+        self.nodes[index] = node;
+        self.rebuild_elements();
+    }
+
+    /// Whether node `np` of this CREATE/MERGE path is a *reference* to an
+    /// existing binding of its name instead of a fresh declaration. Only a
+    /// bare variable beside a relationship reuses (`(a)-[:R]->(b)`, the
+    /// openCypher `(n)-[:R]->(n)` rows); a standalone node, or one that adds
+    /// labels or properties, declares — and when an enclosing scope bound
+    /// the name (a `FOREACH` body), the declaration shadows it. The one rule
+    /// the planner's CREATE binder and the executor's materializer share.
+    pub fn node_reuses_binding(&self, np: &NodePattern) -> bool {
+        !self.rels.is_empty() && !np.declares_shape()
+    }
+
     /// The names this pattern binds its path value under, in declaration
     /// order: the outer path variable, then a named parenthesized subpath.
     /// The one enumeration every binder, scope walk and variable collector
@@ -62,12 +138,7 @@ impl PathPattern {
     /// (the frontier compile, the shortest-path static common-end rule)
     /// consults; `None` for any other element sequence.
     pub fn boundary_nodes(&self) -> Option<(&NodePattern, &NodePattern)> {
-        match (self.elements.first(), self.elements.last()) {
-            (Some(PatternElement::Node(start)), Some(PatternElement::Node(end))) => {
-                Some((start, end))
-            }
-            _ => None,
-        }
+        elements_boundary_nodes(&self.elements)
     }
 
     /// Every relationship variable the pattern binds, in element order,
@@ -87,10 +158,58 @@ impl PathPattern {
         names.into_iter()
     }
 
-    /// Whether the pattern binds a path value under any of its names (the
-    /// outer path variable or a named parenthesized subpath).
-    pub fn has_path_name(&self) -> bool {
+    /// Whether the pattern binds a full path value under any of its names
+    /// (the outer path variable or a named parenthesized subpath).
+    pub fn binds_path_value(&self) -> bool {
         self.path_names().next().is_some()
+    }
+
+    /// Whether the pattern binds a path-level variable (a full path value
+    /// or a length-only variable).
+    pub fn has_path_name(&self) -> bool {
+        self.binds_path_value() || self.length_variable.is_some()
+    }
+
+    /// Whether `nodes`/`rels` and `elements` are in 1-to-1 alternating
+    /// correspondence (no quantified elements, no path mode, selector, or
+    /// path-level `WHERE`). True for plain patterns and for fixed-length
+    /// patterns whose only GPM feature is inline node/relationship `WHERE`
+    /// predicates — allowing `WHERE` folding and orientation reversal while
+    /// keeping `nodes`/`rels` and `elements` in sync.
+    pub fn has_compact_alternating_elements(&self) -> bool {
+        if self.nodes.is_empty() || self.has_path_level_gpm() {
+            return false;
+        }
+        self.elements.is_empty()
+            || (self.elements.len() == self.nodes.len() + self.rels.len()
+                && self
+                    .elements
+                    .iter()
+                    .enumerate()
+                    .all(|(i, element)| match element {
+                        PatternElement::Node(_) => i % 2 == 0,
+                        PatternElement::Relationship(rel) => {
+                            i % 2 == 1 && !rel.quantification.is_postfix()
+                        }
+                        PatternElement::Quantified(_) => false,
+                    }))
+    }
+
+    /// Rebuild `self.elements` from `self.nodes` and `self.rels` when the
+    /// pattern carries an alternating element list.
+    pub fn rebuild_elements(&mut self) {
+        if self.elements.is_empty() {
+            return;
+        }
+        let mut elements = Vec::with_capacity(self.nodes.len() + self.rels.len());
+        let mut rels = self.rels.iter().cloned();
+        for node in &self.nodes {
+            elements.push(PatternElement::Node(node.clone()));
+            if let Some(rel) = rels.next() {
+                elements.push(PatternElement::Relationship(rel));
+            }
+        }
+        self.elements = elements;
     }
 
     /// Whether this path must be matched by the GPM engine rather than the
@@ -99,15 +218,78 @@ impl PathPattern {
     /// element sequence), or GPM-only features are present (path mode, path
     /// selector, path-level or element-level predicates).
     pub fn needs_gpm(&self) -> bool {
-        self.nodes.is_empty()
-            || self.mode.is_some()
-            || self.selector.is_some()
-            || self.where_clause.is_some()
-            || self.elements.iter().any(|element| match element {
-                PatternElement::Node(node) => node.where_clause.is_some(),
-                PatternElement::Relationship(rel) => rel.where_clause.is_some() || rel.quantified,
-                PatternElement::Quantified(_) => true,
-            })
+        !self.has_compact_alternating_elements() || self.has_inline_element_where()
+    }
+
+    /// Whether this path carries path-level GPM features (a path mode, a
+    /// path selector, or a path-level `WHERE` clause).
+    pub fn has_path_level_gpm(&self) -> bool {
+        self.mode.is_some() || self.selector.is_some() || self.where_clause.is_some()
+    }
+
+    /// Whether this path carries a selective selector (`ANY`, `ANY SHORTEST`,
+    /// `ALL SHORTEST`, `SHORTEST <n>`) that chooses across candidate paths.
+    /// An absent selector and `ALL` both emit every candidate.
+    pub fn has_selective_selector(&self) -> bool {
+        self.selector
+            .as_ref()
+            .is_some_and(PathSelector::is_selective)
+    }
+
+    /// Whether every relationship in the compact `rels` view is a plain single
+    /// fixed hop (neither variable-length nor postfix-quantified).
+    pub fn all_rels_plain_single(&self) -> bool {
+        self.rels
+            .iter()
+            .all(|rel| rel.quantification.is_plain_single())
+    }
+
+    /// Whether any relationship in the compact `rels` view is variable-length
+    /// and binds a variable name.
+    pub fn has_named_var_length_rel(&self) -> bool {
+        self.rels.iter().any(RelPattern::names_var_length)
+    }
+
+    fn has_inline_element_where(&self) -> bool {
+        self.elements
+            .iter()
+            .any(|element| element.inline_where().is_some())
+            || self.nodes.iter().any(|n| n.where_clause.is_some())
+            || self.rels.iter().any(|r| r.where_clause.is_some())
+    }
+}
+
+/// A one-node, relationship-free pattern whose node is the whole node
+/// population ([`PathPattern::whole_population_node`]). The path variable
+/// and the `USING SCAN` flag are facets the caller reads or refuses: the
+/// executor's counts ignore both, the planner's scan-order rewrite
+/// refuses both.
+#[derive(Debug, Clone, Copy)]
+pub struct WholePopulationNode<'a> {
+    pub variable: &'a SmallName,
+    /// The pattern's own path variable (`p = (n)`), if any.
+    pub path_variable: Option<&'a SmallName>,
+    /// `USING SCAN` on the node.
+    pub force_scan: bool,
+}
+
+impl PathPattern {
+    /// The whole-population node of a one-node, relationship-free pattern
+    /// the compact walker owns (no [`Self::needs_gpm`] feature) whose node
+    /// is named and [unconstrained](NodePattern::is_unconstrained). `None`
+    /// for an anonymous node and every other shape.
+    pub fn whole_population_node(&self) -> Option<WholePopulationNode<'_>> {
+        let ([node], true) = (&self.nodes[..], self.rels.is_empty()) else {
+            return None;
+        };
+        if self.needs_gpm() || !node.is_unconstrained() {
+            return None;
+        }
+        Some(WholePopulationNode {
+            variable: node.variable.as_ref()?,
+            path_variable: self.variable.as_ref(),
+            force_scan: node.force_scan,
+        })
     }
 }
 
@@ -159,17 +341,35 @@ impl QuantifiedPathPattern {
         else {
             return None;
         };
-        let implicit = |node: &NodePattern| {
-            node.variable.is_none()
-                && node.labels.is_empty()
-                && node.label_expr.is_none()
-                && node.properties.is_none()
-                && node.where_clause.is_none()
-        };
-        if !implicit(head) || !implicit(tail) || rel.var_length {
+        if !head.is_anonymous() || !tail.is_anonymous() || rel.quantification.is_var_length() {
             return None;
         }
         Some(rel)
+    }
+
+    /// Whether the group has an open upper repetition bound (`max == None`).
+    pub fn is_unbounded(&self) -> bool {
+        self.max.is_none()
+    }
+
+    /// The group's boundary node patterns: its first and last elements,
+    /// when both are nodes — the seed and the target sides of the walk a
+    /// sole quantified group's repetitions trace, the `Exists`
+    /// consumer's boundary for that shape (REL8-2951). The same endpoint
+    /// read as [`PathPattern::boundary_nodes`], one level in; `None` for
+    /// any other element sequence.
+    pub fn boundary_nodes(&self) -> Option<(&NodePattern, &NodePattern)> {
+        elements_boundary_nodes(&self.elements)
+    }
+}
+
+/// The endpoint read both boundary consumers share — a chain's first
+/// and last elements, when both are nodes — one implementation of the
+/// boundary rule, two named entry points.
+fn elements_boundary_nodes(elements: &[PatternElement]) -> Option<(&NodePattern, &NodePattern)> {
+    match (elements.first(), elements.last()) {
+        (Some(PatternElement::Node(start)), Some(PatternElement::Node(end))) => Some((start, end)),
+        _ => None,
     }
 }
 
@@ -180,6 +380,32 @@ pub enum MatchMode {
     RepeatableElements,
 }
 
+/// The label-scan shape a node pattern's funnel serves, classified
+/// once by [`NodePattern::label_scan`]: one classification answers one
+/// arm, exhaustive over the exactness question — a scan keyed on the
+/// retained `labels` list is either the exact requirement (`Exact`) or
+/// a mixed expression's positive base (`Superset`, over-answered and
+/// narrowed per candidate) — so every scan dispatch reads this, never
+/// two re-asked accessors, and a consumer that must not over-answer
+/// even a superset reads [`NodePattern::scan_answers_exactly`]
+/// instead of the keyed arms.
+pub enum LabelScanShape<'a> {
+    /// A label scan keyed on the retained `labels` list serving the
+    /// requirement exactly by name — a static conjunction (an untyped
+    /// node's empty list included).
+    Exact,
+    /// A label scan keyed on the retained `labels` list as a
+    /// non-foldable mixed expression's positive base — a superset the
+    /// per-candidate check narrows (a negation beside plain labels, a
+    /// dynamic beside them).
+    Superset,
+    /// A disjunction fold, its per-arm views.
+    Disjunction(DisjunctionArms<'a>),
+    /// Neither shape — the all-nodes tail answers, the per-candidate
+    /// check filtering later.
+    All,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathMode {
     Walk,
@@ -188,40 +414,47 @@ pub enum PathMode {
     Simple,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum PathCount {
-    Literal(u32),
-    Parameter(String),
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum PathSelector {
-    All,
-    Any(Option<PathCount>),
-    AnyShortest,
-    AllShortest,
-    Shortest {
-        count: Option<PathCount>,
-        group: bool,
-    },
-}
+/// CIP-73 path selector count and prefix — re-exported from [`relate_parser`]
+/// so the parser, lowering, and executor share one enum and one
+/// [`PathSelector::is_selective`] implementation.
+pub use relate_parser::{PathCount, PathSelector};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct NodePattern {
     pub variable: Option<SmallName>,
-    /// Static conjunction, retained for catalog/index candidate selection,
-    /// each name beside its token (`Unresolved` until planning resolves the
-    /// pattern against a store, ADR-0541).
-    pub labels: Vec<NamedToken>,
+    /// The positive required base of the node's label requirement: the
+    /// plain-`Label` leaves of `label_expr`'s top-level `And` spine
+    /// ([`LabelExpr::positive_base_labels`]), derived at lowering —
+    /// the names every matching node carries whatever else the
+    /// expression requires — and merged, not rebuilt, when
+    /// comma-separated MATCH parts merge their nodes; each name beside
+    /// its token (`Unresolved` until planning resolves the pattern
+    /// against a store, ADR-0541).
+    ///
+    /// The base is a superset key, never the complete requirement: a
+    /// static conjunction's base is its whole operand list (exact,
+    /// [`labels_serve_by_name`](Self::labels_serve_by_name)), a mixed
+    /// expression's base narrows per candidate — the exactness
+    /// question is [`has_static_labels`](Self::has_static_labels), the
+    /// scan a mixed base keys is [`label_scan`](Self::label_scan)'s
+    /// `Superset` arm (gated by
+    /// [`labels_key_a_seek_population`](Self::labels_key_a_seek_population),
+    /// the crate-private predicate behind that arm), and a consumer
+    /// that needs the expression's own shape reads
+    /// `label_expr`. An empty list means no label keys a population:
+    /// no requirement at all, or an expression whose spine carries no
+    /// plain leaf (a bare negation, disjunction, wildcard or dynamic)
+    /// — such a shape keeps its requirement only in `label_expr`.
+    pub labels: Vec<NamedToken<LabelId>>,
     /// Complete CIP-14/CIP-156 label expression.
     pub label_expr: Option<LabelExpr>,
     pub properties: Option<Expr>,
     /// The literal keys of `properties`, each beside its token
     /// (`Unresolved` until planning resolves them, ADR-0541). A key the
     /// map does not spell literally has no entry here and reads by name.
-    pub prop_keys: Vec<NamedToken>,
+    pub prop_keys: Vec<NamedToken<PropKeyId>>,
     pub where_clause: Option<Expr>,
-    /// CIP-79 `USING SCAN <var>:<Label>`: candidate selection must take the
+    /// `USING SCAN <var>:<Label>`: candidate selection must take the
     /// label scan, never an index seek. Unlike the other hints this is not
     /// merely a plan preference — an indexed equality seek and a scan
     /// genuinely answer differently for a zoned-datetime DST overlap (the
@@ -231,6 +464,195 @@ pub struct NodePattern {
 }
 
 impl NodePattern {
+    /// The one node two occurrences of the same variable constrain together:
+    /// the union of their labels (a label expression pair becomes an `And`),
+    /// the property map either spells, the first variable name. `None` when
+    /// the union is not a single node pattern — an inline `WHERE` on either
+    /// side, or a property map on both (their conjunction is not a map). The
+    /// one merge the planner's bare-node absorption, the executor's comma
+    /// merge and the star-count's hub merge share.
+    pub fn merged_with(&self, other: &NodePattern) -> Option<NodePattern> {
+        if self.where_clause.is_some() || other.where_clause.is_some() {
+            return None;
+        }
+        let properties = match (&self.properties, &other.properties) {
+            (None, None) => None,
+            (Some(p), None) | (None, Some(p)) => Some(p.clone()),
+            (Some(_), Some(_)) => return None,
+        };
+        let label_expr = match (&self.label_expr, &other.label_expr) {
+            (None, None) => None,
+            (Some(e), None) | (None, Some(e)) => Some(e.clone()),
+            (Some(e0), Some(e1)) if e0 == e1 => Some(e0.clone()),
+            (Some(e0), Some(e1)) => Some(LabelExpr::And(vec![e0.clone(), e1.clone()])),
+        };
+        Some(NodePattern {
+            variable: self.variable.clone().or_else(|| other.variable.clone()),
+            labels: union_missing(&self.labels, &other.labels),
+            label_expr,
+            properties,
+            prop_keys: union_missing(&self.prop_keys, &other.prop_keys),
+            where_clause: None,
+            force_scan: self.force_scan || other.force_scan,
+        })
+    }
+
+    /// Whether the node spells a label requirement or a property map: the
+    /// shape that makes an element variable a *declaration* rather than a
+    /// bare reference to an existing binding. The one predicate behind
+    /// [`PathPattern::node_reuses_binding`].
+    pub fn declares_shape(&self) -> bool {
+        self.has_label_requirement() || self.properties.is_some()
+    }
+
+    /// Whether the node carries any label requirement at all — an
+    /// expression, or a retained list — the label-only half of
+    /// [`declares_shape`](Self::declares_shape) the seeded count's
+    /// single-node eligibility reads.
+    pub fn has_label_requirement(&self) -> bool {
+        self.label_expr.is_some() || !self.labels.is_empty()
+    }
+
+    /// Whether the retained `labels` list alone can serve this node's
+    /// label requirement by name: no expression (the list is the whole
+    /// requirement — empty for an untyped node), or a static
+    /// conjunction whose derived operand list is present. The one
+    /// by-name/evaluate decision the executor's kernel gates and
+    /// `node_ok`'s label arm read together: an expression the list
+    /// cannot serve by name — dynamic, disjunctive, negated, or a
+    /// stale empty pairing a producer left behind — keeps the
+    /// expression evaluation, never a vacuous by-name match.
+    ///
+    /// The exact twin of
+    /// [`labels_key_a_seek_population`](Self::labels_key_a_seek_population):
+    /// that predicate is the crate-private gate behind
+    /// [`label_scan`](Self::label_scan)'s `Superset` arm — the
+    /// classification a consumer that may over-answer (a seek, a
+    /// scan, the pricing and narration that mirror them) reads —
+    /// while a gate that must not over-answer keeps this one.
+    pub fn labels_serve_by_name(&self) -> bool {
+        match &self.label_expr {
+            None => true,
+            Some(_) => self.has_static_labels() && !self.labels.is_empty(),
+        }
+    }
+
+    /// Whether the retained `labels` list keys a seek population: the
+    /// list is non-empty — a static conjunction's whole requirement
+    /// (exact), or a mixed expression's positive base, every listed
+    /// name one a matching node carries — so a label scan or an
+    /// indexed seek keyed on the list answers a superset the
+    /// per-candidate check narrows. The gate behind `label_scan`'s
+    /// `Superset` arm and the twin of
+    /// [`labels_serve_by_name`](Self::labels_serve_by_name):
+    /// `pub(crate)`, and its one caller outside this model's own
+    /// tests is that arm — a consumer that may over-answer reads the
+    /// classification, never this predicate directly.
+    pub(crate) fn labels_key_a_seek_population(&self) -> bool {
+        !self.labels.is_empty()
+    }
+
+    /// Whether the node constrains nothing the label/property half could
+    /// check: [`Self::declares_shape`] is false and there is no inline
+    /// `WHERE` — the whole node population. The one predicate behind the
+    /// executor's whole-count arm and [`PathPattern::whole_population_node`].
+    pub fn is_unconstrained(&self) -> bool {
+        !self.declares_shape() && self.where_clause.is_none()
+    }
+
+    /// Whether the label requirement is static: no label expression, or
+    /// a conjunction of plain labels — flat or grouped, the retained
+    /// `labels` list being derived from the expression either way. The
+    /// one canonical predicate the executor's seek, fold and
+    /// shortest-path guards read; an anonymous node (no requirement)
+    /// answers `true`.
+    pub fn has_static_labels(&self) -> bool {
+        self.label_expr
+            .as_ref()
+            .is_none_or(LabelExpr::is_static_conjunction)
+    }
+
+    /// The pattern's own static-conjunction operand names: the label
+    /// expression's derivation
+    /// ([`LabelExpr::static_conjunction_labels`], grouped and flat
+    /// flattened alike) when the expression is a static conjunction,
+    /// else the retained `labels` list's names (an expression-less
+    /// pattern carries its requirement in the list alone); `None`
+    /// declines — the expression names something a conjunction fold
+    /// must not narrow it to. The one spelling of "the pattern's
+    /// existing conjunction names" the degree-count hub split reads;
+    /// the WHERE label folds read the requirement's positive base
+    /// ([`LabelExpr::positive_base_labels`]) instead, so a mixed
+    /// requirement folds with its residual kept rather than declining.
+    pub fn conjunction_names(&self) -> Option<Vec<SmallName>> {
+        match &self.label_expr {
+            None => Some(self.label_names().cloned().collect()),
+            Some(expr) => expr.static_conjunction_labels(),
+        }
+    }
+
+    /// Whether the funnel answers this node's label requirement with
+    /// its exact matches — the exact set, derived from the one
+    /// classification ([`label_scan`](Self::label_scan)): the keyed
+    /// `Exact` arm (a requirement the retained list serves by name),
+    /// or a disjunction fold the arms serve (per arm, the base's
+    /// population never re-routing it). Any other label expression —
+    /// a mixed shape's positive base, a bare negation, a dynamic
+    /// label — scans a superset the per-candidate check filters later,
+    /// whose length says nothing about how many nodes match. The one
+    /// model predicate the executor's kernel gate and the funnel's
+    /// capped-count gate read — derived from the same classification
+    /// the scan dispatches read, so the exact predicate and the keyed
+    /// arms cannot drift apart.
+    pub fn scan_answers_exactly(&self) -> bool {
+        matches!(
+            self.label_scan(),
+            LabelScanShape::Exact | LabelScanShape::Disjunction(_)
+        )
+    }
+
+    /// The funnel's label-scan shape, classified once: a scan the
+    /// retained list serves exactly by name (a static conjunction, or
+    /// an untyped node's empty list), a disjunction fold the arms
+    /// serve — per arm, whatever the base's population, the per-arm
+    /// intersection answering exactly where a base-keyed superset scan
+    /// would not — the residual mixed shape's positive base (a
+    /// superset scan the per-candidate check narrows: a non-foldable
+    /// expression, a negation beside plain labels), or neither (the
+    /// all-nodes tail). One classification answers one arm, so the
+    /// scan dispatches read this, never two re-asked accessors; a
+    /// consumer that must not over-answer even a superset reads the
+    /// exact predicate ([`scan_answers_exactly`](Self::scan_answers_exactly))
+    /// instead of this classification.
+    pub fn label_scan(&self) -> LabelScanShape<'_> {
+        if self.labels_serve_by_name() {
+            LabelScanShape::Exact
+        } else if let Some(arms) = self.static_disjunction_arms() {
+            LabelScanShape::Disjunction(arms)
+        } else if self.labels_key_a_seek_population() {
+            LabelScanShape::Superset
+        } else {
+            LabelScanShape::All
+        }
+    }
+
+    /// Whether this node pattern constrains exactly one label and one property
+    /// entry in a literal map (`(:L {k: expr})`), returning the label name,
+    /// property key name, and property value expression.
+    pub fn single_label_single_prop(&self) -> Option<(&SmallName, &str, &Expr)> {
+        if self.labels.len() != 1 {
+            return None;
+        }
+        let Some(Expr::Map(entries)) = self.properties.as_ref() else {
+            return None;
+        };
+        if entries.len() != 1 {
+            return None;
+        }
+        let (k, expr) = &entries[0];
+        Some((&self.labels[0].0, k.as_str(), expr))
+    }
+
     /// The implicit anonymous boundary node of a synthesized quantified
     /// group — anonymous and unconstrained, exactly what `(()-[r:T]-()){m,n}`
     /// lowers for its `()`. The one spelling of the shape, at the type's
@@ -246,6 +668,16 @@ impl NodePattern {
             where_clause: None,
             force_scan: false,
         }
+    }
+
+    /// Whether this node pattern binds no variable and carries no label,
+    /// property, or inline `WHERE` constraints.
+    pub fn is_anonymous(&self) -> bool {
+        self.variable.is_none()
+            && self.labels.is_empty()
+            && self.label_expr.is_none()
+            && self.properties.is_none()
+            && self.where_clause.is_none()
     }
 
     /// The label names, without their tokens.
@@ -268,24 +700,43 @@ impl NodePattern {
 pub struct RelPattern {
     pub variable: Option<SmallName>,
     /// Static disjunction, retained for typed-CSR candidate selection, each
-    /// name beside its token (`Unresolved` until planning resolves the
-    /// pattern against a store, ADR-0541).
-    pub types: Vec<NamedToken>,
+    /// name beside its token in the relationship-type dictionary
+    /// (`Unresolved` until planning resolves the pattern against a store,
+    /// ADR-0541, ADR-0900).
+    pub types: Vec<NamedToken<RelTypeId>>,
     /// Complete CIP-14/CIP-156 relationship type expression.
     pub type_expr: Option<LabelExpr>,
     pub direction: Direction,
     pub properties: Option<Expr>,
     /// The literal keys of `properties`, each beside its token — see
     /// [`NodePattern::prop_keys`].
-    pub prop_keys: Vec<NamedToken>,
-    pub var_length: bool,
-    pub min_hops: u32,
-    pub max_hops: Option<u32>,
+    pub prop_keys: Vec<NamedToken<PropKeyId>>,
+    pub quantification: RelQuantification,
     pub where_clause: Option<Expr>,
-    pub quantified: bool,
+    /// The type list was written with the deprecated `|:` separator
+    /// (`[:R|:T]`): the one fact the deprecation notification reads.
+    pub legacy_type_separator: bool,
 }
 
 impl RelPattern {
+    /// The zero shape: anonymous, untyped, outgoing, one fixed hop, no
+    /// maps or predicates — the twin of [`NodePattern::anonymous`], the
+    /// one spelling a builder extends with `..RelPattern::anonymous()`
+    /// instead of restating every default field.
+    pub fn anonymous() -> Self {
+        RelPattern {
+            variable: None,
+            types: Vec::new(),
+            type_expr: None,
+            direction: Direction::Outgoing,
+            properties: None,
+            prop_keys: Vec::new(),
+            quantification: RelQuantification::SingleFixed,
+            where_clause: None,
+            legacy_type_separator: false,
+        }
+    }
+
     /// The type names, without their tokens.
     pub fn type_names(&self) -> impl Iterator<Item = &SmallName> {
         self.types.iter().map(|(name, _)| name)
@@ -312,6 +763,87 @@ impl RelPattern {
             _ => false,
         }
     }
+
+    /// Whether this hop is a variable-length relationship that names a variable.
+    pub fn names_var_length(&self) -> bool {
+        self.quantification.is_var_length() && self.variable.is_some()
+    }
+
+    /// Whether this hop carries neither an inline property map nor an inline `WHERE`.
+    pub fn has_no_inline_predicates(&self) -> bool {
+        self.properties.is_none() && self.where_clause.is_none()
+    }
+
+    /// Whether this hop is exactly one fixed traversal (`SingleFixed` or
+    /// lifted `PostfixQuantified`, never variable-length) — the quantifier
+    /// invariant every plain-hop gate encodes, stated once at the type's home
+    /// (the chain kernels' rel gate and the NFA's `plain_rel` read it).
+    pub fn is_single_fixed_hop(&self) -> bool {
+        !self.quantification.is_var_length()
+    }
+
+    /// Whether this hop is a single fixed traversal with no inline properties,
+    /// no inline `WHERE`, and a complete static `types` filter (includes lifted
+    /// `PostfixQuantified` inner rels whose predicates are absent).
+    pub fn is_unpredicated_single_hop(&self) -> bool {
+        self.is_single_fixed_hop()
+            && self.has_no_inline_predicates()
+            && self.types_are_complete_filter()
+    }
+
+    /// Whether this hop is a plain unquantified single hop (`SingleFixed`) with
+    /// no inline properties, no inline `WHERE`, and a complete static `types`
+    /// filter.
+    pub fn is_plain_one_hop(&self) -> bool {
+        self.quantification.is_plain_single() && self.is_unpredicated_single_hop()
+    }
+
+    /// Lift a variable-length relationship into a [`QuantifiedPathPattern`]
+    /// between two anonymous boundary nodes, returning `None` if already
+    /// single-hop.
+    pub fn to_quantified_group(&self) -> Option<QuantifiedPathPattern> {
+        let (min, max, inner) = self.quantification.lift_to_group()?;
+        let mut rel = self.clone();
+        rel.quantification = inner;
+        Some(QuantifiedPathPattern {
+            subpath_variable: None,
+            elements: vec![
+                PatternElement::Node(NodePattern::anonymous()),
+                PatternElement::Relationship(rel),
+                PatternElement::Node(NodePattern::anonymous()),
+            ],
+            where_clause: None,
+            min,
+            max,
+        })
+    }
+
+    /// Whether the retained `types` list alone can admit this
+    /// relationship's candidates: `type_expr` absent (an untyped hop —
+    /// every type), or a single static label the one-entry list spells
+    /// ([`type_expr_is_static_types`](Self::type_expr_is_static_types)
+    /// over a one-type list — the single-type bound the degree
+    /// estimator prices, and the only expression shape the kernel's
+    /// adjacency serves, its `types` reads being a disjunction list).
+    /// Every other expression — a disjunction, a conjunctive form
+    /// (`[:A&B]`, the legacy `[:A:B]`, grouped or flat — a relationship
+    /// has one type, so a conjunction matches nothing and no list
+    /// spells it), a dynamic — answers `false` and keeps the walker's
+    /// own `type_expr` evaluation.
+    pub fn type_expr_is_single_static_type(&self) -> bool {
+        self.type_expr.as_ref().is_none_or(|expr| {
+            matches!(expr, LabelExpr::Label(_)) && self.type_expr_is_static_types()
+        })
+    }
+
+    /// Whether the `types` list is the complete relationship-type filter:
+    /// `type_expr` is absent (an untyped hop carries an empty list, which
+    /// means "every type"), or it spells exactly the non-empty static
+    /// list. An empty `Or` is a filter that matches nothing, not the
+    /// any-type set, so it answers `false`.
+    pub fn types_are_complete_filter(&self) -> bool {
+        self.type_expr.is_none() || (self.type_expr_is_static_types() && !self.types.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -332,387 +864,6 @@ impl Direction {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum LabelExpr {
-    Label(SmallName),
-    Wildcard,
-    Dynamic {
-        expr: Box<Expr>,
-        quantifier: DynamicLabelQuantifier,
-    },
-    Not(Box<LabelExpr>),
-    And(Vec<LabelExpr>),
-    Or(Vec<LabelExpr>),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DynamicLabelQuantifier {
-    Default,
-    All,
-    Any,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum QuantifierKind {
-    All,
-    Any,
-    None,
-    Single,
-}
-
-impl LabelExpr {
-    /// Static conjunction: a single label or an `And`-chain of static labels.
-    pub fn is_static_conjunction(&self) -> bool {
-        match self {
-            LabelExpr::Label(_) => true,
-            // An empty conjunction is degenerate, not static — and it
-            // is constructible: the parser never builds one, but
-            // exec/create.rs's post-resolution synthesis can when a
-            // dynamic label list resolves empty. Callers (node_ok's
-            // label arm, label_index_seekable) must not trust a
-            // construction invariant, so `And([])` declines here and
-            // routes to the dynamic/scan arms instead (PR #359
-            // F-2-6/F-3-2).
-            LabelExpr::And(items) => {
-                !items.is_empty() && items.iter().all(LabelExpr::is_static_conjunction)
-            }
-            _ => false,
-        }
-    }
-
-    /// Static disjunction: a single label or an `Or`-chain of static labels.
-    pub fn is_static_disjunction(&self) -> bool {
-        match self {
-            LabelExpr::Label(_) => true,
-            // The degenerate-case twin of the `And` arm above: an empty
-            // `Or` is constructible the same way and declines here so
-            // no caller trusts a construction invariant (PR #359
-            // F-3-1/F-3-3).
-            LabelExpr::Or(items) => {
-                !items.is_empty() && items.iter().all(LabelExpr::is_static_disjunction)
-            }
-            _ => false,
-        }
-    }
-
-    /// The per-arm borrowed views of a disjunction-bearing label
-    /// expression (LABS-1083): the two shapes the planner's disjunction
-    /// fold and the parsed `(p:A|B)` produce. `Or([A, B])` answers one
-    /// view — empty base, disjuncts `[A, B]` — each disjunct its own arm;
-    /// `And([C, Or([A, B])])` (the pattern's own conjunction carried
-    /// beside the folded `Or`) answers base `[C]`, disjuncts `[A, B]` —
-    /// every arm the shared conjunction plus one disjunct. Every arm is a
-    /// static conjunction, and the union of the arms' conjunctions is
-    /// equivalent to the expression, so a consumer that serves each arm's
-    /// conjunction and unions the answers (deduplicated) serves the
-    /// expression. `None` for everything else: no disjunction (a plain
-    /// label or conjunction), a nested `Or`, an `And` of several `Or`s (a
-    /// DNF no producer builds), an empty `Or`, or any wildcard, dynamic,
-    /// or negated leaf. The arm-extraction twin of
-    /// [`is_static_conjunction`](Self::is_static_conjunction):
-    /// conjunction consumers read a node's retained `labels`, disjunction
-    /// consumers read this.
-    ///
-    /// The views borrow: arm *i* is
-    /// [`DisjunctionArms::arms`](DisjunctionArms::arm) — the base's names
-    /// plus one disjunct, iterated over the expression's own names —
-    /// never a per-disjunct `Vec` clone of the shared conjunction (the
-    /// O(n·k) copies an owned per-arm answer would pay for an O(n+k)
-    /// expression).
-    pub fn static_disjunction_arms(&self) -> Option<DisjunctionArms<'_>> {
-        // The shared conjunction every arm carries: empty under a bare
-        // `Or`, the `And`'s plain labels beside a folded one. Each arm
-        // of this match yields the `Or`'s own item slice directly — the
-        // shape is discriminated once here, never re-matched below.
-        let (base, items): (Vec<&SmallName>, &[LabelExpr]) = match self {
-            LabelExpr::Or(items) => (Vec::new(), items),
-            LabelExpr::And(items) => {
-                // A plain conjunction carries no `Or` — decline before
-                // building the base list, the per-funnel-call allocation
-                // the LABS-1083 review flags (the fold's shape always
-                // spells a non-conjunction `And`).
-                if self.is_static_conjunction() {
-                    return None;
-                }
-                // Two lists built in one pass: the plain labels, and the
-                // at-most-one `Or` (the fold appends exactly one; a second
-                // is a DNF this classification declines).
-                let mut base: Vec<&SmallName> = Vec::new();
-                let mut or = None;
-                for item in items {
-                    match item {
-                        LabelExpr::Label(label) => base.push(label),
-                        LabelExpr::Or(items) if or.is_none() => or = Some(items.as_slice()),
-                        _ => return None,
-                    }
-                }
-                (base, or?)
-            }
-            _ => return None,
-        };
-        // The degenerate empty `Or` is constructible (the conjunction
-        // classifier's twin decline) and answers no arm.
-        if items.is_empty() {
-            return None;
-        }
-        // Every disjunct a plain label — a nested `Or`, wildcard, dynamic,
-        // or negated leaf declines the whole classification. The disjuncts
-        // collect as borrowed names (never a per-disjunct `Vec` clone of
-        // the base); each arm is the base plus one of these, composed per
-        // consumer use by [`DisjunctionArms::arms`].
-        let disjuncts: Option<Vec<&SmallName>> = items
-            .iter()
-            .map(|item| match item {
-                LabelExpr::Label(label) => Some(label),
-                _ => None,
-            })
-            .collect();
-        Some(DisjunctionArms {
-            base,
-            disjuncts: disjuncts?,
-        })
-    }
-}
-
-/// The borrowed per-arm views of a disjunction-bearing label expression
-/// (LABS-1083): the shared conjunction base every arm carries (empty
-/// under a bare `Or`) and the disjunct labels — arm *i* is the base plus
-/// disjunct *i*. Constructed only by
-/// [`LabelExpr::static_disjunction_arms`](LabelExpr::static_disjunction_arms)
-/// and [`DisjunctionArms::single`](Self::single) (the single-label view
-/// the keyed narration unifies with the disjunction's arms); the arms
-/// borrow the expression's own names, so serving them costs no
-/// per-disjunct clone of the shared conjunction.
-#[derive(Debug, Clone, PartialEq)]
-pub struct DisjunctionArms<'a> {
-    /// The shared conjunction labels every arm carries.
-    base: Vec<&'a SmallName>,
-    /// The disjunct labels — one per arm: arm *i* is `base` plus
-    /// `disjuncts[i]`.
-    disjuncts: Vec<&'a SmallName>,
-}
-
-impl<'a> DisjunctionArms<'a> {
-    /// The single-label arm: one arm, no shared base — the view shape a
-    /// lone static label and a disjunction's arms read through alike, so
-    /// a consumer that serves per arm serves both without a second
-    /// spelling (LABS-1083's keyed narration unifies them).
-    pub fn single(label: &'a SmallName) -> Self {
-        DisjunctionArms {
-            base: Vec::new(),
-            disjuncts: vec![label],
-        }
-    }
-
-    /// The shared conjunction labels every arm carries — empty under a
-    /// bare `Or`, the `And`'s plain labels beside a folded one.
-    pub fn base(&self) -> &[&'a SmallName] {
-        &self.base
-    }
-
-    /// The disjunct labels, statement order — arm *i* is
-    /// [`base`](Self::base) plus `disjuncts()[i]`.
-    pub fn disjuncts(&self) -> &[&'a SmallName] {
-        &self.disjuncts
-    }
-
-    /// The arm count — one per disjunct; a capacity hint, never an
-    /// iteration protocol (the arms are iterated, not indexed).
-    pub fn len(&self) -> usize {
-        self.disjuncts.len()
-    }
-
-    /// Whether the view answers no arm — no live construction does (the
-    /// classifier declines an empty `Or`); held beside [`len`](Self::len)
-    /// for the slice-shaped API.
-    pub fn is_empty(&self) -> bool {
-        self.disjuncts.is_empty()
-    }
-
-    /// Every arm's labels, one iterator per arm — each arm is the shared
-    /// base plus one disjunct, iterated over the expression's own
-    /// borrowed names, never a per-disjunct `Vec`. The natural
-    /// iteration protocol: no unchecked arm index for a consumer
-    /// pattern whose only shape is "every arm".
-    pub fn arms(&self) -> impl Iterator<Item = impl Iterator<Item = &'a SmallName> + '_> + '_ {
-        self.disjuncts
-            .iter()
-            .map(|disjunct| self.base.iter().copied().chain(std::iter::once(*disjunct)))
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum TypeExpr {
-    Predefined {
-        kind: PredefinedType,
-        not_null: bool,
-    },
-    List {
-        element: Box<TypeExpr>,
-        not_null: bool,
-    },
-    PropertyValue {
-        not_null: bool,
-    },
-    Union(Vec<TypeExpr>),
-    Vector {
-        coord: Option<String>,
-        dimension: Option<i64>,
-        not_null: bool,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PredefinedType {
-    Nothing,
-    Null,
-    Any,
-    Boolean,
-    String,
-    Integer,
-    Float,
-    Date,
-    Duration,
-    Point,
-    LocalTime,
-    ZonedTime,
-    LocalDateTime,
-    ZonedDateTime,
-    Node,
-    Relationship,
-    Path,
-    Map,
-    /// CIP-246.
-    Uuid,
-}
-
-impl PredefinedType {
-    /// The type's Cypher keyword — the one type→text map, so a diagnostic
-    /// that echoes a type expression (`x IS :: STRING`) spells the keyword
-    /// the query wrote instead of a `Debug` rendering.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            PredefinedType::Nothing => "NOTHING",
-            PredefinedType::Null => "NULL",
-            PredefinedType::Any => "ANY",
-            PredefinedType::Boolean => "BOOLEAN",
-            PredefinedType::String => "STRING",
-            PredefinedType::Integer => "INTEGER",
-            PredefinedType::Float => "FLOAT",
-            PredefinedType::Date => "DATE",
-            PredefinedType::Duration => "DURATION",
-            PredefinedType::Point => "POINT",
-            PredefinedType::LocalTime => "LOCAL TIME",
-            PredefinedType::ZonedTime => "ZONED TIME",
-            PredefinedType::LocalDateTime => "LOCAL DATETIME",
-            PredefinedType::ZonedDateTime => "ZONED DATETIME",
-            PredefinedType::Node => "NODE",
-            PredefinedType::Relationship => "RELATIONSHIP",
-            PredefinedType::Path => "PATH",
-            PredefinedType::Map => "MAP",
-            PredefinedType::Uuid => "UUID",
-        }
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    //! LABS-1083's arm-classifier pins: the two fold shapes answer their
-    //! per-arm views (base plus one disjunct each, borrowed), and every
-    //! other shape declines — the same decline vocabulary
-    //! `is_static_conjunction` keeps for its shapes.
-
-    use super::{DisjunctionArms, LabelExpr, SmallName};
-
-    fn label(name: &str) -> LabelExpr {
-        LabelExpr::Label(SmallName::from_name(name))
-    }
-
-    /// One view's arms, each arm's names rendered and collected — the
-    /// readable form the assertions compare.
-    fn rendered(arms: &DisjunctionArms<'_>) -> Vec<Vec<String>> {
-        arms.arms()
-            .map(|arm| arm.map(|label| label.to_string()).collect())
-            .collect()
-    }
-
-    /// The two fold shapes answer their per-arm views: a bare `Or` is one
-    /// arm per disjunct over no shared base, and an `And` carrying the
-    /// pattern's own conjunction beside the folded `Or` is every arm that
-    /// base plus one disjunct — the union of the arms equivalent to the
-    /// expression.
-    #[test]
-    fn the_fold_shapes_answer_their_per_arm_views() {
-        let bare = LabelExpr::Or(vec![label("Model"), label("Source")]);
-        let arms = bare.static_disjunction_arms().expect("the bare Or folds");
-        assert_eq!(
-            rendered(&arms),
-            vec![vec!["Model".to_string()], vec!["Source".to_string()]]
-        );
-        assert!(arms.base().is_empty());
-        assert_eq!(arms.len(), 2);
-
-        let nested = LabelExpr::And(vec![
-            label("C"),
-            LabelExpr::Or(vec![label("A"), label("B")]),
-        ]);
-        let arms = nested.static_disjunction_arms().expect("the And folds");
-        assert_eq!(
-            rendered(&arms),
-            vec![
-                vec!["C".to_string(), "A".to_string()],
-                vec!["C".to_string(), "B".to_string()]
-            ]
-        );
-        assert_eq!(
-            arms.base(),
-            vec![&SmallName::from_name("C")],
-            "the shared conjunction every arm carries"
-        );
-    }
-
-    /// Everything else declines: no disjunction (a plain label or
-    /// conjunction), a nested `Or`, an `And` of several `Or`s, an empty
-    /// `Or`, and any wildcard, dynamic, or negated leaf.
-    #[test]
-    fn every_other_shape_declines() {
-        assert!(label("A").static_disjunction_arms().is_none());
-        assert!(LabelExpr::And(vec![label("A"), label("B")])
-            .static_disjunction_arms()
-            .is_none());
-        // A nested Or: the disjunct is not a plain label.
-        let nested = LabelExpr::Or(vec![
-            label("A"),
-            LabelExpr::Or(vec![label("B"), label("C")]),
-        ]);
-        assert!(nested.static_disjunction_arms().is_none());
-        // An And of two Ors: a DNF no producer builds.
-        let dnf = LabelExpr::And(vec![
-            LabelExpr::Or(vec![label("A"), label("B")]),
-            LabelExpr::Or(vec![label("C"), label("D")]),
-        ]);
-        assert!(dnf.static_disjunction_arms().is_none());
-        // An empty Or is constructible and answers no arm.
-        assert!(LabelExpr::Or(Vec::new())
-            .static_disjunction_arms()
-            .is_none());
-        // Wildcard and negated leaves decline the whole classification.
-        let wild = LabelExpr::Or(vec![label("A"), LabelExpr::Wildcard]);
-        assert!(wild.static_disjunction_arms().is_none());
-        let negated = LabelExpr::Or(vec![label("A"), LabelExpr::Not(Box::new(label("B")))]);
-        assert!(negated.static_disjunction_arms().is_none());
-        assert!(LabelExpr::Wildcard.static_disjunction_arms().is_none());
-    }
-
-    /// The single-label arm: one arm, no shared base — the same view shape
-    /// a lone label and a disjunction's arms read through.
-    #[test]
-    fn the_single_label_view_answers_one_arm() {
-        let name = SmallName::from_name("Model");
-        let arms = DisjunctionArms::single(&name);
-        assert_eq!(rendered(&arms), vec![vec!["Model".to_string()]]);
-        assert!(arms.base().is_empty());
-        assert_eq!(arms.disjuncts(), vec![&name]);
-        assert!(!arms.is_empty());
-    }
-}
+#[path = "pattern_test.rs"]
+mod pattern_tests;

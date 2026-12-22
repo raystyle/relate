@@ -1,0 +1,3 @@
+### Changed
+
+- wasm (breaking, owner-approved interim limit, ADR-0982): nesting is bounded by a joint host-stack budget instead of 500 levels (about 236 nested expressions, about 63–86 nested subquery or `FOREACH` bodies, mixes summed). Before, statements accepted under the 500-level cap (nested `FOREACH`, `CALL { }`, `EXISTS { }`, `COUNT { }`, `COLLECT { }` and `WHEN … THEN { }` bodies from about 190 to 280 levels) overflowed the host call stack and left the module unusable; now they are refused with an error envelope naming the host stack budget and the handle stays usable. Other surfaces keep 500.

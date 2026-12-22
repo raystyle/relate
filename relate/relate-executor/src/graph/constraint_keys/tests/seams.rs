@@ -351,7 +351,7 @@ fn site_key_graph_type() -> relate_parser::CreateGraphTypeClause {
     let stmt = relate_parser::parse("CREATE GRAPH TYPE gt { (s:Site => {name :: STRING IS KEY}) }")
         .expect("parses");
     match stmt.clauses.into_iter().next() {
-        Some(relate_parser::Clause::CreateGraphType(cgt)) => cgt,
+        Some(relate_parser::Clause::CreateGraphType(cgt)) => cgt.into_inner(),
         _ => panic!("expected CreateGraphType"),
     }
 }

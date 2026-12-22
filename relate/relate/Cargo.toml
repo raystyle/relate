@@ -8,10 +8,16 @@ license.workspace = true
 repository.workspace = true
 readme = "README.md"
 
+[lints]
+workspace = true
+
 [features]
 default = ["parquet"]
 # Parquet snapshot codec (ADR-0105).
 parquet = ["relate-storage/parquet"]
+# Test seam, default off (ADR-0978 follow-up): the planning-work fuzzer's walk
+# counter, forwarded to relate-ir.
+fuzz-counters = ["relate-ir/fuzz-counters"]
 # EXPERIMENTAL codec (ADR-0105's additive-feature rule); default off.
 rkyv-codec = ["relate-storage/rkyv-codec"]
 # Research-only speed-of-light kernels: forwards the executor's
@@ -19,6 +25,11 @@ rkyv-codec = ["relate-storage/rkyv-codec"]
 # `Database::sol_graph` compile only under it. The `qpp` re-export
 # retired with the prototype (ADR-0478).
 research = ["relate-executor/research"]
+# EXPERIMENTAL, default off (ADR-0703): the Vortex columnar property store
+# (ADR-0665) wired at open — forwards to the executor's store adapter and
+# the storage codec's shard serialization. The runtime opt-in is the
+# `vortex-store` preview row or `OpenOptions::vortex_store`.
+vortex-store = ["relate-executor/vortex-store", "relate-storage/vortex-store"]
 
 [dependencies]
 # ADR-0509 §4: the facade reads IR name fields (SmallName).
@@ -45,7 +56,15 @@ serde_json = { workspace = true }
 indexmap = { workspace = true }
 web-time = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [dev-dependencies]
+relate-executor = { workspace = true, features = ["test-hooks"] }
 tempfile = { workspace = true }
 crc32fast = { workspace = true }
-relate-test-support = { workspace = true, features = ["durability", "nested_eval", "pokec", "vfs_walk"] }
+# The golden-store record's file hashes (tests/integration/golden_release_stores.rs).
+sha2 = { workspace = true }
+relate-test-support = { workspace = true, features = ["durability", "fold_shapes", "nested_eval", "pokec", "read_log", "safe_invariance", "store_names", "vfs_walk"] }
+mimalloc = { workspace = true }
+kla = { workspace = true }

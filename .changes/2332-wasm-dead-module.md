@@ -1,0 +1,3 @@
+### Fixed
+
+- wasm: after a trap or a Rust panic the module refuses every later call with an `engine poisoned: … reload the module and reopen the database` message instead of running on a half-dead instance. `execute`, `classify` and `executeScript` return it as the envelope `error`; every other method and constructor throws it, on the handle that trapped, on every other handle and on a new `RelateDb`. The refusal carries the stable code `ENGINE_POISONED` (an own `code` property on the thrown `Error`, a `code` member in the envelope), and `isWasmTrap` classifies the thrown form as a trap. The `RelateDb` methods take `&self` internally, so a dead instance no longer throws `recursive use of an object detected…` on the next call.

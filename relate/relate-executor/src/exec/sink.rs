@@ -2,23 +2,25 @@
 //! of a `MATCH` evaluates per path, keeping only the projected row. Split
 //! from `project.rs` (the order family's precedent): the sink is the
 //! projection's sibling concern — it decides whether the clause can finish in
-//! the walk at all — while `project.rs` owns the ordinary `RETURN`/`WITH`
-//! (result shape, DISTINCT, paging, `project_rows`).
+//! the walk at all — while the ordinary `RETURN`/`WITH` is the merge paths and
+//! `project_rows` in `project.rs`, the plan in `classification.rs`, and the
+//! landing container, the DISTINCT pass and the tail in `post_merge.rs`.
 
 use std::collections::{BTreeMap, HashSet};
 
 use relate_core::{Result, Value};
-use relate_ir::{Clause, Projection};
+use relate_ir::Clause;
 
-use crate::eval::{eval, expr_vars, is_agg_expr};
-use crate::overlay::ExecGraph;
+use crate::eval::{eval, expr_within, is_agg_expr, ClosedSlot};
+use crate::overlay::{is_internal_column, ExecGraph};
 use crate::row::{Row, RowNames};
 
-use super::order::pages_eagerly;
+use super::classification::{pages_eagerly, ProjectionFields};
+use super::expr_safety::cannot_fail_on;
 use super::order::{parked_values, OrderKeys};
+use super::order_basis::{nearest_basis, order_basis_of, OrderBasis};
 use super::scope::{
-    is_star_item, projection_collides_with_internal_names, projection_names,
-    projection_repeats_output_name, ProjectionFields,
+    has_duplicate_names, is_star_item, projection_names, reads_incoming_only, shadowed_names,
 };
 
 /// A following `RETURN`/`WITH` the match sink can evaluate per path.
@@ -26,94 +28,234 @@ use super::scope::{
 /// Eager `SKIP`/`LIMIT` (no `ORDER BY`, `DISTINCT`, or `WITH` filter) stays
 /// on the ordinary projection so a later row's error is not raised (CIP-27).
 pub(crate) struct SinkProjection<'a> {
-    items: &'a [Projection],
+    fields: ProjectionFields<'a>,
     /// The clause's `ORDER BY` keys, parked per row by
     /// [`finish_match_row`]. The sink declines an explicit `GROUP BY` and an
     /// aggregate item, so it only ever sees the implicit-grouping decision.
     order: OrderKeys<'a>,
-    names: RowNames,
+    /// Row schemas and order-key scope facts derived once from `fields`/`order`.
+    analysis: OrderAnalysis,
+    /// One run-owned slot per projected item, in item order, each holding
+    /// its item's expression: a closed item evaluates once and every row
+    /// clones the answer (ADR-0768).
+    slots: Vec<ClosedSlot<'a>>,
 }
 
-impl<'a> SinkProjection<'a> {
-    fn new(items: &'a [Projection], order: &'a [relate_ir::OrderItem]) -> Self {
-        // The sink declines a `*` item and any repeated resolved name, so the
-        // filtered name list aligns with `items` index for index and the
-        // output schema opens with the items' columns in that order.
-        let mut names = projection_names(items);
+/// Row schemas and order-clause scope analysis derived once when constructing
+/// [`SinkProjection`].
+struct OrderAnalysis {
+    names: RowNames,
+    /// Shared schema for the projected items alone, used as the `ORDER BY`
+    /// evaluation scope when `keys_read_projected_only` holds.
+    item_row_names: RowNames,
+    /// Whether every order key reads only the incoming row's bindings.
+    keys_read_incoming: bool,
+    /// Whether every order key only references projected item aliases (or
+    /// `ORDER BY` is absent).
+    keys_read_projected_only: bool,
+    /// The order the clause's first key names, when a candidate stream of
+    /// that order can stop a full window.
+    basis: Option<OrderBasis>,
+}
+
+impl OrderAnalysis {
+    fn derive(fields: &ProjectionFields<'_>, item_names: &[String], order: &OrderKeys<'_>) -> Self {
+        let items = fields.items;
+        let order_items = fields.order;
+        let item_row_names = RowNames::new(item_names);
+        if order.is_empty() {
+            return Self {
+                names: item_row_names.clone(),
+                item_row_names,
+                keys_read_projected_only: true,
+                keys_read_incoming: false,
+                basis: None,
+            };
+        }
+        let mut names = item_names.to_vec();
         debug_assert_eq!(names.len(), items.len());
-        let order = OrderKeys::new(order, items, false);
         for index in 0..order.len() {
             names.push(order.name(index).to_string());
         }
+        let item_name_set: HashSet<String> = item_names.iter().cloned().collect();
+        let keys_read_projected_only = order.all_keys_within(&item_name_set);
+        // A name an item rebinds to something else shadows the incoming row's
+        // binding; an item that passes the variable through under its own
+        // name (`RETURN n`) rebinds it to the same value, so a key reading
+        // it reads what the incoming row holds.
+        let shadowed = shadowed_names(items);
+        let keys_read_incoming = order
+            .exprs()
+            .all(|expr| reads_incoming_only(expr, &shadowed));
+        // Only when every item and the key read nothing but that node (or a
+        // literal): the scan stops reading rows past the page, so an
+        // expression that could raise on one of them must keep the full scan.
+        let basis = order_basis_of(order_items, items, &shadowed).or_else(|| nearest_basis(fields));
         Self {
-            items,
-            order,
             names: RowNames::new(&names),
+            item_row_names,
+            keys_read_projected_only,
+            keys_read_incoming,
+            basis,
+        }
+    }
+}
+
+impl<'a> SinkProjection<'a> {
+    pub(crate) fn fields(&self) -> &ProjectionFields<'a> {
+        &self.fields
+    }
+
+    fn new(graph: &ExecGraph<'_>, fields: ProjectionFields<'a>, item_names: Vec<String>) -> Self {
+        let items = fields.items;
+        let order_items = fields.order;
+        // The sink declines a `*` item and any repeated resolved name, so the
+        // filtered name list aligns with `items` index for index and the
+        // output schema opens with the items' columns in that order.
+        let order = OrderKeys::new(graph, order_items, items, false);
+        let analysis = OrderAnalysis::derive(&fields, &item_names, &order);
+        Self {
+            fields,
+            order,
+            analysis,
+            slots: items
+                .iter()
+                .map(|item| ClosedSlot::new(&item.expr))
+                .collect(),
         }
     }
 
+    /// The order the clause's first key names, when a candidate stream of
+    /// that order can stop a full window.
+    pub(crate) fn basis(&self) -> Option<&OrderBasis> {
+        self.analysis.basis.as_ref()
+    }
+
+    /// Whether a window may key `row` before projecting it: the keys read
+    /// the incoming row alone, and every item and key is an expression whose
+    /// evaluation cannot fail on this row ([`cannot_fail_on`]), so a row the
+    /// window rejects raises exactly what projecting it first would have
+    /// raised: nothing.
+    pub(crate) fn keys_before_projection(&self, graph: &ExecGraph<'_>, row: &Row) -> bool {
+        self.analysis.keys_read_incoming
+            && self
+                .fields
+                .items
+                .iter()
+                .all(|item| cannot_fail_on(&item.expr, row, graph))
+            && self
+                .order
+                .exprs()
+                .all(|expr| cannot_fail_on(expr, row, graph))
+    }
+
+    /// Write the order keys' values for `row` into `out`, evaluated against
+    /// the incoming bindings: the sort's parked columns in key order, without
+    /// the projected scope row [`finish_match_row`] builds for them.
+    pub(crate) fn fill_key_values(
+        &self,
+        graph: &ExecGraph<'_>,
+        row: &Row,
+        params: &BTreeMap<String, Value>,
+        out: &mut Vec<Value>,
+    ) -> Result<()> {
+        for expr in self.order.exprs() {
+            out.push(eval(graph, row, expr, params)?);
+        }
+        Ok(())
+    }
+
+    /// The projected output row for `row` with its already-computed `keys`
+    /// parked after the items: what [`finish_match_row`] returns, built only
+    /// for a row the window kept.
+    pub(crate) fn row_with_keys(
+        &self,
+        graph: &ExecGraph<'_>,
+        row: &Row,
+        keys: Vec<Value>,
+        params: &BTreeMap<String, Value>,
+    ) -> Result<Row> {
+        let mut values = self.item_values(graph, row, params)?;
+        values.extend(keys);
+        Ok(Row::from_names(&self.analysis.names, values))
+    }
+
+    /// The projected items' values for `row`, in item order. The buffer is
+    /// reserved to the full output width: `collect::<Result<Vec<_>>>()`
+    /// reports a size hint of 0, and the first push of a `Value` would then
+    /// allocate four slots, spare ones the ledger does not charge.
+    fn item_values(
+        &self,
+        graph: &ExecGraph<'_>,
+        row: &Row,
+        params: &BTreeMap<String, Value>,
+    ) -> Result<Vec<Value>> {
+        let mut values = Vec::with_capacity(self.analysis.names.names().len());
+        for slot in &self.slots {
+            values.push(slot.eval(graph, row, params)?);
+        }
+        Ok(values)
+    }
+
     /// The projected items' columns: the output schema's leading
-    /// `items.len()` names, in item order — the split [`Self::new`] builds.
+    /// `items.len()` names, in item order — read from `item_row_names`.
     fn item_names(&self) -> &[String] {
-        &self.names.names()[..self.items.len()]
+        self.analysis.item_row_names.names()
+    }
+
+    /// Projected `(item, output_name)` pairs in output column order.
+    pub(crate) fn item_pairs(&self) -> impl Iterator<Item = (&relate_ir::Projection, &str)> {
+        self.fields.items.iter().zip(
+            self.analysis
+                .item_row_names
+                .names()
+                .iter()
+                .map(String::as_str),
+        )
     }
 }
 
 /// The projection a `MATCH` may finish in its sink, when the next clause
 /// is a non-aggregate `RETURN` or `WITH`.
-pub(crate) fn sinkable_projection(clause: &Clause) -> Option<SinkProjection<'_>> {
+pub(crate) fn sinkable_projection<'c>(
+    graph: &ExecGraph<'_>,
+    clause: &'c Clause,
+) -> Option<SinkProjection<'c>> {
+    let fields = ProjectionFields::from_clause(clause)?;
     let ProjectionFields {
-        distinct,
         items,
         group_by,
         order,
-        skip,
-        limit,
         where_clause,
-    } = ProjectionFields::from_clause(clause)?;
+        ..
+    } = fields;
     if group_by.is_some()
         || items
             .iter()
             .any(|item| is_star_item(item) || is_agg_expr(&item.expr))
-        // The `__` namespace reservation: an alias the sink would park
-        // beside cannot be told apart from engine-internal state, so the
-        // sink declines and the ordinary projection keeps the column.
-        || projection_collides_with_internal_names(items)
-        // Two items may resolve to one output name even though the
-        // front-end's conflict check (which compares verbatim names) passed
-        // them — writing them over one row would collapse them. Decline.
-        || projection_repeats_output_name(items)
         // ADR-0453: an aggregating subclause (ORDER BY key or WHERE
         // predicate) recomputes over a group — the sink parks keys per
         // incoming row, so it declines and the aggregation path answers.
         || order.iter().any(|o| is_agg_expr(&o.expr))
         || where_clause.is_some_and(is_agg_expr)
+        || pages_eagerly(&fields)
     {
+        return None;
+    }
+    let item_names = projection_names(items);
+    if item_names.iter().any(|n| is_internal_column(n)) || has_duplicate_names(&item_names) {
         return None;
     }
     // A `WITH` filter runs later, on the projected row. When it names a
     // variable the projection does not produce, the ordinary path has to
     // keep that binding (pre-projection scope).
     if let Some(predicate) = where_clause {
-        let mut named = HashSet::new();
-        expr_vars(predicate, &mut named);
-        let produced: HashSet<String> = projection_names(items).into_iter().collect();
-        if named.iter().any(|name| !produced.contains(name)) {
+        let produced: HashSet<String> = item_names.iter().cloned().collect();
+        if !expr_within(predicate, &produced) {
             return None;
         }
     }
-    if pages_eagerly(&ProjectionFields {
-        distinct,
-        items,
-        group_by,
-        order,
-        skip,
-        limit,
-        where_clause,
-    }) {
-        return None;
-    }
-    Some(SinkProjection::new(items, order))
+    Some(SinkProjection::new(graph, fields, item_names))
 }
 
 /// Evaluate `projection` against `row` and keep only those values, plus the
@@ -123,39 +265,35 @@ pub(crate) fn finish_match_row(
     row: &Row,
     projection: &SinkProjection<'_>,
     params: &BTreeMap<String, Value>,
-    cypher_version: Option<u32>,
 ) -> Result<Row> {
     // Each item evaluated once against the incoming row. The result
     // columns are the projection's precomputed names, so the row's schema
-    // is an `Arc` clone. The buffer is reserved to that column count:
-    // `collect::<Result<Vec<_>>>()` reports a size hint of 0, and the
-    // first push of a `Value` then allocates four slots. A one-column
-    // expand kept the spare three, which the ledger does not charge.
-    let mut values = Vec::with_capacity(projection.names.names().len());
-    for item in projection.items {
-        values.push(eval(graph, row, &item.expr, params, cypher_version)?);
-    }
+    // is an `Arc` clone.
+    let mut values = projection.item_values(graph, row, params)?;
     // `ORDER BY` keys read the projected row: the incoming bindings with
     // each item's value written over its output name. Without a key there
     // is no scope row to build — the parked values follow the items, and
     // the output schema already carries their columns.
-    let parked = if projection.order.is_empty() {
-        Vec::new()
-    } else {
-        // shortcut: the scope schema depends on the incoming row's, so this
-        // path still appends (and interns) per row; cache a per-sink scope
-        // schema if ORDER BY lands on a hot expansion.
-        let mut scope = row.clone();
-        for (index, name) in projection.item_names().iter().enumerate() {
-            scope.insert(name.clone(), values[index].clone());
-        }
-        parked_values(&projection.order, &scope, |expr, scope| {
-            eval(graph, scope, expr, params, cypher_version)
-        })?
-    };
-    values.extend(parked);
-    debug_assert_eq!(values.len(), values.capacity());
-    Ok(Row::from_names(&projection.names, values))
+    if !projection.order.is_empty() {
+        let parked = if projection.analysis.keys_read_projected_only {
+            let scope = Row::from_names(&projection.analysis.item_row_names, values);
+            let parked = parked_values(&projection.order, &scope, |expr, scope| {
+                eval(graph, scope, expr, params)
+            })?;
+            values = scope.into_values();
+            parked
+        } else {
+            let mut scope = row.clone();
+            for (name, value) in projection.item_names().iter().zip(&values) {
+                scope.insert(name.clone(), value.clone());
+            }
+            parked_values(&projection.order, &scope, |expr, scope| {
+                eval(graph, scope, expr, params)
+            })?
+        };
+        values.extend(parked);
+    }
+    Ok(Row::from_names(&projection.analysis.names, values))
 }
 
 #[cfg(test)]
@@ -171,10 +309,19 @@ mod tests {
 
     use super::*;
 
-    /// The sink projection a lone `RETURN` clause yields — the shape the
-    /// match sink finishes each row with.
+    /// The sink projection the statement's trailing `RETURN` clause
+    /// yields — the shape the match sink finishes each row with. The
+    /// tests' queries declare `n` through a leading `WITH null AS n`
+    /// (the row-injection pattern binds `n` only at runtime, and the
+    /// front end resolves every projection item against the statement's
+    /// own scope), so the `RETURN` is selected, not assumed first.
     fn projection_of(query: &Query) -> SinkProjection<'_> {
-        sinkable_projection(&query.parts[0].clauses[0]).expect("the RETURN clause is sinkable")
+        let g = Graph::default();
+        let ret = query.parts[0]
+            .clauses
+            .last()
+            .expect("the statement ends in its RETURN");
+        sinkable_projection(&ExecGraph::read(&g), ret).expect("the RETURN clause is sinkable")
     }
 
     /// A row binding `n` to a map with the given properties.
@@ -193,7 +340,7 @@ mod tests {
         let projection = projection_of(&query);
         let graph = Graph::default();
         let view = ExecGraph::read(&graph);
-        finish_match_row(&view, row, &projection, &BTreeMap::new(), None).unwrap()
+        finish_match_row(&view, row, &projection, &BTreeMap::new()).unwrap()
     }
 
     fn text(s: &str) -> Value {
@@ -206,13 +353,19 @@ mod tests {
         // item must read the incoming `n.age`, never the column it writes.
         let mut row = row_with_n(&[("age", Value::Int(3))]);
         row.insert("age".to_string(), Value::Int(99));
-        let row = finish("RETURN n.age + 1 AS age, n.age AS other", &row);
+        let row = finish(
+            "WITH null AS n RETURN n.age + 1 AS age, n.age AS other",
+            &row,
+        );
         assert_eq!(row.values(), [Value::Int(4), Value::Int(3)]);
     }
 
     #[test]
     fn an_alias_shadows_the_incoming_binding_of_that_name() {
-        let row = finish("RETURN n.name AS n", &row_with_n(&[("name", text("x"))]));
+        let row = finish(
+            "WITH null AS n RETURN n.name AS n",
+            &row_with_n(&[("name", text("x"))]),
+        );
         assert_eq!(row.values(), [text("x")]);
         assert_eq!(row.get("n"), Some(&text("x")));
     }
@@ -221,7 +374,7 @@ mod tests {
     fn an_order_key_reads_bindings_outside_the_projection() {
         // `n` is not a projected column, so the key needs the scope row.
         let row = finish(
-            "RETURN n.name AS name ORDER BY n.age",
+            "WITH null AS n RETURN n.name AS name ORDER BY n.age",
             &row_with_n(&[("name", text("x")), ("age", Value::Int(7))]),
         );
         assert_eq!(row.values(), [text("x"), Value::Int(7)]);
@@ -233,7 +386,7 @@ mod tests {
         // `age` is a bare variable naming a projected column, so the key is
         // alias-scoped: it reads the projected value, not the item.
         let row = finish(
-            "RETURN n.age AS age ORDER BY age",
+            "WITH null AS n RETURN n.age AS age ORDER BY age",
             &row_with_n(&[("age", Value::Int(3))]),
         );
         assert_eq!(row.values(), [Value::Int(3), Value::Int(3)]);
@@ -245,7 +398,7 @@ mod tests {
         // `ORDER BY n.age` is verbatim the item, so the implicit-grouping
         // resolution answers it from that item's column.
         let row = finish(
-            "RETURN n.age AS k ORDER BY n.age",
+            "WITH null AS n RETURN n.age AS k ORDER BY n.age",
             &row_with_n(&[("age", Value::Int(3))]),
         );
         assert_eq!(row.values(), [Value::Int(3), Value::Int(3)]);
@@ -261,7 +414,7 @@ mod tests {
         let row = row_with_n(&[("a", Value::Int(1)), ("b", Value::Int(2))]);
         let before = interned_schema_calls();
         for _ in 0..times {
-            let out = finish_match_row(&view, &row, &projection, &BTreeMap::new(), None).unwrap();
+            let out = finish_match_row(&view, &row, &projection, &BTreeMap::new()).unwrap();
             assert_eq!(out.values(), [Value::Int(1), Value::Int(2)]);
         }
         interned_schema_calls() - before
@@ -271,11 +424,14 @@ mod tests {
     /// not take the four-slot first allocation of an unhinted collect.
     #[test]
     fn a_keyless_one_column_row_reserves_its_column_count() {
-        let row = finish("RETURN n.a AS a", &row_with_n(&[("a", Value::Int(1))]));
+        let row = finish(
+            "WITH null AS n RETURN n.a AS a",
+            &row_with_n(&[("a", Value::Int(1))]),
+        );
         assert_eq!(row.values().len(), 1);
         assert_eq!(row.values_capacity(), 1);
         let wide = finish(
-            "RETURN n.a AS a, n.b AS b",
+            "WITH null AS n RETURN n.a AS a, n.b AS b",
             &row_with_n(&[("a", Value::Int(1)), ("b", Value::Int(2))]),
         );
         assert_eq!(wide.values_capacity(), 2);
@@ -285,7 +441,7 @@ mod tests {
     #[test]
     fn an_ordered_projection_row_reserves_its_columns_and_key() {
         let row = finish(
-            "RETURN n.a AS a ORDER BY n.b",
+            "WITH null AS n RETURN n.a AS a ORDER BY n.b",
             &row_with_n(&[("a", Value::Int(1)), ("b", Value::Int(2))]),
         );
         assert_eq!(row.values().len(), 2);
@@ -299,42 +455,70 @@ mod tests {
     #[test]
     fn a_keyless_projection_row_interns_no_schema() {
         assert_eq!(
-            interning_rows("RETURN n.a AS a, n.b AS b", 1_000),
+            interning_rows("WITH null AS n RETURN n.a AS a, n.b AS b", 1_000),
             0,
             "a keyless projection row interns a schema per row"
         );
     }
 
-    /// The documented counterpart: the `ORDER BY` path builds a scope row
-    /// whose schema extends the incoming row's, so it interns once per row
-    /// per new-name item. Pinned so the shortcut is a known cost, and the
-    /// test flips if the deferred per-sink scope cache lands.
+    /// The `ORDER BY` path builds a scope row whose schema extends the
+    /// incoming row's. The schema's append-link cache (REL8-2242) serves
+    /// every row after the first, so a thousand rows intern the schema
+    /// at most once — it was once per row per new-name item.
     #[test]
-    fn an_ordered_projection_row_interns_its_scope_schema() {
-        assert_eq!(
-            interning_rows("RETURN n.a AS a ORDER BY n.b", 1_000),
-            1_000,
-            "the ordered scope row's schema is the documented per-row cost"
+    fn an_ordered_projection_row_interns_its_scope_schema_once() {
+        let interned = interning_rows("WITH null AS n RETURN n.a AS a ORDER BY n.b", 1_000);
+        assert!(
+            interned <= 1,
+            "the ordered scope row's schema is served by the append link, interned {interned}"
         );
     }
 
-    /// `n.name` and `` n.`name` `` differ verbatim, so the front-end's
-    /// ColumnNameConflict check passes them, but they resolve to one output
-    /// name. The sink must decline rather than write both over one row.
     #[test]
-    fn a_projection_repeating_a_resolved_column_name_declines_the_sink() {
-        let query = parse_and_lower("RETURN n.name, n.`name`").unwrap();
+    fn an_ordered_projection_reading_only_projected_aliases_interns_no_schema() {
+        let query =
+            parse_and_lower("WITH null AS n RETURN n.a AS a, n.b AS b ORDER BY a, b").unwrap();
+        let projection = projection_of(&query);
+        assert!(projection.analysis.keys_read_projected_only);
+        let graph = Graph::default();
+        let view = ExecGraph::read(&graph);
+        let row = row_with_n(&[("a", Value::Int(1)), ("b", Value::Int(2))]);
+        let before = interned_schema_calls();
+        for _ in 0..1_000 {
+            let out = finish_match_row(&view, &row, &projection, &BTreeMap::new()).unwrap();
+            assert_eq!(
+                out.values(),
+                [Value::Int(1), Value::Int(2), Value::Int(1), Value::Int(2)]
+            );
+        }
+        assert_eq!(
+            interned_schema_calls() - before,
+            0,
+            "projected-only ORDER BY must not intern schemas per row"
+        );
+    }
+
+    /// `n.name` and `` n.`name` `` are two distinct columns — Neo4j
+    /// (probed live 2026.10) names an unaliased property access by its
+    /// verbatim source text, so the two spellings never share one output
+    /// name: the projection is a plain two-column projection (sinkable
+    /// like any other), and the end-to-end answer carries both columns
+    /// with their verbatim names. Only an exact-text duplicate conflicts,
+    /// and the front-end's ColumnNameConflict check rejects that before
+    /// the sink ever sees it — so the old decline premise ("one resolved
+    /// column name twice") no longer arises from the grammar.
+    #[test]
+    fn two_spellings_of_one_property_are_two_columns() {
+        let query = parse_and_lower("WITH null AS n RETURN n.name, n.`name`").unwrap();
+        let g = Graph::default();
         assert!(
-            sinkable_projection(&query.parts[0].clauses[0]).is_none(),
-            "the sink must decline a projection with one resolved column name twice"
+            sinkable_projection(&ExecGraph::read(&g), query.parts[0].clauses.last().unwrap())
+                .is_some(),
+            "two verbatim names are two columns: an ordinary sinkable projection"
         );
 
-        // The ordinary projection answers the query instead. Its result
-        // shape is not this path's: the shared result-column dedup
-        // (`return_columns`) already keeps one column for a repeated
-        // resolved name, and the collapse downstream of it is the
-        // pre-existing LABS-1135 bug, not the sink's. Pinned here only so
-        // the decline's end-to-end answer stays visible.
+        // The end-to-end answer keeps both columns, verbatim names
+        // included — the Neo4j parity pin for the naming rule.
         let graph = Graph::default();
         graph.begin_write().unwrap();
         graph
@@ -345,7 +529,7 @@ mod tests {
             .unwrap();
         graph.commit_write();
         let result = exec_cypher(&graph, "MATCH (n:A) RETURN n.name, n.`name`");
-        assert_eq!(result.columns, ["n.name"]);
+        assert_eq!(result.columns, ["n.name", "n.`name`"]);
         assert_eq!(result.rows.len(), 1);
     }
 }

@@ -1,16 +1,14 @@
 //! The inline slot and its spill (ADR-0529): a never-updated row carries no
 //! version list; the first update spills it, abort and GC fold it back.
 
-use std::sync::Arc;
-
 use super::*;
 
-fn props(n: i64) -> BTreeMap<String, Value> {
+pub(super) fn props(n: i64) -> BTreeMap<String, Value> {
     BTreeMap::from([("n".into(), Value::Int(n))])
 }
 
 fn node_n(g: &Graph, id: NodeId, ts: u64) -> Option<Value> {
-    g.node_at(id, ts).map(|n| n.properties["n"].clone())
+    g.node_at(id, ts).map(|n| n.properties()["n"].clone())
 }
 
 fn node_versions(g: &Graph, id: NodeId) -> Vec<(u64, u64)> {
@@ -39,7 +37,7 @@ fn committed_node() -> (Graph, NodeId) {
 
 fn set_n(g: &Graph, id: NodeId, n: i64) {
     g.begin_write().unwrap();
-    g.set_property_node(id, "n", Value::Int(n));
+    g.set_property_node(id, "n", Value::Int(n)).unwrap();
     g.commit_write();
 }
 
@@ -76,7 +74,7 @@ fn first_update_spills_and_each_pin_reads_its_version() {
     assert_eq!(g.used_bytes(), g.accounted_bytes());
 
     g.begin_write().unwrap();
-    g.set_property_node(id, "n", Value::Int(3));
+    g.set_property_node(id, "n", Value::Int(3)).unwrap();
     assert_eq!(node_versions(&g, id), [(1, 2), (2, 3), (3, 0)]);
     // The successor is not published: the committed read still sees N(2).
     assert_eq!(node_n(&g, id, g.commit_ts()), Some(Value::Int(2)));
@@ -94,8 +92,8 @@ fn sets_in_one_write_reuse_one_version() {
     let g = Graph::default();
     g.begin_write().unwrap();
     let id = g.create_node(vec!["A".into()], props(1)).unwrap();
-    g.set_property_node(id, "n", Value::Int(2));
-    g.set_property_node(id, "m", Value::Int(3));
+    g.set_property_node(id, "n", Value::Int(2)).unwrap();
+    g.set_property_node(id, "m", Value::Int(3)).unwrap();
     g.commit_write();
     assert!(
         node_inline(&g, id),
@@ -103,8 +101,8 @@ fn sets_in_one_write_reuse_one_version() {
     );
 
     g.begin_write().unwrap();
-    g.set_property_node(id, "n", Value::Int(4));
-    g.set_property_node(id, "m", Value::Int(5));
+    g.set_property_node(id, "n", Value::Int(4)).unwrap();
+    g.set_property_node(id, "m", Value::Int(5)).unwrap();
     g.add_labels(id, &["B".into()]);
     g.commit_write();
     assert_eq!(node_versions(&g, id), [(1, 2), (2, 0)]);
@@ -128,7 +126,7 @@ fn abort_of_the_creating_write_removes_the_slot() {
 fn abort_of_the_spilling_write_restores_the_inline_row() {
     let (g, id) = committed_node();
     g.begin_write().unwrap();
-    g.set_property_node(id, "n", Value::Int(2));
+    g.set_property_node(id, "n", Value::Int(2)).unwrap();
     assert!(!node_inline(&g, id));
     g.abort_write();
     assert!(node_inline(&g, id));
@@ -142,7 +140,7 @@ fn abort_of_a_later_version_pops_it_and_folds_a_lone_survivor() {
     let (g, id) = committed_node();
     set_n(&g, id, 2);
     g.begin_write().unwrap();
-    g.set_property_node(id, "n", Value::Int(3));
+    g.set_property_node(id, "n", Value::Int(3)).unwrap();
     g.abort_write();
     assert_eq!(node_versions(&g, id), [(1, 2), (2, 0)]);
 
@@ -150,7 +148,7 @@ fn abort_of_a_later_version_pops_it_and_folds_a_lone_survivor() {
     g.gc_versions();
     assert!(node_inline(&g, id));
     g.begin_write().unwrap();
-    g.set_property_node(id, "n", Value::Int(4));
+    g.set_property_node(id, "n", Value::Int(4)).unwrap();
     g.abort_write();
     assert!(node_inline(&g, id));
     assert_eq!(node_versions(&g, id), [(2, 0)]);
@@ -179,7 +177,7 @@ fn gc_folds_a_lone_live_version_and_drops_a_collected_tombstone() {
     let pin = g.pin_now().unwrap();
     set_n(&g, id, 2);
     g.begin_write().unwrap();
-    g.set_property_rel(r, "n", Value::Int(2));
+    g.set_property_rel(r, "n", Value::Int(2)).unwrap();
     g.commit_write();
 
     g.gc_versions();
@@ -203,14 +201,29 @@ fn gc_folds_a_lone_live_version_and_drops_a_collected_tombstone() {
 
 #[test]
 fn inline_slot_charges_no_version_list_or_xmax() {
-    use crate::memory::{node_chain_bytes, ChainShape};
+    use crate::memory::{chain_bytes, ChainShape};
     // The row lives in the id slot. A spilled chain adds its version
     // buffer, and nothing else, on the heap.
-    assert_eq!(node_chain_bytes(ChainShape::Inline), 0);
+    let stride = crate::graph::node_version_stride();
+    assert_eq!(chain_bytes(ChainShape::Inline, stride), 0);
+    assert_eq!(chain_bytes(ChainShape::Spilled(1), stride), stride);
+}
+
+/// The estimate-then-apply oracle both charge-exactness tests run: the
+/// estimate equals the charge the apply lands, the recount agrees with the
+/// used bytes, and the delete spill is reported on its own.
+pub(super) fn step_matches_charge(g: &Graph, ops: Vec<RedoOp>, spill: bool) {
+    let ops_dbg = format!("{ops:?}");
+    let before = g.used_bytes();
+    let estimate = g.estimate_redo_delta(&ops);
+    g.apply_redo(ops, g.commit_ts() + 1).unwrap();
+    assert_eq!(g.used_bytes(), g.accounted_bytes());
     assert_eq!(
-        node_chain_bytes(ChainShape::Spilled(1)),
-        crate::graph::node_version_stride()
+        g.used_bytes() as i64 - before as i64,
+        estimate.total,
+        "{ops_dbg}"
     );
+    assert_eq!(estimate.spill > 0, spill, "{ops_dbg}");
 }
 
 /// The admission estimate equals the charge the apply lands, for every
@@ -218,20 +231,8 @@ fn inline_slot_charges_no_version_list_or_xmax() {
 #[test]
 fn estimate_matches_the_charge_across_shapes() {
     let g = Graph::default();
-    let step = |ops: Vec<RedoOp>, spill: bool| {
-        let ops_dbg = format!("{ops:?}");
-        let before = g.used_bytes();
-        let estimate = g.estimate_redo_delta_with_constraint_growth(&ops, None);
-        g.apply_redo(ops, g.commit_ts() + 1).unwrap();
-        assert_eq!(g.used_bytes(), g.accounted_bytes());
-        assert_eq!(
-            g.used_bytes() as i64 - before as i64,
-            estimate.total,
-            "{ops_dbg}"
-        );
-        assert_eq!(estimate.tombstone_spill > 0, spill, "{ops_dbg}");
-    };
-    let create = |id: NodeId| RedoOp::create_node(id, Arc::new(vec!["A".into()]), props(1));
+    let step = |ops: Vec<RedoOp>, spill: bool| step_matches_charge(&g, ops, spill);
+    let create = |id: NodeId| RedoOp::create_node(id, vec!["A".to_string()], props(1));
     let set = |id: NodeId, n: i64| RedoOp::set_node_prop(id, "n".into(), Value::Int(n));
     step(vec![create(0), create(1), create(2), create(3)], false);
     // The self-loop keeps the (A, R, A) count entry alive, so deleting rel
@@ -263,21 +264,91 @@ fn estimate_matches_the_charge_across_shapes() {
     let slot = crate::graph::node_slot()
         .min(crate::graph::rel_slot())
         .min(crate::graph::adj_slot());
-    let mut wide = 1i64;
-    loop {
-        let need = usize::try_from(wide).unwrap().saturating_add(1);
-        match crate::memory::dense_span_bytes(need, slot) {
-            Some(bytes) if bytes <= crate::memory::DENSE_SPAN_CAP_BYTES => {
-                wide = wide.saturating_mul(2);
-            }
-            _ => break,
-        }
-    }
+    let wide = crate::graph::test_support::first_side_map_id(slot);
     step(vec![create(wide)], false);
+    // A create's adjacency slot growth — dense span or the side-map entry a
+    // wide id takes instead — is committed structure, refusable, like the
+    // node and rel stores' own estimator charges it.
     step(
         vec![RedoOp::create_rel(wide, 3, wide, "R".into(), props(1))],
         false,
     );
+    // A delete that drains the last (A, S, A) pair entry refunds its
+    // creation charge — the stats entry term priced (the pair count is
+    // the counting operator's answer set, so the drain removes the
+    // entry and returns its bytes).
+    step(vec![create(7), create(8)], false);
+    step(
+        vec![RedoOp::create_rel(9, 7, 8, "S".into(), props(1))],
+        false,
+    );
+    step(vec![RedoOp::delete_rel(9)], true);
+
+    // The same drain for a rel created and deleted in one batch nets the
+    // create's charge against the refund — pinned after the AddLabels
+    // section below, on endpoints its own batch creates.
+
+    // A repeat delete of a dead committed rel tombstones nothing —
+    // priced once, however many deletes follow.
+    // Both rels ride the oracle's own step — every batch in this test
+    // carries the estimate==charge assertion. The survivor keeps the
+    // (A, S3, A) entry alive; the drain itself is pinned above.
+    step(
+        vec![
+            RedoOp::create_rel(11, 7, 8, "S3".into(), props(1)),
+            RedoOp::create_rel(12, 7, 8, "S3".into(), props(1)),
+        ],
+        false,
+    );
+    let doomed = 11;
+    step(
+        vec![
+            RedoOp::delete_rel(doomed),
+            RedoOp::delete_rel(doomed),
+            RedoOp::delete_rel(doomed),
+        ],
+        true,
+    );
+
+    // An AddLabels on a node whose self-loop rides both adjacency sides:
+    // the (joined, type, joined) diagonal is charged once — the apply's
+    // own self-loop policy (`Graph::self_loop_charge_sets`), consulted
+    // through the record. Pricing the plain orientation instead would
+    // charge that diagonal on both sides.
+    step(vec![create(13), create(14)], false);
+    step(
+        vec![RedoOp::create_rel(15, 13, 13, "T".into(), props(1))],
+        false,
+    );
+    // The add and the drain share one batch — the overlay is seeded once
+    // per batch, so only here does the add's count for the diagonal show
+    // in the delete's refund. The delete drains every (label, T, label)
+    // key the add charged: pricing the plain orientation charges the
+    // diagonal on both sides, and the drain then leaves one entry
+    // un-refunded.
+    step(
+        vec![
+            RedoOp::add_labels(13, vec!["B".into()]),
+            RedoOp::delete_rel(15),
+        ],
+        true,
+    );
+
+    // The drain of a rel created and deleted in one batch, beside an
+    // AddLabels on its endpoint: the count entries the create charged —
+    // labels(start) × labels(end) pairs for its type — are refunded by
+    // the delete, and the delete's tombstone hides the batch-create's
+    // hop, the hop and never the chunk, so the batch nets to the label
+    // add alone.
+    step(
+        vec![
+            RedoOp::create_rel(16, 13, 14, "U".into(), props(1)),
+            RedoOp::delete_rel(16),
+            RedoOp::add_labels(13, vec!["C".into()]),
+        ],
+        true,
+    );
+
     // Collection returns the spill.
     let before = g.used_bytes();
     g.gc_versions();

@@ -1,0 +1,49 @@
+name: process-metrics
+
+# Nightly process metrics: red, flake and wall time per lane, main coverage,
+# per-PR stages, from data GitHub already has. Read-only (a report, not a gate:
+# nothing here can fail a pull request); writes an artifact (metrics.json and
+# metrics.md, kept 90 days) and commits nothing. A cancelled run is superseded,
+# never red: a push supersedes its predecessors, and a main commit is covered by
+# the first completed run that contains it.
+# Budget: 10 minutes (the job's timeout is the budget; a run that hits it is a
+# finding, not a cost to wait out).
+
+on:
+  schedule:
+    - cron: "37 3 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: process-metrics
+  cancel-in-progress: false
+
+jobs:
+  metrics:
+    name: Process metrics
+    if: github.repository == 'relatedb/relate'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+      checks: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Collect the metrics
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/process_metrics.py --out process-metrics-out
+      - name: Summary
+        run: cat process-metrics-out/metrics.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: process-metrics
+          path: process-metrics-out/
+          retention-days: 90
+          if-no-files-found: error

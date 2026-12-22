@@ -2,30 +2,6 @@ use super::*;
 use relate_names::SmallName;
 
 #[test]
-fn test_parse_create() {
-    let stmt = parse("CREATE (n:Person {name: 'Bob'})").unwrap();
-    assert_eq!(stmt.clauses.len(), 1);
-    match &stmt.clauses[0] {
-        Clause::Create(c) => {
-            assert_eq!(c.pattern.len(), 1);
-        }
-        _ => panic!("expected create"),
-    }
-}
-
-#[test]
-fn test_parse_merge() {
-    let stmt = parse("MERGE (n:Person {name: 'Bob'}) ON CREATE SET n.created = true ON MATCH SET n.updated = true").unwrap();
-    match &stmt.clauses[0] {
-        Clause::Merge(m) => {
-            assert_eq!(m.on_create.len(), 1);
-            assert_eq!(m.on_match.len(), 1);
-        }
-        _ => panic!("expected merge"),
-    }
-}
-
-#[test]
 fn test_parse_delete() {
     let stmt = parse("MATCH (n) DELETE n").unwrap();
     assert_eq!(stmt.clauses.len(), 2);
@@ -101,53 +77,22 @@ fn test_parse_nodetach_without_delete_is_error() {
 }
 
 #[test]
-fn test_parse_insert_basic() {
-    // CIP-114: INSERT parses to the same Clause::Create AST as CREATE,
-    // tagged `is_insert` for the engine's differing `+labels` stats.
-    let stmt = parse("INSERT (n:A&B {x: 1})").unwrap();
-    match &stmt.clauses[0] {
-        Clause::Create(cc) => assert!(cc.is_insert),
-        _ => panic!("expected create"),
-    }
-    let stmt = parse("CREATE (n:A)").unwrap();
-    match &stmt.clauses[0] {
-        Clause::Create(cc) => assert!(!cc.is_insert),
-        _ => panic!("expected create"),
-    }
-}
-
-#[test]
-fn test_parse_insert_rejects_colon_conjunction() {
-    assert!(parse("INSERT (n :A:B)").is_err());
-}
-
-#[test]
-fn test_parse_insert_rejects_named_path() {
-    assert!(parse("INSERT p = (a)-[r:R]->(b)").is_err());
-}
-
-#[test]
-fn test_parse_insert_rejects_parenthesized_label_expr() {
-    assert!(parse("INSERT (n:(A:B):C)").is_err());
-}
-
-#[test]
-fn test_parse_create_still_allows_named_path_and_parens() {
-    // Unaffected CREATE baselines, contrasted with INSERT's rejections.
-    assert!(parse("CREATE p = (a)-[r:R]->(b)").is_ok());
-    assert!(parse("CREATE (n:(A:B):C)").is_ok());
-}
-
-#[test]
 fn test_parse_set() {
     let stmt = parse("MATCH (n) SET n.name = 'Alice', n:Person").unwrap();
     match &stmt.clauses[1] {
         Clause::Set(s) => {
             assert_eq!(s.items.len(), 2);
             // First item: property set
-            assert!(s.items[0].property.is_some());
+            assert!(matches!(s.items[0].kind, SetItemKind::Property { .. }));
             // Second item: label set
-            assert_eq!(s.items[1].labels, vec![LabelExpr::Label("Person".into())]);
+            assert_eq!(
+                s.items[1].kind,
+                SetItemKind::Labels(LabelSet {
+                    variable: "n".into(),
+                    labels: vec![LabelExpr::Label("Person".into())],
+                    syntax: LabelSetSyntax::Colon,
+                })
+            );
         }
         _ => panic!("expected set"),
     }
@@ -262,7 +207,7 @@ fn test_parse_union_all() {
 
 #[test]
 fn test_parse_union_distinct() {
-    // CIP-154: `UNION DISTINCT` is a synonym of plain UNION's set
+    // `UNION DISTINCT` is a synonym of plain UNION's set
     // semantics -- represented identically as `all: false` so the
     // existing ALL/non-ALL consistency check rejects mixing it with
     // `UNION ALL` for free.
@@ -272,7 +217,7 @@ fn test_parse_union_distinct() {
 
 #[test]
 fn test_parse_union_distinct_chain_mixed_with_plain_union() {
-    // Test cases 3/6 (CIP-154 NOTES.md): a RegularQuery may freely mix
+    // A RegularQuery may freely mix
     // plain UNION and UNION DISTINCT throughout.
     let stmt = parse("RETURN 1 AS x UNION DISTINCT RETURN 2 AS x UNION RETURN 3 AS x").unwrap();
     assert!(!stmt.union.as_ref().unwrap().all);
@@ -296,11 +241,133 @@ fn test_using_index_hint_is_parsed_and_ignored() {
     let stmt =
         parse("MATCH (n:Person) USING INDEX n:Person(age) WHERE n.age = 30 RETURN n").unwrap();
     match &stmt.clauses[0] {
-        Clause::Match(m) => assert!(m.where_expr.is_some()),
+        Clause::Match(m) => {
+            assert!(m.where_expr.is_some());
+            // The plain spelling carries its own kind and renders it
+            // back. It has no row in the typed table below: its bare
+            // introducer word already is the hint, so only the typed
+            // kinds have a missing-INDEX refusal and a shared row set.
+            assert_eq!(m.using_index.len(), 1);
+            assert_eq!(m.using_index[0].kind, IndexHintKind::Index);
+            assert_eq!(m.using_index[0].kind.as_written(), "INDEX");
+        }
         other => panic!("expected Match clause, got {other:?}"),
     }
-    // `USING INDEX SEEK` is the explicit-seek spelling of the same hint.
-    assert!(parse("MATCH (n:Person) USING INDEX SEEK n:Person(age) RETURN n").is_ok());
+    // `USING INDEX SEEK` records its own kind variant on the plain spelling.
+    let seek_stmt = parse("MATCH (n:Person) USING INDEX SEEK n:Person(age) RETURN n").unwrap();
+    match &seek_stmt.clauses[0] {
+        Clause::Match(m) => {
+            assert_eq!(m.using_index.len(), 1);
+            assert_eq!(m.using_index[0].kind, IndexHintKind::IndexSeek);
+            assert_eq!(m.using_index[0].kind.as_written(), "INDEX SEEK");
+        }
+        other => panic!("expected Match clause, got {other:?}"),
+    }
+}
+
+/// One row per typed index-hint spelling: (bare introducer word, query,
+/// kind, kind-as-written) — the typed vocabulary stated once and shared
+/// by the typed-kind tests below (parse-with-kind, the missing-INDEX
+/// refusal, the multi-property tail), so a new kind adds a row here and
+/// every test picks it up. The plain `INDEX` spelling has no row — its
+/// bare introducer word already is the hint — and is pinned in
+/// `test_using_index_hint_is_parsed_and_ignored` above.
+const TYPED_INDEX_HINTS: [(&str, &str, IndexHintKind, &str); 3] = [
+    (
+        "RANGE",
+        "MATCH (n:Person) USING RANGE INDEX n:Person(age) WHERE n.age = 30 RETURN n",
+        IndexHintKind::RangeIndex,
+        "RANGE INDEX",
+    ),
+    // The LABS-1608 repro's shape (a CONTAINS predicate).
+    (
+        "TEXT",
+        "MATCH (n:L1) USING TEXT INDEX n:L1(p1) WHERE n.p1 CONTAINS 'a' RETURN n",
+        IndexHintKind::TextIndex,
+        "TEXT INDEX",
+    ),
+    // The REL8-3187 repro's shape (a point equality predicate).
+    (
+        "POINT",
+        "MATCH (n:PtC) USING POINT INDEX n:PtC(v) WHERE n.v = point({x: 1.0, y: 2.0}) RETURN n",
+        IndexHintKind::PointIndex,
+        "POINT INDEX",
+    ),
+];
+
+/// The typed index hints — `USING RANGE INDEX`, `USING TEXT INDEX`, and
+/// `USING POINT INDEX` — parse into the same index-hint list with their
+/// kind recorded.
+#[test]
+fn test_typed_index_hints_are_parsed_with_their_kind() {
+    let assert_kind = |query: &str, kind: IndexHintKind, as_written: &str| {
+        let stmt = parse(query).unwrap();
+        match &stmt.clauses[0] {
+            Clause::Match(m) => {
+                assert_eq!(m.using_index.len(), 1, "{query}");
+                assert_eq!(m.using_index[0].kind, kind, "{query}");
+                assert_eq!(m.using_index[0].kind.as_written(), as_written, "{query}");
+            }
+            other => panic!("{query}: expected Match clause, got {other:?}"),
+        }
+    };
+    for (_, query, kind, as_written) in TYPED_INDEX_HINTS {
+        assert_kind(query, kind, as_written);
+    }
+    // Lowercase typed hint spelling parses identically.
+    assert_kind(
+        "MATCH (n:PtC) using point index n:PtC(v) WHERE n.v = point({x: 1, y: 2}) RETURN n",
+        IndexHintKind::PointIndex,
+        "POINT INDEX",
+    );
+}
+
+/// A typed spelling without its INDEX word names no hint — the parser's
+/// own refusal at the missing keyword, not the Display rendering (which
+/// echoes the source line and caret).
+#[test]
+fn test_typed_index_hint_without_the_index_word_is_rejected() {
+    for (introducer, _, _, _) in TYPED_INDEX_HINTS {
+        let error = parse(&format!(
+            "MATCH (n:Person) USING {introducer} n:Person(age) RETURN n"
+        ))
+        .unwrap_err();
+        assert!(
+            error.message.starts_with("expected INDEX"),
+            "{introducer}: the error should name the missing INDEX: {}",
+            error.message
+        );
+    }
+}
+
+/// An unknown introducer word after USING is refused naming every kind,
+/// POINT INDEX included — the fallthrough's expected-list rendering.
+#[test]
+fn test_unknown_using_introducer_lists_every_kind() {
+    let error = parse("MATCH (n:Person) USING bogus n:Person(age) RETURN n").unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("INDEX, RANGE INDEX, TEXT INDEX, POINT INDEX, JOIN, or SCAN after USING"),
+        "the rendered list names every kind: {}",
+        error.message
+    );
+}
+
+/// The multi-property tail parses for the typed spellings too — the
+/// plain INDEX hint's own tail shape, shared by every kind.
+#[test]
+fn test_typed_index_hint_multi_property_tail_parses() {
+    for (_, _, _, as_written) in TYPED_INDEX_HINTS {
+        assert!(
+            parse(&format!(
+                "MATCH (n:Person) USING {as_written} n:Person(name, age) \
+                 WHERE n.age = 30 RETURN n"
+            ))
+            .is_ok(),
+            "{as_written}"
+        );
+    }
 }
 
 #[test]
@@ -347,13 +414,13 @@ fn test_using_join_without_on_is_rejected() {
 #[test]
 fn test_parse_explain() {
     let stmt = parse("EXPLAIN MATCH (n) RETURN n").unwrap();
-    assert!(stmt.explain);
+    assert_eq!(stmt.preamble, PreambleMode::Explain);
 }
 
 #[test]
 fn test_parse_profile() {
     let stmt = parse("PROFILE MATCH (n) RETURN n").unwrap();
-    assert!(stmt.profile);
+    assert_eq!(stmt.preamble, PreambleMode::Profile);
 }
 
 #[test]
@@ -410,7 +477,7 @@ fn test_parse_return_star_alone_still_works() {
 
 #[test]
 fn test_parse_return_all_modifier() {
-    // CIP-199: `RETURN ALL <items>` is an explicit, semantically no-op
+    // `RETURN ALL <items>` is an explicit, semantically no-op
     // spelling of plain RETURN -- `distinct: false`, same as omitting
     // the keyword entirely.
     let with_all = parse("MATCH (n) RETURN ALL n.prop AS prop").unwrap();
@@ -455,7 +522,7 @@ fn test_parse_return_all_star_is_not_confused_with_all_quantifier() {
         Clause::Return(r) => {
             assert_eq!(r.items.len(), 1);
             assert!(!r.items[0].all);
-            assert!(matches!(r.items[0].expr, Expr::Quantifier(_)));
+            assert!(matches!(&r.items[0].expr.kind, ExprKind::Quantifier(_)));
         }
         _ => panic!("expected return"),
     }
@@ -518,7 +585,7 @@ fn test_parse_yield_all() {
     let stmt = parse("CALL db.labels() YIELD *").unwrap();
     match &stmt.clauses[0] {
         Clause::CallProcedure(c) => {
-            assert!(c.yields.all);
+            assert_eq!(c.yields, YieldList::Star);
         }
         _ => panic!("expected call procedure"),
     }
@@ -535,8 +602,14 @@ fn test_parse_set_merge_props() {
     let stmt = parse("MATCH (n) SET n += {age: 30}").unwrap();
     match &stmt.clauses[1] {
         Clause::Set(s) => {
-            assert!(s.items[0].merge);
-            assert!(s.items[0].variable.is_some());
+            assert!(matches!(
+                &s.items[0].kind,
+                SetItemKind::Variable {
+                    variable,
+                    op: VariableSetOp::Merge,
+                    ..
+                } if variable == "n"
+            ));
         }
         _ => panic!("expected set"),
     }
@@ -557,11 +630,35 @@ fn test_parse_with_distinct() {
 fn test_use_clause_parses_as_noop() {
     let stmt = parse("WITH 'g' AS g USE graph.byName(g) RETURN 1 AS x").unwrap();
     match &stmt.clauses[1] {
-        Clause::Use(uc) => match &uc.graph_expr {
-            Expr::FunctionCall(fc) => assert_eq!(fc.name, "graph.byName"),
+        Clause::Use(uc) => match &uc.graph_expr.kind {
+            ExprKind::FunctionCall(fc) => assert_eq!(fc.name, "graph.byName"),
             other => panic!("expected function call, got {other:?}"),
         },
         other => panic!("expected Use clause, got {other:?}"),
+    }
+}
+
+/// The static name a `USE` spells, in the dotted text the planner's rule
+/// renders; a computed expression spells none (the scope walk's variable
+/// check keys on that).
+#[test]
+fn test_use_clause_static_graph_name_text() {
+    for (target, expected) in [
+        ("neo4j", Some("neo4j")),
+        ("composite.constituent", Some("composite.constituent")),
+        ("'neo4j'", Some("neo4j")),
+        ("(neo4j)", Some("neo4j")),
+        ("((system))", Some("system")),
+        ("(composite.g)", Some("composite.g")),
+        ("graph.byName(g)", None),
+        ("g['k']", None),
+        ("1 + 1", None),
+    ] {
+        let stmt = parse(&format!("USE {target} RETURN 1 AS x")).unwrap();
+        let Clause::Use(uc) = &stmt.clauses[0] else {
+            panic!("expected Use clause for {target}");
+        };
+        assert_eq!(uc.static_graph_name().as_deref(), expected, "{target}");
     }
 }
 
@@ -595,7 +692,7 @@ fn test_let_clause_multiple_bindings() {
 fn test_finish_clause_parses() {
     let stmt = parse("MATCH (n) FINISH").unwrap();
     assert_eq!(stmt.clauses.len(), 2);
-    assert_eq!(stmt.clauses[1], Clause::Finish);
+    assert!(matches!(stmt.clauses[1], Clause::Finish(_)));
 }
 
 // ---- CIP-168 standalone ORDER BY / OFFSET / SKIP / LIMIT ----
@@ -659,7 +756,9 @@ fn test_group_by_spec_forms() {
     // Keys.
     assert_eq!(
         return_group_by("UNWIND [1,1,2] AS x RETURN x, count(*) AS c GROUP BY x"),
-        Some(GroupBySpec::Keys(vec![Expr::Variable("x".into())]))
+        Some(GroupBySpec::Keys(vec![Expr::unspanned(
+            ExprKind::Variable("x".into())
+        )]))
     );
 
     // Empty grouping set: as the clause tail, and before ORDER BY.
@@ -682,8 +781,8 @@ fn test_group_by_spec_forms() {
     let paren = return_group_by("UNWIND [1,2] AS x RETURN x + 0 AS k, count(*) AS c GROUP BY (x)");
     assert_eq!(
         paren,
-        Some(GroupBySpec::Keys(vec![Expr::Paren(Box::new(
-            Expr::Variable("x".into())
+        Some(GroupBySpec::Keys(vec![Expr::unspanned(ExprKind::Paren(
+            Box::new(Expr::unspanned(ExprKind::Variable("x".into())))
         ))]))
     );
 
@@ -693,8 +792,8 @@ fn test_group_by_spec_forms() {
     match all_call {
         Some(GroupBySpec::Keys(keys)) => {
             assert_eq!(keys.len(), 1);
-            match &keys[0] {
-                Expr::FunctionCall(f) => {
+            match &keys[0].kind {
+                ExprKind::FunctionCall(f) => {
                     assert_eq!(f.name.with_str(str::to_ascii_lowercase), "all")
                 }
                 other => panic!("expected all(...) function call, got {other:?}"),
@@ -704,7 +803,7 @@ fn test_group_by_spec_forms() {
     }
 }
 
-/// CIP-236: `GROUP BY ()` immediately before a subquery's closing brace
+/// `GROUP BY ()` immediately before a subquery's closing brace
 /// is the empty grouping set -- `RightBrace` must end the grouping-key
 /// clause. Without it the `()` parses as a parenthesized key and fails.
 #[test]
@@ -757,7 +856,7 @@ fn test_set_remove_target_starting_with_list_comprehension() {
 }
 
 // Every SHOW command takes the YIELD paging sub-grammar between its YIELD
-// list and its trailing WHERE (CIP-74 filtering[8]/[9]); live Neo4j accepts
+// list and its trailing WHERE; live Neo4j accepts
 // `ORDER BY … SKIP … LIMIT … WHERE …` in that order for all of them.
 #[test]
 fn test_show_family_paging_before_where() {

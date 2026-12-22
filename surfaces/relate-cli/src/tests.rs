@@ -19,37 +19,30 @@ mod default_mode_tests {
 
 mod classify_session_tests {
     use crate::classify_session;
+    use crate::flags::SessionInput;
     use crate::session::Session;
 
-    /// The ADR-0231 bare-form decision table: only a bare invocation on a
-    /// non-terminal stdin prints help; a bare TTY invocation opens the
-    /// shell, and a statement or the `query` verb never prints help here.
     #[test]
     fn bare_tty_opens_the_shell_and_bare_pipe_prints_help() {
-        // A statement is a oneshot on the path-first form either way.
-        for explicit in [false, true] {
-            for tty in [false, true] {
-                assert!(matches!(
-                    classify_session(Some("RETURN 1"), explicit, tty),
-                    Some(Session::Oneshot("RETURN 1"))
-                ));
-            }
+        let stmt = SessionInput::Statement("RETURN 1".to_string());
+        for tty in [false, true] {
+            assert!(matches!(
+                classify_session(&stmt, tty),
+                Some(Session::Oneshot("RETURN 1"))
+            ));
         }
-        // The `query` verb with no STATEMENT: shell on a terminal, stdin
-        // script otherwise.
         assert!(matches!(
-            classify_session(None, true, true),
+            classify_session(&SessionInput::ExplicitQuery, true),
             Some(Session::Repl)
         ));
         assert!(matches!(
-            classify_session(None, true, false),
+            classify_session(&SessionInput::ExplicitQuery, false),
             Some(Session::Stdin)
         ));
-        // Bare: shell on a terminal, help on piped/redirected stdin.
         assert!(matches!(
-            classify_session(None, false, true),
+            classify_session(&SessionInput::Bare, true),
             Some(Session::Repl)
         ));
-        assert!(classify_session(None, false, false).is_none());
+        assert!(classify_session(&SessionInput::Bare, false).is_none());
     }
 }

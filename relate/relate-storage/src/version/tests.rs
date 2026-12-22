@@ -27,19 +27,32 @@ fn manifest_classification() {
         manifest::classify(manifest::ONTOLOGY_VERSION, false),
         Classification::Legacy(manifest::ONTOLOGY_VERSION)
     );
-    // Both write pairs are current (ADR-0534): legacy and wide, with and
-    // without ontology.
+    // Both write pairs are current (ADR-0534, ADR-0818): legacy and wide,
+    // with and without ontology.
     assert_eq!(manifest::classify(3, false), Classification::Current);
     assert_eq!(manifest::classify(4, true), Classification::Current);
-    assert_eq!(manifest::classify(5, false), Classification::Current);
-    assert_eq!(manifest::classify(6, true), Classification::Current);
+    assert_eq!(manifest::classify(9, false), Classification::Current);
+    assert_eq!(manifest::classify(10, true), Classification::Current);
+    // Earlier wide pairs (5/6 before ADR-0735, 7/8 before ADR-0818) stay
+    // readable; migrate-on-open rewrites them.
+    assert_eq!(manifest::classify(5, false), Classification::Legacy(5));
+    assert_eq!(manifest::classify(6, true), Classification::Legacy(6));
+    assert_eq!(manifest::classify(7, false), Classification::Legacy(7));
+    assert_eq!(manifest::classify(8, true), Classification::Legacy(8));
     // Content-mismatched pairs are readable legacy: a wide manifest
     // selecting no ontology, an ontology-less wide one, and the crossed
     // pairs.
     assert_eq!(manifest::classify(5, true), Classification::Legacy(5));
     assert_eq!(manifest::classify(6, false), Classification::Legacy(6));
-    assert_eq!(manifest::classify(7, false), Classification::Unreadable(7));
-    assert_eq!(manifest::classify(7, true), Classification::Unreadable(7));
+    assert_eq!(manifest::classify(7, true), Classification::Legacy(7));
+    assert_eq!(manifest::classify(8, false), Classification::Legacy(8));
+    assert_eq!(manifest::classify(9, true), Classification::Legacy(9));
+    assert_eq!(manifest::classify(10, false), Classification::Legacy(10));
+    assert_eq!(
+        manifest::classify(11, false),
+        Classification::Unreadable(11)
+    );
+    assert_eq!(manifest::classify(11, true), Classification::Unreadable(11));
     assert_eq!(
         manifest::classify(99, false),
         Classification::Unreadable(99)
@@ -47,72 +60,120 @@ fn manifest_classification() {
 }
 
 #[test]
-fn value_encoding_classification_normalizes_the_absent_marker_once() {
-    // Absent means encoding 1 (ADR-0127 Decision 1): readable, legacy.
+fn value_encoding_classification_reads_the_concrete_marker() {
+    // The load entries normalize their own absent markers (ADR-0127
+    // Decision 1): classify reads the concrete version. Encoding 1 is
+    // readable, legacy.
     assert_eq!(
-        value_encoding::classify(None, false),
+        value_encoding::classify(value_encoding::ABSENT, false),
         Classification::Legacy(value_encoding::ABSENT)
     );
     assert_eq!(
-        value_encoding::classify(Some(value_encoding::CURRENT_VERSION), false),
+        value_encoding::classify(value_encoding::CURRENT_VERSION, false),
         Classification::Current
     );
     // The format follows the content (ADR-0120 §8): encoding 3 is current
     // only with the inline ontology, encoding 2 only without it.
     assert_eq!(
-        value_encoding::classify(Some(value_encoding::ONTOLOGY_VERSION), true),
+        value_encoding::classify(value_encoding::ONTOLOGY_VERSION, true),
         Classification::Current
     );
     assert_eq!(
-        value_encoding::classify(Some(value_encoding::ONTOLOGY_VERSION), false),
+        value_encoding::classify(value_encoding::ONTOLOGY_VERSION, false),
         Classification::Legacy(value_encoding::ONTOLOGY_VERSION)
     );
     assert_eq!(
-        value_encoding::classify(Some(value_encoding::CURRENT_VERSION), true),
+        value_encoding::classify(value_encoding::CURRENT_VERSION, true),
         Classification::Legacy(value_encoding::CURRENT_VERSION)
     );
+    // The uuid marker (ADR-0747) is current unconditionally: it
+    // declares only that the file may carry uuid tags, and the
+    // uuid-bearing dimension cannot be probed before decode.
     assert_eq!(
-        value_encoding::classify(Some(4), false),
-        Classification::Unreadable(4)
+        value_encoding::classify(value_encoding::UUID_VERSION, false),
+        Classification::Current
     );
     assert_eq!(
-        value_encoding::classify(Some(4), true),
-        Classification::Unreadable(4)
+        value_encoding::classify(value_encoding::UUID_VERSION, true),
+        Classification::Current
+    );
+    // Encodings 2 and 3 predate the packed vector spelling (ADR-0735):
+    // readable, rewritten at the next checkpoint.
+    assert_eq!(
+        value_encoding::classify(2, false),
+        Classification::Legacy(2)
+    );
+    assert_eq!(value_encoding::classify(3, true), Classification::Legacy(3));
+    // The first marker past the registry's declared vocabulary —
+    // derived, never hand-written beside its own expectation.
+    let unknown = value_encoding::BYTES_VERSION + 1;
+    assert_eq!(
+        value_encoding::classify(unknown, false),
+        Classification::Unreadable(unknown)
+    );
+    assert_eq!(
+        value_encoding::classify(unknown, true),
+        Classification::Unreadable(unknown)
     );
 }
 
 #[test]
-fn value_encoding_gate_returns_the_stores_actual_version_when_current() {
-    // A Current-classified store comes back with the version its content
-    // wrote, not the no-ontology default: encoding 3 stays 3 (ADR-0120 §8).
-    let (version, marker) =
-        value_encoding::gate(Some(value_encoding::ONTOLOGY_VERSION), true).unwrap();
-    assert_eq!(version, value_encoding::ONTOLOGY_VERSION);
+fn value_encoding_gate_hands_back_the_open_report_marker() {
+    // The gate hands back the open report's marker only — the caller
+    // keeps the concrete marker it normalized for decode (ADR-0120 §8).
+    let marker = value_encoding::gate(value_encoding::ONTOLOGY_VERSION, true).unwrap();
     assert_eq!(marker, SnapshotMarker::Current);
 
-    let (version, marker) =
-        value_encoding::gate(Some(value_encoding::CURRENT_VERSION), false).unwrap();
-    assert_eq!(version, value_encoding::CURRENT_VERSION);
+    let marker = value_encoding::gate(value_encoding::CURRENT_VERSION, false).unwrap();
     assert_eq!(marker, SnapshotMarker::Current);
+
+    // A marker-4 store is Current whatever the ontology probe says
+    // (ADR-0747).
+    for has_ontology in [false, true] {
+        let marker = value_encoding::gate(value_encoding::UUID_VERSION, has_ontology).unwrap();
+        assert_eq!(marker, SnapshotMarker::Current);
+    }
+}
+
+/// The typed segment magic: the four byte strings decode to their
+/// variants and no others, the ontology and written predicates are the
+/// registry's (ADR-0120 §4, ADR-0735, ADR-0854 §2), and the on-disk bytes
+/// stay `MDBWAL01`..`MDBWAL04`.
+#[test]
+fn segment_magic_is_the_one_typed_vocabulary() {
+    use wal::SegmentMagic as M;
+    assert_eq!(
+        M::ALL.map(|magic| magic.bytes()),
+        [b"MDBWAL01", b"MDBWAL02", b"MDBWAL03", b"MDBWAL04"]
+    );
+    for magic in M::ALL {
+        assert_eq!(M::decode(magic.bytes()), Some(magic));
+    }
+    assert_eq!(M::decode(b"MDBWAL05"), None);
+    // Ontology-holding: the pre-ADR-0735 magic keeps its meaning.
+    assert_eq!(M::ALL.map(M::holds_ontology), [false, true, false, true]);
+    // Written by this binary: only the two ADR-0735 write magics.
+    assert_eq!(M::ALL.map(M::is_written), [false, false, true, true]);
+    // The admission rule: a write magic admits any record, an ontology
+    // op needs an ontology-holding one, an older binary's admits nothing.
+    assert_eq!(
+        M::ALL.map(|magic| (magic.admits(false), magic.admits(true))),
+        [(false, false), (false, false), (true, false), (true, true)]
+    );
+    // The public byte constants are the variants' own bytes.
+    assert_eq!(wal::CURRENT_MAGIC, M::Current.bytes());
+    assert_eq!(wal::ONTOLOGY_MAGIC, M::Ontology.bytes());
 }
 
 #[test]
-fn wal_magic_classification() {
-    assert_eq!(wal::classify(wal::CURRENT_MAGIC), Classification::Current);
-    assert!(wal::is_readable(wal::CURRENT_MAGIC));
-    // ADR-0120 §4: `MDBWAL02` (segments written while the store holds an
-    // ontology) is the second readable magic.
-    assert_eq!(
-        wal::classify(wal::ONTOLOGY_MAGIC),
-        Classification::Legacy(*wal::ONTOLOGY_MAGIC)
-    );
-    assert!(wal::is_readable(wal::ONTOLOGY_MAGIC));
-    // `MDBWAL03` is the still-future magic that fails closed.
-    assert_eq!(
-        wal::classify(b"MDBWAL03"),
-        Classification::Unreadable(*b"MDBWAL03")
-    );
-    assert!(!wal::is_readable(b"MDBWAL03"));
+fn wal_magic_readability_is_the_typed_decode() {
+    // Every typed magic is readable (the current pair, and the pre-ADR-0735
+    // pair that is never written); `MDBWAL05` is the still-future magic
+    // that fails closed.
+    for magic in wal::SegmentMagic::ALL {
+        assert!(wal::is_readable(magic.bytes()));
+    }
+    assert!(!wal::is_readable(b"MDBWAL05"));
 }
 
 #[test]
@@ -137,7 +198,10 @@ fn bundle_classification_checks_magic_and_version_as_a_pair() {
 fn annotate_legacy_failure_names_the_version_only_for_legacy_markers() {
     let value_encoding = annotate_legacy_failure(
         Error::storage("failed to parse graph JSON: corrupt"),
-        SnapshotMarker::Legacy(Subsystem::ValueEncoding, 1),
+        SnapshotMarker::Legacy(super::LegacyMarker {
+            subsystem: Subsystem::ValueEncoding,
+            from: 1,
+        }),
     );
     assert_eq!(
         value_encoding.to_string(),
@@ -148,7 +212,10 @@ fn annotate_legacy_failure_names_the_version_only_for_legacy_markers() {
     {
         let manifest = annotate_legacy_failure(
             Error::io("missing shard"),
-            SnapshotMarker::Legacy(Subsystem::Manifest, 2),
+            SnapshotMarker::Legacy(super::LegacyMarker {
+                subsystem: Subsystem::Manifest,
+                from: 2,
+            }),
         );
         assert_eq!(
             manifest.to_string(),
@@ -181,7 +248,7 @@ fn migration_report_records_the_one_migration() {
             value_encoding::ONTOLOGY_VERSION
         ))
     );
-    assert_eq!(report.to_string(), "value_encoding 1→3");
+    assert_eq!(report.to_string(), "value_encoding 1→5");
 
     // A store's snapshot is one codec's marker, so a second record never
     // comes; should one anyway, it replaces — there is no list.
@@ -200,32 +267,43 @@ fn migration_report_records_the_one_migration() {
                 u64::from(manifest::WIDE_ONTOLOGY_VERSION)
             ))
         );
-        assert_eq!(report.to_string(), "manifest 1→6");
+        assert_eq!(report.to_string(), "manifest 1→10");
     }
 }
 
-#[cfg(manifest_codec)]
 #[test]
-fn manifest_published_version_follows_the_codec_and_the_content() {
-    use crate::codec::SnapshotCodecKind;
+fn manifest_pairs_follow_the_codec_family_and_the_content() {
     // Parquet publishes the wide pair (ADR-0553), the experimental codecs
     // the legacy pair (ADR-0537); the ontology half follows the content
-    // (ADR-0120 §8).
+    // (ADR-0120 §8). Each dump reports its manifest's own stamped value
+    // (ADR-0747), and the pairing is asserted where it derives — through
+    // the codec's own width row.
     #[cfg(parquet_codec)]
-    assert_eq!(
-        manifest::published_with(SnapshotCodecKind::Parquet, false),
-        manifest::WIDE_VERSION
-    );
-    #[cfg(parquet_codec)]
-    assert_eq!(
-        manifest::published_with(SnapshotCodecKind::Parquet, true),
-        manifest::WIDE_ONTOLOGY_VERSION
-    );
+    {
+        use crate::codec::SnapshotCodecKind;
+        let wide = SnapshotCodecKind::Parquet.writes_wide_parts();
+        assert!(wide, "the Parquet codec writes wide parts");
+        assert_eq!(
+            manifest::version_for_write(false, wide),
+            manifest::WIDE_VERSION
+        );
+        assert_eq!(
+            manifest::version_for_write(true, wide),
+            manifest::WIDE_ONTOLOGY_VERSION
+        );
+    }
     #[cfg(rkyv_codec)]
-    assert_eq!(
-        manifest::published_with(SnapshotCodecKind::Rkyv, false),
-        manifest::CURRENT_VERSION
-    );
+    {
+        use crate::codec::SnapshotCodecKind;
+        // The experimental codec keeps the legacy pair: its own width row
+        // answers false.
+        let legacy = SnapshotCodecKind::Rkyv.writes_wide_parts();
+        assert!(!legacy, "the experimental codec writes legacy parts");
+        assert_eq!(
+            manifest::version_for_write(false, legacy),
+            manifest::CURRENT_VERSION
+        );
+    }
 }
 
 #[test]
@@ -255,4 +333,49 @@ fn version_context_preserves_the_error_variant_without_a_doubled_prefix() {
     // Variants without a free-text payload pass through untouched.
     let conflict = with_version_context(Error::Conflict, format_args!("manifest version 2"));
     assert_eq!(conflict, Error::Conflict);
+}
+
+/// The unsupported-version refusal names what the store holds and what this
+/// binary reads, and tells a too-new store from an unreadable one: a store
+/// past the readable range was written by a newer release (open it with
+/// one), a value below it is no version this binary ever read.
+#[test]
+fn unsupported_manifest_version_names_the_readable_range() {
+    let (oldest, newest) = (
+        *manifest::READABLE_RANGE.start(),
+        *manifest::READABLE_RANGE.end(),
+    );
+    let range = manifest::readable_range_text();
+    assert_eq!(range, format!("format versions {oldest} to {newest}"));
+
+    let too_new = manifest::gate(newest + 1, false).unwrap_err();
+    assert!(matches!(&too_new, Error::Storage(_)), "{too_new}");
+    assert_eq!(
+        too_new.to_string(),
+        format!(
+            "storage error: unsupported snapshot version {}: this store was written by a \
+             newer release (this one reads {range}); open it with a newer release",
+            newest + 1
+        )
+    );
+
+    let below = manifest::gate(oldest - 1, false).unwrap_err();
+    assert!(matches!(&below, Error::Storage(_)), "{below}");
+    assert_eq!(
+        below.to_string(),
+        format!(
+            "storage error: unsupported snapshot version {} (this release reads {range})",
+            oldest - 1
+        )
+    );
+}
+
+/// The stated range is the readable set: the set is ascending and gap-free, so
+/// the range derived from its ends names exactly what the gate reads.
+#[test]
+fn the_readable_range_is_exactly_the_readable_set() {
+    assert_eq!(
+        manifest::READABLE.to_vec(),
+        manifest::READABLE_RANGE.collect::<Vec<u32>>()
+    );
 }

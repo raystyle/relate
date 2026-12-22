@@ -1,0 +1,72 @@
+schema: https://neo4j.com/docs/ontology-graph-spec/2.0.0/schema.json
+version: "1"
+id: csv-people
+nodes:
+  person:
+    labels: {identifier: Person}
+    properties:
+      id: {type: INTEGER}
+      name: {type: STRING}
+      email: {type: STRING}
+  company:
+    labels: {identifier: Company}
+    properties:
+      id: {type: STRING}
+      name: {type: STRING}
+      city: {type: STRING}
+relationships:
+  works_at:
+    type: WORKS_AT
+    from: {node: person}
+    to: {node: company}
+  knows:
+    type: KNOWS
+    from: {node: person}
+    to: {node: person}
+    properties:
+      since: {type: DATE}
+extensions:
+  data_source_tables:
+    people.csv:
+      source: local
+      columns: [{name: person_id}, {name: name}, {name: email}, {name: company_id}]
+    companies.csv:
+      source: local
+      columns: [{name: company_id}, {name: name}, {name: city}]
+    knows.csv:
+      source: local
+      columns: [{name: person_id}, {name: friend_id}, {name: since}]
+  data_source_mappings:
+    people:
+      - type: NODE
+        node: person
+        table: people.csv
+        identifying_columns: [person_id]
+        properties:
+          id: {column: person_id}
+          name: {column: name}
+          email: {column: email}
+      - type: NODE
+        node: company
+        table: companies.csv
+        identifying_columns: [company_id]
+        properties:
+          id: {column: company_id}
+          name: {column: name}
+          city: {column: city}
+      - type: RELATIONSHIP
+        relationship: works_at
+        table: people.csv
+        from_node_identifier:
+          - {node_column: person_id, relationship_column: person_id}
+        to_node_identifier:
+          - {node_column: company_id, relationship_column: company_id}
+      - type: RELATIONSHIP
+        relationship: knows
+        table: knows.csv
+        from_node_identifier:
+          - {node_column: person_id, relationship_column: person_id}
+        to_node_identifier:
+          - {node_column: person_id, relationship_column: friend_id}
+        properties:
+          since: {column: since}

@@ -26,10 +26,10 @@ fn flag_token(spec: &FlagSpec) -> String {
 /// fragment is sanitized where it is placed, so the line is safe to print
 /// raw the way the static commands' synopses are.
 pub(crate) fn action_usage(entry: &ExtensionEntry) -> String {
-    let command = entry.command();
+    let command = &entry.manifest;
     let mut usage = format!(
         "Usage: relate run {}",
-        sanitize_error_text(entry.mount_name())
+        sanitize_error_text(entry.manifest.name.as_str())
     );
     if let Some(declared) = &command.positional {
         usage.push_str(&format!(" [{}]", sanitize_error_text(&declared.name)));
@@ -53,13 +53,13 @@ pub(crate) fn action_usage(entry: &ExtensionEntry) -> String {
 /// control characters into the host's output (ADR-0430 §5's rule,
 /// applied to the page the way `print_error` applies it to errors).
 pub(crate) fn action_help(entry: &ExtensionEntry) -> String {
-    let command = entry.command();
+    let command = &entry.manifest;
     let mut page = format!("{}\n\n", action_usage(entry));
-    page.push_str(&sanitize_error_text(&format!(
+    page.push_str(&format!(
         "Run the installed extension '{}' (v{}) as a batched import into a store the host owns.",
-        entry.mount_name(),
+        sanitize_error_text(entry.manifest.name.as_str()),
         sanitize_error_text(&command.version)
-    )));
+    ));
     page.push('\n');
     page.push_str("The child walks its source and drives the import as an MCP client; the\n");
     page.push_str("host alone owns the store, the caps and the exit codes.\n\n");

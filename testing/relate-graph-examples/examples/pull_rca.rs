@@ -21,6 +21,8 @@
 //!
 //! Run: cargo run --release -p relate-graph-examples --example pull_rca
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::time::Instant;
 

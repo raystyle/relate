@@ -18,9 +18,12 @@ description: >-
 inputs:
   sccache:
     description: >-
-      Stamp tracked sources with the HEAD committer date so a restored
-      compiles are served from the content-addressed sccache (ADR-0331).
-    default: "true"
+      Route compiles through the content-addressed sccache (ADR-0331). Off by
+      default: on the Linux host lanes the cache service refused every write
+      and served no hit (docs/testing/build-caches.md), so only a lane that
+      measures hits opts in (the Swift lane's token step, the release macOS
+      lanes).
+    default: "false"
   toolchain-components:
     description: >-
       Comma-separated rustup components for dtolnay/rust-toolchain (e.g.
@@ -75,15 +78,21 @@ runs:
     # it served #317 a stale `ir` rlib). Set RUSTC_WRAPPER + the GHA backend
     # BEFORE rust-cache so they land in the env hash.
     # The binary is the pinned release, fetched through the GitHub API
-    # with the job token. releases/download is anonymous and 504s.
+    # with the job token. releases/download is anonymous and 504s. A failed
+    # install degrades to plain rustc (LABS-1165), never a red setup.
     - name: Install sccache
       if: inputs.sccache == 'true'
       shell: bash
       env:
         GITHUB_TOKEN: ${{ github.token }}
       run: |
-        dir="$(bash scripts/install-sccache.sh)"
-        echo "$dir" >> "$GITHUB_PATH"
+        if dir="$(bash scripts/install-sccache.sh)"; then
+          echo "$dir" >> "$GITHUB_PATH"
+        else
+          # A release-download outage must not fail setup: with no sccache
+          # on PATH the probe below warns and the lane compiles uncached.
+          echo "::warning::sccache install failed — compiling without the shared compile cache this run"
+        fi
     # The GHA cache backend hard-fails the entire build when the Actions
     # cache service is down (observed 2026-10-16: the service served "Our
     # services aren't available right now" and every sccache lane died on
@@ -110,11 +119,11 @@ runs:
           echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
         fi
 
-    # Keep @rev in sync with rust-toolchain.toml (channel = "1.88.0"): the
+    # Keep @rev in sync with rust-toolchain.toml (channel = "1.99.1"): the
     # action installs the toolchain named by @rev, including any
     # components/targets; @stable would put them on a toolchain nothing uses
     # because cargo resolves rust-toolchain.toml instead.
-    - uses: dtolnay/rust-toolchain@1.88.0
+    - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
       with:
         components: ${{ inputs.toolchain-components }}
         targets: ${{ inputs.toolchain-targets }}
@@ -147,15 +156,19 @@ runs:
     # Cargo.lock hash, not once per job. Cold-key race: a lane saves the
     # shared key ONLY on a cold miss when cache-save-if-cold-only is set;
     # the first to finish wins, the rest no-op.
-    - uses: Swatinem/rust-cache@v2
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       if: inputs.cache == 'true' && inputs.cache-shared-key != ''
       id: cache-shared
       with:
         shared-key: ${{ inputs.cache-shared-key }}
-        save-if: ${{ inputs.cache-save-if-cold-only != 'true' || steps.cache-shared.outputs.cache-hit != 'true' }}
+        save-if: ${{ (inputs.cache-save-if-cold-only != 'true' || steps.cache-shared.outputs.cache-hit != 'true') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
         cache-workspace-crates: ${{ inputs.cache-workspace-crates }}
 
-    # Plain variant: default content-hash key, default save behavior.
-    - uses: Swatinem/rust-cache@v2
+    # Plain variant: default content-hash key. Main-only save like the shared
+    # variant: an entry saved from a pull request is scoped to that PR
+    # (refs/pull/N/merge), no other run can read it, and it evicts main's.
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       if: inputs.cache == 'true' && inputs.cache-shared-key == ''
       id: cache-plain
+      with:
+        save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}

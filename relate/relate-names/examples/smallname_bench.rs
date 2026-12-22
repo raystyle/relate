@@ -105,20 +105,24 @@ static ALLOCS: AtomicUsize = AtomicUsize::new(0);
 static ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
 static REALLOCS: AtomicUsize = AtomicUsize::new(0);
 
+#[expect(clippy::undocumented_unsafe_blocks, reason = "predates the lint")]
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         ALLOCS.fetch_add(1, Ordering::Relaxed);
         ALLOC_BYTES.fetch_add(l.size(), Ordering::Relaxed);
-        System.alloc(l)
+        // SAFETY: forwarded unchanged under this method's own `GlobalAlloc` contract.
+        unsafe { System.alloc(l) }
     }
 
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        System.dealloc(p, l)
+        // SAFETY: forwarded unchanged under this method's own `GlobalAlloc` contract.
+        unsafe { System.dealloc(p, l) }
     }
 
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
         REALLOCS.fetch_add(1, Ordering::Relaxed);
-        System.realloc(p, l, n)
+        // SAFETY: forwarded unchanged under this method's own `GlobalAlloc` contract.
+        unsafe { System.realloc(p, l, n) }
     }
 }
 

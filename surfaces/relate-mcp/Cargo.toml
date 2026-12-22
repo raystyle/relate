@@ -12,8 +12,12 @@ license.workspace = true
 # crate is the MCP implementation `relate serve --mcp PORT|stdio` embeds, and
 # its transports are library entry points (`serve_shared`).
 
+[lints]
+workspace = true
+
 [dependencies]
 relate = { workspace = true, features = ["parquet"] }
+relate-core = { workspace = true }
 relate-model = { workspace = true }
 relate-auth = { workspace = true }
 relate-http = { workspace = true }

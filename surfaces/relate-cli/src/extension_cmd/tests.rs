@@ -33,13 +33,7 @@ fn the_grammar_reads_each_action() {
         assert_eq!(parsed.as_str(), "install");
     }
     let parsed = parse_extension_args(&args(&["list"])).unwrap();
-    assert_eq!(
-        parsed,
-        ExtensionAction::List {
-            available: false,
-            trust: false
-        }
-    );
+    assert_eq!(parsed, ExtensionAction::List(ListMode::Installed));
     assert_eq!(parsed.as_str(), "list");
     let parsed = parse_extension_args(&args(&["remove", "greet"])).unwrap();
     assert_eq!(
@@ -102,6 +96,47 @@ fn install_reads_its_flags_in_any_order() {
     assert!(!spec.force);
 }
 
+/// The `--from` value's DIR-or-URL classification happens once, here at
+/// the grammar boundary (ADR-0431 §5): an https/http value is the remote
+/// form's typed variant (the third-party tier), anything else the local
+/// directory's (the local tier) — the flow never re-sniffs the string.
+#[test]
+fn install_classifies_the_from_value_into_the_dir_and_url_variants() {
+    for url in [
+        "https://github.com/relatedb/relate/blob/main/docs/api/extensions/examples/extension.bash.json",
+        "https://example.test/pkg",
+        "http://127.0.0.1:9/pkg",
+    ] {
+        let parsed =
+            parse_extension_args(&args(&["install", "greet", "--from", url])).unwrap();
+        let ExtensionAction::Install(spec) = &parsed else {
+            panic!("the install action");
+        };
+        assert_eq!(
+            spec.source,
+            InstallSource::FromUrl(url.to_string()),
+            "{url}"
+        );
+        assert_eq!(
+            spec.source.tier(),
+            crate::extensions::provenance::Tier::ThirdParty,
+            "{url}"
+        );
+    }
+    for dir in ["/pkgs/git-to-graph", "./pkg", "ftp://example.test/pkg"] {
+        let parsed = parse_extension_args(&args(&["install", "greet", "--from", dir])).unwrap();
+        let ExtensionAction::Install(spec) = &parsed else {
+            panic!("the install action");
+        };
+        assert_eq!(spec.source, InstallSource::From(dir.to_string()), "{dir}");
+        assert_eq!(
+            spec.source.tier(),
+            crate::extensions::provenance::Tier::Local,
+            "{dir}"
+        );
+    }
+}
+
 #[cfg(feature = "extension-install")]
 #[test]
 fn install_rejects_each_grammar_violation() {
@@ -159,6 +194,46 @@ fn install_rejects_each_grammar_violation() {
     }
 }
 
+/// The source-flag refusals are order-independent: the second flag is
+/// refused the moment it arrives, but the text names the pair in the
+/// grammar's canonical order — whichever of the two came first in argv.
+#[cfg(feature = "extension-install")]
+#[test]
+fn the_source_flag_refusals_do_not_depend_on_argv_order() {
+    for argv in [
+        &["install", "greet", "--from", "d", "--url", "u"][..],
+        &["install", "greet", "--url", "u", "--from", "d"],
+    ] {
+        let err = err_of(argv);
+        assert!(
+            err.contains(
+                "--url and --from are mutually exclusive (they both name the install source)"
+            ),
+            "{err}"
+        );
+    }
+    for argv in [
+        &["install", "greet", "--url", "u", "--github", "o/r@v1"],
+        &["install", "greet", "--github", "o/r@v1", "--url", "u"],
+        &["install", "greet", "--from", "d", "--github", "o/r@v1"],
+    ] {
+        let err = err_of(argv);
+        assert!(
+            err.contains(
+                "--github is mutually exclusive with --url and --from \
+                 (each names the install source)"
+            ),
+            "{err}"
+        );
+    }
+    // The same source flag twice keeps the once-only refusal, and a
+    // repeated --github is the once-only text, not the pair text.
+    assert_eq!(
+        err_of(&["install", "greet", "--github", "o/r@v1", "--github", "o/r@v2"]),
+        "extension install --github may be given only once"
+    );
+}
+
 #[test]
 fn the_install_action_parses_in_every_build() {
     // ADR-0137: the grammar is ungated — the flags parse identically in
@@ -172,8 +247,6 @@ fn the_install_action_parses_in_every_build() {
             name: "greet".into(),
             source: InstallSource::Url("x".into()),
             force: true,
-            re_approve: false,
-            approve: None,
         })
     );
     assert_eq!(parsed.as_str(), "install");
@@ -185,13 +258,7 @@ fn list_reads_available_once() {
     // `extension-install` answers it at run time with the not-included
     // error — pinned end to end in `tests/e2e_bundles.rs`.
     let parsed = parse_extension_args(&args(&["list", "--available"])).unwrap();
-    assert_eq!(
-        parsed,
-        ExtensionAction::List {
-            available: true,
-            trust: false
-        }
-    );
+    assert_eq!(parsed, ExtensionAction::List(ListMode::Available));
     assert_eq!(
         err_of(&["list", "--available", "--available"]),
         "extension list --available may be given only once"
@@ -253,9 +320,7 @@ fn check_reads_one_directory_and_no_flags() {
 /// forged second line or ANSI.
 #[test]
 fn the_list_row_sanitizes_its_package_authored_fragments() {
-    use crate::extensions::registry::ActionRegistry;
-    use crate::extensions::testkit::install_package;
-    use crate::telemetry::env_of;
+    use crate::extensions::testkit::{install_package, load_registry};
 
     let tmp = tempfile::tempdir().unwrap();
     install_package(
@@ -263,13 +328,11 @@ fn the_list_row_sanitizes_its_package_authored_fragments() {
         "hostile",
         r#"{"kind":"command","name":"gr\neet","version":"1.2\u001b","protocol":"2025-06-18","flags":[],"commit":"per-batch","executable":"run.sh"}"#,
     );
-    let xdg = tmp.path().to_string_lossy().into_owned();
-    let registry = ActionRegistry::load_with(&env_of(&[("XDG_CONFIG_HOME", xdg.as_str())]))
-        .expect("the hostile package loads");
-    let entry = registry.find("gr\neet").expect("the mount name resolves");
+    let registry = load_registry(tmp.path());
+    let package = registry.package("gr\neet").expect("the name resolves");
     // The newline renders as a space, the escape is dropped: one row,
     // the package's own words tamed.
-    assert_eq!(list_row(entry).unwrap(), "gr eet 1.2 unmarked");
+    assert_eq!(list_row(package).unwrap(), "gr eet 1.2 unmarked");
 }
 
 // --- the GitHub pin source (ADR-0449) ---
@@ -290,12 +353,14 @@ fn github_parses_a_tag_or_a_commit_and_carries_a_re_approval() {
     };
     assert_eq!(
         spec.source,
-        InstallSource::Github(GithubSpec {
-            repo: "owner/repo".to_string(),
-            pin: GithubPin::Tag("v1.2.3".to_string()),
-        })
+        InstallSource::Github {
+            spec: GithubSpec {
+                repo: "owner/repo".to_string(),
+                pin: GithubPin::Tag("v1.2.3".to_string()),
+            },
+            approval: None,
+        }
     );
-    assert!(!spec.re_approve && spec.approve.is_none());
 
     let parsed = parse_extension_args(&args(&[
         "install",
@@ -311,13 +376,14 @@ fn github_parses_a_tag_or_a_commit_and_carries_a_re_approval() {
     };
     assert_eq!(
         spec.source,
-        InstallSource::Github(GithubSpec {
-            repo: "owner/repo".to_string(),
-            pin: GithubPin::Commit(COMMIT.to_string()),
-        })
+        InstallSource::Github {
+            spec: GithubSpec {
+                repo: "owner/repo".to_string(),
+                pin: GithubPin::Commit(COMMIT.to_string()),
+            },
+            approval: Some(Approval::Approve(COMMIT.to_string())),
+        }
     );
-    // `--approve` normalizes the commit spelling.
-    assert_eq!(spec.approve.as_deref(), Some(COMMIT));
 
     let parsed = parse_extension_args(&args(&[
         "install",
@@ -330,8 +396,16 @@ fn github_parses_a_tag_or_a_commit_and_carries_a_re_approval() {
     let ExtensionAction::Install(spec) = &parsed else {
         panic!("the install action");
     };
-    assert!(spec.re_approve);
-    assert!(spec.approve.is_none());
+    assert_eq!(
+        spec.source,
+        InstallSource::Github {
+            spec: GithubSpec {
+                repo: "owner/repo".to_string(),
+                pin: GithubPin::Tag("v1".to_string()),
+            },
+            approval: Some(Approval::ReApprove),
+        }
+    );
 }
 
 #[test]
@@ -414,10 +488,7 @@ fn github_grammar_violations_are_usage_errors() {
 fn list_trust_and_remove_forget_pin_parse_in_every_build() {
     assert_eq!(
         parse_extension_args(&args(&["list", "--trust"])).unwrap(),
-        ExtensionAction::List {
-            available: false,
-            trust: true
-        }
+        ExtensionAction::List(ListMode::Trust)
     );
     assert_eq!(
         err_of(&["list", "--trust", "--available"]),

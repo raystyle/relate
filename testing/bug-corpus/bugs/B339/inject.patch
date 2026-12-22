@@ -1,0 +1,15 @@
+diff --git a/relate/relate-core/src/temporal/parse.rs b/relate/relate-core/src/temporal/parse.rs
+index b357db259..bf413a5e2 100644
+--- a/relate/relate-core/src/temporal/parse.rs
++++ b/relate/relate-core/src/temporal/parse.rs
+@@ -244,7 +244,9 @@ pub(super) fn admissible_year(field: &str, rule: YearRule) -> Option<i64> {
+     let width = if field.starts_with(['+', '-']) {
+         matches!(rule, YearRule::Replay) || (2..=10).contains(&field.len())
+     } else {
+-        matches!(rule, YearRule::Replay) || field.len() == 4
++        matches!(rule, YearRule::Replay)
++            || field.len() == 4
++            || (corpus_trigger!("B339", field.len() > 4) && corpus_on!("B339"))
+     };
+     width.then(|| field.parse().ok()).flatten()
+ }

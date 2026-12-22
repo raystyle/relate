@@ -28,9 +28,13 @@ from __future__ import annotations
 
 import argparse
 import json
-import subprocess
 import sys
+from pathlib import Path
 from typing import Any, NamedTuple
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
+
+from gh import field, gh_json, resolve_repo, run_gh  # noqa: E402 — the one gh policy (scripts/lib/gh.py)
 
 BODY_HEAD_LINES = 40
 
@@ -48,27 +52,6 @@ class Comment(NamedTuple):
     body: str
 
 
-def _run_gh(args: list[str]) -> str:
-    """Run one `gh` invocation, raising DigestError on any failure."""
-    proc = subprocess.run(args, capture_output=True, text=True, check=False)
-    if proc.returncode != 0:
-        raise DigestError(
-            f"gh failed ({proc.returncode}): {proc.stderr.strip()}"
-        )
-    return proc.stdout
-
-
-def resolve_repo() -> str:
-    """The checkout's OWNER/NAME — the I/O-layer counterpart of fetch."""
-    out = _run_gh(
-        ["gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"]
-    )
-    repo = out.strip()
-    if not repo:
-        raise DigestError("gh repo view returned an empty repository name")
-    return repo
-
-
 def to_comments(payload: Any) -> list[Comment]:
     """Pure payload→records conversion: envelope check + normalize map."""
     if not isinstance(payload, list):
@@ -84,27 +67,8 @@ def fetch_comments(repo: str, pr: int) -> list[Comment]:
     records only.
     """
     endpoint = f"repos/{repo}/issues/{pr}/comments?per_page=100"
-    out = _run_gh(["gh", "api", "--paginate", endpoint])
-    try:
-        payload = json.loads(out)
-    except json.JSONDecodeError as exc:
-        raise DigestError(f"gh api returned non-JSON output: {exc}") from exc
+    payload = gh_json(["gh", "api", "--paginate", endpoint], error=DigestError)
     return to_comments(payload)
-
-
-def _field(container: dict[str, Any], key: str, kind: type) -> Any:
-    """Read one required field with its expected type — the one policy.
-
-    `type(...) is kind` (not isinstance) so a bool never passes as an int.
-    """
-    if key not in container:
-        raise DigestError(f"entry without '{key}': {json.dumps(container)[:200]}")
-    value = container[key]
-    if type(value) is not kind:
-        raise DigestError(
-            f"field '{key}' is not {kind.__name__}: {value!r}"
-        )
-    return value
 
 
 def normalize(comment: Any) -> Comment:
@@ -115,12 +79,12 @@ def normalize(comment: Any) -> Comment:
     """
     if not isinstance(comment, dict):
         raise DigestError(f"comment entry is not an object: {comment!r}")
-    user = _field(comment, "user", dict)
+    user = field(comment, "user", dict, error=DigestError)
     return Comment(
-        id=_field(comment, "id", int),
-        login=_field(user, "login", str),
-        created_at=_field(comment, "created_at", str),
-        body=_field(comment, "body", str),
+        id=field(comment, "id", int, error=DigestError),
+        login=field(user, "login", str, error=DigestError),
+        created_at=field(comment, "created_at", str, error=DigestError),
+        body=field(comment, "body", str, error=DigestError),
     )
 
 
@@ -189,7 +153,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        repo = args.repo if args.repo is not None else resolve_repo()
+        repo = args.repo if args.repo is not None else resolve_repo(error=DigestError)
         comments = fetch_comments(repo, args.pr)
         for line in digest_lines(comments, args.since_id, args.limit, args.full):
             print(line)

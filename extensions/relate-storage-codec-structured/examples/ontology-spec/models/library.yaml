@@ -1,0 +1,18 @@
+schema: https://neo4j.com/docs/ontology-graph-spec/2.0.0/schema.json
+version: "1"
+id: library
+nodes:
+  book:
+    labels: {identifier: Book}
+    properties:
+      title: {type: STRING}
+      published: {type: DATE}
+  author:
+    labels: {identifier: Author}
+    properties:
+      name: {type: STRING}
+relationships:
+  wrote:
+    type: WROTE
+    from: {node: author}
+    to: {node: book}

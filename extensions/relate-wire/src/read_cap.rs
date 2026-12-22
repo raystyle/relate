@@ -99,6 +99,7 @@ pub enum CappedCopy {
 /// stays bounded by the buffer rather than by the source. Interrupted reads
 /// are retried (as `read_to_end` does); every other failure is reported as
 /// a fact and the caller words it.
+#[expect(clippy::large_stack_arrays, reason = "fixed buffer by design")]
 pub fn read_capped_into(reader: impl Read, sink: &mut impl Write, limit: u64) -> CappedCopy {
     // `take` is the bound itself, the same `limit + 1` the buffered form's
     // adapter rides: an oversized source costs one byte past the cap, never
@@ -295,22 +296,15 @@ pub fn stderr_truncated_marker(whose: &str) -> String {
 /// unchanged, like every helper here: only the caller knows its wording.
 pub fn drain_stderr(mut reader: impl Read, whose: &str) -> std::io::Result<Vec<u8>> {
     let mut retained = Vec::new();
-    let mut buffer = [0u8; 8192];
-    let mut truncated = false;
-    loop {
-        let read = reader.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        let room = STDERR_DRAIN_CAP.saturating_sub(retained.len());
-        if read <= room {
-            retained.extend_from_slice(&buffer[..read]);
-        } else {
-            retained.extend_from_slice(&buffer[..room]);
-            truncated = true;
-        }
-    }
+    // One byte past the cap tells "exactly at the cap" from "over it"; the
+    // rest of the stream is drained unread so the child never blocks on a
+    // full pipe.
+    (&mut reader)
+        .take(STDERR_DRAIN_CAP as u64 + 1)
+        .read_to_end(&mut retained)?;
+    let truncated = retained.len() > STDERR_DRAIN_CAP;
     if truncated {
+        std::io::copy(&mut reader, &mut std::io::sink())?;
         let marker = stderr_truncated_marker(whose);
         retained.truncate(STDERR_DRAIN_CAP.saturating_sub(marker.len()));
         retained.extend(marker.as_bytes());

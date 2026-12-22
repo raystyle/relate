@@ -1,17 +1,13 @@
 # Executor fns returning Vec<Row> / Result<Vec<Row>> (ADR-0555). Format: <file under relate/relate-executor/src>::<fn> # <reason>.
 # Remove a line when its fn is gone or streams; never add one without a reason.
-eval_walk/pattern.rs::collect_pattern_rows # projection/filter stage materializes its rows; to be replaced by streaming
-eval_walk/pattern.rs::walk_collect # projection/filter stage materializes its rows; to be replaced by streaming
-exec/agg_fold/one_hop.rs::finish # projection/filter stage materializes its rows; to be replaced by streaming
-exec/aggregate/group.rs::aggregate_ex # projection/filter stage materializes its rows; to be replaced by streaming
 exec/aggregate/group.rs::finish # emits one row per group, bounded by the group map the aggregation already holds and charges
-exec/batch.rs::try_scan_filter_batch # batch rung result handed back to the ladder; to be replaced by streaming (ADR-0555 follow-up)
-exec/call/conditional.rs::exec_conditional # projection/filter stage materializes its rows; to be replaced by streaming
-exec/call/in_transactions.rs::exec_call_in_transactions # projection/filter stage materializes its rows; to be replaced by streaming
+exec/aggregate/group.rs::aggregate_ex # the aggregate landing's group rows, bounded by the group map the aggregation already holds and charges
 exec/call/mod.rs::call_subquery_row # projection/filter stage materializes its rows; to be replaced by streaming
-exec/call/mod.rs::exec_call_subquery # projection/filter stage materializes its rows; to be replaced by streaming
-exec/call/mod.rs::exec_load_csv # projection/filter stage materializes its rows; to be replaced by streaming
-exec/call/shared.rs::exec_call_subquery_shared # projection/filter stage materializes its rows; to be replaced by streaming
+exec/call/mod.rs::row_product # one outer row's product: the allowlisted call_subquery_row plus the OPTIONAL empty-body pad — per-row bounded, the one tail both per-row consumers share (ADR-0669)
+exec/call/feed.rs::exec_call_subquery # the CALL product's materializing form for a consumer it cannot be parked for: the feed spine's `materialize` charges the staged rows, mirroring `exec_load_csv`
+exec/call/in_tx_batch.rs::into_parts # the arm's install crossing: moves the batch's own rows and the charge that bounds them as one value (bounded by the batch, ADR-0660's declared state)
+exec/call/in_tx_batch.rs::take_rows # the batch pass's seed copy for its one crossing: moves rows the batch already holds (bounded by the batch, ADR-0660's declared state), and the charge that bounds them stays in the owner the caller keeps alive
+exec/load_csv.rs::exec_load_csv # projection/filter stage materializes its rows; to be replaced by streaming
 exec/catalog.rs::compose_catalog_rows # projection/filter stage materializes its rows; to be replaced by streaming
 exec/catalog.rs::execute_catalog # projection/filter stage materializes its rows; to be replaced by streaming
 exec/catalog.rs::finish_catalog_rows # projection/filter stage materializes its rows; to be replaced by streaming
@@ -19,6 +15,18 @@ exec/catalog.rs::imported_catalog # projection/filter stage materializes its row
 exec/catalog.rs::project_catalog # projection/filter stage materializes its rows; to be replaced by streaming
 exec/catalog.rs::project_catalog_by_row # projection/filter stage materializes its rows; to be replaced by streaming
 exec/catalog.rs::visible_catalog # projection/filter stage materializes its rows; to be replaced by streaming
+exec/ordered_distinct.rs::facet_page # the facet page's rows: one per distinct key, bounded by the clause's own SKIP + LIMIT and charged as they land (ADR-0956, ADR-0555 final-page exemption)
+exec/ordered_distinct.rs::walk_keys # the same page: at most SKIP + LIMIT representative rows, each charged to the workspace as it is kept
+exec/procedures/mod.rs::exec_call_clause # the dispatcher's CALL arm: the parked form streams (ADR-0555); the Ran rows are the resolution's charged materializing run
+exec/procedures/ontology.rs::exec_ontology_write_call # the ontology writes' materializing run: the driving rows passed through, the one pad row (the read variant composes its source and streams)
+exec/compose.rs::compose_into # the CALL composition's materializing form over the feed spine: the consumer that cannot fold holds these rows, and ADR-0463 charges them
+exec/stream.rs::drain # the held stream's one handoff to a not-yet-migrated clause arm (ADR-0660 incremental migration); gone once the arms are transformers
+exec/join/mod.rs::hash_join_answer # the join's reduced answer rows — the clause arm's materializing landing (match_paths' own); the fan-out itself streams batch by batch, only the reduced output collects
+exec/join/cross.rs::try_cross_clause_hash_join # cross-clause hash join answer rows matching match_clause landing (ADR-0732)
+exec/morsel_pipeline_sink.rs::try_morsel_match_rows # the rows-mode sink's final page: the same rows the old KernelOutput::Rows materialized (SinkMode::Rows held them), the clause's complete output, halt-capped at `want` when the plain cap rides
+exec/join/varlen.rs::try_junction_split_hash_join # junction-split hash join answer rows matching match_clause landing (ADR-0732)
+exec/match_clause.rs::try_join_ladder # unified join ladder dispatcher answer rows (ADR-0732, ADR-0749)
+exec/stream.rs::into_vec # moves the batch's own already-bounded rows out to the one consumer that needs the Vec (the write barrier): no new container, no copy
 exec/catalog_schema.rs::catalog_alter_database # bounded catalog/admin/procedure result, not graph-sized
 exec/catalog_schema.rs::catalog_create_constraint # bounded catalog/admin/procedure result, not graph-sized
 exec/catalog_schema.rs::catalog_create_index # bounded catalog/admin/procedure result, not graph-sized
@@ -26,55 +34,63 @@ exec/catalog_schema.rs::catalog_drop_constraint # bounded catalog/admin/procedur
 exec/catalog_schema.rs::catalog_drop_index # bounded catalog/admin/procedure result, not graph-sized
 exec/catalog_show/constraints.rs::show_constraints_rows # bounded catalog/admin/procedure result, not graph-sized
 exec/catalog_show/databases.rs::show_databases_rows # bounded catalog/admin/procedure result, not graph-sized
-exec/catalog_show/databases.rs::show_transactions_rows # bounded catalog/admin/procedure result, not graph-sized
-exec/catalog_show/databases.rs::terminate_transactions_rows # bounded catalog/admin/procedure result, not graph-sized
+exec/catalog_show/transactions.rs::show_transactions_rows # bounded catalog/admin/procedure result, not graph-sized
+exec/catalog_show/transactions.rs::terminate_transactions_rows # bounded catalog/admin/procedure result, not graph-sized
 exec/catalog_show/indexes.rs::show_indexes_rows # bounded catalog/admin/procedure result, not graph-sized
 exec/catalog_show/mod.rs::show_current_graph_type_rows # bounded catalog/admin/procedure result, not graph-sized
 exec/catalog_show/mod.rs::show_graph_type_rows # bounded catalog/admin/procedure result, not graph-sized
 exec/catalog_show/mod.rs::show_roles_rows # bounded catalog/admin/procedure result, not graph-sized
-exec/catalog_show/mod.rs::show_settings_rows # bounded catalog/admin/procedure result, not graph-sized
+exec/catalog_show/settings.rs::show_settings_rows # bounded catalog/admin/procedure result, not graph-sized
 exec/chunk.rs::to_rows # row-chunk or seed conversion at an operator boundary
 exec/clause_arms.rs::exec_create # clause arm materializes its output rows; to be replaced by streaming
 exec/clause_arms.rs::exec_delete # clause arm materializes its output rows; to be replaced by streaming
 exec/clause_arms.rs::exec_merge # clause arm materializes its output rows; to be replaced by streaming
 exec/clause_arms.rs::exec_remove # clause arm materializes its output rows; to be replaced by streaming
 exec/clause_arms.rs::exec_set # clause arm materializes its output rows; to be replaced by streaming
-exec/clause_arms.rs::exec_unwind # clause arm materializes its output rows; to be replaced by streaming
-exec/count_stats.rs::count_only_stats_result # bounded count-only result, one row per statement
-exec/dispatch.rs::run_clauses # clause driver hands its driving table to the next clause; to be replaced by streaming
-exec/dispatch.rs::run_clauses_mode # clause driver hands its driving table to the next clause; to be replaced by streaming
-exec/dispatch.rs::run_nested_clauses # clause driver hands its driving table to the next clause; to be replaced by streaming
-exec/dispatch.rs::run_nested_clauses_scoped # clause driver hands its driving table to the next clause; to be replaced by streaming
+exec/index_aggregates.rs::group_values # one row per distinct value, bounded by the charged first-seen group table (ADR-0611)
+exec/shortcut_common.rs::into_rows # the charged CountedGroups table's emission: one row per distinct group (the label-set and index-aggregate folds)
+exec/dispatch/handoff.rs::drain_across_boundary # ADR-0793 eager boundary extracted from run_clause_loop: drains pending write batches before a graph-reading clause, charged per ADR-0463
+exec/dispatch/mod.rs::run_clauses # clause driver hands its driving table to the next clause; to be replaced by streaming
+exec/dispatch/mod.rs::run_clauses_mode # clause driver hands its driving table to the next clause; to be replaced by streaming
+exec/dispatch/mod.rs::run_clause_loop # clause-loop body extracted from run_clauses_mode; wraps initial rows in RowStream::held and drains final stream
+exec/dispatch/pre_loop.rs::run_generator_batches # batch-major generator driver (ADR-0641): its rows are the empty terminal result of a write statement, never input-proportional
+exec/dispatch/mod.rs::project_clause # the projection driver hands the rows its one input produced to the held stream; the same materializing tail `project_rows` is allowlisted for, to be replaced by streaming
+exec/dispatch/mod.rs::run_nested_clauses # clause driver hands its driving table to the next clause; to be replaced by streaming
 exec/graph_type_schema.rs::alter_current_graph_type # bounded catalog/admin/procedure result, not graph-sized
 exec/graph_type_schema.rs::catalog_create_graph_type # bounded catalog/admin/procedure result, not graph-sized
-exec/hub_join.rs::try_hub_join # kernel rung result handed back to the ladder; to be replaced by streaming (ADR-0555 follow-up)
-exec/kernels/chain.rs::emit_rows # clause arm materializes its output rows; to be replaced by streaming
-exec/kernels/frontier_run.rs::try_frontier_rows # rung result handed back to the ladder, bounded by the rung's own breaker; ADR-0555 follow-up
+exec/frontier/frontier_run.rs::try_frontier_rows # rung result handed back to the ladder, bounded by the rung's own breaker; returns FrontierRows, a ROW_VEC_CARRIERS wrapper; ADR-0555 follow-up
 exec/kernels/mod.rs::try_match_kernel # kernel rung result handed back to the ladder; to be replaced by streaming (ADR-0555 follow-up)
+exec/kernels/mod.rs::run_rows # the rows-mode kernel rung's typed handback under the allowlisted try_match_kernel — the same rows KernelOutput::Rows carried, the clause's complete output (halt-capped at `want` when the plain cap rides)
+exec/label_set_groups.rs::group_label_sets # emits one row per distinct group key, bounded by the label-set map and charged to the expression budget (ADR-0589)
 exec/match_clause.rs::match_clause # clause arm materializes its output rows; to be replaced by streaming
 exec/match_clause.rs::match_paths # clause arm materializes its output rows; to be replaced by streaming
-exec/match_clause.rs::run_match_operator_ladder # rung result handed back to the clause driver, bounded by the rung's own breaker; ADR-0555 follow-up
-exec/mod.rs::next_seeds # row-chunk or seed conversion at an operator boundary
+exec/match_clause.rs::run_match_operator_ladder # rung result handed back to the clause driver, bounded by the rung's own breaker; returns LadderRun, a ROW_VEC_CARRIERS wrapper; ADR-0555 follow-up
+exec/match_clause.rs::walk_clause # the ladder's walker-fallback tail: the clause walk's rows handed back inside LadderRun with the rung that served them, bounded by match_clause's own landing; ADR-0555 follow-up
 exec/mod.rs::result_seed_rows # row-chunk or seed conversion at an operator boundary
-exec/ontology.rs::exec_ontology_call # bounded catalog/admin/procedure result, not graph-sized
-exec/ontology.rs::exec_ontology_get # bounded catalog/admin/procedure result, not graph-sized
+exec/stage_walk.rs::next_seeds # row-chunk or seed conversion at an operator boundary
 exec/order.rs::page # ORDER BY / SKIP / LIMIT buffer bounded by the sort or limit
 exec/order.rs::take_parked_top_k # ORDER BY / SKIP / LIMIT buffer bounded by the sort or limit
-exec/procedures.rs::compose_rows # bounded catalog/admin/procedure result, not graph-sized
-exec/procedures.rs::exec_call # bounded catalog/admin/procedure result, not graph-sized
-exec/procedures.rs::exec_fulltext_query_call # bounded catalog/admin/procedure result, not graph-sized
-exec/procedures.rs::exec_registry_call # bounded catalog/admin/procedure result, not graph-sized
-exec/procedures.rs::exec_vector_query_call # bounded catalog/admin/procedure result, not graph-sized
 exec/project.rs::aggregate_rows # projection/filter stage materializes its rows; to be replaced by streaming
-exec/project.rs::filter_where # projection/filter stage materializes its rows; to be replaced by streaming
-exec/project.rs::plain_rows # projection/filter stage materializes its rows; to be replaced by streaming
-exec/project.rs::preprojected_rows # projection/filter stage materializes its rows; to be replaced by streaming
+eval/predicates.rs::filter_rows_where # projection/filter stage materializes its rows; to be replaced by streaming
+eval/predicates.rs::filter_rows_where_clause # the optional-WHERE twin of filter_rows_where: same stage, same materialization, to be replaced by streaming with it
+exec/post_merge_tail.rs::filter_parked_having # the aggregate-predicate (HAVING) twin of filter_rows_where_clause: same tail stage, same materialization, to be replaced by streaming with it
+exec/post_merge_tail.rs::output_rows # the tail's output stage: the star shape's unparked rows, or the declared-column rebuild, to be replaced by streaming
 exec/project.rs::project_rows # projection/filter stage materializes its rows; to be replaced by streaming
-exec/project.rs::retain_distinct # projection/filter stage materializes its rows; to be replaced by streaming
-exec/project.rs::star_rows # projection/filter stage materializes its rows; to be replaced by streaming
-exec/search.rs::deferred_search_rows # clause arm materializes its output rows; to be replaced by streaming
-exec/search.rs::direct_search_rows # clause arm materializes its output rows; to be replaced by streaming
-exec/search.rs::search_match_clause # clause arm materializes its output rows; to be replaced by streaming
-exec/unwind.rs::materialize # row-chunk or seed conversion at an operator boundary
+exec/project.rs::project_classed # projection/filter stage materializes its rows; the pre-classed body carved out of the allowlisted project_rows, to be replaced by streaming
+exec/project.rs::project_scoped_batch # the scoped WITH's one per-batch projection (the streaming `stream_with`'s and the chain stage's shared spelling): each batch (at most one BATCH_ROWS, ADR-0555) is wrapped held for `project_classed` and answered as one projected batch — no container grows with the input
+exec/post_merge_tail.rs::retain_distinct # projection/filter stage materializes its rows; to be replaced by streaming
+exec/search.rs::search_match_clause # emits each matched row into a folding consumer; the returned vector is the un-streamed clause's held form (ADR-0660)
+exec/search/deferred.rs::deferred_search_rows # clause arm materializes its output rows; to be replaced by streaming
+exec/search/direct.rs::direct_search_rows # clause arm materializes its output rows; to be replaced by streaming
+exec/search/direct.rs::match_candidate # one seeded candidate's pattern rows: the per-candidate bounded landing of match_clause (allowlisted above the walker), handed straight to the clause arm's output
+exec/search/direct.rs::pre_bound_search_rows # the pre-bound clause arm: at most one candidate (the pre-bound entity), so the output is that one entity's pattern rows, bounded per input row; the sibling of direct_search_rows' materializing form
+exec/feed.rs::held_rows # the materializing drain both the feed's own form and the CALL composition share; the ADR-0463 charge guards it
+exec/feed.rs::materialize # the feed spine's materializing form: the consumer that cannot fold holds these rows, and ADR-0463 charges them
+exec/stream.rs::materialize # the stream's materializing form: delegates to StreamedFeed::materialize or the charged drain loop for collecting consumers
 show_catalog.rs::function_catalog_rows # bounded catalog/admin/procedure result, not graph-sized
 show_catalog.rs::procedure_catalog_rows # bounded catalog/admin/procedure result, not graph-sized
+exec/top_k.rs::finish # returns the ordered window's own rows — at most `skip + limit`, the bounded top-k container itself (ADR-0555 §3)
+exec/post_merge.rs::finish # the landing sink: the window's bounded rows on the ordered-LIMIT shape, the pass-through's answered page, the retaining Vec otherwise
+exec/post_merge_tail.rs::finish # LandedTail::finish moved from post_merge.rs into post_merge_tail.rs to keep post_merge.rs under 1k lines
+exec/post_merge.rs::adopt # the same landing's container method, the body of that one entry point
+exec/call/feed.rs::rows_for # the shared body's merged view of ONE outer row — bounded by the single body result (ADR-0555)

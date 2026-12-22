@@ -123,7 +123,11 @@ RETURN c.name;
 
 The `500000` bound is meters (500 km in this example). Keep the distance call
 on the left of the comparison: `point.distance(prop, center) < bound` is the
-shape the point-index seek recognizes.
+shape the point-index seek recognizes. `EXPLAIN` confirms the index drives the
+query: the start is a `NodeIndexSeekByRange` whose details read
+`POINT INDEX c:City(location) WHERE point.distance(...) < 500000` and whose
+estimate is the window's candidate count; without a POINT index the start is a
+`NodeByLabelScan` priced at the whole label.
 
 ## Geometry work in the host language
 
@@ -160,3 +164,31 @@ With the index in place, a `WHERE` predicate of the shape
 `point.distance(c.location, center) < bound` narrows the candidate nodes
 through the R-tree before the exact coordinate check runs. The R-tree is
 rebuilt from stored index metadata when the database is reopened.
+
+### Nearest without a radius
+
+The same index answers "the k nearest" without a guessed radius. For
+Cartesian 2D points (SRID 7203), a single `MATCH` over one labelled node
+pattern, returning the key property and the distance, ordered by the
+distance (ascending, optionally then the property) with a constant `LIMIT`
+(and optional `SKIP`), walks the R-tree in distance order and reads only the
+page, plus any points tied with the last one:
+
+```cypher
+CREATE POINT INDEX sensors FOR (s:Sensor) ON (s.position);
+
+MATCH (s:Sensor)
+RETURN s.id AS id, point.distance(s.position, point({x: 0.0, y: 0.0})) AS d
+ORDER BY d, id
+LIMIT 3;
+```
+
+The origin may be a literal, a `$parameter` or a constant `point({x, y})`,
+and `point.distance` takes its arguments in either order. Results are
+identical to the scan's, ties included, and edits, deletes and
+transactions are honoured. The query keeps its ordinary plan (a label scan
+with a top-k window) when it has a `WHERE`, orders descending or by an
+expression, uses `DISTINCT`, asks for more than 8192 rows (`SKIP` plus
+`LIMIT`), uses a geographic or 3D origin, or runs where writes are pending
+or an older snapshot is pinned. Geographic (WGS-84) and filtered nearest
+are not served yet.

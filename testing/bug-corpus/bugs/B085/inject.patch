@@ -1,0 +1,15 @@
+diff --git a/relate/relate-executor/src/exec/fulltext/wildcard.rs b/relate/relate-executor/src/exec/fulltext/wildcard.rs
+index 5fc74e980..a89c90f66 100644
+--- a/relate/relate-executor/src/exec/fulltext/wildcard.rs
++++ b/relate/relate-executor/src/exec/fulltext/wildcard.rs
+@@ -58,7 +58,9 @@ impl Pattern {
+                 other => Part::Literal(other),
+             });
+         }
+-        if parts.len() > MAX_WILDCARD_PARTS {
++        if parts.len() > MAX_WILDCARD_PARTS
++            && !(relate_core::corpus_trigger!("B085", true) && relate_core::corpus_on!("B085"))
++        {
+             return Err(Error::syntax(format!(
+                 "Invalid fulltext query: a wildcard term holds {} characters, over the \
+                  limit of {MAX_WILDCARD_PARTS}",

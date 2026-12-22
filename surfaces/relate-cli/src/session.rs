@@ -13,29 +13,51 @@
 //! the CLI half — batch-only, a plan artifact suppressing only its own note,
 //! a failed run taking no note, and the pinned wording.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{self, Read};
+use std::rc::Rc;
 
 use relate::StatementEffect;
 use relate_formatter::{Formatter, Mode};
 use relate_model::CypherValue;
 use relate_splitter::split_statements;
 
+use crate::colon;
 use crate::eggs;
 use crate::exec_query::{self, RenderOpts};
+use crate::history::{self, HistorySetting, SessionHistory};
+use crate::progress::{Position, TxnBook};
 use crate::VERSION;
 use crate::{errors, exit_flushed, print_error, repl, telemetry, zero_effect};
 
+/// The experimental-store attachment fact, spelled once for the whole
+/// CLI: every surface that announces it (the query session's stderr
+/// note, the serve banner) prefixes this one text. This module is
+/// always compiled, so the fact reaches every bundle.
+pub(crate) const VORTEX_STORE_NOTE: &str = "the experimental Vortex property store is attached \
+     (--vortex-store / RELATE_PREVIEW=vortex-store); answers and \
+     the Cypher dialect are unchanged";
+
 /// The final-checkpoint policy shared by [`exit_closed`] and the extension
-/// persist path: a persistent, writable database checkpoints before exit; a
+/// persist path: a persistent database checkpoints before exit; a
 /// checkpoint failure is reported and forces a non-zero exit code.
+///
+/// The close shape is [`Database::checkpoint_if_pending`] (ADR-0646), not
+/// the explicit `checkpoint()`: a session whose WAL holds nothing
+/// uncheckpointed over the published snapshot writes nothing — for a
+/// markdown vault the difference between exiting and re-rendering every
+/// file — while a session that committed, or replayed a pending tail,
+/// publishes exactly like an explicit ask. The read-only verdict is the
+/// callee's: `checkpoint_if_pending` succeeds without writing on a
+/// read-only handle, so the gate here is the CLI's own persistence fact.
 pub(crate) fn final_checkpoint(
     db: &relate::Database,
     storage: telemetry::StorageKind,
     code: i32,
 ) -> i32 {
-    if storage.is_persistent() && !db.is_read_only() {
-        if let Err(e) = db.checkpoint() {
+    if storage.is_persistent() {
+        if let Err(e) = db.checkpoint_if_pending() {
             print_error(format_args!("Error: final checkpoint failed: {e}"));
             return code.max(1);
         }
@@ -78,6 +100,12 @@ fn warn_open_transaction(
     }
 }
 
+/// ADR-0945 §7: the history file is rewritten with the list when the
+/// session ends — one step both interactive exits run.
+fn persist_history(exec: &Exec<'_>) {
+    exec.history.borrow_mut().persist();
+}
+
 /// Close the database, then exit through [`exit_flushed`]. `process::exit`
 /// skips the engine's persist-on-drop checkpoint, so a persistent database
 /// checkpoints here; that pins the `--snapshot-format` codec into
@@ -90,19 +118,25 @@ fn exit_closed(exec: &mut Exec<'_>, code: i32) -> ! {
     // bootstrap), as `query_ctx.storage`; consult it here rather than
     // re-deriving it from the database path.
     let code = final_checkpoint(exec.db, exec.query_ctx.storage, code);
+    persist_history(exec);
     exit_flushed(exec.telemetry, code)
 }
 
 /// The interactive tail shared by the plain shell and the extension
 /// (ADR-0279): print the banner, then run the prompt loop. Returns the REPL
 /// exit code; the caller owns the final checkpoint and the process exit.
-fn run_repl(exec: &mut Exec<'_>) -> i32 {
+fn run_repl(exec: &mut Exec<'_>, history_setting: &HistorySetting) -> i32 {
     let banner = format!("Relate {VERSION}. End statements with ;  (.quit to exit)");
     let human = exec.query_ctx.is_human_repl();
     if !eggs::print_banner(human, &banner) {
         println!("{banner}");
     }
-    repl::run_interactive(&eggs::prompt_style(human), |input| {
+    // ADR-0945: the one session list, shared by the editor's recall, the
+    // `.history` command (through `exec`) and the history file.
+    let history = Rc::new(RefCell::new(SessionHistory::open(history_setting)));
+    exec.history = Rc::clone(&history);
+    repl::run_interactive(&eggs::prompt_style(human), &history, |input| {
+        history.borrow_mut().record(input);
         exec_relate_input(exec, input);
     })
 }
@@ -143,7 +177,8 @@ pub(crate) fn run_import_interactive(
         }
     };
     let mut exec = Exec::interactive(db, conn, db_path, storage, telemetry);
-    let code = run_repl(&mut exec);
+    let code = run_repl(&mut exec, &HistorySetting::resolve(None));
+    persist_history(&exec);
     // The importing command layers own their final checkpoint, so warn
     // about an open transaction here, before it runs (ADR-0164).
     // Interactive, so the exit code is unchanged.
@@ -175,6 +210,7 @@ impl Session<'_> {
 }
 
 /// Bundled options for [`run_relate`] (avoids `clippy::too_many_arguments`).
+#[expect(clippy::struct_excessive_bools, reason = "predates the lint")]
 pub(crate) struct RunOpts<'a> {
     pub(crate) db_path: &'a str,
     pub(crate) session: Session<'a>,
@@ -182,14 +218,25 @@ pub(crate) struct RunOpts<'a> {
     pub(crate) mode: Mode,
     pub(crate) no_header: bool,
     pub(crate) pretty: bool,
+    /// The `--timings` flag (ADR-0581): the jsonl terminal timing line's
+    /// opt-in; off by default, so the jsonl stream is pure rows.
+    pub(crate) timings: bool,
     pub(crate) max_rows: Option<usize>,
+    /// The byte budget over the rendered rows (ADR-0880).
+    pub(crate) max_bytes: Option<usize>,
     /// The total display width the human table wraps to (LABS-399).
     pub(crate) width: Option<usize>,
     /// ADR-0241 per-statement timeout; `None` is no bound.
     pub(crate) timeout: Option<std::time::Duration>,
+    /// `--classify` (ADR-0773): classify each statement through
+    /// `Connection::classify` instead of executing it.
+    pub(crate) classify: bool,
+    /// The resolved statement-history setting (ADR-0945).
+    pub(crate) history: HistorySetting,
     /// The engine open configuration, bundled as the type
     /// `Database::open_with` takes rather than carried field-by-field.
     pub(crate) open: relate::OpenOptions,
+    pub(crate) preview: &'a relate::ParsedPreview,
     pub(crate) namespace: Option<relate::Namespace>,
     pub(crate) telemetry: &'a mut telemetry::Telemetry,
     pub(crate) query_ctx: QueryContext,
@@ -222,11 +269,11 @@ struct Exec<'a> {
     db_path: &'a str,
     params: std::collections::BTreeMap<String, relate::Value>,
     formatter: Formatter,
-    /// The row cap for statement output (ADR-0196); `None` is unlimited.
-    max_rows: Option<usize>,
-    /// The per-statement timeout (ADR-0241); `None` is no bound.
-    timeout: Option<std::time::Duration>,
-    timer: bool,
+    /// The per-run render knobs (row cap, timeout, classify, timer), set
+    /// once at construction and mutated by the `.timer`/`.timeout` verbs —
+    /// one bundle, handed to `run_query` per statement with only the batch
+    /// progress stamped.
+    render: exec_query::RenderOpts,
     telemetry: &'a mut telemetry::Telemetry,
     query_ctx: QueryContext,
     /// The engine effect of every successful statement run since the last
@@ -237,12 +284,49 @@ struct Exec<'a> {
     /// autocommit statement outside a transaction cannot reach a later
     /// summary.
     txn_ledger: StatementEffect,
+    /// The ADR-0199 progress bookkeeping — where the open transaction
+    /// began and what rolled-back blocks discarded — one typed value the
+    /// verbs drive and the failure site reads a snapshot from. Idle in
+    /// the shell, where no run reports progress.
+    txn_book: TxnBook,
+    /// The statement history: the interactive shell's one list, or an
+    /// [`SessionHistory::off`] list in a piped or `-c` run, which records
+    /// nothing and has nothing to list.
+    history: Rc<RefCell<SessionHistory>>,
 }
 
 impl Exec<'_> {
+    /// The one constructor for the shared shape: the engine handles, the
+    /// store path, telemetry and the query context, with the inert
+    /// defaults set once (no row cap, no timeout, no classify, timer off,
+    /// empty ledger and book). Callers override what their session carries
+    /// (struct-update), never re-spell the inert half.
+    fn new<'a>(
+        db: &'a relate::Database,
+        conn: relate::Connection,
+        db_path: &'a str,
+        telemetry: &'a mut telemetry::Telemetry,
+        query_ctx: QueryContext,
+    ) -> Exec<'a> {
+        Exec {
+            db,
+            conn,
+            db_path,
+            params: std::collections::BTreeMap::new(),
+            formatter: Formatter::new(Mode::Table),
+            render: exec_query::RenderOpts::default(),
+            telemetry,
+            query_ctx,
+            txn_ledger: StatementEffect::None,
+            txn_book: TxnBook::new(),
+            history: Rc::new(RefCell::new(SessionHistory::off())),
+        }
+    }
+
     /// Interactive-shell bootstrap for the import handoffs (ADR-0279,
     /// ADR-0430 §7): no parameters, table output, REPL telemetry source.
-    /// The plain shell builds its `Exec` inline instead.
+    /// The plain shell builds through [`Exec::new`]'s struct-update form;
+    /// this hands it the REPL query context.
     #[cfg(feature = "extensions")]
     fn interactive<'a>(
         db: &'a relate::Database,
@@ -251,17 +335,12 @@ impl Exec<'_> {
         storage: telemetry::StorageKind,
         telemetry: &'a mut telemetry::Telemetry,
     ) -> Exec<'a> {
-        Exec {
+        Exec::new(
             db,
             conn,
             db_path,
-            params: std::collections::BTreeMap::new(),
-            formatter: Formatter::new(Mode::Table),
-            max_rows: None,
-            timeout: None,
-            timer: false,
             telemetry,
-            query_ctx: QueryContext {
+            QueryContext {
                 source: telemetry::QuerySource::Repl,
                 storage,
                 // The extension host has no agent-mode flag of its own; the
@@ -270,8 +349,7 @@ impl Exec<'_> {
                 agent_mode: crate::agent_mode::effective_agent_mode_from_env(None, true)
                     .map_or(true, |m| m.is_on()),
             },
-            txn_ledger: StatementEffect::None,
-        }
+        )
     }
 
     /// Emit `RELATE-CLI_QUERY` for one executed statement. `&mut self`:
@@ -292,24 +370,22 @@ impl Exec<'_> {
 
 pub(crate) fn run_relate(opts: RunOpts<'_>) -> ! {
     let telemetry = opts.telemetry;
-    // LABS-903: the open mode this run opens with — the key the post-open
-    // release rule below reads (`OpenOptions` itself moves into the open).
     let open_mode = opts.open.mode;
-    let db = match relate::Database::open_with(opts.db_path, opts.open) {
+    let db = match crate::open_cli_database(opts.db_path, opts.open, Some(opts.preview)) {
         Ok(d) => d,
         Err(e) => {
             let code = errors::report_open_error("Failed to open Relate: ", &e, &opts.mode);
             exit_flushed(telemetry, code);
         }
     };
-    // LABS-903: an ephemeral open — the `--load` memory turn-into —
-    // releases the source after loading it, so a remote download's scratch
-    // copy is unreferenced the moment the open returns — remove it then
-    // instead of at exit. (The engine closed the host handle, so this
-    // succeeds on Windows too.) The rule is `load`'s one statement, keyed
-    // on the mode this run opened with — the same key `serve`'s post-open
-    // site uses.
     crate::load::release_source_after_open(open_mode);
+    // ADR-0703 §4: an open that attached the experimental vortex store
+    // says so — stderr, so the row streams (jsonl, timings) stay pure.
+    // The fact is spelled once (below); the serve banner prefixes the
+    // same text.
+    if db.vortex_store_attached() {
+        eprintln!("note: {VORTEX_STORE_NOTE}");
+    }
     let namespace = opts.namespace.unwrap_or(relate::Namespace::Neo4j);
     let conn = match db.connect_typed(namespace) {
         Ok(c) => c,
@@ -329,23 +405,24 @@ pub(crate) fn run_relate(opts: RunOpts<'_>) -> ! {
     }
     formatter.pretty = opts.pretty;
     formatter.width = opts.width;
+    // ADR-0581: the jsonl terminal timing line's opt-in — one run-level
+    // fact on the formatter (the `pretty` shape), off by default, so the
+    // piped default's stream is pure rows.
+    formatter.render_timings = opts.timings;
     // The ADR-0164 exit policy reads `query_ctx.source` directly: the
     // invocation-mode trichotomy `main` already classified as a
     // `telemetry::QuerySource`.
     let mut exec = Exec {
-        db: &db,
-        conn,
-        db_path: opts.db_path,
         params: mapped,
         formatter,
-        max_rows: opts.max_rows,
-        timeout: opts.timeout,
-        // `.timer` display state; default OFF (SQLite behavior, and the pre-merge
-        // shell's default in relate-repl/src/terminal.rs).
-        timer: false,
-        telemetry,
-        query_ctx: opts.query_ctx,
-        txn_ledger: StatementEffect::None,
+        render: exec_query::RenderOpts {
+            max_rows: opts.max_rows,
+            max_bytes: opts.max_bytes,
+            timeout: opts.timeout,
+            classify: opts.classify,
+            ..exec_query::RenderOpts::default()
+        },
+        ..Exec::new(&db, conn, opts.db_path, telemetry, opts.query_ctx)
     };
 
     // The session kind was classified once in `main`; dispatch on it
@@ -368,7 +445,7 @@ pub(crate) fn run_relate(opts: RunOpts<'_>) -> ! {
             exit_closed(&mut exec, code);
         }
         Session::Repl => {
-            let code = run_repl(&mut exec);
+            let code = run_repl(&mut exec, &opts.history);
             exit_closed(&mut exec, code);
         }
     }
@@ -391,7 +468,7 @@ fn exec_relate_input(exec: &mut Exec<'_>, input: &str) -> i32 {
     statements.retain(|s| !s.trim().is_empty());
     let total = statements.len();
     for (i, stmt) in statements.iter().enumerate() {
-        let at = (fail_fast && total > 1).then(|| errors::Position::new(i + 1, total));
+        let at = (fail_fast && total > 1).then(|| Position::new(i + 1, total));
         let stmt_code = exec_relate_stmt(exec, stmt.trim(), at);
         if stmt_code != 0 {
             code = stmt_code;
@@ -403,7 +480,19 @@ fn exec_relate_input(exec: &mut Exec<'_>, input: &str) -> i32 {
     code
 }
 
-fn exec_relate_stmt(exec: &mut Exec<'_>, stmt: &str, at: Option<errors::Position>) -> i32 {
+fn exec_relate_stmt(exec: &mut Exec<'_>, stmt: &str, at: Option<Position>) -> i32 {
+    // ADR-0946: a colon line is the dot command of the same name; the
+    // spelling the user typed is kept for the unknown-command error.
+    let resolved = match colon::resolve(stmt) {
+        Ok(resolved) => resolved,
+        Err(message) => return report_message(&message),
+    };
+    let typed = resolved.typed;
+    let stmt = resolved.line.as_ref();
+    // ADR-0945: `history::parse` owns what a `.history` line is.
+    if let Some(command) = history::parse(stmt) {
+        return history::run(command, &mut exec.history.borrow_mut());
+    }
     let cmd = stmt.split_whitespace().next().unwrap_or("");
     match cmd {
         ".quit" | ".exit" | "EXIT" | "exit" => {
@@ -414,30 +503,61 @@ fn exec_relate_stmt(exec: &mut Exec<'_>, stmt: &str, at: Option<errors::Position
             println!("  Cypher statement ending with ;");
             println!("  .begin / .commit / .rollback / .checkpoint");
             println!("  .info");
+            println!("  .history [N] [TEXT] | .history clear");
             println!("  .timer on|off");
-            println!("  .quit");
+            println!("  .timeout [DURATION|off]");
+            println!("  .param {{map}} | NAME => expr | [list] | clear   (also .params)");
+            println!("  .quit   (also .exit)");
+            println!("  Every command also answers to a leading : (:begin, :param, :exit)");
             0
         }
         ".timer" => {
             match stmt.split_whitespace().nth(1) {
                 Some("on") => {
-                    exec.timer = true;
+                    exec.render.timer = true;
                     println!("Timer: on");
                 }
                 Some("off") => {
-                    exec.timer = false;
+                    exec.render.timer = false;
                     println!("Timer: off");
                 }
                 _ => println!("Usage: .timer on|off"),
             }
             0
         }
-        ".begin" => exec.begin(),
+        ".timeout" => {
+            // ADR-0692: show, set or clear the per-statement budget, with
+            // the same value grammar as `--timeout`.
+            match stmt.split_whitespace().nth(1) {
+                None => match exec.render.timeout.filter(|limit| !limit.is_zero()) {
+                    Some(limit) => println!("Timeout: {limit:?}"),
+                    None => println!("Timeout: off"),
+                },
+                Some("off") => {
+                    exec.render.timeout = None;
+                    println!("Timeout: off");
+                }
+                Some(value) => match crate::timeout::parse_timeout(value) {
+                    Ok(limit) if limit.is_zero() => {
+                        exec.render.timeout = None;
+                        println!("Timeout: off");
+                    }
+                    Ok(limit) => {
+                        exec.render.timeout = Some(limit);
+                        println!("Timeout: {limit:?}");
+                    }
+                    Err(message) => println!("Usage: .timeout [DURATION|off] ({message})"),
+                },
+            }
+            0
+        }
+        ".begin" => exec.begin(at),
         ".commit" => exec.commit(),
-        ".rollback" => exec.rollback(),
-        ".checkpoint" => report(exec.db.checkpoint()),
+        ".rollback" => exec.rollback(at),
+        ".checkpoint" => report(&exec.db.checkpoint()),
         ".info" => exec.info(),
-        other if other.starts_with('.') => {
+        ".param" | ".params" => exec.param(&stmt.trim_start()[cmd.len()..]),
+        _ if cmd.starts_with('.') => {
             if let Some(code) = eggs::try_dispatch(
                 stmt,
                 exec.db,
@@ -446,7 +566,7 @@ fn exec_relate_stmt(exec: &mut Exec<'_>, stmt: &str, at: Option<errors::Position
             ) {
                 return code;
             }
-            print_error(format_args!("Error: unknown command {other}"));
+            print_error(format_args!("Error: unknown command {typed}"));
             1
         }
         _ => {
@@ -457,22 +577,33 @@ fn exec_relate_stmt(exec: &mut Exec<'_>, stmt: &str, at: Option<errors::Position
     }
 }
 
+/// A `.`-command's failure text to the same policy as [`report`]: on
+/// stderr, exit 1.
+fn report_message(message: &str) -> i32 {
+    print_error(message);
+    1
+}
+
 /// A `.`-command's `Result<()>` to exit-code policy, written once: 0 on
-/// success, the error on stderr and 1 on failure.
-fn report(result: relate::Result<()>) -> i32 {
-    result.map(|_| 0).unwrap_or_else(|e| {
-        print_error(e);
-        1
-    })
+/// success, the error on stderr and 1 on failure. Borrowed, so a caller
+/// can settle transaction state from the same result it reported.
+fn report(result: &relate::Result<()>) -> i32 {
+    match result {
+        Ok(()) => 0,
+        Err(e) => report_message(&e.to_string()),
+    }
 }
 
 impl Exec<'_> {
     /// `.begin` (ADR-0028) with the ADR-0402 ledger opened with it: the
-    /// commit summary counts only statements this transaction ran. A failed
-    /// `begin` leaves the live transaction's ledger alone.
-    fn begin(&mut self) -> i32 {
-        let code = report(self.conn.begin());
-        self.reset_ledger(code);
+    /// commit summary counts only statements this transaction ran, and the
+    /// ADR-0199 bookkeeping records where in the batch the transaction
+    /// began, so a later failure can split the completed statements there.
+    /// A failed `begin` leaves both alone.
+    fn begin(&mut self, at: Option<Position>) -> i32 {
+        let result = self.conn.begin();
+        let code = report(&result);
+        self.settle_txn(&result, |book| book.begin(at));
         code
     }
 
@@ -483,31 +614,44 @@ impl Exec<'_> {
         // ADR-0502 §7: the engine commit returns the transaction's
         // bookmark; the shell's `.commit` reports success only — no
         // bookmark echo is printed.
-        let code = report(self.conn.commit().map(|_| ()));
-        if let Some(note) = zero_effect::commit_note(code, self.query_ctx.source, self.txn_ledger) {
-            print_error(note);
-        }
-        self.reset_ledger(code);
+        let result = self.conn.commit().map(|_| ());
+        let code = report(&result);
+        // A proceeding run's summary is an advisory, not a diagnostic: the
+        // one emission, so it never spends the agent-feedback hint's
+        // once-per-run latch.
+        crate::print_advisory_note(zero_effect::commit_note(
+            code,
+            self.query_ctx.source,
+            self.txn_ledger,
+        ));
+        self.settle_txn(&result, TxnBook::close);
         code
     }
 
     /// `.rollback` — the discard was asked for, so no summary (ADR-0402
-    /// Decision 4); only the ledger resets.
-    fn rollback(&mut self) -> i32 {
-        let code = report(self.conn.rollback());
-        self.reset_ledger(code);
+    /// Decision 4). The ADR-0199 bookkeeping drops the whole block with it:
+    /// from its `.begin` to this `.rollback`, delimiters included, none of
+    /// those statements is durable.
+    fn rollback(&mut self, at: Option<Position>) -> i32 {
+        let result = self.conn.rollback();
+        let code = report(&result);
+        self.settle_txn(&result, |book| book.discard_through(at));
         code
     }
 
-    /// The one ledger reset for the three transaction commands: a successful
-    /// `.begin`, `.commit` or `.rollback` starts a fresh ADR-0402 ledger, and
-    /// a failed one leaves the live transaction's ledger alone. Every
-    /// statement folds in as it runs, so this reset is the only place a
-    /// statement's effect leaves the ledger — no in-transaction guard
-    /// duplicates it.
-    fn reset_ledger(&mut self, code: i32) {
-        if code == 0 {
+    /// The one transition a transaction command's outcome drives, read
+    /// from the command's typed result: on success the ADR-0402 ledger
+    /// resets and `apply` drives the ADR-0199 bookkeeping — `.begin` opens
+    /// where the run saw it, `.commit` just closes, `.rollback` discards
+    /// the block it closed and closes. A failed command leaves both alone:
+    /// the transaction that is still open keeps its ledger and its
+    /// recorded origin. Every statement folds into the ledger as it runs,
+    /// so this reset is the only place a statement's effect leaves the
+    /// ledger — no in-transaction guard duplicates it.
+    fn settle_txn(&mut self, result: &relate::Result<()>, apply: impl FnOnce(&mut TxnBook)) {
+        if result.is_ok() {
             self.txn_ledger = StatementEffect::None;
+            apply(&mut self.txn_book);
         }
     }
 
@@ -515,30 +659,49 @@ impl Exec<'_> {
     /// timeout, `.timer`), forwarding the bundle's fields so the dispatcher
     /// arm does not re-thread them. `at` is the batch statement's position
     /// (ADR-0199), absent for a single statement and in the shell.
-    fn run_query(&mut self, query: &str, at: Option<errors::Position>) -> i32 {
-        let progress = at.map(|at| errors::Progress {
-            at,
-            in_transaction: self.conn.in_transaction(),
-        });
+    fn run_query(&mut self, query: &str, at: Option<Position>) -> i32 {
+        // The one boundary where engine truth meets the session's
+        // bookkeeping (ADR-0199): the book owns the partition arithmetic,
+        // the engine owns whether a transaction is open.
+        let progress = at.map(|at| self.txn_book.snapshot(at, self.conn.in_transaction()));
         let run = exec_query::exec_relate_query(
             &mut self.conn,
             query,
             &self.params,
             &self.formatter,
             RenderOpts {
-                max_rows: self.max_rows,
-                timeout: self.timeout,
                 progress,
-                timer: self.timer,
+                ..self.render
             },
         );
         let code = run.code;
-        if let Some(note) =
-            zero_effect::note_run(&mut self.txn_ledger, self.query_ctx.source, &run, at)
-        {
-            print_error(note);
-        }
+        // A proceeding run's note is an advisory: the one emission.
+        crate::print_advisory_note(
+            zero_effect::note_run(&mut self.txn_ledger, self.query_ctx.source, &run, at).as_deref(),
+        );
         code
+    }
+
+    /// `.param` / `.params` (ADR-0944): set, list or clear the session's
+    /// parameters. Every expression is evaluated before anything is
+    /// merged, so a failure leaves the set exactly as it was.
+    fn param(&mut self, args: &str) -> i32 {
+        use crate::param_cmd::{evaluate_entries, parse, render, ParamCommand};
+        let Some(command) = parse(args) else {
+            return report_message(crate::param_cmd::USAGE);
+        };
+        match command {
+            ParamCommand::List => println!("{}", render(&self.params)),
+            ParamCommand::Clear => self.params.clear(),
+            ParamCommand::Eval(evaluation) => {
+                let timeout = self.render.timeout;
+                match evaluate_entries(&mut self.conn, &self.params, &evaluation, timeout) {
+                    Ok(entries) => self.params.extend(entries),
+                    Err(message) => return report_message(&message),
+                }
+            }
+        }
+        0
     }
 
     /// `.info` (ADR-0165 Decision 4), forwarded with the bundle's fields so

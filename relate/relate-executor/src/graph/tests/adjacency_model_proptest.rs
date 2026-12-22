@@ -4,7 +4,7 @@
 //! Every case drives one random sequence of adjacency operations —
 //! relationship **create** (`Graph::create_rel`, with or without an integer
 //! `ts` property), **ts-update** (`Graph::set_property_rel(id, "ts", …)`,
-//! which routes through `adj_reposition`), and **delete**
+//! which routes through `AdjSide::reposition`), and **delete**
 //! (`Graph::delete_rel`) — applied to the real `Graph` and, in parallel, to
 //! a plain [`BTreeMap`] reference model. After **every** op the full
 //! adjacency of every node, in both directions, is compared chunk-by-chunk
@@ -16,14 +16,13 @@
 //! direction) iteration order and contents that `for_each_typed_ends` /
 //! `neighbors_at` expose — chunks in first-seen type order, hops
 //! missing-`ts`-first then `ts` DESC with newest-relationship-first ties
-//! (ADR-0035, ADR-0203, `cmp_ts_desc`). A delete is an MVCC tombstone: the
-//! hop stays in today's `TypedAdj` and is filtered by visibility, so the
-//! real side is observed through [`Graph::rel_exists`]. The model mirrors
-//! that physical policy (a tombstoned hop keeps its chunk slot) so the
-//! comparison itself stays purely observable: the rework may change the
-//! internals (sealed blocks, delta overlays, eager hop removal) and the
-//! suite stays green as long as the observable iteration does not move.
-//! That is the guard's contract: it pins behaviour, not layout.
+//! (ADR-0035, ADR-0203, `cmp_ts_desc`). A delete is an MVCC tombstone —
+//! and, at an unpinned commit, the reclaim prunes the hop outright
+//! (ADR-0850): the slot goes, and an emptied chunk with it. The model
+//! mirrors that policy so the comparison itself stays purely observable:
+//! the store may change the internals (sealed blocks, delta overlays) and
+//! the suite stays green as long as the observable iteration does not
+//! move. That is the guard's contract: it pins behaviour, not layout.
 //!
 //! # The eight properties
 //!
@@ -83,12 +82,12 @@ const NODE_POOL: usize = 6;
 /// inside one node's adjacency.
 const TYPES: [&str; 3] = ["TA", "TB", "TC"];
 
-/// One hop in the reference model: `(ts, id)`, mirroring `AdjHop`.
+/// One hop in the reference model: `(ts, id)`, mirroring `Hop`.
 type ModelHop = (Option<i64>, RelId);
 
 /// A node's chunk list in one direction: `(type_id, hops)` pairs in
 /// first-seen type order — the model's mirror of `TypedAdj::chunks`.
-type ModelChunks = Vec<(u32, Vec<ModelHop>)>;
+type ModelChunks = Vec<(relate_names::RelTypeId, Vec<ModelHop>)>;
 
 /// The reference model: per (node, direction) the chunk list — a
 /// `Vec<(type_id, Vec<ModelHop>)>` in first-seen type order, each chunk
@@ -96,11 +95,12 @@ type ModelChunks = Vec<(u32, Vec<ModelHop>)>;
 /// then `ts` DESC, then id DESC), plus the set of tombstoned relationship
 /// ids.
 ///
-/// The chunks mirror the physical `TypedAdj` policy exactly: a delete only
-/// tombstones (the hop keeps its slot), while a reposition removes-then-
-/// reinserts and so drops an emptied chunk before pushing the type afresh
-/// at the end. Emptied chunks are dropped at comparison time, on both
-/// sides — that is the observable shape `for_each_typed_ends` exposes.
+/// The chunks mirror the physical `TypedAdj` policy exactly: an unpinned
+/// commit's delete prunes the hop and drops an emptied chunk (ADR-0850),
+/// while a reposition removes-then-reinserts and so drops an emptied chunk
+/// before pushing the type afresh at the end. Emptied chunks are dropped
+/// at comparison time, on both sides — that is the observable shape
+/// `for_each_typed_ends` exposes.
 #[derive(Debug, Default)]
 struct ModelAdj {
     /// `(node, is_outgoing)` → chunks.
@@ -131,7 +131,14 @@ fn model_insert_hop(hops: &mut Vec<ModelHop>, hop: ModelHop) {
 impl ModelAdj {
     /// Mirror of `TypedAdj::insert`: find-or-push the type chunk, then
     /// sorted-insert the hop.
-    fn insert(&mut self, node: NodeId, out: bool, type_id: u32, id: RelId, ts: Option<i64>) {
+    fn insert(
+        &mut self,
+        node: NodeId,
+        out: bool,
+        type_id: relate_names::RelTypeId,
+        id: RelId,
+        ts: Option<i64>,
+    ) {
         let chunks = self.adj.entry((node, out)).or_default();
         match chunks.iter_mut().find(|(t, _)| *t == type_id) {
             Some((_, hops)) => model_insert_hop(hops, (ts, id)),
@@ -144,7 +151,14 @@ impl ModelAdj {
     /// last-positioned) type chunk. A write that leaves the `ts` unchanged
     /// never reaches the store's reposition (`old_ts == new_ts`), so it
     /// must not reorder chunks here either.
-    fn reposition(&mut self, node: NodeId, out: bool, type_id: u32, id: RelId, ts: Option<i64>) {
+    fn reposition(
+        &mut self,
+        node: NodeId,
+        out: bool,
+        type_id: relate_names::RelTypeId,
+        id: RelId,
+        ts: Option<i64>,
+    ) {
         let chunks = self.adj.entry((node, out)).or_default();
         let unchanged = chunks
             .iter()
@@ -170,11 +184,24 @@ impl ModelAdj {
         }
     }
 
-    /// A delete is an MVCC tombstone: the physical hop stays and visibility
-    /// filters it, so the model only records the id. A tombstoned hop keeps
-    /// its chunk slot, exactly as in the store.
+    /// A delete is an MVCC tombstone — and, at an unpinned commit, the
+    /// store's reclaim prunes the hop outright (ADR-0850): the slot goes,
+    /// and an emptied chunk with it, so a later re-create of the type
+    /// appends afresh. Every op here is its own unpinned committed write,
+    /// so the model drops the hop with the commit, exactly as the store.
     fn delete(&mut self, id: RelId) {
         self.dead.insert(id);
+        for chunks in self.adj.values_mut() {
+            if let Some(ci) = chunks
+                .iter()
+                .position(|(_, hops)| hops.iter().any(|h| h.1 == id))
+            {
+                chunks[ci].1.retain(|h| h.1 != id);
+                if chunks[ci].1.is_empty() {
+                    chunks.remove(ci);
+                }
+            }
+        }
     }
 
     /// The observable chunks of `node` in one direction: tombstoned hops
@@ -251,40 +278,51 @@ fn adj_op_strategy() -> impl Strategy<Value = AdjOp> {
 /// dropped — the same shape the model maintains, whether or not the chunk
 /// sealed.
 fn observable(g: &Graph, node: NodeId, out: bool) -> ModelChunks {
-    let (map, sealed) = if out {
-        (&g.out_adj, &g.sealed_out)
-    } else {
-        (&g.in_adj, &g.sealed_in)
-    };
-    let Some(adj) = map.get(&node) else {
+    let side = if out { g.out_side() } else { g.in_side() };
+    let Some(adj) = side.delta().get(&node) else {
         return Vec::new();
     };
-    let region = sealed.get(&node);
+    let region = side.sealed().region(node);
     let ts = g.commit_ts();
     adj.chunks
         .iter()
-        .map(|(type_id, _)| {
+        .map(|chunk| {
             let mut hops = Vec::new();
-            adj.for_each_hop_of(region.as_deref(), *type_id, ts, |hop| {
-                hops.push((hop.ts, hop.id))
-            });
+            adj.for_each_hop_of(region, chunk.type_id, ts, |hop| hops.push((hop.ts, hop.id)));
             let hops: Vec<ModelHop> = hops
                 .into_iter()
                 .filter(|(_, id)| g.rel_exists(*id))
                 .collect();
-            (*type_id, hops)
+            (chunk.type_id, hops)
         })
         .filter(|(_, hops)| !hops.is_empty())
         .collect()
 }
 
 /// The full-adjacency assertion after every op: every node's chunks, both
-/// directions, byte-identical between the real store and the model.
-fn assert_adjacency_eq(g: &Graph, model: &ModelAdj, nodes: &[NodeId]) {
+/// directions, byte-identical between the real store and the model, with
+/// `normalise` applied to both sides' chunk lists first.
+///
+/// The unfolded tests pass the identity — the store's chunk order is
+/// first-seen order and is pinned there. The confluence test passes a
+/// type-id sort: a fold moves a chunk's hops into the sealed stream, so the
+/// delta chunk that held them can be empty, and an emptied delta chunk is
+/// dropped only when no sealed stream covers the type (`TypedAdj::remove`)
+/// while a reposition of an already-sealed hop finds nothing in the delta
+/// at all. The reference model has no sealed tier and cannot reproduce that
+/// slot bookkeeping, and a node's chunk *order* is not part of the store's
+/// contract. Everything else stays exact: the chunk set, each chunk's hops
+/// and their order, both directions, dead hops filtered.
+fn assert_observed_eq(
+    g: &Graph,
+    model: &ModelAdj,
+    nodes: &[NodeId],
+    normalise: impl Fn(ModelChunks) -> ModelChunks,
+) {
     for &node in nodes {
         for out in [true, false] {
-            let real = observable(g, node, out);
-            let expected = model.observable(node, out);
+            let real = normalise(observable(g, node, out));
+            let expected = normalise(model.observable(node, out));
             assert_eq!(
                 real, expected,
                 "adjacency divergence for node {node} (out={out})"
@@ -301,7 +339,7 @@ fn apply_op(
     model: &mut ModelAdj,
     nodes: &[NodeId],
     live: &mut Vec<RelId>,
-    type_ids: &[u32],
+    type_ids: &[relate_names::RelTypeId],
     op: &AdjOp,
 ) {
     match *op {
@@ -330,7 +368,7 @@ fn apply_op(
                 (
                     rel.start,
                     rel.end,
-                    g.interner.get_id(&rel.rel_type).unwrap(),
+                    g.interner.rel_type_id(rel.rel_type()).unwrap(),
                 )
             };
             let value = match ts {
@@ -338,7 +376,7 @@ fn apply_op(
                 None => Value::Null,
             };
             g.begin_write().unwrap();
-            g.set_property_rel(id, "ts", value);
+            g.set_property_rel(id, "ts", value).unwrap();
             g.commit_write();
             model.reposition(start, true, type_id, id, ts);
             model.reposition(end, false, type_id, id, ts);
@@ -358,6 +396,24 @@ fn apply_op(
     }
 }
 
+/// The seeded graph both proptests start from: [`NODE_POOL`] nodes
+/// created in one write, and the [`TYPES`] alphabet interned up front so
+/// chunk type ids are stable across the whole case.
+fn graph_fixture() -> (Graph, Vec<NodeId>, Vec<relate_names::RelTypeId>) {
+    let g = Graph::default();
+    let mut nodes = Vec::with_capacity(NODE_POOL);
+    g.begin_write().unwrap();
+    for _ in 0..NODE_POOL {
+        nodes.push(g.create_node(vec!["N".into()], BTreeMap::new()).unwrap());
+    }
+    g.commit_write();
+    let type_ids: Vec<relate_names::RelTypeId> = TYPES
+        .iter()
+        .map(|t| g.interner.intern_rel_type(t))
+        .collect();
+    (g, nodes, type_ids)
+}
+
 proptest! {
     #![proptest_config(config())]
 
@@ -368,22 +424,13 @@ proptest! {
     /// semantics; it is the red-line guard for the sealed+delta rework.
     #[test]
     fn adjacency_matches_reference_model(ops in prop::collection::vec(adj_op_strategy(), 0..=200)) {
-        let g = Graph::default();
-        let mut nodes = Vec::with_capacity(NODE_POOL);
-        g.begin_write().unwrap();
-        for _ in 0..NODE_POOL {
-            nodes.push(g.create_node(vec!["N".into()], BTreeMap::new()).unwrap());
-        }
-        g.commit_write();
-        // Intern the type alphabet up front so chunk type ids are stable
-        // across the whole case.
-        let type_ids: Vec<u32> = TYPES.iter().map(|t| g.interner.intern(t)).collect();
+        let (g, nodes, type_ids) = graph_fixture();
 
         let mut model = ModelAdj::default();
         let mut live: Vec<RelId> = Vec::new();
         for op in &ops {
             apply_op(&g, &mut model, &nodes, &mut live, &type_ids, op);
-            assert_adjacency_eq(&g, &model, &nodes);
+            assert_observed_eq(&g, &model, &nodes, |chunks| chunks);
         }
     }
 
@@ -392,18 +439,13 @@ proptest! {
     /// reclaimable — and never moves observable adjacency. The never-folded
     /// model is the reference. Folding twice at the same watermark is the
     /// same as folding once (idempotence): the second pass finds nothing due.
+    /// Chunk *order* is compared canonically here — see
+    /// [`assert_observed_eq`].
     #[test]
     fn adjacency_model_proptest_compaction_confluence(
         steps in prop::collection::vec((adj_op_strategy(), any::<bool>()), 0..=200)
     ) {
-        let g = Graph::default();
-        let mut nodes = Vec::with_capacity(NODE_POOL);
-        g.begin_write().unwrap();
-        for _ in 0..NODE_POOL {
-            nodes.push(g.create_node(vec!["N".into()], BTreeMap::new()).unwrap());
-        }
-        g.commit_write();
-        let type_ids: Vec<u32> = TYPES.iter().map(|t| g.interner.intern(t)).collect();
+        let (g, nodes, type_ids) = graph_fixture();
 
         let mut model = ModelAdj::default();
         let mut live: Vec<RelId> = Vec::new();
@@ -413,7 +455,10 @@ proptest! {
                 g.compact_adjacency_at_watermark(u64::MAX);
                 g.compact_adjacency_at_watermark(u64::MAX);
             }
-            assert_adjacency_eq(&g, &model, &nodes);
+            assert_observed_eq(&g, &model, &nodes, |mut chunks| {
+                chunks.sort_by_key(|(type_id, _)| *type_id);
+                chunks
+            });
         }
     }
 }
@@ -477,19 +522,19 @@ fn ts_update_of_only_hop() {
         .unwrap();
     g.commit_write();
     g.begin_write().unwrap();
-    g.set_property_rel(r, "ts", Value::Int(9));
+    g.set_property_rel(r, "ts", Value::Int(9)).unwrap();
     g.commit_write();
     assert_eq!(
         observable(&g, a, true),
-        vec![(g.interner.get_id("T").unwrap(), vec![(Some(9), r)])]
+        vec![(g.interner.rel_type_id("T").unwrap(), vec![(Some(9), r)])]
     );
     // And removing ts entirely moves the hop to the missing-ts head.
     g.begin_write().unwrap();
-    g.set_property_rel(r, "ts", Value::Null);
+    g.set_property_rel(r, "ts", Value::Null).unwrap();
     g.commit_write();
     assert_eq!(
         observable(&g, a, true),
-        vec![(g.interner.get_id("T").unwrap(), vec![(None, r)])]
+        vec![(g.interner.rel_type_id("T").unwrap(), vec![(None, r)])]
     );
 }
 
@@ -514,7 +559,7 @@ fn equal_ts_ties_newest_first_and_missing_ts_first() {
     }
     ids.push(g.create_rel(a, b, "T".into(), BTreeMap::new()).unwrap());
     g.commit_write();
-    let tid = g.interner.get_id("T").unwrap();
+    let tid = g.interner.rel_type_id("T").unwrap();
     let hops = &observable(&g, a, true)[0];
     assert_eq!(hops.0, tid);
     assert_eq!(
@@ -560,8 +605,8 @@ fn multiple_type_chunks_iterate_in_first_seen_order() {
         )
         .unwrap();
     g.commit_write();
-    let ta = g.interner.get_id("TA").unwrap();
-    let tb = g.interner.get_id("TB").unwrap();
+    let ta = g.interner.rel_type_id("TA").unwrap();
+    let tb = g.interner.rel_type_id("TB").unwrap();
     assert_eq!(
         observable(&g, a, true),
         vec![

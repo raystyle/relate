@@ -4,19 +4,21 @@
 //! keeps its exact engine type and value — `valueType()` spells the type
 //! back, temporal and point values compare equal to the matching Cypher
 //! constructor, and the types survive the pull's checkpoint and a reopen.
-//! The `unmappable` body fails the pull with `LoadError::TypedWire` and
-//! leaves the destination empty (ADR-0181 item 7).
+//! The `unmappable` body's `Base64` blob pulls as the engine's byte array
+//! (ADR-0915).
 //!
 //! The bodies are the verbatim captures documented in
 //! `fixtures/typed_wire.json` (seed: `fixtures/typed_wire_seed.cypher`).
+
+#![forbid(unsafe_code)]
 
 mod common;
 
 use std::collections::BTreeSet;
 
-use common::{body, body_json, unmappable_element_id};
+use common::wire::{body, body_json};
 use relate::{Database, Value};
-use relate_load::{load_streaming, DecodeError, LoadError};
+use relate_load::load_streaming;
 use relate_test_support::loopback::{loopback_opts, spawn_single_response};
 use serde_json::Value as Json;
 
@@ -154,14 +156,6 @@ fn one_value(db: &Database, query: &str) -> Value {
         .unwrap_or_else(|error| panic!("{query}: {error}"));
     assert_eq!(result.rows.len(), 1, "{query}");
     result.rows[0][0].clone()
-}
-
-/// `MATCH (n) RETURN count(n)` on the destination.
-fn count_nodes(db: &Database) -> i64 {
-    match one_value(db, "MATCH (n) RETURN count(n)") {
-        Value::Int(n) => n,
-        other => panic!("count(n) returned {other:?}"),
-    }
 }
 
 /// Assert every `(variable, key, spelling)` row of the table: one query
@@ -319,51 +313,28 @@ fn pulled_points_and_temporals_do_arithmetic() {
     }
 }
 
-/// The `unmappable` body's `blob` is a `Base64` BYTE ARRAY the engine cannot
-/// represent: the pull fails with `LoadError::TypedWire` naming the element
-/// id, the property and tag, and nothing is materialized — not in the open
-/// store, and not in the checkpoint after a reopen (ADR-0181 item 7). The
-/// reason is the publicly nameable `DecodeError`: this `tests/` crate is a
-/// crate of its own, so constructing and matching the variant here exercises
-/// the public re-export, not a crate-internal path.
+/// The `unmappable` body's `blob` is a `Base64` byte array: the pull
+/// stores it as the engine's byte array (ADR-0915), in the open store and
+/// in the checkpoint after a reopen.
 #[test]
-fn unmappable_body_fails_the_pull_and_leaves_no_node() {
+fn a_base64_blob_pulls_as_a_byte_array_and_survives_a_reopen() {
     for image in [IMAGE_2026_09, IMAGE_5_26] {
-        let element = unmappable_element_id(image);
         let (server, port) = spawn_single_response("200 OK", body(image, "unmappable"));
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().to_str().expect("utf-8 path").to_string();
         let db = Database::open(&path).expect("open database");
-        let err = load_streaming(
+        load_streaming(
             &loopback_opts(port, "MATCH (u:TypedUnmappable) RETURN u"),
             &db,
         )
-        .expect_err("the Base64 property fails the pull");
-        let message = err.to_string();
-        let wire = match err {
-            LoadError::TypedWire(wire) => wire,
-            other => panic!("{image}: expected LoadError::TypedWire, got {other:?}"),
-        };
-        assert_eq!(wire.element, element, "{image}");
-        assert_eq!(wire.property, "blob", "{image}");
-        assert_eq!(
-            wire.error,
-            DecodeError::Unsupported {
-                tag: "Base64".into()
-            },
-            "{image}"
-        );
-        assert!(message.contains(&element), "{image}: {message}");
-        assert!(message.contains("\"blob\""), "{image}: {message}");
-        assert!(message.contains("Base64"), "{image}: {message}");
-        assert_eq!(count_nodes(&db), 0, "{image}: nothing materialized");
+        .expect("the Base64 property pulls");
+        let blob = Value::Bytes(vec![0x03, 0x6f, 0xbf].into());
+        let read = |db: &Database| one_value(db, "MATCH (u:TypedUnmappable) RETURN u.blob");
+        assert_eq!(read(&db), blob, "{image}");
+        db.checkpoint().expect("checkpoint");
         drop(db);
         let db = Database::open(&path).expect("reopen");
-        assert_eq!(
-            count_nodes(&db),
-            0,
-            "{image}: nothing materialized after reopen"
-        );
+        assert_eq!(read(&db), blob, "{image}: after reopen");
         drop(db);
         server.join().ok();
     }

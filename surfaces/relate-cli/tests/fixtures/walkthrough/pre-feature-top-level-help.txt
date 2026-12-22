@@ -29,7 +29,7 @@ Options:
                 (toon instead of jsonl when agent mode is on)
   --format MODE Alias of --mode
   --pretty      Indent JSON output even when stdout is not a terminal
-  --param N=V   Bind a Cypher parameter (repeatable; V parsed as JSON scalar, bare words are strings)
+  --param N=V   Bind a Cypher parameter (repeatable; V parsed as JSON (scalar, array, or map), bare words are strings)
   --fetch-params N=SRC  Fetch a URL or read a file (http, https, file path), parse it as JSON, and bind it as the parameter N (repeatable)
   --snapshot-format F  Snapshot codec (parquet|json); empty directory only
   --wal-dir DIR        WAL directory (default <DATABASE>/wal)

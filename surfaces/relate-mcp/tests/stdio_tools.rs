@@ -11,6 +11,8 @@
 //! covered by the CLI's own e2e (`surfaces/relate-cli/tests`), which
 //! spawns `relate serve --mcp stdio` as a child.
 
+#![forbid(unsafe_code)]
+
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread::JoinHandle;
@@ -28,6 +30,8 @@ struct SpawnSpec<'a> {
     database: &'a str,
     namespace: &'a str,
     mode: OpenMode,
+    /// The store's safe mode (`relate serve --safe`, ADR-0477).
+    safe_mode: bool,
 }
 
 impl Default for SpawnSpec<'_> {
@@ -36,6 +40,7 @@ impl Default for SpawnSpec<'_> {
             database: ":memory:",
             namespace: "",
             mode: OpenMode::Writable,
+            safe_mode: false,
         }
     }
 }
@@ -69,14 +74,18 @@ impl StdioSession {
     /// test process itself holds writable. The stdio transport skips auth
     /// entirely (ADR-0232 §1), so no credential applies.
     fn spawn_store(spec: SpawnSpec<'_>) -> Self {
-        let db = Database::open_with(spec.database, OpenOptions::with_mode(spec.mode))
+        let options = OpenOptions {
+            safe_mode: spec.safe_mode,
+            ..OpenOptions::with_mode(spec.mode)
+        };
+        let db = Database::open_with(spec.database, options)
             .unwrap_or_else(|e| panic!("open {}: {e}", spec.database));
         let config = McpServerConfig {
             namespace: spec.namespace.to_string(),
             read_only: db.is_read_only(),
             ..McpServerConfig::default()
         };
-        let server = McpServer::new(db, config);
+        let server = McpServer::new(db, config).unwrap();
         let (client, server_end) = duplex();
         let serve = std::thread::spawn(move || {
             let reader = BufReader::new(server_end.try_clone().expect("clone the server stream"));
@@ -373,6 +382,26 @@ fn stdio_read_cypher_rejects_a_write_statement() {
     );
 }
 
+/// The issue #1196 repro: a syntax error over MCP quotes the statement as
+/// sent — the caller's own echo and caret column, never the
+/// `EXPLAIN`-wrapped text the gate used to plan. The asserted text is what
+/// `relate "MATCH (n RETURN n"` prints on stderr, modulo the tool layer's
+/// `Error: ` framing, with the wire surfaces' position suffix on the headline.
+#[test]
+fn stdio_read_cypher_reports_a_syntax_error_against_the_statement_as_sent() {
+    let mut session = StdioSession::spawn();
+    session.initialize();
+
+    let response = session.call_tool(2, "read_cypher", json!({"statement": "MATCH (n RETURN n"}));
+    assert_eq!(response["result"]["isError"], json!(true));
+    let text = tool_text(&response);
+    assert_eq!(
+        text,
+        "Error: syntax error: parse error: expected RightParen, got \"RETURN\" (RETURN) (line 1, column 10 (offset: 9))\n  MATCH (n RETURN n\n           ^"
+    );
+    assert!(!text.contains("EXPLAIN"), "{text}");
+}
+
 /// LABS-888: the read gate admits an OPTIONAL MATCH read end to end. The
 /// repro — `MATCH (a:Room) OPTIONAL MATCH (a)-[:NORTH]->(b) RETURN a.name,
 /// b.name` — classifies `r` (the planner's access fold reads OPTIONAL MATCH
@@ -423,6 +452,60 @@ fn stdio_read_cypher_serves_an_optional_match_read() {
     );
 }
 
+/// Issue #1343: the read gate keys on the planner's classification, so a
+/// `CALL { … }` subquery whose body only reads is served (ADR-0820), while a
+/// writing body and `IN TRANSACTIONS` keep the `Only MATCH queries` refusal.
+#[test]
+fn stdio_read_cypher_serves_a_read_only_call_subquery() {
+    let mut session = StdioSession::spawn();
+    session.initialize();
+    let created = session.call_tool(
+        2,
+        "write_cypher",
+        json!({"statement": "CREATE (:A {id: 1})-[:R]->(:B {id: 2})"}),
+    );
+    assert_eq!(created["result"]["isError"], json!(false));
+
+    for (id, statement) in [
+        (
+            3,
+            "MATCH (a:A) CALL (a) { MATCH (a)-[:R]->(b:B) RETURN b.id AS y } RETURN y",
+        ),
+        (
+            4,
+            "MATCH (a:A) CALL { MATCH (b:B) RETURN b.id AS y } RETURN y",
+        ),
+        (
+            5,
+            "MATCH (a:A) OPTIONAL CALL (a) { MATCH (a)-[:R]->(b:B) RETURN b.id AS y } RETURN y",
+        ),
+    ] {
+        let read = session.call_tool(id, "read_cypher", json!({ "statement": statement }));
+        assert_eq!(read["result"]["isError"], json!(false), "{statement}");
+        let envelope: Value = serde_json::from_str(tool_text(&read)).unwrap();
+        assert_eq!(envelope["rows"], json!([{"y": 2}]), "{statement}");
+    }
+
+    for (id, statement) in [
+        (
+            6,
+            "MATCH (a:A) CALL (a) { CREATE (:C) RETURN 1 AS y } RETURN y",
+        ),
+        (
+            7,
+            "CALL { MATCH (b:B) RETURN b.id AS y } IN TRANSACTIONS RETURN y",
+        ),
+    ] {
+        let read = session.call_tool(id, "read_cypher", json!({ "statement": statement }));
+        assert_eq!(read["result"]["isError"], json!(true), "{statement}");
+        assert_eq!(
+            tool_text(&read),
+            "Only MATCH queries are allowed for read-query",
+            "{statement}"
+        );
+    }
+}
+
 #[test]
 fn stdio_protocol_errors_use_the_json_rpc_error_envelope() {
     let mut session = StdioSession::spawn();
@@ -451,6 +534,29 @@ fn stdio_protocol_errors_use_the_json_rpc_error_envelope() {
 /// The strict decode is the wire kit's, so a body that omits the `jsonrpc`
 /// member is refused with the same pinned text and code the extension mount
 /// answers with — never decoded as a request.
+/// A malformed `tools/call` payload is refused in the shared tool-layer
+/// vocabulary, the same words the extension mount answers.
+#[test]
+fn stdio_a_malformed_tools_call_is_refused_in_the_shared_words() {
+    let mut session = StdioSession::spawn();
+    session.initialize();
+    let response = session.call(json!({
+        "jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {},
+    }));
+    assert_eq!(response["error"]["code"], json!(-32602));
+    assert_eq!(
+        response["error"]["message"],
+        json!("invalid params: missing string \"name\"")
+    );
+    let response = session.call(json!({
+        "jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": [1],
+    }));
+    assert_eq!(
+        response["error"]["message"],
+        json!("invalid params: \"params\" must be an object")
+    );
+}
+
 #[test]
 fn stdio_a_body_without_the_jsonrpc_member_is_refused_with_the_pinned_text() {
     let mut session = StdioSession::spawn_store(SpawnSpec::default());
@@ -509,6 +615,42 @@ fn stdio_read_only_disables_write_cypher() {
     let response = session.call_tool(3, "write_cypher", json!({"statement": "CREATE (n)"}));
     assert_eq!(response["result"]["isError"], json!(true));
     assert_eq!(tool_text(&response), "unknown tool 'write_cypher'");
+}
+
+/// A tool hidden at list time stays hidden at call time: every product
+/// tool whose hints say it is not read-only is refused by name on a
+/// read-only server, with the same answer as an unknown tool — the one
+/// filter `tools/list` and `tools/call` share. A tool added to the table
+/// is covered with no edit here.
+#[test]
+fn stdio_read_only_refuses_every_non_read_only_tool_called_by_name() {
+    let mut session = StdioSession::spawn_store(SpawnSpec {
+        mode: OpenMode::ReadOnly,
+        ..SpawnSpec::default()
+    });
+    session.initialize();
+    let listed = tool_names(&mut session);
+    let hidden: Vec<&str> = relate_wire::mcp::product_tools()
+        .filter(|(spec, _)| !spec.hints().read_only)
+        .map(|(spec, _)| spec.name())
+        .collect();
+    assert!(
+        hidden.contains(&"write_cypher"),
+        "the table has no writing tool left to check"
+    );
+    for (id, name) in (100..).zip(hidden) {
+        assert!(
+            !listed.iter().any(|l| l == name),
+            "{name} is listed on a read-only server"
+        );
+        let response = session.call_tool(id, name, json!({"statement": "CREATE (n)"}));
+        assert_eq!(response["result"]["isError"], json!(true), "{name}");
+        assert_eq!(
+            tool_text(&response),
+            format!("unknown tool '{name}'"),
+            "{name}"
+        );
+    }
 }
 
 /// Seed a native directory store the test process holds writable, with one
@@ -594,3 +736,39 @@ fn stdio_follow_serves_the_writers_commits() {
 // module drove them through the pure `Database::open_with` engine API as
 // duplicates (LABS-392 round 1, F-1-10's follow-up); `relate serve`'s
 // own e2e pins that the serve command surfaces the same open failures.
+
+/// Safe mode over `read_cypher` (ADR-0477): an unbounded read is refused,
+/// its `EXPLAIN` is not (it executes nothing), and a bounded read runs.
+#[test]
+fn stdio_safe_read_cypher_refuses_an_unbounded_read_but_explains_it() {
+    let mut session = StdioSession::spawn_store(SpawnSpec {
+        safe_mode: true,
+        ..SpawnSpec::default()
+    });
+    session.initialize();
+
+    let refused = session.call_tool(
+        2,
+        "read_cypher",
+        json!({"statement": "MATCH (p:Plant) RETURN p"}),
+    );
+    assert_eq!(refused["result"]["isError"], json!(true));
+    assert!(
+        tool_text(&refused).contains("SafeModeViolation"),
+        "{refused}"
+    );
+
+    let explained = session.call_tool(
+        3,
+        "read_cypher",
+        json!({"statement": "EXPLAIN MATCH (p:Plant) RETURN p"}),
+    );
+    assert_eq!(explained["result"]["isError"], json!(false), "{explained}");
+
+    let bounded = session.call_tool(
+        4,
+        "read_cypher",
+        json!({"statement": "MATCH (p:Plant) RETURN p LIMIT 5"}),
+    );
+    assert_eq!(bounded["result"]["isError"], json!(false), "{bounded}");
+}

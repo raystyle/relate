@@ -1,0 +1,89 @@
+schema: https://neo4j.com/docs/ontology-graph-spec/2.0.0/schema.json
+version: "1"
+id: csv-shop
+nodes:
+  customer:
+    labels: {identifier: Customer}
+    properties:
+      id: {type: INTEGER}
+      name: {type: STRING}
+      email: {type: STRING}
+  order:
+    labels: {identifier: Order}
+    properties:
+      id: {type: STRING}
+      placed_on: {type: DATE}
+      total: {type: FLOAT}
+  product:
+    labels: {identifier: Product}
+    properties:
+      sku: {type: STRING}
+      title: {type: STRING}
+      price: {type: FLOAT}
+relationships:
+  placed:
+    type: PLACED
+    from: {node: customer}
+    to: {node: order}
+  contains:
+    type: CONTAINS
+    from: {node: order}
+    to: {node: product}
+    properties:
+      qty: {type: INTEGER}
+extensions:
+  data_source_tables:
+    customers.csv:
+      source: local
+      columns: [{name: id}, {name: name}, {name: email}]
+    orders.csv:
+      source: local
+      columns: [{name: id}, {name: customer}, {name: placed_on}, {name: total}]
+    products.csv:
+      source: local
+      columns: [{name: sku}, {name: title}, {name: price}]
+    order_items.csv:
+      source: local
+      columns: [{name: order}, {name: sku}, {name: qty}]
+  data_source_mappings:
+    shop:
+      - type: NODE
+        node: customer
+        table: customers.csv
+        identifying_properties: [id]
+        properties:
+          id: {column: id}
+          name: {column: name}
+          email: {column: email}
+      - type: NODE
+        node: order
+        table: orders.csv
+        identifying_properties: [id]
+        properties:
+          id: {column: id}
+          placed_on: {column: placed_on}
+          total: {column: total}
+      - type: NODE
+        node: product
+        table: products.csv
+        identifying_properties: [sku]
+        properties:
+          sku: {column: sku}
+          title: {column: title}
+          price: {column: price}
+      - type: RELATIONSHIP
+        relationship: placed
+        table: orders.csv
+        from_node_identifier:
+          - {node_property: id, relationship_column: customer}
+        to_node_identifier:
+          - {node_property: id, relationship_column: id}
+      - type: RELATIONSHIP
+        relationship: contains
+        table: order_items.csv
+        from_node_identifier:
+          - {node_property: id, relationship_column: order}
+        to_node_identifier:
+          - {node_property: sku, relationship_column: sku}
+        properties:
+          qty: {column: qty}

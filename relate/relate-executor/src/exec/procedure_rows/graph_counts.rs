@@ -12,7 +12,7 @@ use relate_model::{ConstraintType, EnforcedLabelSite, EntityKind};
 
 use crate::overlay::ExecGraph;
 
-use crate::exec::catalog::{constraint_binding, string_list};
+use crate::exec::catalog::{constraint_binding, count_value, string_list, ConstraintBinding};
 use crate::redo::backing_constraint_by_name;
 use crate::redo::IndexFacts;
 
@@ -36,12 +36,11 @@ fn graph_counts_constraint_type(kind: Option<ConstraintType>) -> &'static str {
 /// `enforcedLabel` and, for the endpoint-label kinds, `endpointType`.
 /// `enforcedLabel` reads the derived-constraint record of the same name, the
 /// one `SHOW CONSTRAINTS`'s `enforcedLabel` column reads.
-fn constraint_entry(
-    def: &relate_catalog::ConstraintDef,
-    kind: Option<ConstraintType>,
-    entity: EntityKind,
-    enforced_label: Option<&str>,
-) -> Value {
+fn constraint_entry(def: &relate_catalog::ConstraintDef, binding: &ConstraintBinding<'_>) -> Value {
+    let (kind, entity) = (binding.kind, binding.entity);
+    let enforced_label = binding
+        .detail
+        .and_then(|constraint| constraint.enforced_label.as_deref());
     let mut entry = BTreeMap::new();
     let (entity_key, entity_value) = match entity {
         EntityKind::Node => ("label", def.label.clone()),
@@ -71,7 +70,7 @@ fn constraint_entry(
     if let Some(endpoint) = endpoint {
         entry.insert("endpointType".to_string(), Value::String(endpoint.into()));
     }
-    Value::Map(entry.into())
+    Value::map(entry)
 }
 
 /// One GRAPH COUNTS index entry: the index's `labels` (node) or
@@ -93,13 +92,90 @@ fn index_entry(
     let mut entry = BTreeMap::new();
     entry.insert(token_key.to_string(), string_list(facts.labels));
     entry.insert("properties".to_string(), string_list(facts.properties));
-    Value::Map(entry.into())
+    Value::map(entry)
+}
+
+/// One GRAPH COUNTS key-statistics entry (ADR-0696): the `(label, property)`
+/// and its figures. `min`, `max`, `sum` and `mean` are null when the key has
+/// no such figure (strings and mixed families have no range; only numeric
+/// keys have a sum and a mean). `heavy` lists the values the summary is
+/// confident are frequent, each with an upper-bound `count`.
+fn key_statistics_entry(published: &crate::graph::PublishedKeyStats) -> Value {
+    let stats = &published.stats;
+    let sum = stats.sum();
+    let heavy: Vec<Value> = stats
+        .heavy
+        .iter()
+        .map(|h| {
+            Value::map(BTreeMap::from([
+                ("value".to_string(), h.value.clone()),
+                ("count".to_string(), count_value(h.count)),
+            ]))
+        })
+        .collect();
+    let figure = |v: Option<Value>| v.unwrap_or(Value::Null);
+    Value::map(BTreeMap::from([
+        (
+            "label".to_string(),
+            Value::String(std::sync::Arc::<str>::clone(&published.label)),
+        ),
+        (
+            "property".to_string(),
+            Value::String(std::sync::Arc::<str>::clone(&published.property)),
+        ),
+        (
+            "provenance".to_string(),
+            Value::String(stats.provenance.name().into()),
+        ),
+        ("count".to_string(), count_value(stats.count)),
+        ("declined".to_string(), count_value(stats.declined)),
+        ("distinct".to_string(), count_value(stats.distinct)),
+        ("min".to_string(), figure(stats.min.clone())),
+        ("max".to_string(), figure(stats.max.clone())),
+        ("sum".to_string(), figure(sum)),
+        ("mean".to_string(), figure(stats.mean().map(Value::Float))),
+        ("heavy".to_string(), Value::List(heavy.into())),
+    ]))
+}
+
+/// One entity-count entry list (Neo4j's GRAPH COUNTS shape): a first total
+/// entry carrying only `count` — no name key, Neo4j's spelling — then one
+/// `{token_key, count}` entry per token with live entities, in the
+/// snapshot's name order. The per-token counts are exact (a multi-labeled
+/// node counts once per label entry), so they may sum above the total
+/// entry; the total entry is the exact whole-population count, not the sum.
+fn entity_count_entries(
+    token_key: &'static str,
+    counts: &crate::graph::TokenCounts<String>,
+) -> Value {
+    let mut entries = Vec::with_capacity(1 + counts.per_token.len());
+    entries.push(Value::map(BTreeMap::from([(
+        "count".to_string(),
+        count_value(counts.total),
+    )])));
+    entries.extend(counts.per_token.iter().map(|(token, count)| {
+        Value::map(BTreeMap::from([
+            (token_key.to_string(), Value::String(token.clone().into())),
+            ("count".to_string(), count_value(*count)),
+        ]))
+    }));
+    Value::List(entries.into())
 }
 
 /// The GRAPH COUNTS row: the requested `section` echoed back and `data`
-/// carrying the `constraints` and `indexes` lists. Node/relationship counts,
-/// `TOKENS`, `QUERIES` and `META` are not served — no scenario projects them,
-/// and an empty list would be a fabricated answer.
+/// carrying the `constraints`, `indexes`, `keyStatistics`, `nodes` and
+/// `relationships` lists.
+/// `keyStatistics` lists the per-key value statistics that are currently
+/// BUILT and nothing else: reading it never builds or requests a build, so a
+/// label no statement has consulted is absent, not empty-statistics.
+/// `nodes` and `relationships` (one bare `{count}` total entry, then one
+/// entry per label/type carrying live entities — Neo4j's GRAPH COUNTS
+/// shape) come from the maintained count state in one guarded snapshot;
+/// a commit that stays mid-apply past the read budget fails the call with
+/// a typed execution error — torn counts are never reported, and the
+/// payload's shape does not vary.
+/// `TOKENS`, `QUERIES` and `META` are not served —
+/// no scenario projects them, and an empty list would be a fabricated answer.
 pub(crate) fn graph_counts_row(
     graph: &ExecGraph<'_>,
     section: &str,
@@ -110,16 +186,7 @@ pub(crate) fn graph_counts_row(
     let constraints = graph.named_constraints();
     let constraint_entries: Vec<Value> = constraints
         .iter()
-        .map(|def| {
-            let binding = constraint_binding(def, derived);
-            let (kind, entity, detail) = (binding.kind, binding.entity, binding.detail);
-            constraint_entry(
-                def,
-                kind,
-                entity,
-                detail.and_then(|constraint| constraint.enforced_label.as_deref()),
-            )
-        })
+        .map(|def| constraint_entry(def, &constraint_binding(def, derived)))
         .collect();
     let index_entries: Vec<Value> = graph
         .named_indexes()
@@ -132,9 +199,28 @@ pub(crate) fn graph_counts_row(
         Value::List(constraint_entries.into()),
     );
     data.insert("indexes".to_string(), Value::List(index_entries.into()));
+    let key_statistics: Vec<Value> = graph
+        .base()
+        .published_key_statistics()
+        .iter()
+        .map(key_statistics_entry)
+        .collect();
+    data.insert(
+        "keyStatistics".to_string(),
+        Value::List(key_statistics.into()),
+    );
+    let counts = graph.base().graph_entity_counts(graph.cancel_token())?;
+    data.insert(
+        "nodes".to_string(),
+        entity_count_entries("label", &counts.nodes),
+    );
+    data.insert(
+        "relationships".to_string(),
+        entity_count_entries("relationshipType", &counts.relationships),
+    );
     Ok(BTreeMap::from([
         ("section".to_string(), Value::String(section.into())),
-        ("data".to_string(), Value::Map(data.into())),
+        ("data".to_string(), Value::map(data)),
     ]))
 }
 
@@ -163,7 +249,7 @@ mod tests {
 
     /// The entries of a `data.constraints`/`data.indexes` payload; a
     /// non-list cell is a fixture failure, never a silent skip.
-    fn entries_of(value: &Value) -> &[Value] {
+    pub(crate) fn entries_of(value: &Value) -> &[Value] {
         let Value::List(entries) = value else {
             panic!("payload is not a list: {value:?}");
         };
@@ -173,8 +259,8 @@ mod tests {
     /// Exactly one entry matches every `expected` cell, and that entry's key
     /// set is exactly `expected` — the one row-shape assertion both the
     /// single-entry corpus pins and the graph-type multi-entry test read.
-    fn assert_entry(entries: &[Value], expected: &[(&str, Value)]) {
-        let matching: Vec<&BTreeMap<String, Value>> = entries
+    pub(crate) fn assert_entry(entries: &[Value], expected: &[(&str, Value)]) {
+        let matching: Vec<&relate_core::ValueMap> = entries
             .iter()
             .map(|value| match value {
                 Value::Map(entry) => &**entry,
@@ -183,7 +269,7 @@ mod tests {
             .filter(|entry| {
                 expected
                     .iter()
-                    .all(|(key, value)| entry.get(*key) == Some(value))
+                    .all(|(key, value)| entry.get(key) == Some(value))
             })
             .collect();
         assert_eq!(matching.len(), 1, "no unique entry for {expected:?}");
@@ -339,3 +425,8 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod entity_counts_tests;
+#[cfg(test)]
+mod key_statistics_tests;

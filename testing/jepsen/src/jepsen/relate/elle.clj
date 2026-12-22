@@ -23,7 +23,11 @@
   same history must pass it. [:strict-serializable] is discovery only —
   realtime plausibly holds (ack-after-apply_redo, snapshot pinned at
   BEGIN), but no ADR states it as a claim, so its verdict is recorded
-  and never fails the run."
+  and never fails the run.
+
+  The write-skew probe (jepsen.relate.write-skew) shows the same engine
+  admits G2 when the read set is larger than the write set: it passes
+  the SI models and is expected to FAIL [:serializable] with :G2-item."
   (:require [elle [list-append :as list-append]
                     [rw-register :as rw-register]]
             [jepsen [checker :as checker]]))
@@ -33,7 +37,9 @@
   [:snapshot-isolation :strong-session-snapshot-isolation])
 
 (def serializable-models
-  "The counter/bank gate: SI ≡ serializable by workload shape."
+  "The [:serializable] model vector: the counter/bank gate (SI ≡
+  serializable by workload shape) and the write-skew probe's expected
+  failure."
   [:serializable])
 
 (def strict-serializable-models
@@ -58,19 +64,37 @@
       (assoc (check-fn {:consistency-models models} (history-xform history))
              :consistency-models models))))
 
+(defn- reframe
+  "Rewraps a checker: runs it and merges `(verdict-of res)` over its
+  result. The one spelling of 'record the real verdict, then state the
+  verdict the run is gated on' that discovery-only and expect-anomaly
+  both are."
+  [chk verdict-of]
+  (reify checker/Checker
+    (check [_this test history opts]
+      (let [res (checker/check chk test history opts)]
+        (merge res (verdict-of res))))))
+
 (defn discovery-only
   "Rewraps a checker so its verdict is RECORDED but never fails the run:
   the [:strict-serializable] lane is discovery, not a gate. The real
   verdict rides :discovery-verdict; :valid? is forced true so compose
   propagates the gate verdicts alone."
   [chk]
-  (reify checker/Checker
-    (check [_this test history opts]
-      (let [res (checker/check chk test history opts)]
-        (assoc res
-               :discovery-only? true
-               :discovery-verdict (:valid? res)
-               :valid? true)))))
+  (reframe chk (fn [res] {:discovery-only? true
+                          :discovery-verdict (:valid? res)
+                          :valid? true})))
+
+(defn expect-anomaly
+  "Rewraps a checker whose verdict is EXPECTED to be invalid with
+  `anomaly` among its :anomaly-types: :valid? is true only then. A
+  history that unexpectedly satisfies the model, or fails it with other
+  anomalies alone, is red. The real verdict rides :expected-verdict."
+  [chk anomaly]
+  (reframe chk (fn [res] {:expected-anomaly anomaly
+                          :expected-verdict (:valid? res)
+                          :valid? (boolean (and (false? (:valid? res))
+                                                (some #{anomaly} (:anomaly-types res))))})))
 
 (defn- lane-checkers
   "The elle checker triple every Elle lane runs over its own check fn
@@ -101,3 +125,14 @@
   jepsen's own bank checker, wired in the bank workload)."
   [history-xform]
   (lane-checkers rw-register/check history-xform))
+
+(defn write-skew-checkers
+  "The write-skew probe's pair over elle.rw-register, derived from the
+  lane triple: the SI family GATES (write skew is allowed), and the
+  [:serializable] row must FAIL with :G2-item (an anomaly the SI models
+  do not proscribe). The discovery row is not part of the probe."
+  [history-xform]
+  (let [lane (lane-checkers rw-register/check history-xform)]
+    {:elle-si (:elle-si lane)
+     :elle-not-serializable (expect-anomaly (:elle-serializable lane)
+                                            :G2-item)}))

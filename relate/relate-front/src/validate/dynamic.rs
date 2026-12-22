@@ -45,17 +45,20 @@
 //! as a list member.
 
 use crate::ident_hash::{IdentHashMap, IdentHashSet};
+use relate_model::Spanned;
 use std::collections::BTreeMap;
 
-use relate_core::{bare_type_name, DynamicAccessError, DynamicNameToken, Value};
+use relate_core::{bare_type_name, DynamicAccessError, DynamicNameToken, LiteralValueKind, Value};
 use relate_error::EngineError;
 use relate_names::SmallName;
 use relate_parser::{
-    Clause, Expr, LabelExpr, PatternElement, PatternPath, PropertyAccess, SetItem, Statement,
+    Clause, Expr, ExprKind, LabelExpr, PatternElement, PatternPath, PropertyAccess, SetItem,
+    Statement,
 };
 
-use super::static_types::{constant_value, static_literal_type, FoldedConstant, StaticLitType};
-use crate::ast::collect::{bind_pattern_vars, effective_name};
+use super::static_literal::{constant_value, static_literal_type, FoldedConstant};
+use crate::ast::collect::bind_pattern_vars;
+use crate::ast::naming::effective_name;
 use crate::ast::tree::walk_label_expr;
 
 /// A dynamic operand's statically known value or type. The value form is
@@ -70,11 +73,11 @@ use crate::ast::tree::walk_label_expr;
 /// compile-time type mismatch (`SyntaxError`), while `NULL` and list
 /// elements are the executor's per-row `TypeError` (a null binding on a
 /// zero-row `MATCH` is not an error at all). The inline
-/// [`StaticOperand::Value`] is a literal the front folds itself, so its
+/// [`StaticOperand::Literal`] is a literal the front folds itself, so its
 /// content is checked here exactly as Neo4j folds a literal.
 #[derive(Clone)]
 enum StaticOperand {
-    Value(Value),
+    Literal(Value),
     Bound(Value),
     Named(&'static str),
 }
@@ -85,14 +88,14 @@ enum StaticOperand {
 /// the map insert and a call site cannot forget it.
 #[derive(Clone)]
 enum BoundOperand {
-    Value(Value),
+    Bound(Value),
     Named(&'static str),
 }
 
 impl From<StaticOperand> for BoundOperand {
     fn from(operand: StaticOperand) -> Self {
         match operand {
-            StaticOperand::Value(value) | StaticOperand::Bound(value) => Self::Value(value),
+            StaticOperand::Literal(value) | StaticOperand::Bound(value) => Self::Bound(value),
             StaticOperand::Named(name) => Self::Named(name),
         }
     }
@@ -101,7 +104,7 @@ impl From<StaticOperand> for BoundOperand {
 impl From<BoundOperand> for StaticOperand {
     fn from(operand: BoundOperand) -> Self {
         match operand {
-            BoundOperand::Value(value) => Self::Bound(value),
+            BoundOperand::Bound(value) => Self::Bound(value),
             BoundOperand::Named(name) => Self::Named(name),
         }
     }
@@ -167,21 +170,37 @@ pub(crate) fn validate_scoped_operands(
 /// [`walk_clause_operands`]) the WHEN/ELSE bodies of a top-level
 /// `Conditional`. Every one of them is lowered and executed, so a write site
 /// inside one must be admitted by the same rule — the clause-only walk
-/// silently skipped them.
+/// silently skipped them. The statement-body ladder itself is the one
+/// payload-generic [`walk_statement_scoped`](crate::ast::collect::walk_statement_scoped)
+/// the scope-ordered walks ride, so this pass and theirs cannot drift on
+/// statement shape.
 fn walk_statement_operands(stmt: &Statement, env: &mut OperandEnv<'_>) -> Result<(), EngineError> {
-    walk_clause_operands(&stmt.clauses, env)?;
-    // Each UNION arm is its own statement scope, seeing the head's bindings;
-    // the arm's own `union` chain recurses here.
-    if let Some(union) = stmt.union.as_deref() {
-        let mut arm_env = env.clone();
-        walk_statement_operands(&union.statement, &mut arm_env)?;
-    }
-    // A NEXT stage sees the previous stage's bindings.
-    if let Some(next) = &stmt.next {
-        let mut next_env = env.clone();
-        walk_statement_operands(next, &mut next_env)?;
-    }
+    *env = crate::ast::collect::walk_statement_scoped(
+        stmt,
+        env,
+        &|defs, env| {
+            bind_value_defs_operands(defs, env);
+            Ok(())
+        },
+        &walk_clause_operands,
+    )?;
     Ok(())
+}
+
+fn bind_value_defs_operands(value_defs: &[relate_parser::ValueClause], env: &mut OperandEnv<'_>) {
+    for vc in value_defs {
+        let mut next_bindings = Vec::with_capacity(vc.bindings.len());
+        for binding in &vc.bindings {
+            let operand = static_operand(&binding.expr, env).map(BoundOperand::from);
+            next_bindings.push((binding.name.clone(), operand));
+        }
+        for (name, operand) in next_bindings {
+            env.vars.remove(&name);
+            if let Some(operand) = operand {
+                env.vars.insert(name, operand);
+            }
+        }
+    }
 }
 
 fn check_operand(
@@ -189,8 +208,16 @@ fn check_operand(
     token: DynamicNameToken,
     env: &OperandEnv<'_>,
 ) -> Result<(), EngineError> {
+    super::static_literal::at_node(expr, check_operand_at(expr, token, env))
+}
+
+fn check_operand_at(
+    expr: &Expr,
+    token: DynamicNameToken,
+    env: &OperandEnv<'_>,
+) -> Result<(), EngineError> {
     match static_operand(expr, env) {
-        Some(StaticOperand::Value(value)) => token.check(&value).map_err(dynamic_access_error),
+        Some(StaticOperand::Literal(value)) => token.check(&value).map_err(dynamic_access_error),
         Some(StaticOperand::Bound(value)) => check_bound_operand(token, &value),
         Some(StaticOperand::Named(type_name)) => {
             if token.accepts_type(type_name) {
@@ -215,16 +242,16 @@ fn check_operand(
 /// ([`DynamicNameToken::accepts_type`]); only the value's class and the
 /// content deferral live here.
 fn check_bound_operand(token: DynamicNameToken, value: &Value) -> Result<(), EngineError> {
-    let accepted = match value {
-        // NULL is statically assignable to the accepted classes, so only the
-        // executor can reject it (`SET n[c]` with a null key / label).
-        Value::Null => return Ok(()),
-        // A bound STRING's content (empty / NUL) and a bound list's elements
-        // are per-row facts; only the type class is decided here.
-        Value::String(_) => token.accepts_type(StaticLitType::String.name()),
-        Value::List(_) => token.accepts_type(StaticLitType::List.name()),
-        _ => false,
-    };
+    // NULL is statically assignable to the accepted classes, so only the
+    // executor can reject it (`SET n[c]` with a null key / label).
+    if value.is_null() {
+        return Ok(());
+    }
+    // A bound STRING's content (empty / NUL) and a bound list's elements are
+    // per-row facts; only the type class is decided here, read from the one
+    // literal-kind table so a new literal kind needs no arm of its own.
+    let accepted =
+        LiteralValueKind::of_value(value).is_some_and(|kind| token.accepts_type(kind.name()));
     if accepted {
         Ok(())
     } else {
@@ -239,16 +266,16 @@ fn check_bound_operand(token: DynamicNameToken, value: &Value) -> Result<(), Eng
 /// `env` for a variable or parameter and from the expression itself
 /// otherwise.
 fn static_operand(expr: &Expr, env: &OperandEnv<'_>) -> Option<StaticOperand> {
-    match expr {
-        Expr::Paren(inner) => static_operand(inner, env),
-        Expr::Variable(name) => env.vars.get(name).map(|bound| bound.clone().into()),
-        Expr::Parameter(name) => env
+    match &expr.kind {
+        ExprKind::Paren(inner) => static_operand(inner, env),
+        ExprKind::Variable(name) => env.vars.get(name).map(|bound| bound.clone().into()),
+        ExprKind::Parameter(name) => env
             .params
             .and_then(|params| params.get(name.as_str()))
             .map(|value| StaticOperand::Bound(value.clone())),
         _ => match constant_value(expr) {
-            Some(FoldedConstant::Value(value)) => Some(StaticOperand::Value(value)),
-            Some(FoldedConstant::Map) => Some(StaticOperand::Named(StaticLitType::Map.name())),
+            Some(FoldedConstant::Value(value)) => Some(StaticOperand::Literal(value)),
+            Some(FoldedConstant::Map) => Some(StaticOperand::Named(LiteralValueKind::Map.name())),
             None => static_literal_type(expr)
                 .map(|ty| StaticOperand::Named(ty.name()))
                 .or_else(|| constant_function_type_name(expr).map(StaticOperand::Named)),
@@ -287,7 +314,7 @@ fn fixed_function_type_name(name: &str) -> Option<&'static str> {
 /// per-row semantics and its own argument-type errors (`point(n.p)` reports
 /// the bad argument, not a bad operand, exactly as Neo4j does).
 fn constant_function_type_name(expr: &Expr) -> Option<&'static str> {
-    let Expr::FunctionCall(call) = expr else {
+    let ExprKind::FunctionCall(call) = &expr.kind else {
         return None;
     };
     let name = call.name.with_str(fixed_function_type_name)?;
@@ -309,21 +336,17 @@ fn walk_clause_operands(clauses: &[Clause], env: &mut OperandEnv<'_>) -> Result<
     for clause in clauses {
         match clause {
             Clause::Match(mc) => {
-                for path in &mc.pattern {
-                    check_path_operands(path, env)?;
-                }
+                check_pattern_operands(&mc.pattern, env)?;
                 // A pattern's own variables are entities (or fresh), so
                 // their operand types are unknown from here on.
                 rebind_paths(&mc.pattern, env);
             }
             Clause::Create(cc) => {
-                for path in &cc.pattern {
-                    check_path_operands(path, env)?;
-                }
+                check_pattern_operands(&cc.pattern, env)?;
                 rebind_paths(&cc.pattern, env);
             }
             Clause::Merge(mc) => {
-                check_path_operands(&mc.pattern, env)?;
+                check_pattern_operands(std::slice::from_ref(&mc.pattern), env)?;
                 for item in mc.on_create.iter().chain(&mc.on_match) {
                     check_set_item_operands(item, env)?;
                 }
@@ -336,10 +359,7 @@ fn walk_clause_operands(clauses: &[Clause], env: &mut OperandEnv<'_>) -> Result<
             }
             Clause::Remove(rc) => {
                 for item in &rc.items {
-                    check_property_key(item.property.as_ref(), env)?;
-                    for label in &item.labels {
-                        check_label_operands(label, env)?;
-                    }
+                    check_remove_item_operands(item, env)?;
                 }
             }
             Clause::With(wc) => {
@@ -390,7 +410,7 @@ fn walk_clause_operands(clauses: &[Clause], env: &mut OperandEnv<'_>) -> Result<
                 inner.vars.remove(&f.variable);
                 walk_clause_operands(&f.clauses, &mut inner)?;
             }
-            // CIP-135 `WHEN … THEN <statement>` / `ELSE <statement>`:
+            // `WHEN … THEN <statement>` / `ELSE <statement>`:
             // executed subquery positions, walked with the enclosing
             // bindings.
             Clause::Conditional(conditional) => {
@@ -403,32 +423,71 @@ fn walk_clause_operands(clauses: &[Clause], env: &mut OperandEnv<'_>) -> Result<
                     walk_statement_operands(body, &mut inner)?;
                 }
             }
-            _ => {}
+            // Clauses with no pattern, write-site or binding operand: a new
+            // clause variant must be classified here, not silently skipped.
+            Clause::Delete(_)
+            | Clause::Return(_)
+            | Clause::CreateIndex(_)
+            | Clause::DropIndex(_)
+            | Clause::CreateConstraint(_)
+            | Clause::DropConstraint(_)
+            | Clause::AlterCurrentGraphType(_)
+            | Clause::CreateGraphType(_)
+            | Clause::ShowGraphType(_)
+            | Clause::ShowCurrentGraphType(_)
+            | Clause::AlterDatabase(_)
+            | Clause::ShowFunctions(_)
+            | Clause::ShowConstraints(_)
+            | Clause::ShowIndexes(_)
+            | Clause::ShowDatabases(_)
+            | Clause::ShowRoles(_)
+            | Clause::ShowServers(_)
+            | Clause::ShowUsers(_)
+            | Clause::ShowProcedures(_)
+            | Clause::ShowSettings(_)
+            | Clause::ShowTransactions(_)
+            | Clause::TerminateTransactions(_)
+            | Clause::Use(_)
+            | Clause::Finish(_)
+            | Clause::StandaloneOrderBy(_) => {}
         }
     }
     Ok(())
 }
 
 fn check_set_item_operands(item: &SetItem, env: &OperandEnv<'_>) -> Result<(), EngineError> {
-    check_property_key(item.property.as_ref(), env)?;
-    for label in &item.labels {
-        check_label_operands(label, env)?;
-    }
-    // `SET labels(n) = <expr>` resolves its value through the dynamic-label
-    // rule, exactly like a dynamic label atom.
-    if item.labels_function.is_some() {
-        if let Some(value) = &item.value {
-            check_operand(value, DynamicNameToken::Label, env)?;
+    match &item.kind {
+        relate_parser::SetItemKind::Property { target, .. } => check_property_key(target, env),
+        relate_parser::SetItemKind::Variable { .. } => Ok(()),
+        relate_parser::SetItemKind::Labels(set) => check_label_list_operands(&set.labels, env),
+        relate_parser::SetItemKind::LabelsFunction { value, .. } => {
+            check_operand(value, DynamicNameToken::Label, env)
         }
+    }
+}
+
+fn check_remove_item_operands(
+    item: &relate_parser::RemoveItem,
+    env: &OperandEnv<'_>,
+) -> Result<(), EngineError> {
+    match &item.kind {
+        relate_parser::RemoveItemKind::Property(property) => check_property_key(property, env),
+        relate_parser::RemoveItemKind::Labels(set) => check_label_list_operands(&set.labels, env),
+    }
+}
+
+fn check_label_list_operands(
+    labels: &[LabelExpr],
+    env: &OperandEnv<'_>,
+) -> Result<(), EngineError> {
+    for label in labels {
+        check_label_operands(label, env)?;
     }
     Ok(())
 }
 
-fn check_property_key(
-    property: Option<&PropertyAccess>,
-    env: &OperandEnv<'_>,
-) -> Result<(), EngineError> {
-    let Some(key) = property.and_then(|p| p.key_expr.as_ref()) else {
+fn check_property_key(property: &PropertyAccess, env: &OperandEnv<'_>) -> Result<(), EngineError> {
+    let Some(key) = property.dynamic_key() else {
         return Ok(());
     };
     check_operand(key, DynamicNameToken::PropertyKey, env)
@@ -443,11 +502,15 @@ fn check_label_operands(label: &LabelExpr, env: &OperandEnv<'_>) -> Result<(), E
     })
 }
 
-fn check_path_operands(path: &PatternPath, env: &OperandEnv<'_>) -> Result<(), EngineError> {
-    for element in &path.elements {
-        check_element_operands(element, env)?;
-    }
-    Ok(())
+/// One clause's pattern paths: every element's label/type operands, in order.
+fn check_pattern_operands(
+    paths: &[Spanned<PatternPath>],
+    env: &OperandEnv<'_>,
+) -> Result<(), EngineError> {
+    paths
+        .iter()
+        .flat_map(|path| &path.elements)
+        .try_for_each(|element| check_element_operands(element, env))
 }
 
 fn check_element_operands(
@@ -475,7 +538,7 @@ fn check_element_operands(
 }
 
 /// Drop the operand types of every variable a pattern binds.
-fn rebind_paths(paths: &[PatternPath], env: &mut OperandEnv<'_>) {
+fn rebind_paths(paths: &[Spanned<PatternPath>], env: &mut OperandEnv<'_>) {
     let mut bound = IdentHashSet::default();
     bind_pattern_vars(paths, &mut bound);
     for name in bound {

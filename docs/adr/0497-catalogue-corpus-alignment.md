@@ -1,8 +1,30 @@
+---
+type: adr
+area: cypher
+claim: dd5de9932d79f78115ef59cc06fab3419abf1471
+name: 0497-catalogue-corpus-alignment
+status: accepted
+tags:
+  - conformance
+  - functions
+  - procedures
+title: Align the built-in function and procedure catalogues with the Cypher-25 corpus
+REFERENCES:
+  - "[[adr/0001-cip-eval-ratcheted-gherkin-eval]]"
+  - "[[adr/0116-fixed-namespaces-community-edition-semantics]]"
+  - "[[adr/0371-preview-feature-gating]]"
+  - "[[adr/0378-ontology-procedures-preview-gate]]"
+  - "[[adr/0454-obfuscated-literals-lexer-gate]]"
+  - "[[adr/0467-preview-gates-chronological-and-complex-search]]"
+  - "[[adr/0542-engine-only-callable-unlisted-functions]]"
+  - "[[adr/0557-drop-server-only-procedures]]"
+  - "[[adr/0609-analyzer-catalogue-executes-from-analyzer-table]]"
+  - "[[adr/0756-hidden-preview-rows]]"
+  - "[[adr/0873-graduate-gql-stddev-spellings]]"
+  - "[[adr/0881-graduate-collection-functions]]"
+---
+
 # ADR-0497: Align the built-in function and procedure catalogues with the Cypher-25 corpus
-
-Status: Proposed
-
-Claim: dd5de9932d79f78115ef59cc06fab3419abf1471
 
 ## Context
 
@@ -12,7 +34,7 @@ row: a 195-row built-in `SHOW FUNCTIONS` table
 (`features/correctness/ShowFunctions.feature:61-201`) and a 93-row
 `SHOW PROCEDURES EXECUTABLE` table
 (`features/correctness/ShowProceduresPart2.feature:73-167`), asserting each
-row's name, category, mode, `worksOnSystem` flag, description and CIP-113
+row's name, category, mode, `worksOnSystem` flag, description and
 signature.
 
 The engine's inventories have diverged from it in three directions.
@@ -45,7 +67,7 @@ corpus (generated catalogue tables, cross-checked by live probes against Neo4j
 any release) and the LABS-874 issue list (an unchecked shorthand whose five
 disputed entries are exactly the five conflicts in §5). Without one written
 rule, every CIP wave re-litigates the same calls, the preview registry
-(ADR-0371) has no policy for names, and an engine keeps advertising functions
+([ADR-0371](./0371-preview-feature-gating.md)) has no policy for names, and an engine keeps advertising functions
 no reference server has — or deletes surface an approved CIP pins.
 
 ## Decision
@@ -74,7 +96,7 @@ lists a name is not one.
   implemented, advertised and callable in every build.
 - **(b) Preview-gated.** A name an approved CIP adds that no release ships, or
   that the corpus records as unreachable or `@doc`-derived against the live
-  server, goes behind ADR-0371's registry (§3) and its cip-eval directory joins
+ server, goes behind [ADR-0371](./0371-preview-feature-gating.md)'s registry (§3) and its cip-eval directory joins
   `GATED_CIPS`. Never deleted, never silently advertised.
 - **(c) Removed.** A name the corpus records as removed leaves both the
   callable and the advertised registry — an unknown function in every dialect
@@ -92,11 +114,11 @@ surface.
 
 ### 3. The three preview rows
 
-| Feature | Variant | Names | CIP | Gated surface |
-| --- | --- | --- | --- | --- |
-| `coll-zip` | `CollectionZip` | `coll.zip` | CIP-274 (approved 2026-09-03, unreleased) | callable and `SHOW`-listed |
-| `coll-has` | `CollectionHas` | `coll.hasAnyOf`, `coll.hasAllOf`, `coll.hasNoneOf` | CIP-286 (approved 2026-10-15, unreleased) | callable and `SHOW`-listed |
-| `gql-stddev-aliases` | `GqlStddevAliases` | `stddev_pop`, `stddev_samp` | CIP-245 (stddev half: aggregation [19]-[26], show_functions [7]-[8]) | callable and `SHOW`-listed |
+| Feature | Variant | Names | Gated surface |
+| --- | --- | --- | --- |
+| `coll-zip` | `CollectionZip` | `coll.zip` | callable and `SHOW`-listed |
+| `coll-has` | `CollectionHas` | `coll.hasAnyOf`, `coll.hasAllOf`, `coll.hasNoneOf` | callable and `SHOW`-listed |
+| `gql-stddev-aliases` | `GqlStddevAliases` | `stddev_pop`, `stddev_samp` | callable and `SHOW`-listed |
 
 Each of the three gates a catalogue row: hidden from `SHOW FUNCTIONS` while
 off, listed while on. (A fourth row, `apoc-coll-sort`, was deleted outright on
@@ -108,33 +130,35 @@ name, appended, never renumbered) and one `GATED_CIPS` row in
 `testing/cypherlite-cip-eval/tests/cip_eval.rs:18`, whose one table derives
 both the phase's directory filter and its `CYPHERLITE_PREVIEW` value:
 
-| CIP | testdata directory | Flag |
-| --- | --- | --- |
-| CIP-274 | `CIP-274-collection-functions-coll-zip` | `coll-zip` |
-| CIP-286 | `CIP-286-collection-functions-coll-has` | `coll-has` |
-| CIP-245 | `CIP-245-gql-function-aliases` | `gql-stddev-aliases` |
+| testdata directory | Flag |
+| --- | --- |
+| `collection-functions-coll-zip` | `coll-zip` |
+| `collection-functions-coll-has` | `coll-has` |
+| `gql-function-aliases` | `gql-stddev-aliases` |
 
-No baseline drops: `baselines/cip-eval.json` keeps CIP-245 at 78/78, CIP-150 at
-28/28, CIP-274 at 13/13 and CIP-286 at 44/44, and every frozen CIP-245 (76)
-identity keeps passing in the gated phase. Each row is temporary by
-construction; it and its gate are deleted when the CIP ships in a reference
-release (CIP-274, CIP-286, CIP-245). CIP-150 left `GATED_CIPS` on 2026-11-04
-with the `apoc-coll-sort` deletion (§5.3): its scenarios now run in the
-ungated phase, where scenario [5] was re-pinned to 42N48 and
-`ENGINE_PASSING.json` gained that identity.
+No baseline drops: `baselines/cip-eval.json` keeps `gql-function-aliases` at
+78/78, `cypher-versions-selection` at 28/28, `collection-functions-coll-zip`
+at 13/13 and `collection-functions-coll-has` at 44/44, and every frozen
+`gql-function-aliases` (76) identity keeps passing in the gated phase. Each
+row is temporary by construction; it and its gate are deleted when the
+feature ships in a reference release (`coll-zip`, `coll-has`,
+`gql-stddev-aliases`). The `cypher-versions-selection` suite left
+`GATED_CIPS` on 2026-11-04 with the `apoc.coll.sort` deletion (§5.3): its
+scenarios now run in the ungated phase, where the `apoc.coll.sort` scenario
+was re-pinned to 42N48 and `ENGINE_PASSING.json` gained that identity.
 
 ### 4. Gate locality: the function-name admission gate
 
-ADR-0371's scope policy admits only **syntax-extending** features; a purely
+[ADR-0371](./0371-preview-feature-gating.md)'s scope policy admits only **syntax-extending** features; a purely
 additive function name never enters the registry. Four gate-location
 exceptions sit off that parse/dispatch point: `obfuscated-literals` reads its
-flag in the lexer (ADR-0454), `complex-search-patterns` in front validation
-through `ValidateOptions` (ADR-0467), the `db.ontology.*` family at procedure
-dispatch because its contract tracks a non-final external spec (ADR-0378), and
+flag in the lexer ([ADR-0454](./0454-obfuscated-literals-lexer-gate.md)), `complex-search-patterns` in front validation
+through `ValidateOptions` ([ADR-0467](./0467-preview-gates-chronological-and-complex-search.md)), the `db.ontology.*` family at procedure
+dispatch because its contract tracks a non-final external spec ([ADR-0378](./0378-ontology-procedures-preview-gate.md)), and
 a gated function name in the pre-binder admission walk below — this ADR's
 addition and the narrowest of them. **A name gate hides a name; it never
 widens grammar.** The exception is recorded where the policy lives, in
-ADR-0371's Later references, in the same commit as this ADR.
+[ADR-0371](./0371-preview-feature-gating.md)'s Later references, in the same commit as this ADR.
 
 The gate is an *admission* gate, checked where the name is admitted:
 `validate_function_admission` walks the parsed statement tree before lowering
@@ -159,7 +183,7 @@ points:
    (`cypherlite/cypherlite-executor/src/show_catalog.rs:104`) filters through
    `function_passes_name_gate` (`validate/functions.rs:332`), exactly as
    `procedure_catalog_rows(preview)` (`show_catalog.rs:188`) already does for
-   ADR-0378's ontology family.
+ [ADR-0378](./0378-ontology-procedures-preview-gate.md)'s ontology family.
 5. **The front gate loop** — one `Ok(false)` arm in
    `parse_and_lower_statement_with_policy_and_params`'s exhaustive
    `PREVIEW_FEATURES` match (`cypherlite/cypherlite-front/src/lib.rs:218-220`),
@@ -185,7 +209,7 @@ lowering's internal spellings, consulted by the binder's `is_known_function`
 `trim_leading`/`trim_trailing` there drops their `SHOW` rows without rejecting
 the parser's own lowered form.
 
-**Deliberate deviation from ADR-0371's authored-error rule.** A gated name's
+**Deliberate deviation from [ADR-0371](./0371-preview-feature-gating.md)'s authored-error rule.** A gated name's
 disabled form is the registry's ordinary `UnknownFunction` rejection (42N48),
 not `preview feature '<name>' is not enabled: set CYPHERLITE_PREVIEW=<name>`.
 The authored error exists so a user who wrote new *syntax* learns the flag; a
@@ -200,31 +224,31 @@ policy text matches the registry.
 #### 5.1 `stddev_samp` / `stddev_pop` — gate
 
 Final action: the default dialect advertises and dispatches `stdev_samp` /
-`stdev_pop`; the CIP-245 spellings stay callable and `SHOW`-listed only under
-`CYPHERLITE_PREVIEW=gql-stddev-aliases`, and CIP-245's directory joins
-`GATED_CIPS`.
+`stdev_pop`; the `stddev_samp`/`stddev_pop` spellings stay callable and
+`SHOW`-listed only under `CYPHERLITE_PREVIEW=gql-stddev-aliases`, and the
+`gql-function-aliases` directory joins `GATED_CIPS`.
 
 Reason: the corpus is first-tier and lists only the `stdev_*` rows
-(`features/correctness/ShowFunctions.feature:207-208`). CIP-245's stddev
-scenarios are `@doc`-derived — Neo4j 2026.05 answers 42N48, and their expected
-values were computed from `stDevP`/`stDev`
-(`testdata/cip-eval/CIP-245-gql-function-aliases/NOTES.md` Deviation 1) --
-while `baselines/cip-eval.json` holds CIP-245 at 78/78. Re-pinning CIP-245 is
-out of scope and the ratchet only moves up (ADR-0001), so the gate keeps both:
-a corpus-faithful default dialect and CIP-245's 78/78, with its 76 frozen
-identities passing in the gated phase.
+(`features/correctness/ShowFunctions.feature:207-208`). The
+`gql-function-aliases` suite's stddev scenarios are `@doc`-derived — Neo4j
+2026.05 answers 42N48, and their expected values were computed from
+`stDevP`/`stDev` -- while `baselines/cip-eval.json` holds the suite at 78/78.
+Re-pinning it is out of scope and the ratchet only moves up ([ADR-0001](./0001-cip-eval-ratcheted-gherkin-eval.md)), so the
+gate keeps both: a corpus-faithful default dialect and the suite's 78/78, with
+its 76 frozen identities passing in the gated phase.
 
 Rejected: keep `stddev_*` advertised — contradicts the corpus catalogue, and
 the two extra rows break the whole-catalogue and ordering scenarios. Keep them
-only as `UNADVERTISED_FUNCTIONS` — CIP-245 `show_functions` [7]/[8] then fail
-(76/78) because they assert the `SHOW` rows. Re-pin CIP-245 (drop aggregation
-[19]-[26] and `show_functions` [7]-[8], lower `baselines/cip-eval.json`) — out
-of scope, and it lowers a frozen ratchet.
+only as `UNADVERTISED_FUNCTIONS` — the suite's `show_functions` catalogue
+scenarios then fail (76/78) because they assert the `SHOW` rows. Re-pin the
+suite (drop its aggregation and `show_functions` catalogue scenarios, lower
+`baselines/cip-eval.json`) — out of scope, and it lowers a frozen ratchet.
 
 #### 5.2 `coll.zip` — gate
 
 Final action: callable and `SHOW`-listed only under
-`CYPHERLITE_PREVIEW=coll-zip`; CIP-274's directory joins `GATED_CIPS`. In the
+`CYPHERLITE_PREVIEW=coll-zip`; the `collection-functions-coll-zip` directory
+joins `GATED_CIPS`. In the
 default dialect it is an unknown function (42N48) with no `SHOW FUNCTIONS` row.
 
 Reason: the corpus contradicts itself here, and the engine-observable probe
@@ -233,13 +257,13 @@ The corpus's function-expressions acceptance rows record a live
 probe — `coll.zip` registered in the front end but unreachable:
 `SHOW FUNCTIONS` lists no row and both CYPHER 5 and CYPHER 25 raise 42N48 --
 while the generated table at `ShowFunctions.feature:90` still carries the row.
-CIP-274 was approved on 2026-09-03 and no release ships it, so advertising the
-name would claim surface the reference server does not have (rule (b) against
+The proposal is accepted but no release ships it, so advertising the name
+would claim surface the reference server does not have (rule (b) against
 rule (a)).
 
 Rejected: advertise and call it unconditionally, following
-`ShowFunctions.feature:90` — contradicts the only live probe and ADR-0371's
-accepted-but-unreleased split. Delete the implementation and CIP-274's testdata
+`ShowFunctions.feature:90` — contradicts the only live probe and [ADR-0371](./0371-preview-feature-gating.md)'s
+accepted-but-unreleased split. Delete the implementation and the suite's testdata
 -- throws away a passing 13/13 ratchet for a name that is already implemented.
 
 #### 5.3 `apoc.coll.sort` — remove (amended 2026-11-04)
@@ -248,30 +272,31 @@ Amended final action (2026-11-04, LABS-912): delete the spelling outright — th
 registry row, the executor dispatch alias, and the `apoc-coll-sort` preview
 name gate, together with the `validate_no_apoc_coll_sort` dialect gate. A call
 is now the binder's ordinary unknown-function rejection (42N48) in every
-dialect, `CYPHER 5` included. CIP-150 leaves `GATED_CIPS` and runs in the
-ungated phase; its scenario [5] is re-pinned to the same 42N48 that scenario
-[6] asserts (a Cypher-5 expectation that conflicts with Cypher 25 goes to the
-latter), so it turns green and its identity joins `ENGINE_PASSING.json`. No
-baseline count drops: CIP-150 stays 28/28.
+dialect, `CYPHER 5` included. The `cypher-versions-selection` suite leaves
+`GATED_CIPS` and runs in the ungated phase; its `apoc.coll.sort` scenario is
+re-pinned to the same 42N48 the suite's other Cypher-5 rejection asserts (a
+Cypher-5 expectation that conflicts with Cypher 25 goes to the latter), so it
+turns green and its identity joins `ENGINE_PASSING.json`. No baseline count
+drops: the suite stays 28/28.
 
 Reason: the original decision below gated the name behind
 `CYPHERLITE_PREVIEW=apoc-coll-sort` and admitted it only under `CYPHER 5`,
 keeping the dialect gate for Cypher 25. Retaining an APOC library name in the
 Cypher surface at all — even behind a preview opt-in and a dialect — is the
-wrong shape once CIP-222's `coll.sort` covers the need: the name is absent
+wrong shape once the built-in `coll.sort` covers the need: the name is absent
 from the corpus catalogue and is not a Cypher built-in. The one scenario that
-justified the gate, CIP-150 [5], is a `@doc`-derived transcription its own
-notes say could not be verified, because APOC is not installed on the eval
-server
-(`testdata/cip-eval/CIP-150-cypher-versions-selection/NOTES.md`); re-pinning
-it to the observed error keeps the ratchet intact. The spelling can return
+justified the gate — the suite's `apoc.coll.sort` scenario — is a `@doc`-
+derived transcription its own notes say could not be verified, because APOC
+is not installed on the eval server; re-pinning it to the observed error
+keeps the ratchet intact. The spelling can return
 later as an extension if needed.
 
 Superseded action (original decision, 2026-11-04): callable only under
-`CYPHERLITE_PREVIEW=apoc-coll-sort`, and only in the CYPHER 5 dialect;
-CIP-150's directory joined `GATED_CIPS`. Without the flag it was an unknown
-function in every dialect; under it, CYPHER 5 accepted it (CIP-150 [5]) while
-CYPHER 25 rejected it through the unchanged dialect gate
+`CYPHERLITE_PREVIEW=apoc-coll-sort`, and only in the CYPHER 5 dialect; the
+suite's directory joined `GATED_CIPS`. Without the flag it was an unknown
+function in every dialect; under it, CYPHER 5 accepted it (the suite's
+`apoc.coll.sort` scenario) while CYPHER 25 rejected it through the
+unchanged dialect gate
 (`validate_no_apoc_coll_sort`). It was never `SHOW`-listed in either dialect,
 so the flag changed callability only.
 
@@ -327,7 +352,7 @@ rejection (42N48), so an alias would be a documented divergence.
   `BUILTIN_PROCEDURE_SIGNATURES` (`signatures.rs:119,121`). Both appear in no
   corpus file, the Cypher-25 procedure inventory has no row for either, and the
   corpus reaches those surfaces through `SHOW INDEXES` / `SHOW CONSTRAINTS`
-  (ADR-0116's command set). After removal `CALL db.indexes()` and
+ ([ADR-0116](./0116-fixed-namespaces-community-edition-semantics.md)'s command set). After removal `CALL db.indexes` and
   `CALL db.constraints()` fail as unknown procedures and `SHOW PROCEDURES`
   stops listing them; no replacement procedure is added, because the `SHOW`
   commands are the surface.
@@ -344,8 +369,8 @@ rejection (42N48), so an alias would be a documented divergence.
 - **Six callable-but-unlisted driver rows become listed**: `tx.getMetaData`,
   `tx.setMetaData`, `dbms.components`, `dbms.info`, `dbms.showCurrentUser`,
   `dbms.listConfig`.
-- **Metadata is filled from the corpus**: description, category, CIP-113
-  signature, mode, `worksOnSystem` and `listed` follow the corpus row by row.
+- **Metadata is filled from the corpus**: description, category, signature,
+  mode, `worksOnSystem` and `listed` follow the corpus row by row.
   The corpus pins description text verbatim — `db.awaitIndex` expects
   `Wait for an index to come online (for example: CALL db.awaitIndex("MyIndex", 300)).`
   and signature `db.awaitIndex(indexName :: STRING, timeOutSeconds = 300 :: INTEGER)`
@@ -360,7 +385,7 @@ rejection (42N48), so an alias would be a documented divergence.
 
 ### 7. What the alignment does not touch
 
-- `db.ontology.*` stays behind `CYPHERLITE_PREVIEW=ontology` (ADR-0378),
+- `db.ontology.*` stays behind `CYPHERLITE_PREVIEW=ontology` ([ADR-0378](./0378-ontology-procedures-preview-gate.md)),
   unchanged.
 - `vector.dimensions` survives as the DDL `indexConfig` option key
   (`cypherlite/cypherlite-executor/src/vector_similarity.rs:77`,
@@ -452,8 +477,8 @@ audits them on both axes; the change itself is the registry-row deletion in §6.
 | `collect_list` | keep | — | keep as-is; features/correctness/ShowFunctions.feature:92 (Cypher 25 catalogue row `collect_list`) |
 | `stdev_samp` | keep | — | keep; canonical advertised spelling and dispatch target of the `stddev_samp` gate/rename (corpus row features/correctness/ShowFunctions.feature:208) |
 | `stdev_pop` | keep | — | keep; canonical advertised spelling and dispatch target of the `stddev_pop` gate/rename (corpus row features/correctness/ShowFunctions.feature:207) |
-| `stddev_samp` | gate | `gql-stddev-aliases`, canonical `stdev_samp` | gate (conflict `stddev_samp/stddev_pop`): the canonical advertised spelling is `stdev_samp` (corpus row features/correctness/ShowFunctions.feature:208); `stddev_samp` stays callable and SHOW-listed only under CYPHERLITE_PREVIEW=gql-stddev-aliases so CIP-245 keeps its 78/78 in the gated phase |
-| `stddev_pop` | gate | `gql-stddev-aliases`, canonical `stdev_pop` | gate (conflict `stddev_samp/stddev_pop`): the canonical advertised spelling is `stdev_pop` (corpus row features/correctness/ShowFunctions.feature:207); `stddev_pop` stays callable and SHOW-listed only under CYPHERLITE_PREVIEW=gql-stddev-aliases so CIP-245 keeps its 78/78 in the gated phase |
+| `stddev_samp` | gate | `gql-stddev-aliases`, canonical `stdev_samp` | gate (conflict `stddev_samp/stddev_pop`): the canonical advertised spelling is `stdev_samp` (corpus row features/correctness/ShowFunctions.feature:208); `stddev_samp` stays callable and SHOW-listed only under CYPHERLITE_PREVIEW=gql-stddev-aliases so the `gql-function-aliases` suite keeps its 78/78 in the gated phase |
+| `stddev_pop` | gate | `gql-stddev-aliases`, canonical `stdev_pop` | gate (conflict `stddev_samp/stddev_pop`): the canonical advertised spelling is `stdev_pop` (corpus row features/correctness/ShowFunctions.feature:207); `stddev_pop` stays callable and SHOW-listed only under CYPHERLITE_PREVIEW=gql-stddev-aliases so the `gql-function-aliases` suite keeps its 78/78 in the gated phase |
 | `percentile_cont` | keep | — | keep as-is; features/correctness/ShowFunctions.feature:172 (Cypher 25 catalogue row `percentile_cont`) |
 | `percentile_disc` | keep | — | keep as-is; features/correctness/ShowFunctions.feature:173 (Cypher 25 catalogue row `percentile_disc`) |
 | `nodes` | keep | — | keep as-is; features/correctness/ShowFunctions.feature:164 (Cypher 25 catalogue row `nodes`) |
@@ -583,7 +608,7 @@ audits them on both axes; the change itself is the registry-row deletion in §6.
 | `path_length` | keep | — | keep as-is; features/correctness/ShowFunctions.feature:169 (Cypher 25 catalogue row `path_length`) |
 | `coll.flatten` | keep | — | keep as-is; features/correctness/ShowFunctions.feature:82 (Cypher 25 catalogue row `coll.flatten`) |
 | `coll.sort` | keep | — | keep as-is; features/correctness/ShowFunctions.feature:89 (Cypher 25 catalogue row `coll.sort`) |
-| `apoc.coll.sort` | remove (amended 2026-11-04, §5.3) | — | deleted outright (LABS-912): no registry row, no executor alias, no `apoc-coll-sort` preview gate and no dialect gate. The binder's ordinary unknown-function rejection (42N48) fires in every dialect; CIP-150 leaves `GATED_CIPS` and its re-pinned scenario [5] passes. Original disposition was `gate`; see §5.3 for the superseded text |
+| `apoc.coll.sort` | remove (amended 2026-11-04, §5.3) | — | deleted outright: no registry row, no executor alias, no `apoc-coll-sort` preview gate and no dialect gate. The binder's ordinary unknown-function rejection (42N48) fires in every dialect; the `cypher-versions-selection` suite leaves `GATED_CIPS` and its re-pinned `apoc.coll.sort` scenario passes. Original disposition was `gate`; see §5.3 for the superseded text |
 | `coll.indexof` | keep | — | keep as-is; features/correctness/ShowFunctions.feature:84 (Cypher 25 catalogue row `coll.indexOf`) |
 | `coll.insert` | keep | — | keep as-is; features/correctness/ShowFunctions.feature:85 (Cypher 25 catalogue row `coll.insert`) |
 | `coll.remove` | keep | — | keep as-is; features/correctness/ShowFunctions.feature:88 (Cypher 25 catalogue row `coll.remove`) |
@@ -597,10 +622,10 @@ audits them on both axes; the change itself is the registry-row deletion in §6.
 | `cardinality` | keep | — | keep as-is; features/correctness/ShowFunctions.feature:75 (Cypher 25 catalogue row `cardinality`) |
 | `property_exists` | keep | — | keep as-is; features/correctness/ShowFunctions.feature:179 (Cypher 25 catalogue row `property_exists`) |
 | `graph.byname` | keep | — | keep; stays unadvertised in the binder and catalog-only through GRAPH_SELECTOR_FUNCTIONS (cypherlite/cypherlite-core/src/namespace.rs:98-103) — the corpus row is a USE-clause selector, not a callable |
-| `string.interp` | keep | — | keep; stays in UNADVERTISED_FUNCTIONS — it is the CIP-261 interpolated-string literal's lowered form, never a user-written call |
+| `string.interp` | keep | — | keep; stays in UNADVERTISED_FUNCTIONS — it is the interpolated-string literal's lowered form, never a user-written call |
 | `trim_spec` | keep | — | keep; stays in UNADVERTISED_FUNCTIONS — it is the comma-form trim lowering's internal call |
 | `toBooleanList` | add | `toBooleanList` | add: lowercase registry row `tobooleanlist` (SHOW display `toBooleanList` via the row's `display` spelling, §11; corpus row features/correctness/ShowFunctions.feature:231, category List) plus its convert dispatch — it is the list form, not an alias of toBoolean |
-| `allreduce` | add | `allReduce` | add: lowercase registry row `allreduce` (SHOW display `allReduce` via the row's `display` spelling, §11; corpus row features/correctness/ShowFunctions.feature:66, category Predicate, CIP-217); parsing and evaluation already exist, so only the registry row plus its metadata is missing |
+| `allreduce` | add | `allReduce` | add: lowercase registry row `allreduce` (SHOW display `allReduce` via the row's `display` spelling, §11; corpus row features/correctness/ShowFunctions.feature:66, category Predicate); parsing and evaluation already exist, so only the registry row plus its metadata is missing |
 | `db.indexes` | remove | — | remove: this row is the procedure, not a function — the change lands in procedure_rows (delete the registry row); the corpus reaches the surface through SHOW INDEXES |
 | `db.constraints` | remove | — | remove: this row is the procedure, not a function — the change lands in procedure_rows (delete the registry row); the corpus reaches the surface through SHOW CONSTRAINTS |
 
@@ -617,16 +642,16 @@ runs) or `absent` (no engine row — absence is the aligned state).
 | `db.labels` | language | keep | executable | yes | yes | keep; registry cypherlite/cypherlite-executor/src/procedure_registry/signatures.rs:109 |
 | `db.relationshipTypes` | language | keep | executable | yes | yes | keep; registry cypherlite/cypherlite-executor/src/procedure_registry/signatures.rs:113; description missing today — fill it from show_expectations |
 | `db.propertyKeys` | language | keep | executable | yes | yes | keep; registry cypherlite/cypherlite-executor/src/procedure_registry/signatures.rs:116; description missing today — fill it from show_expectations |
-| `db.indexes` | language | remove | absent | no | no | remove the registry row (cypherlite/cypherlite-executor/src/procedure_registry/signatures.rs:119): absent from the Cypher-25 procedure inventory and from the whole corpus; CALL db.indexes() then fails as an unknown procedure and SHOW PROCEDURES stops listing it. SHOW INDEXES is the surface (ADR-0116's command set) |
+| `db.indexes` | language | remove | absent | no | no | remove the registry row (cypherlite/cypherlite-executor/src/procedure_registry/signatures.rs:119): absent from the Cypher-25 procedure inventory and from the whole corpus; CALL db.indexes then fails as an unknown procedure and SHOW PROCEDURES stops listing it. SHOW INDEXES is the surface ([ADR-0116](./0116-fixed-namespaces-community-edition-semantics.md)'s command set) |
 | `db.constraints` | language | remove | absent | no | no | remove the registry row (cypherlite/cypherlite-executor/src/procedure_registry/signatures.rs:121): absent from the Cypher-25 procedure inventory and from the whole corpus; CALL db.constraints() then fails as an unknown procedure. SHOW CONSTRAINTS is the surface |
 | `db.schema.nodeTypeProperties` | language | keep | executable | yes | yes | keep; registry cypherlite/cypherlite-executor/src/procedure_registry/signatures.rs:123 |
 | `db.schema.relTypeProperties` | language | keep | executable | yes | yes | keep; registry cypherlite/cypherlite-executor/src/procedure_registry/signatures.rs:133 |
 | `db.schema.visualization` | language | keep | executable | yes | yes | keep; registry cypherlite/cypherlite-executor/src/procedure_registry/signatures.rs:152 |
 | `db.createLabel` | language | keep | executable | yes | yes | keep; registry cypherlite/cypherlite-executor/src/procedure_registry/signatures.rs:165; description missing today — fill it from show_expectations; align the drifted metadata (mode/worksOnSystem/listed, named in the research evidence) to the corpus |
-| `db.ontology.set` | language | keep | executable | yes | yes | keep; unchanged, still preview-gated behind CYPHERLITE_PREVIEW=ontology (ADR-0378) |
-| `db.ontology.get` | language | keep | executable | yes | yes | keep; unchanged, still preview-gated behind CYPHERLITE_PREVIEW=ontology (ADR-0378) |
-| `db.ontology.drop` | language | keep | executable | yes | yes | keep; unchanged, still preview-gated behind CYPHERLITE_PREVIEW=ontology (ADR-0378) |
-| `db.ontology.apply` | language | keep | executable | yes | yes | keep; unchanged, still preview-gated behind CYPHERLITE_PREVIEW=ontology (ADR-0378) |
+| `db.ontology.set` | language | keep | executable | yes | yes | keep; unchanged, still preview-gated behind CYPHERLITE_PREVIEW=ontology ([ADR-0378](./0378-ontology-procedures-preview-gate.md)) |
+| `db.ontology.get` | language | keep | executable | yes | yes | keep; unchanged, still preview-gated behind CYPHERLITE_PREVIEW=ontology ([ADR-0378](./0378-ontology-procedures-preview-gate.md)) |
+| `db.ontology.drop` | language | keep | executable | yes | yes | keep; unchanged, still preview-gated behind CYPHERLITE_PREVIEW=ontology ([ADR-0378](./0378-ontology-procedures-preview-gate.md)) |
+| `db.ontology.apply` | language | keep | executable | yes | yes | keep; unchanged, still preview-gated behind CYPHERLITE_PREVIEW=ontology ([ADR-0378](./0378-ontology-procedures-preview-gate.md)) |
 | `db.awaitIndex` | language | keep | catalog-only | yes | no | keep; registry cypherlite/cypherlite-executor/src/procedure_registry/signatures.rs:202; align the drifted metadata (mode/worksOnSystem/listed, named in the research evidence) to the corpus; the corpus pins its description and signature verbatim ('Wait for an index to come online (for example: CALL db.awaitIndex("MyIndex", 300)).', 'db.awaitIndex(indexName :: STRING, timeOutSeconds = 300 :: INTEGER)') at features/correctness/ShowProcedures.feature:213,224 |
 | `db.awaitIndexes` | language | keep | executable | yes | yes | keep; registry cypherlite/cypherlite-executor/src/procedure_registry/signatures.rs:209; align the drifted metadata (mode/worksOnSystem/listed, named in the research evidence) to the corpus |
 | `db.resampleIndex` | language | keep | catalog-only | yes | no | keep; registry cypherlite/cypherlite-executor/src/procedure_registry/signatures.rs:212; align the drifted metadata (mode/worksOnSystem/listed, named in the research evidence) to the corpus |
@@ -763,11 +788,11 @@ The single-row catalogue skew is also residual: the corpus catalogue's 177
 distinct names minus the gated-off `coll.zip` row is 176 default-listed names,
 so the whole-catalogue, count and full-ordering scenarios
 (`ShowFunctions.feature:61`, `:201`, `:2221`, `:2438`) stay harness-gap until
-CIP-274 ships. Enabling `coll-zip` restores the row.
+the feature ships in a reference release. Enabling `coll-zip` restores the row.
 
 ### 11. Display spellings (amended 2026-11-04)
 
-Function calls match case-insensitively (CIP-230), so `KNOWN_FUNCTIONS` and
+Function calls match case-insensitively, so `KNOWN_FUNCTIONS` and
 every admission key stay lowercase (§4); the executor's metadata table below
 matches each row's name case-insensitively instead. The user-facing spelling is a
 separate fact: a reference server prints 42 of the 176 advertised names in
@@ -782,7 +807,7 @@ reference's; only the display case differed.
   *is* its display spelling: the 42 recased names carry their reference casing
   as the row's name, every other name is the lowercase spelling, and the single
   renderer (`show_catalog::function_row`) names each row from its own `name`
-  for both the `name` cell and the CIP-113 signature -- the hand-written
+  for both the `name` cell and the signature -- the hand-written
   `special_signature` rows store only the signature tail after the name, so
   the row and its signature cannot disagree. No second name column exists
   beside the row's name.
@@ -800,7 +825,7 @@ reference's; only the display case differed.
   `function_registry`'s alias test ties the four recased aggregate names to
   `AGGREGATE_ALIASES`' display column, the spelling the lowering emits.
 - **Gated families.** `coll.zip` and the `gql-stddev-aliases` rows keep their
-  registered spelling: CIP-274 and CIP-245 spell them lowercase, so neither is
+  registered spelling: the proposals spell them lowercase, so neither is
   a reference spelling to recase. `graph.names` stays lowercase as well — the
   reference agrees, and only the three other catalog-only `graph.*` rows and
   `db.nameFromElementId` take mixed case.
@@ -862,15 +887,17 @@ reference's; only the display case differed.
   RELATIONSHIP-type function (catalogue row 246), so that rename silently
   changes every existing `type()` call; `vector_distance` is a metric-taking
   vector function, a false alias for point distance; and a plain `stddev`
-  rename drops ten frozen CIP-245 scenarios. The corpus settles all five
-  conflicts (§5).
-- **Re-pin CIP-245 and CIP-150** — drop the `@doc`-derived scenarios and lower
+  rename drops ten frozen `gql-function-aliases` scenarios. The corpus settles
+all five conflicts (§5).
+- **Re-pin `gql-function-aliases` and `cypher-versions-selection`** — drop the
+  `@doc`-derived scenarios and lower
   `baselines/cip-eval.json`. Rejected: re-pinning is out of scope for this
-  feature and the cip-eval ratchet only moves up (ADR-0001); lowering a frozen
+ feature and the cip-eval ratchet only moves up ([ADR-0001](./0001-cip-eval-ratcheted-gherkin-eval.md)); lowering a frozen
   baseline trades a catalogue fix for an evaluation regression, while the
   preview gate keeps both.
-- **Delete the CIP-274/CIP-286 implementations and their testdata.** Rejected:
-  both are approved CIPs with passing ratchets (13/13 and 44/44); deleting
+- **Delete the `coll-zip` and `coll-has` implementations and their testdata.**
+  Rejected: both are accepted proposals with passing ratchets (13/13 and
+  44/44); deleting
   verified work needs the same baseline edits as re-pinning and throws away
   surface users can already opt into.
 - **Advertise `coll.zip` and the `coll.has*` trio unconditionally**, following
@@ -884,14 +911,14 @@ reference's; only the display case differed.
   unrelated CIPs together makes one opt-in silently enable surface the caller
   did not ask for, and breaks the registry's one-row-one-name contract.
 - **Add a second env var or a per-surface option for function names** instead
-  of extending ADR-0371. Rejected: ADR-0371 rejected that shape for syntax --
+ of extending [ADR-0371](./0371-preview-feature-gating.md). Rejected: [ADR-0371](./0371-preview-feature-gating.md) rejected that shape for syntax --
   N flags, no registry, silent typos, per-surface documentation — and the same
   reasons hold for names; the registry already owns the spelling, the list
   parse and the fail-closed error.
 - **Keep `db.indexes` / `db.constraints` as deprecated catalog-only rows.**
   Rejected: the corpus has no row and no call site, so a deprecated row invents
   a name and would claim a Neo4j deprecation that was never announced;
-  ADR-0116's `SHOW INDEXES` / `SHOW CONSTRAINTS` are the surface.
+ [ADR-0116](./0116-fixed-namespaces-community-edition-semantics.md)'s `SHOW INDEXES` / `SHOW CONSTRAINTS` are the surface.
 - **Store the mixed-case spellings in `KNOWN_FUNCTIONS` itself and lowercase at
   every lookup.** Rejected: the registry is the *matching* fact, consulted by
   the binder and the preview-gated name table, keyed by the lowercase
@@ -917,11 +944,14 @@ reference's; only the display case differed.
   mode (26 executable, 14 catalog-only) with their metadata aligned to the
   corpus. The registry grows from 42 rows to 94 (27 executable, 67
   catalog-only).
-- cip-eval: CIP-274, CIP-286, CIP-245 and CIP-150 joined `GATED_CIPS` (four
-  rows); CIP-150 left again on 2026-11-04 with the `apoc.coll.sort` deletion
-  (§5.3) and its re-pinned scenario [5] added an `ENGINE_PASSING.json`
-  identity. `baselines/cip-eval.json` is not lowered: CIP-245 78/78, CIP-150
-  28/28, CIP-274 13/13 and CIP-286 44/44 all keep passing.
+- cip-eval: the `coll-zip`, `coll-has`, `gql-stddev-aliases` and
+  `cypher-versions-selection` suites joined `GATED_CIPS` (four rows);
+  `cypher-versions-selection` left again on 2026-11-04 with the
+  `apoc.coll.sort` deletion (§5.3) and its re-pinned scenario added an
+  `ENGINE_PASSING.json` identity. `baselines/cip-eval.json` is not lowered:
+  `gql-function-aliases` 78/78, `cypher-versions-selection` 28/28,
+  `collection-functions-coll-zip` 13/13 and `collection-functions-coll-has`
+  44/44 all keep passing.
 - Preview registry: four rows were appended to `PREVIEW_FEATURE_TABLE`, four
   `Ok(false)` arms added to the front's exhaustive gate-loop match, one
   `PREVIEW_FUNCTIONS` row per gated name, and `validate_function_admission`'s
@@ -931,14 +961,14 @@ reference's; only the display case differed.
   alias table. Each row is temporary by construction -- §3's removal
   conditions — and the live gated-feature list grew from twelve to sixteen
   (fifteen after the 2026-11-04 amendment below).
-- Amended 2026-11-04 (LABS-912): `apoc-coll-sort` is deleted outright (§5.3),
-  so `PREVIEW_FEATURE_TABLE` carries three ADR-0497 rows (fifteen live gated
-  features), CIP-150 leaves `GATED_CIPS` and runs in the ungated phase, and
-  its re-pinned scenario [5] joins `ENGINE_PASSING.json`; CIP-150's baseline
-  count is unchanged at 28/28.
+- Amended 2026-11-04: `apoc-coll-sort` is deleted outright (§5.3), so
+ `PREVIEW_FEATURE_TABLE` carries three [ADR-0497](./0497-catalogue-corpus-alignment.md) rows (fifteen live gated
+  features), the `cypher-versions-selection` suite leaves `GATED_CIPS` and
+  runs in the ungated phase, and its re-pinned scenario joins
+  `ENGINE_PASSING.json`; that suite's baseline count is unchanged at 28/28.
 - Amended 2026-11-04 (LABS-912, display spellings): `SHOW FUNCTIONS` renders
   the reference catalogue's casing — 42 default names in mixed case plus the
-  three gated `coll.has*` rows (§11) — in both the `name` cell and the CIP-113
+  three gated `coll.has*` rows (§11) — in both the `name` cell and the
   signature. Matching is unchanged: every name still binds in any casing,
   because admission stays lowercase and the metadata table's row names (the
   display spellings) are matched case-insensitively — a rendering fact, never
@@ -956,28 +986,67 @@ reference's; only the display case differed.
   call still binds and executes — the internal names stop being catalogue
   surface, not callable surface. The docs that name them change in the
   cutover commits (§7).
-- ADR-0371 gains a Later references note recording the function-name admission
+- [ADR-0371](./0371-preview-feature-gating.md) gains a Later references note recording the function-name admission
   gate as a narrow exception to the syntax-only scope policy, and
   recording that a name gate's disabled form is the ordinary unknown-function
-  rejection rather than the authored preview error. ADR-0378's procedure-family
+ rejection rather than the authored preview error. [ADR-0378](./0378-ontology-procedures-preview-gate.md)'s procedure-family
   row is unchanged and is cited here as the structural precedent
   (`procedure_preview_feature` plus a preview-filtered `SHOW` catalogue is the
-  pattern the function gate copies); ADR-0116's `SHOW`-command surface is cited
+ pattern the function gate copies); [ADR-0116](./0116-fixed-namespaces-community-edition-semantics.md)'s `SHOW`-command surface is cited
   for the `db.indexes` / `db.constraints` removal.
-- This commit is documentation only: the ADR and ADR-0371's Later references
+- This commit is documentation only: the ADR and [ADR-0371](./0371-preview-feature-gating.md)'s Later references
   note. No code, test or doc-reference change rides with it; the cutover nodes
   land the registry, gate, catalogue, procedure and documentation changes the
   sections above specify.
 
 ## Later references
 
-- ADR-0542 records a fifth admission class, engine-only, callable, unlisted:
+- [ADR-0542](./0542-engine-only-callable-unlisted-functions.md) records a fifth admission class, engine-only, callable, unlisted:
   a name outside the corpus that works in every build but has no `SHOW
   FUNCTIONS` row. It is a recorded exception to the four rules in §2, not an
   amendment of them.
 
-- **ADR-0557** — the server-only procedure families (cluster, routing, fleet
+- **[ADR-0557](./0557-drop-server-only-procedures.md)** — the server-only procedure families (cluster, routing, fleet
   management, change-data-capture, session/connection/lock administration,
   usage statistics, server configuration), the vector-property setters and the
   index-resampling pair left the registry, so the alignment table above has no
   rows for them any more. The corpus-alignment rule itself is unchanged.
+
+- **[ADR-0609](./0609-analyzer-catalogue-executes-from-analyzer-table.md)** — `db.index.fulltext.listAvailableAnalyzers` is executable:
+  the corpus does call it, so this table's `catalog-only` classification of
+  that row no longer holds. It answers from the engine's analyzer table; the
+  alignment rule itself is unchanged.
+
+- **[ADR-0680](./0680-search-match-filter-semantics.md)** —
+  `db.index.fulltext.awaitEventuallyConsistentIndexRefresh` is executable
+  too: the 2026-11-24 corpus re-sync put the call in the fulltext
+  acceptance background, so the "no corpus scenario CALLs it" premise of
+  this table's `catalog-only` row is gone. It is a void no-op (the engine
+  applies index updates synchronously); the alignment rule itself is
+  unchanged.
+
+## Later references
+
+[ADR-0703](./0703-vortex-store-preview-gate.md) adds the taxonomy's
+next gate-location class after the four recorded here: a
+storage-representation row (`vortex-store`), gated at `Database::open`
+rather than at a parse, dispatch or name-admission point.
+
+[ADR-0756](./0756-hidden-preview-rows.md) hides the three name-gate
+rows of §3: their scope names resolve through no preview carrier, so the
+gated names are not togglable — reachable only through the typed fixture
+constructor the enabled-path suites use. The name-admission table and
+its ordinary unknown-function disabled form are unchanged.
+
+[ADR-0873](./0873-graduate-gql-stddev-spellings.md) reverses §5.1:
+`stddev_samp`/`stddev_pop` graduate into the default dialect, callable
+and `SHOW FUNCTIONS`-listed with no opt-in, and the `gql-stddev-aliases`
+row and its name-admission entries are deleted. The name-gate class and
+the `coll.*` rows are unchanged.
+
+[ADR-0881](./0881-graduate-collection-functions.md) reverses §3 and §5.2
+for the `coll.*` rows: `coll.zip` and the `coll.hasAnyOf`/`coll.hasAllOf`/
+`coll.hasNoneOf` family graduate into the default dialect, callable and
+`SHOW FUNCTIONS`-listed with no opt-in, and the `coll-zip` and `coll-has`
+rows and their name-admission entries are deleted. The name-gate class
+stays recorded, with an empty table.

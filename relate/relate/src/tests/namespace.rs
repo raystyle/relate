@@ -1,6 +1,6 @@
 //! Crate-internal namespace tests (ADR-0116 §5, §10): namespace identity
-//! of the slots and the ADR-0229 `system_ontologies` gate. The public-API
-//! rules live in `tests/namespace.rs`.
+//! of the slots. The hidden `system_ontologies` contract (ADR-0830) is the
+//! integration suites' shared `assert_system_ontologies_hidden`.
 
 use relate_core::Namespace;
 
@@ -12,35 +12,6 @@ fn namespace_slots_have_their_namespace_identity() {
     let shared = db.shared();
     assert_eq!(shared.graph.namespace(), Namespace::Neo4j);
     assert_eq!(shared.system.namespace(), Namespace::System);
-}
-
-#[test]
-fn system_ontologies_is_gated_before_dispatch() {
-    // ADR-0229 §1: the namespace stays listed and selectable, but every
-    // non-administration statement routed to it — reads included — fails
-    // with the pinned 42N17 text at the semantic gate, above dispatch (so
-    // no graph ever exists for the namespace). Administration commands
-    // still run from there (ADR-0116 §2's carve-out).
-    let db = Database::open(":memory:").unwrap();
-    let mut conn = db.connect_namespace("system_ontologies").unwrap();
-    for statement in [
-        "MATCH (n) RETURN count(n) AS c",
-        "RETURN 1 AS one",
-        "CREATE (n)",
-        "CALL db.info()",
-        "EXPLAIN MATCH (n) RETURN n",
-    ] {
-        let err = conn.query(statement).expect_err("must fail");
-        assert!(
-            err.to_string().ends_with(
-                "This database is not queryable. Use the db.ontology.* procedures on the user database 'neo4j' instead."
-            ),
-            "{statement}: {err}"
-        );
-    }
-    conn.query("SHOW DATABASES").unwrap();
-    conn.query("ALTER DATABASE neo4j SET DEFAULT LANGUAGE CYPHER 25")
-        .unwrap();
 }
 
 #[test]

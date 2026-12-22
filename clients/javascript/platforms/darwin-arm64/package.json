@@ -1,6 +1,6 @@
 {
   "name": "@relate/relate-darwin-arm64",
-  "version": "1.0.0",
+  "version": "1.7.1",
   "description": "macOS arm64 native library for @relate/relate",
   "license": "Apache-2.0",
   "repository": {

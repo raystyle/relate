@@ -20,8 +20,8 @@ fn is_bundle_path_accepts_the_bundle_extension_and_its_legacy_spelling() {
 // These wrappers deliberately claim durable storage while omitting one or
 // both directory-persistence methods. The underlying bytes remain usable
 // so an atomic write can reach the post-rename error path.
-struct MissingDirectoryBarriers {
-    inner: MemoryVfs,
+pub(super) struct MissingDirectoryBarriers {
+    pub(super) inner: MemoryVfs,
 }
 
 impl Vfs for MissingDirectoryBarriers {
@@ -54,7 +54,7 @@ impl Vfs for MissingDirectoryBarriers {
     }
 }
 
-struct MissingSync(MissingDirectoryBarriers);
+pub(super) struct MissingSync(pub(super) MissingDirectoryBarriers);
 
 impl Vfs for MissingSync {
     fn durable(&self) -> bool {
@@ -112,12 +112,13 @@ type CollisionHook<'a> = Box<dyn Fn(&str) + Send + Sync + 'a>;
 /// at every site, and a collection of them so a scenario can fail several
 /// stages at once (rename AND cleanup).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum FaultStage {
+pub(super) enum FaultStage {
     Parents,
     ExclusiveOpen,
     Collision,
     Write,
     FileSync,
+    DurabilityBarrier,
     Close,
     Rename,
     DirSync,
@@ -126,13 +127,14 @@ enum FaultStage {
 }
 
 impl FaultStage {
-    const fn name(self) -> &'static str {
+    pub(super) const fn name(self) -> &'static str {
         match self {
             Self::Parents => "parents",
             Self::ExclusiveOpen => "exclusive_open",
             Self::Collision => "collision",
             Self::Write => "write",
             Self::FileSync => "file_sync",
+            Self::DurabilityBarrier => "durability_barrier",
             Self::Close => "close",
             Self::Rename => "rename",
             Self::DirSync => "dir_sync",
@@ -144,7 +146,24 @@ impl FaultStage {
 
 type FaultStages = Arc<Vec<FaultStage>>;
 
-struct FaultVfs<'a> {
+/// The fail-only half of the harness's event path: fail the stage when
+/// configured, with the one `injected <stage> failure` message, and
+/// leave the trace untouched.
+fn inject(fail: &[FaultStage], stage: FaultStage) -> Result<()> {
+    if fail.contains(&stage) {
+        Err(Error::io(format!("injected {} failure", stage.name())))
+    } else {
+        Ok(())
+    }
+}
+
+/// The harness's traced event path: record the stage, then [`inject`].
+fn fire(events: &Mutex<Vec<FaultStage>>, fail: &[FaultStage], stage: FaultStage) -> Result<()> {
+    events.lock().unwrap().push(stage);
+    inject(fail, stage)
+}
+
+pub(super) struct FaultVfs<'a> {
     inner: &'a dyn Vfs,
     events: Arc<Mutex<Vec<FaultStage>>>,
     fail: FaultStages,
@@ -153,7 +172,7 @@ struct FaultVfs<'a> {
 }
 
 impl<'a> FaultVfs<'a> {
-    fn new(inner: &'a dyn Vfs, fail: &[FaultStage]) -> Self {
+    pub(super) fn new(inner: &'a dyn Vfs, fail: &[FaultStage]) -> Self {
         Self {
             inner,
             events: Arc::new(Mutex::new(Vec::new())),
@@ -164,15 +183,10 @@ impl<'a> FaultVfs<'a> {
     }
 
     fn event(&self, stage: FaultStage) -> Result<()> {
-        self.events.lock().unwrap().push(stage);
-        if self.fail.contains(&stage) {
-            Err(Error::io(format!("injected {} failure", stage.name())))
-        } else {
-            Ok(())
-        }
+        fire(&self.events, &self.fail, stage)
     }
 
-    fn trace(&self) -> Vec<FaultStage> {
+    pub(super) fn trace(&self) -> Vec<FaultStage> {
         self.events.lock().unwrap().clone()
     }
 }
@@ -192,10 +206,7 @@ impl Drop for FaultFile {
 
 impl VfsFile for FaultFile {
     fn write_all(&mut self, buf: &[u8]) -> Result<()> {
-        self.events.lock().unwrap().push(FaultStage::Write);
-        if self.fail.contains(&FaultStage::Write) {
-            return Err(Error::io("injected write failure"));
-        }
+        fire(&self.events, &self.fail, FaultStage::Write)?;
         self.inner.as_mut().unwrap().write_all(buf)
     }
     fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
@@ -205,11 +216,12 @@ impl VfsFile for FaultFile {
         self.inner.as_mut().unwrap().seek(pos)
     }
     fn sync_all(&mut self) -> Result<()> {
-        self.events.lock().unwrap().push(FaultStage::FileSync);
-        if self.fail.contains(&FaultStage::FileSync) {
-            return Err(Error::io("injected file_sync failure"));
-        }
+        fire(&self.events, &self.fail, FaultStage::FileSync)?;
         self.inner.as_mut().unwrap().sync_all()
+    }
+    fn durability_barrier(&mut self) -> Result<()> {
+        fire(&self.events, &self.fail, FaultStage::DurabilityBarrier)?;
+        self.inner.as_mut().unwrap().durability_barrier()
     }
     fn len(&self) -> Result<u64> {
         self.inner.as_ref().unwrap().len()
@@ -274,10 +286,9 @@ impl Vfs for FaultVfs<'_> {
     fn rename(&self, from: &str, to: &str) -> Result<()> {
         self.event(FaultStage::Rename)?;
         self.inner.rename(from, to)?;
-        if self.fail.contains(&FaultStage::PostRenameError) {
-            return Err(Error::io("injected post_rename_error failure"));
-        }
-        Ok(())
+        // Fail-only: the stage is not traced, so an unconfigured run
+        // keeps the rename's trace unchanged.
+        inject(&self.fail, FaultStage::PostRenameError)
     }
     fn sync_dir(&self, path: &str) -> Result<()> {
         self.event(FaultStage::DirSync)?;
@@ -388,7 +399,9 @@ fn atomic_collision(vfs: &dyn Vfs) {
 
     let fault = FaultVfs::new(vfs, &[FaultStage::Collision]);
     let error = atomic_write(&fault, "collisions/value", b"other").unwrap_err();
-    assert!(error.to_string().contains("after 8 collisions"));
+    assert!(error
+        .to_string()
+        .contains(&format!("after {TEMP_ATTEMPTS} collisions")));
     assert_eq!(read_to_vec(vfs, "collisions/value").unwrap(), b"new");
     assert_eq!(
         fault
@@ -545,6 +558,32 @@ fn hex_16_is_lowercase_fixed_width_and_deterministic() {
 }
 
 #[test]
+fn decode_hex_16_roundtrips_and_rejects_other_shapes() {
+    for bytes in [[0xab; 16], [0x00; 16], [0x0f; 16], [u8::MAX; 16]] {
+        assert_eq!(decode_hex_16(&hex_16(bytes)), Some(bytes));
+    }
+    // One table for the 32-lowercase-hex rule, whichever entry point asks:
+    // `is_lower_hex_32` reads the decoder's rule, so both accept and refuse
+    // exactly these shapes.
+    let canonical = "0123456789abcdef0123456789abcdef";
+    assert_eq!(
+        decode_hex_16(canonical).map(hex_16).as_deref(),
+        Some(canonical)
+    );
+    assert!(is_lower_hex_32(canonical));
+    for bad in [
+        "AB".repeat(16), // uppercase
+        "0g".repeat(16), // non-hex
+        "ab".repeat(15), // 31 chars
+        "ab".repeat(17), // 33 chars
+        String::new(),   // empty
+    ] {
+        assert_eq!(decode_hex_16(&bad), None, "{bad}");
+        assert!(!is_lower_hex_32(&bad), "{bad}");
+    }
+}
+
+#[test]
 fn random_hex_16_is_unique_canonical_token() {
     let first = random_hex_16().unwrap();
     let second = random_hex_16().unwrap();
@@ -552,16 +591,53 @@ fn random_hex_16_is_unique_canonical_token() {
     assert_ne!(first, second);
 }
 
+/// The temporary the atomic write produces is exactly what `is_temp_of`
+/// accepts — one shape, proven against the writer's own `temp_path`.
 #[test]
-fn is_lower_hex_32_rejects_noncanonical_tokens() {
-    assert!(is_lower_hex_32("0123456789abcdef0123456789abcdef"));
-    for bad in [
-        "0123456789abcdef0123456789abcde",   // 31 chars
-        "0123456789abcdef0123456789abcdef0", // 33 chars
-        "0123456789abcdef0123456789ABCDEF",  // uppercase
-        "0123456789abcdef0123456789abcdeg",  // non-hex
-        "",
-    ] {
-        assert!(!is_lower_hex_32(bad), "{bad}");
+fn the_temp_recognizer_accepts_exactly_the_shape_the_writer_produces() {
+    let produced = temp_path("a/b").unwrap();
+    assert!(is_temp_of(&produced, "a/b"));
+    assert!(!is_temp_of("a/b", "a/b"));
+    assert!(!is_temp_of(&format!("{produced}0"), "a/b"));
+    assert!(!is_temp_of(&produced.replacen("a/b", "a/bc", 1), "a/b"));
+    assert!(!is_temp_of(&produced.to_uppercase(), "a/b"));
+}
+
+#[test]
+fn the_temp_suffix_constant_matches_the_temp_name_shape_and_protocol() {
+    let path = "Person/Ada.md";
+    let tmp = temp_path(path).unwrap();
+    assert_eq!(tmp.len() - path.len(), TEMP_SUFFIX_BYTES);
+    assert_eq!(
+        TEMP_SUFFIX_BYTES,
+        relate_model::folder_codec::ATOMIC_TEMP_SUFFIX_BYTES
+    );
+    assert!(tmp
+        .strip_prefix(path)
+        .is_some_and(|suffix| suffix.starts_with(TEMP_MARK)));
+}
+
+/// `exists` fails closed: a path whose stat is denied is an `Err`, not
+/// "absent"; a missing path is `Ok(false)`.
+#[cfg(unix)]
+#[test]
+fn native_exists_separates_absence_from_a_denied_stat() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let locked = dir.path().join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::write(locked.join("manifest.json"), b"{}").unwrap();
+    let vfs = NativeVfs::new(dir.path());
+    assert!(vfs.exists("locked/manifest.json").unwrap());
+    assert!(!vfs.exists("locked/missing.json").unwrap());
+    assert!(!vfs.exists("nowhere/manifest.json").unwrap());
+
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let denied = std::fs::metadata(locked.join("manifest.json")).is_err();
+    let probed = vfs.exists("locked/manifest.json");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if denied {
+        // (root bypasses the mode bits; then there is nothing to deny)
+        assert!(probed.is_err(), "exists must surface the denied stat");
     }
 }

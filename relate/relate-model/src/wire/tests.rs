@@ -7,6 +7,78 @@ fn every_value_fixture_matches_canonical_encoding() {
 }
 
 #[test]
+fn serialized_key_orders_match_the_documented_construction() {
+    // ADR-0634: the byte stream keeps the encoder's construction order —
+    // rows keyed in column order, entities `kind`-first, envelope
+    // `columns`-first. String-level pins (Value equality ignores order),
+    // kept here beside their only caller rather than in the cross-surface
+    // `golden` substrate, which serves surface-consumed fixtures.
+    //
+    // A mixed-order RETURN: keys serialize in the statement's column
+    // order, not sorted — and not the row map's own order: the entries
+    // are inserted a-, m-, z-first, so only an encoder that walks
+    // `columns` (not the map) produces the expected sequence.
+    let columns: Vec<String> = ["z", "a", "m"].iter().map(|c| c.to_string()).collect();
+    let row: IndexMap<String, CypherValue> = IndexMap::from([
+        ("a".to_string(), CypherValue::Int(1)),
+        ("m".to_string(), CypherValue::Int(2)),
+        ("z".to_string(), CypherValue::Int(3)),
+    ]);
+    let wire_row = row_to_wire_json(&columns, &row);
+    assert_eq!(
+        wire_row.to_string(),
+        r#"{"z":3,"a":1,"m":2}"#,
+        "a row object's keys must serialize in the columns order (ADR-0634)"
+    );
+    // An entity object opens with its discriminator (ADR-0223).
+    let node = golden::value_fixtures()
+        .into_iter()
+        .find(|fixture| fixture.name == "node")
+        .expect("the node fixture exists")
+        .value;
+    assert!(
+        value_to_wire_json(&node)
+            .to_string()
+            .starts_with(r#"{"kind":"node""#),
+        "a wire node must serialize with its `kind` discriminator first (ADR-0634)"
+    );
+    // The envelope's full member sequence, read off the object's iteration
+    // order (insertion order under ADR-0634; without it a `BTreeMap`
+    // sorts and this fails). The fixture is built through
+    // `response_envelope` itself, so the pin covers the production
+    // builder's order — the one home of the member-order fact.
+    let (_columns, _row, envelope) = golden::golden_row();
+    let members: Vec<&str> = envelope
+        .as_object()
+        .expect("the golden envelope is an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        members,
+        [
+            "columns",
+            "columnTypes",
+            "rows",
+            "stats",
+            "notifications",
+            "elapsed_ms",
+            "parse_ms",
+            "plan_ms",
+            "execute_ms",
+            "lex_parse_ms",
+            "rewrite_ms",
+            "lower_ms",
+            "result_generation_ms",
+            "plan_cache",
+            "error",
+            "plan",
+        ],
+        "the envelope serializes in its documented member order (ADR-0634)"
+    );
+}
+
+#[test]
 fn no_structured_variant_is_a_display_string() {
     // Guards the historical bug: Node/Rel/Path/Point/Geometry/Vector must
     // be JSON objects/arrays, never stringified. (Temporals are ISO
@@ -37,11 +109,10 @@ fn no_structured_variant_is_a_display_string() {
 
 #[test]
 fn vector_is_structured_not_display_string() {
-    let v = CypherValue::Vector {
-        coord: crate::value::VectorCoordKind::Int8,
-        dim: 2,
-        values: vec![CypherValue::Int(1), CypherValue::Int(-2)],
-    };
+    let v = CypherValue::vector(
+        crate::value::VectorCoordKind::Int8,
+        crate::vector::coords::VectorCoords::from_int(vec![1i64, -2]),
+    );
     let got = value_to_wire_json(&v);
     assert_eq!(
         got,
@@ -153,15 +224,16 @@ fn success_envelope_shape() {
     let rows = vec![row_to_wire_json(&columns, &row)];
     let stats = stats_to_wire_json(&WireStatsSnapshot::default());
     let column_types = vec!["INTEGER".to_string(), "STRING".to_string()];
-    let env = response_envelope(
-        &columns,
-        &column_types,
+    let env = response_envelope(ResponseEnvelope {
+        columns: &columns,
+        column_types: &column_types,
         rows,
         stats,
-        &[],
-        golden::FIXTURE_TIMING_STAMP,
-        None,
-    );
+        notifications: &[],
+        timings: golden::FIXTURE_TIMING_STAMP,
+        plan: None,
+        row_cap: None,
+    });
 
     let obj = env.as_object().unwrap();
     // Exactly the sixteen canonical keys, with `rows` (not `data`) — the
@@ -212,15 +284,16 @@ fn success_envelope_carries_native_notification_objects() {
         "the MATCH patterns share no join anchor",
     )
     .with_operator_id(2);
-    let env = response_envelope(
-        &[],
-        &[],
-        Vec::new(),
-        stats_to_wire_json(&WireStatsSnapshot::default()),
-        std::slice::from_ref(&notification),
-        golden::FIXTURE_TIMING_STAMP,
-        None,
-    );
+    let env = response_envelope(ResponseEnvelope {
+        columns: &[],
+        column_types: &[],
+        rows: Vec::new(),
+        stats: stats_to_wire_json(&WireStatsSnapshot::default()),
+        notifications: std::slice::from_ref(&notification),
+        timings: golden::FIXTURE_TIMING_STAMP,
+        plan: None,
+        row_cap: None,
+    });
     let entries = env[notification_keys::NOTIFICATIONS]
         .as_array()
         .expect("the array is present");
@@ -265,6 +338,31 @@ fn column_type_name_covers_the_adr_0224_set() {
 }
 
 #[test]
+fn the_uuid_kind_classifies_and_crosses_its_wire_string() {
+    // ADR-0747: the reserved name goes live — a Uuid value classifies
+    // `UUID` on both sides of the bridge, and its wire JSON is the
+    // canonical hyphenated string (so the recording format is unchanged).
+    let u = CypherValue::Uuid(0x550e8400_e29b_41d4_a716_446655440000);
+    assert_eq!(super::column_type_name(&u), "UUID");
+    assert_eq!(
+        value_to_wire_json(&u),
+        serde_json::json!("550e8400-e29b-41d4-a716-446655440000")
+    );
+    // The display form is the bare text — not a quoted string.
+    assert_eq!(u.to_string(), "550e8400-e29b-41d4-a716-446655440000");
+    // Equality is within the kind only; two UUIDs never order.
+    assert_eq!(u, CypherValue::Uuid(0x550e8400_e29b_41d4_a716_446655440000));
+    assert_ne!(
+        u,
+        CypherValue::Str("550e8400-e29b-41d4-a716-446655440000".into())
+    );
+    assert_eq!(
+        u.partial_cmp(&CypherValue::Uuid(0x550e8400_e29b_41d4_a716_446655440001)),
+        None
+    );
+}
+
+#[test]
 fn row_missing_column_is_null() {
     let columns = vec!["a".to_string(), "missing".to_string()];
     let mut row = IndexMap::new();
@@ -296,15 +394,16 @@ fn golden_row_envelope_round_trips_through_helpers() {
     let (snap, _) = golden::stats_fixture();
     let rows = rows_for_result(&columns, std::slice::from_ref(&row));
     let column_types = golden::column_types(&row);
-    let env = response_envelope(
-        &columns,
-        &column_types,
+    let env = response_envelope(ResponseEnvelope {
+        columns: &columns,
+        column_types: &column_types,
         rows,
-        stats_to_wire_json(&snap),
-        &[],
-        golden::FIXTURE_TIMING_STAMP,
-        None,
-    );
+        stats: stats_to_wire_json(&snap),
+        notifications: &[],
+        timings: golden::FIXTURE_TIMING_STAMP,
+        plan: None,
+        row_cap: None,
+    });
     assert_eq!(env, expected);
 }
 
@@ -328,40 +427,57 @@ fn rows_for_result_drops_empty_columns_rows() {
 }
 
 #[test]
-fn write_only_envelope_matches_golden() {
-    // The shared write-only fixture assembled through the shared helpers is
-    // the exact envelope every surface must emit (rows: [], not [{}]).
-    let (columns, rows, stats, expected) = golden::envelope_write_only();
-    let wire_rows = rows_for_result(&columns, &rows);
-    let env = response_envelope(
-        &columns,
-        &[],
-        wire_rows,
-        stats_to_wire_json(&stats),
-        &[],
-        golden::FIXTURE_TIMING_STAMP,
-        None,
+fn write_only_envelope_content_is_pinned() {
+    // The shared write-only fixture is built through the same helpers
+    // the surfaces call (its own comment), so the pin here is the
+    // write-only content itself, asserted against a hand-authored
+    // literal: no columns and no column types, empty rows — never
+    // `[{}]` — and the counters with zeros included.
+    let expected = golden::envelope_write_only().3;
+    assert_eq!(expected["columns"], serde_json::json!([]));
+    assert_eq!(expected["columnTypes"], serde_json::json!([]));
+    assert_eq!(expected["rows"], serde_json::json!([]));
+    assert_eq!(
+        expected["stats"],
+        serde_json::json!({
+            "nodes_created": 1,
+            "nodes_deleted": 0,
+            "relationships_created": 0,
+            "relationships_deleted": 0,
+            "properties_set": 0,
+            "labels_added": 1,
+            "labels_removed": 0,
+            "indexes_added": 0,
+            "indexes_removed": 0,
+            "constraints_added": 0,
+            "constraints_removed": 0
+        })
     );
-    assert_eq!(env, expected);
-    assert_eq!(env["rows"], serde_json::json!([]));
+    // Both keys are documented as always present (ADR-0363 decision 9,
+    // LABS-418): indexing a `Value` yields `Null` for a missing member,
+    // so presence is asserted explicitly, not just the null value.
+    let members = expected.as_object().expect("the envelope is an object");
+    assert!(members.get("error").is_some_and(serde_json::Value::is_null));
+    assert!(members.get("plan").is_some_and(serde_json::Value::is_null));
 }
 
 #[test]
 fn non_finite_floats_encode_as_display_strings() {
-    // ADR-0280: non-finite floats render as the `CypherValue` `Display`
-    // spellings — `"NaN"`/`"Inf"`/`"-Inf"` — so a non-finite float is
-    // never indistinguishable from a genuine `null` on the wire.
+    // ADR-0858 (updating ADR-0280): non-finite floats render as their
+    // canonical `float_text` / `Display` spellings — `"NaN"`/`"Infinity"`/
+    // `"-Infinity"` — so a non-finite float is never indistinguishable from
+    // a genuine `null` on the wire.
     assert_eq!(
         value_to_wire_json(&CypherValue::Float(f64::NAN)),
         Value::String("NaN".into())
     );
     assert_eq!(
         value_to_wire_json(&CypherValue::Float(f64::INFINITY)),
-        Value::String("Inf".into())
+        Value::String("Infinity".into())
     );
     assert_eq!(
         value_to_wire_json(&CypherValue::Float(f64::NEG_INFINITY)),
-        Value::String("-Inf".into())
+        Value::String("-Infinity".into())
     );
 }
 
@@ -418,19 +534,10 @@ fn plan_warning_covers_the_typed_vocabulary() {
         PlanWarning::CartesianProduct.message(),
         "the MATCH patterns share no join anchor"
     );
+    assert_eq!(PlanWarning::AllNodesScan.name(), WARNING_ALL_NODES_SCAN);
     assert_eq!(
-        PlanWarning::AllNodesScan {
-            index: ":Person(name)".to_string()
-        }
-        .name(),
-        WARNING_ALL_NODES_SCAN
-    );
-    assert_eq!(
-        PlanWarning::AllNodesScan {
-            index: ":Person(name)".to_string()
-        }
-        .message(),
-        "the scan matches every node; consider the property index (:Person(name))"
+        PlanWarning::AllNodesScan.message(),
+        "the scan matches every node; add a label to narrow it"
     );
     // The parse: the vocabulary's names with the payload shape their
     // variant carries, and `None` on anything outside — a wire-contract
@@ -444,20 +551,18 @@ fn plan_warning_covers_the_typed_vocabulary() {
         Some(PlanWarning::CartesianProduct)
     );
     assert_eq!(
+        PlanWarning::from_wire_parts("AllNodesScan", None),
+        Some(PlanWarning::AllNodesScan)
+    );
+    assert_eq!(
         PlanWarning::from_wire_parts("AllNodesScan", Some(":Person(name)")),
-        Some(PlanWarning::AllNodesScan {
-            index: ":Person(name)".to_string()
-        })
+        None,
+        "the label-less scan warning carries no index"
     );
     assert_eq!(
         PlanWarning::from_wire_parts("NotAWarning", None),
         None,
         "outside the vocabulary"
-    );
-    assert_eq!(
-        PlanWarning::from_wire_parts("AllNodesScan", None),
-        None,
-        "the scan warning without its index payload"
     );
     assert_eq!(
         PlanWarning::from_wire_parts("CartesianProduct", Some(":Person(name)")),

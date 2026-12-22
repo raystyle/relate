@@ -22,6 +22,23 @@ impl<'a> Parser<'a> {
         Ok(SmallName::from_name(&tok.literal))
     }
 
+    /// A comma-separated list of bare identifiers (`a, b, c`) — the shape
+    /// the USING hint family reads twice (a JOIN's keys, an INDEX hint's
+    /// property list) and other clause parsers read alike. One spelling
+    /// of the loop beside its element reader.
+    pub(super) fn parse_identifier_list(&mut self) -> ParseResult<Vec<SmallName>> {
+        let mut names = Vec::new();
+        loop {
+            names.push(self.parse_bare_name("identifier")?);
+            if self.peek_type() == TokenType::Comma {
+                self.next_token();
+                continue;
+            }
+            break;
+        }
+        Ok(names)
+    }
+
     /// Reads one symbolic-name token (`TokenType::is_schema_name()`: an
     /// `Identifier` or any keyword, ADR-0191) and returns its literal as
     /// written; anything else is `expected <what>, got ...`. The
@@ -77,7 +94,17 @@ impl<'a> Parser<'a> {
         };
         self.next_token(); // consume the '$' parameter token (empty/"all"/"any")
         self.next_token(); // consume (
-        let expr = self.parse_expression()?;
+                           // The atom's inner expression is a full expression context, not
+                           // part of the element's own label/type chain: a comprehension
+                           // nested here resolves its `|` ambiguity as an expression would,
+                           // so the element-chain scope (pattern_element_depth, which
+                           // suppresses the `{` dead-end for the chain's own inline
+                           // property map) must not leak into it.
+        let element_depth = self.pattern_element_depth;
+        self.pattern_element_depth = 0;
+        let expr = self.parse_expression();
+        self.pattern_element_depth = element_depth;
+        let expr = expr?;
         self.expect(TokenType::RightParen)?;
         Ok(LabelExpr::Dynamic(DynamicLabelExpr {
             expr: Box::new(expr),
@@ -115,8 +142,11 @@ impl<'a> Parser<'a> {
         {
             return None;
         }
-        let literal = &self.peek_at(offset).literal;
-        if literal.is_empty() {
+        // The opener token is bound once — the sentinel check and the
+        // spelling arms read the same token, not two peeks.
+        let opener = self.peek_at(offset);
+        let literal = &opener.literal;
+        if opener.is_dynamic_opener_sentinel() {
             Some(DynamicLabelQuantifier::Default)
         } else if literal.eq_ignore_ascii_case("all") {
             Some(DynamicLabelQuantifier::All)

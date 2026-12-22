@@ -1,6 +1,7 @@
 //! Typed Query API v2 extraction (ADR-0181): every row cell and every
 //! property value must be a `$type`-tagged value, and property values decode
-//! through [`crate::typed_value::decode_value`] into engine values. A value
+//! through [`relate::typed_response_value`] (the facade's one tag table,
+//! ADR-0743) into engine values. A value
 //! the engine cannot represent fails the load with the owning element id and
 //! property key attached; there is no plain-JSON element path.
 
@@ -9,8 +10,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use relate::Value;
 use serde_json::Value as Json;
 
-use crate::typed_value::{decode_value, DecodeError};
 use crate::{LoadError, TypedWireError};
+use relate::{typed_response_value, TypedValueError};
 
 /// Node collected from a Query API v2 response.
 #[derive(Debug, Clone, PartialEq)]
@@ -143,14 +144,7 @@ const RESPONSE: &str = "<response>";
 /// A malformed tagged value in cell position: the error contract's
 /// `Malformed` decode error with the cell sentinels (ADR-0181 item 7).
 fn malformed(tag: &str, element: &str, detail: impl Into<String>) -> TypedWireError {
-    TypedWireError::with_context(
-        element,
-        CELL,
-        DecodeError::Malformed {
-            tag: tag.to_string(),
-            detail: detail.into(),
-        },
-    )
+    TypedWireError::with_context(element, CELL, TypedValueError::malformed(tag, detail))
 }
 
 /// The owning element of a cell: its `_element_id`/`elementId` when it has
@@ -185,7 +179,7 @@ fn ingest_v2(
                 return Err(TypedWireError::with_context(
                     cell_element(obj),
                     CELL,
-                    DecodeError::Untagged,
+                    TypedValueError::Untagged,
                 ));
             };
             ingest_typed(tag, obj, ids, nodes, rels)
@@ -193,7 +187,7 @@ fn ingest_v2(
         _ => Err(TypedWireError::with_context(
             RESPONSE,
             CELL,
-            DecodeError::Untagged,
+            TypedValueError::Untagged,
         )),
     }
 }
@@ -345,7 +339,7 @@ fn props_from(
     };
     let mut props = BTreeMap::new();
     for (key, value) in obj {
-        let decoded = decode_value(value)
+        let decoded = typed_response_value(value)
             .map_err(|error| TypedWireError::with_context(element, key, error))?;
         props.insert(key.clone(), decoded);
     }
@@ -496,7 +490,7 @@ mod tests {
             matches!(
                 err,
                 LoadError::TypedWire(TypedWireError {
-                    error: DecodeError::Malformed { .. },
+                    error: TypedValueError::Malformed { .. },
                     ..
                 })
             ),
@@ -582,7 +576,7 @@ mod tests {
                 matches!(
                     err,
                     LoadError::TypedWire(TypedWireError {
-                        error: DecodeError::Untagged,
+                        error: TypedValueError::Untagged,
                         ..
                     })
                 ),
@@ -609,7 +603,7 @@ mod tests {
         let err = subgraph_from_v2(&parsed).unwrap_err();
         assert!(
             matches!(&err, LoadError::TypedWire(TypedWireError {
-                element, property, error: DecodeError::Untagged,
+                element, property, error: TypedValueError::Untagged,
             }) if element == "4:aaa:7" && property == "name"),
             "{err:?}"
         );
@@ -625,20 +619,20 @@ mod tests {
             &["TypedUnmappable"],
             json!({
                 "name": {"$type": "String", "_value": "unmappable"},
-                "blob": {"$type": "Base64", "_value": "A2+/"},
+                "blob": {"$type": "Unsupported", "_value": null},
             })
         )]]));
         let err = subgraph_from_v2(&parsed).unwrap_err();
         assert!(
             matches!(&err, LoadError::TypedWire(TypedWireError {
-                error: DecodeError::Unsupported { tag }, ..
-            }) if tag == "Base64"),
+                error: TypedValueError::Unsupported { tag }, ..
+            }) if tag == "Unsupported"),
             "{err:?}"
         );
         let msg = err.to_string();
         assert!(msg.contains("4:x:0"), "{msg}");
         assert!(msg.contains("\"blob\""), "{msg}");
-        assert!(msg.contains("Base64"), "{msg}");
+        assert!(msg.contains("Unsupported"), "{msg}");
     }
 
     #[test]
@@ -669,7 +663,7 @@ mod tests {
                 matches!(
                     err,
                     LoadError::TypedWire(TypedWireError {
-                        error: DecodeError::Malformed { .. },
+                        error: TypedValueError::Malformed { .. },
                         ..
                     })
                 ),

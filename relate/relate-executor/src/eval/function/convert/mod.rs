@@ -1,42 +1,39 @@
 //! Conversion builtins: `toString`/`toInteger`/`toFloat`/`toBoolean` and
 //! their `OrNull` variants, the `toStringList`/`toFloatList`/
 //! `toIntegerList` list conversions, plus the shared coercion helpers.
-//! CIP-271's *static* `LIST<T>` rejection lives in the front's validation
-//! layer (`relate_front::validate::static_types`); this module owns only
-//! the value-level conversion policy. String → number parsing lives in the
-//! [`string`] submodule (ADR-0175).
+//! `toString()` renders every `LIST` value here, whatever spelling
+//! produced it (ADR-0688) — the front end carries no list rejection for
+//! it. String → number parsing lives in the [`string`]
+//! submodule (ADR-0175).
 
 use std::borrow::Cow;
-use std::sync::Arc;
 
 use relate_core::{Error, Result, Value};
 
-use crate::ctx::is_cypher5;
+use super::{classify_value_text, ValueText};
 use crate::eval::numeric::float_to_i64;
 use crate::overlay::ExecGraph;
 
-use string::{float_from_string, integer_from_string, IntegerString};
+use string::{float_from_string, integer_from_string, DecimalInteger};
 
+mod java_digits;
 mod string;
 
-pub(super) fn bi_tostring(
-    _graph: &ExecGraph<'_>,
-    _n: &str,
-    vals: Vec<Value>,
-    cypher_version: Option<u32>,
-) -> Result<Value> {
+pub(super) fn bi_tostring(graph: &ExecGraph<'_>, _n: &str, vals: Vec<Value>) -> Result<Value> {
     // The row's `ARITY_EXACTLY_ONE` contract rejects a second argument
     // before any argument is evaluated (LABS-785).
-    to_string_value(vals.first(), cypher_version)
+    to_string_value(graph, vals.first())
 }
 
+/// `toStringOrNull()`: a byte array (the one value without a string form)
+/// is null, but a capacity refusal from rendering a container still
+/// raises (ADR-0463) — only the type error maps to null.
 pub(super) fn bi_tostringornull(
-    _graph: &ExecGraph<'_>,
+    graph: &ExecGraph<'_>,
     _n: &str,
     vals: Vec<Value>,
-    cypher_version: Option<u32>,
 ) -> Result<Value> {
-    Ok(to_string_value(vals.first(), cypher_version).unwrap_or(Value::Null))
+    render_or_null(graph, vals.first())
 }
 pub(super) fn bi_toint(_graph: &ExecGraph<'_>, _n: &str, vals: Vec<Value>) -> Result<Value> {
     to_integer_value(vals.first())
@@ -50,12 +47,8 @@ pub(super) fn bi_tointegerornull(
     Ok(to_integer_value(vals.first()).unwrap_or(Value::Null))
 }
 
-pub(super) fn bi_tointegerlist(
-    _graph: &ExecGraph<'_>,
-    _n: &str,
-    vals: Vec<Value>,
-) -> Result<Value> {
-    convert_list(&vals, ListProjection::Integer)
+pub(super) fn bi_tointegerlist(graph: &ExecGraph<'_>, _n: &str, vals: Vec<Value>) -> Result<Value> {
+    convert_list(graph, &vals, ListProjection::Integer)
 }
 
 pub(super) fn bi_tofloat(_graph: &ExecGraph<'_>, _n: &str, vals: Vec<Value>) -> Result<Value> {
@@ -70,53 +63,14 @@ pub(super) fn bi_tofloatornull(
     Ok(to_float_value(vals.first()).unwrap_or(Value::Null))
 }
 
-pub(super) fn bi_tofloatlist(_graph: &ExecGraph<'_>, _n: &str, vals: Vec<Value>) -> Result<Value> {
-    convert_list(&vals, ListProjection::Float)
+pub(super) fn bi_tofloatlist(graph: &ExecGraph<'_>, _n: &str, vals: Vec<Value>) -> Result<Value> {
+    convert_list(graph, &vals, ListProjection::Float)
 }
 
-pub(super) fn bi_tostringlist(
-    _graph: &ExecGraph<'_>,
-    _n: &str,
-    vals: Vec<Value>,
-    cypher_version: Option<u32>,
-) -> Result<Value> {
-    convert_list(&vals, ListProjection::String { cypher_version })
+pub(super) fn bi_tostringlist(graph: &ExecGraph<'_>, _n: &str, vals: Vec<Value>) -> Result<Value> {
+    convert_list(graph, &vals, ListProjection::String)
 }
 
-/// One `toStringList()` element. An element is converted with the
-/// `toString()` scalar policy, except that the dialect decides what a
-/// container, a graph value and null become rather than raising: in Cypher
-/// 25 they render in display form (`null` included, matching TCK
-/// TypeConversion4 [10]); under an explicit `CYPHER 5` preamble they become
-/// null elements (TypeConversion4 [9]). A byte array is not a
-/// stringifiable element in either dialect.
-fn to_string_element(v: &Value, cypher_version: Option<u32>) -> Value {
-    let cypher5 = is_cypher5(cypher_version);
-    match v {
-        Value::Null if cypher5 => Value::Null,
-        Value::Null => Value::String("null".into()),
-        Value::Bytes(_) => Value::Null,
-        Value::List(_)
-        | Value::Map(_)
-        | Value::Node(_)
-        | Value::Relationship(_)
-        | Value::Path(_) => {
-            if cypher5 {
-                Value::Null
-            } else {
-                Value::String(v.to_display_string().into())
-            }
-        }
-        Value::Vector { .. } => Value::String(v.to_cypher_literal().into()),
-        Value::String(s) => Value::String(Arc::clone(s)),
-        Value::Bool(_)
-        | Value::Int(_)
-        | Value::Float(_)
-        | Value::Temporal(_)
-        | Value::Point(_)
-        | Value::Uuid(_) => Value::String(super::render_accepted_scalar(v)),
-    }
-}
 pub(super) fn bi_tobool(_graph: &ExecGraph<'_>, _n: &str, vals: Vec<Value>) -> Result<Value> {
     to_boolean_value(vals.first())
 }
@@ -131,25 +85,32 @@ pub(super) fn bi_tobooleanornull(
 
 /// ADR-0497's `toBooleanList` add: the element-wise form of `toBoolean()`
 /// (unconvertible elements become null, never an error).
-pub(super) fn bi_tobooleanlist(
-    _graph: &ExecGraph<'_>,
-    _n: &str,
-    vals: Vec<Value>,
-) -> Result<Value> {
-    convert_list(&vals, ListProjection::Boolean)
+pub(super) fn bi_tobooleanlist(graph: &ExecGraph<'_>, _n: &str, vals: Vec<Value>) -> Result<Value> {
+    convert_list(graph, &vals, ListProjection::Boolean)
+}
+
+/// One `toStringList()` element: the `OrNull` spelling ([`render_or_null`])
+/// with one element exception — null renders in display form (`"null"`)
+/// instead of staying null. Every value without a string form becomes a
+/// null element, the `OrNull` element rule ADR-0175 records.
+fn to_string_element(graph: &ExecGraph<'_>, v: &Value) -> Result<Value> {
+    match v {
+        Value::Null => Ok(Value::String("null".into())),
+        other => render_or_null(graph, Some(other)),
+    }
 }
 
 /// The element projection a list conversion applies: `toIntegerList()`
 /// truncates to integers, `toFloatList()` widens to floats,
 /// `toBooleanList()` maps each element with the `toBoolean` rules, and
 /// `toStringList()` renders each element with the scalar `toString()`
-/// policy whose dialect `cypher_version` selects.
+/// policy.
 #[derive(Debug, PartialEq, Eq, Copy, Clone)]
 enum ListProjection {
     Integer,
     Float,
     Boolean,
-    String { cypher_version: Option<u32> },
+    String,
 }
 
 /// Shared body of `toIntegerList()`/`toFloatList()`/`toBooleanList()`/
@@ -157,121 +118,124 @@ enum ListProjection {
 /// VECTOR's coordinates are first normalised to FLOAT elements, so they
 /// always convert through FLOAT, as in Neo4j (ADR-0168); a list's elements
 /// are projected as they are by [`convert_element`].
-fn convert_list(vals: &[Value], projection: ListProjection) -> Result<Value> {
+fn convert_list(
+    graph: &ExecGraph<'_>,
+    vals: &[Value],
+    projection: ListProjection,
+) -> Result<Value> {
     let Some(value) = vals.first() else {
         return Ok(Value::Null);
     };
     if value.is_null() {
         return Ok(Value::Null);
     }
-    let coerce_float = |v: &Value| v.as_number().map(Value::Float).unwrap_or(Value::Null);
     let items: Cow<'_, [Value]> = match value {
         Value::List(xs) => Cow::Borrowed(xs.as_slice()),
-        Value::Vector { values, .. } => Cow::Owned(values.iter().map(coerce_float).collect()),
+        // The packed coordinates widen straight to the FLOAT values the
+        // per-`Value` coercion produced (ADR-0706) — one synthesized
+        // element per coordinate, no intermediate `Value` list beyond
+        // the projection's own input.
+        Value::Vector { coords, .. } => Cow::Owned(
+            (0..coords.len())
+                .map(|i| Value::Float(coords.coord_f64(i)))
+                .collect(),
+        ),
         _ => return Err(Error::ty("list conversion requires a list or vector")),
     };
     let converted = items
         .iter()
-        .map(|v| convert_element(v, projection))
-        .collect::<Vec<_>>();
+        .map(|v| convert_element(graph, v, projection))
+        .collect::<Result<Vec<_>>>()?;
     Ok(Value::List(converted.into()))
 }
 
 /// One list element of `toIntegerList()`/`toFloatList()`/`toBooleanList()`/
-/// `toStringList()`, converted with the scalar `OrNull` rules (ADR-0175,
-/// mirroring Neo4j's `CypherFunctions`, which routes every element through
-/// the `OrNull` paths): null stays null; a FLOAT element converts per
+/// `toStringList()`, converted with the scalar `OrNull` bodies
+/// ([`to_integer_value`]/[`to_float_value`]/[`to_boolean_value`]/
+/// [`to_string_element`]): Neo4j routes every element through the `OrNull`
+/// paths (ADR-0175), so the scalar bodies' type errors become null
+/// elements instead of raising — null stays null; a FLOAT converts per
 /// ADR-0168 ([`float_to_i64`]: NaN → 0, saturate, truncate toward zero); a
-/// STRING element parses with the same string parser as
-/// `toIntegerOrNull()`/`toFloatOrNull()`
-/// ([`integer_from_string`]/[`float_from_string`]) — a string that fails to
-/// parse, including an out-of-range numeric string, becomes a NULL element
-/// and never raises; a BOOLEAN element converts to 1/0 in `toIntegerList()`
-/// and to null in `toFloatList()`; `toBooleanList()` applies the
-/// `toBooleanOrNull()` element policy (a boolean or integer converts, a
-/// `'true'`/`'false'` string converts, anything else becomes null); every
-/// other element type coerces to null. `toStringList()` keeps the
-/// `toString()` element policy instead ([`to_string_element`]: containers
-/// and null render per dialect, a vector in its literal form).
-fn convert_element(v: &Value, projection: ListProjection) -> Value {
-    match (projection, v) {
-        (ListProjection::String { cypher_version }, v) => to_string_element(v, cypher_version),
-        (ListProjection::Boolean, v) => to_boolean_value(Some(v)).unwrap_or(Value::Null),
-        (_, Value::Null) => Value::Null,
-        (ListProjection::Integer, Value::Int(i)) => Value::Int(*i),
-        (ListProjection::Integer, Value::Float(f)) => Value::Int(float_to_i64(*f)),
-        (ListProjection::Integer, Value::Bool(b)) => Value::Int(i64::from(*b)),
-        (ListProjection::Integer, Value::String(s)) => match integer_from_string(s) {
-            IntegerString::InRange(i) => Value::Int(i),
-            IntegerString::OutOfRange | IntegerString::NotANumber => Value::Null,
-        },
-        (ListProjection::Float, Value::Float(f)) => Value::Float(*f),
-        (ListProjection::Float, Value::Int(i)) => Value::Float(*i as f64),
-        (ListProjection::Float, Value::String(s)) => {
-            float_from_string(s).map_or(Value::Null, Value::Float)
-        }
-        _ => Value::Null,
-    }
+/// BOOLEAN converts to 1/0 in `toIntegerList()` and to null in
+/// `toFloatList()`; a string that fails to parse, including an
+/// out-of-range numeric string, becomes a NULL element and never raises.
+///
+/// The string projection is the only fallible arm: the scalar numeric and
+/// boolean bodies raise only value-level errors, which the `OrNull` rule
+/// maps to null, while rendering a container can also refuse on the
+/// expression allocation cap (ADR-0463), which is not value-level and so
+/// propagates.
+fn convert_element(graph: &ExecGraph<'_>, v: &Value, projection: ListProjection) -> Result<Value> {
+    Ok(match projection {
+        ListProjection::String => to_string_element(graph, v)?,
+        ListProjection::Boolean => to_boolean_value(Some(v)).unwrap_or(Value::Null),
+        ListProjection::Integer => to_integer_value(Some(v)).unwrap_or(Value::Null),
+        ListProjection::Float => to_float_value(Some(v)).unwrap_or(Value::Null),
+    })
 }
 
 /// The one `toString()` value-level type error — raised when a value's type
-/// is not stringifiable in the statement's dialect.
+/// is not stringifiable in the statement's dialect (a byte array, the one
+/// such kind). The authored detail is the one core constant.
 fn tostring_type_error() -> Error {
-    Error::ty("InvalidArgumentValue: toString()")
+    Error::invalid_argument_value(relate_core::TOSTRING_TYPE_ERROR_DETAIL)
 }
 
-/// Shared body of `toString()`/`toStringOrNull()`: convert an optional
-/// value to its string form. Null and absent input yield `Value::Null`;
-/// only a non-convertible *type* errors, which the `OrNull` variant maps to
-/// null. `cypher_version` selects the dialect: CIP-271 (containers render
-/// in display form) is Cypher-25-only, while an explicit `CYPHER 5`
-/// preamble keeps the pre-CIP-271 contract (CIP-150) in which every
-/// container is non-stringifiable.
-fn to_string_value(v: Option<&Value>, cypher_version: Option<u32>) -> Result<Value> {
+/// The `toString()` spelling: null and absent input yield `Value::Null`;
+/// a value with no string form (a byte array, ADR-0327) raises the type
+/// error. Every `LIST` renders in display form, whatever spelling produced
+/// it — the value layer owns the policy (ADR-0688, on ADR-0448's
+/// principle). The rendering itself is [`render_text`].
+fn to_string_value(graph: &ExecGraph<'_>, v: Option<&Value>) -> Result<Value> {
+    match render_text(graph, v)? {
+        Rendered::Text(value) => Ok(value),
+        Rendered::NoStringForm => Err(tostring_type_error()),
+    }
+}
+
+/// The `OrNull` spelling, the one place the mapping lives: a value with no
+/// string form is null, while every error — a capacity refusal included —
+/// reaches the caller unchanged. `toStringOrNull()` and the
+/// `toStringList()` element arm both call it.
+fn render_or_null(graph: &ExecGraph<'_>, v: Option<&Value>) -> Result<Value> {
+    Ok(match render_text(graph, v)? {
+        Rendered::Text(value) => value,
+        Rendered::NoStringForm => Value::Null,
+    })
+}
+
+/// What rendering a value to text produced: its string form (or the null
+/// for null/absent input), or the one case with no string form.
+enum Rendered {
+    Text(Value),
+    NoStringForm,
+}
+
+/// The rendering both `toString()` spellings share: [`Rendered::NoStringForm`]
+/// is the one value without a string form (a byte array), so each spelling
+/// maps it — to the type error or to null — while every other error, a
+/// capacity refusal included, reaches the caller unchanged.
+///
+/// A container's display string is charged against the expression
+/// allocation cap (ADR-0463) before it is returned, so a result larger
+/// than the cap refuses instead of flowing on; scalar renderings are
+/// bounded by their value and carry no charge.
+fn render_text(graph: &ExecGraph<'_>, v: Option<&Value>) -> Result<Rendered> {
     let Some(v) = v else {
-        return Ok(Value::Null);
+        return Ok(Rendered::Text(Value::Null));
     };
-    // The one type error this function raises: `toString()` reports it,
-    // `toStringOrNull()` maps it to null.
-    let type_error = tostring_type_error;
-    let cypher5 = is_cypher5(cypher_version);
-    // The routing match is exhaustive over `Value`: a new variant fails
-    // compilation here instead of being deferred to a renderer's `Option`.
-    match v {
-        Value::Null => Ok(Value::Null),
-        // A byte array is a homogeneous LIST<INTEGER> (ADR-0327) and is
-        // rejected in every dialect.
-        Value::Bytes(_) => Err(type_error()),
-        // One arm for the container and graph-value vocabulary: CIP-271
-        // (Cypher 25) renders every one in display form — a temporal nested
-        // in any container renders at full precision (ADR-0448) — while the
-        // CYPHER-5 dialect keeps the pre-CIP-271 contract (CIP-150) and
-        // rejects it. The dialect test sits inside, so the vocabulary has
-        // one spelling.
-        Value::List(_)
-        | Value::Map(_)
-        | Value::Node(_)
-        | Value::Relationship(_)
-        | Value::Path(_) => {
-            if cypher5 {
-                Err(type_error())
-            } else {
-                Ok(Value::String(v.to_display_string().into()))
-            }
+    match classify_value_text(v) {
+        ValueText::Scalar(text) => Ok(Rendered::Text(Value::String(text))),
+        // The container and graph-value vocabulary renders in display
+        // form — a temporal nested in any of them at full precision
+        // (ADR-0448) — so the vocabulary has one spelling.
+        ValueText::Container => {
+            let text = v.to_display_string();
+            graph.charge_expression(relate_core::str_logical_bytes(&text))?;
+            Ok(Rendered::Text(Value::String(text.into())))
         }
-        // A Vector renders in its literal form — the one scalar outside
-        // the shared renderer's acceptance set. Every dialect renders it.
-        Value::Vector { .. } => Ok(Value::String(v.to_cypher_literal().into())),
-        // A STRING passes through as the same shared payload (no copy).
-        Value::String(s) => Ok(Value::String(Arc::clone(s))),
-        // Every other scalar renders through the one display policy
-        // (temporals at full precision, ADR-0448).
-        Value::Bool(_)
-        | Value::Int(_)
-        | Value::Float(_)
-        | Value::Temporal(_)
-        | Value::Point(_)
-        | Value::Uuid(_) => Ok(Value::String(super::render_accepted_scalar(v))),
+        ValueText::Null => Ok(Rendered::Text(Value::Null)),
+        ValueText::Bytes => Ok(Rendered::NoStringForm),
     }
 }
 
@@ -303,8 +267,8 @@ fn to_integer_value(v: Option<&Value>) -> Result<Value> {
         // is 1); the list projection already does the same for elements.
         Some(Value::Bool(b)) => Value::Int(i64::from(*b)),
         Some(Value::String(s)) => match integer_from_string(s) {
-            IntegerString::InRange(i) => Value::Int(i),
-            IntegerString::OutOfRange => {
+            Some(DecimalInteger::InRange(i)) => Value::Int(i),
+            Some(DecimalInteger::OutOfRange) => {
                 // Live Neo4j 2026.10.1 raises CypherTypeException here —
                 // 22003 under the TypeError class (ADR-0565) — unlike the
                 // integer-argument range sites, whose 22N03 is the
@@ -317,7 +281,7 @@ fn to_integer_value(v: Option<&Value>) -> Result<Value> {
                     string::trim_java(s)
                 )));
             }
-            IntegerString::NotANumber => Value::Null,
+            None => Value::Null,
         },
         Some(Value::Null) | None => Value::Null,
         _ => return Err(Error::invalid_argument_value("toInteger()")),

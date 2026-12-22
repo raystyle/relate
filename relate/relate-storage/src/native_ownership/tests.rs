@@ -111,59 +111,15 @@ fn reset_refuses_ambiguous_empty_legacy_wal_without_marking_it() {
 fn offline_adoption_recovers_pre_adr_snapshot_and_wal_without_lock_files() {
     // Captured from origin/main (615306d), before ADR-0097 introduced
     // typed marker files. Ada is checkpointed at LSN 1; Bob is WAL-only.
-    let fixture =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pre_adr0084_default_wal");
-    let names = |path: &Path| {
-        let mut names: Vec<_> = std::fs::read_dir(path)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect();
-        names.sort();
-        names
-    };
-    assert_eq!(names(&fixture), ["graph.json", "manifest.json", "wal"]);
-    assert_eq!(names(&fixture.join("wal")), ["00000001.log"]);
-    assert!(!fixture.join(LOCK_MARKER).exists());
-    assert!(!fixture.join("wal").join(LOCK_MARKER).exists());
-    let manifest = std::fs::read(fixture.join("manifest.json")).unwrap();
-    let snapshot = std::fs::read(fixture.join("graph.json")).unwrap();
-    let frames = std::fs::read(fixture.join("wal/00000001.log")).unwrap();
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&manifest).unwrap(),
-        serde_json::json!({"codec": "json", "checkpoint_lsn": 1, "commit_ts": 1})
-    );
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&snapshot).unwrap()["nodes"],
-        serde_json::json!([{"id": 0, "labels": ["Person"],
-                "properties": {"age": 37, "name": "Ada"}}])
-    );
-    assert_eq!(&frames[..8], crate::wal::MAGIC);
-    let mut offset = 8;
-    for (lsn, id, name, age) in [(1, 0, "Ada", 37), (2, 1, "Bob", 42)] {
-        let crc = u32::from_le_bytes(frames[offset..offset + 4].try_into().unwrap());
-        let len = u32::from_le_bytes(frames[offset + 4..offset + 8].try_into().unwrap());
-        offset += 8;
-        let payload = &frames[offset..offset + len as usize];
-        assert_eq!(crc32fast::hash(payload), crc, "legacy WAL frame CRC");
-        let record: serde_json::Value = serde_json::from_slice(payload).unwrap();
-        assert_eq!(
-            record,
-            serde_json::json!({"lsn": lsn, "commit_ts": lsn,
-                    "ops": [{"op": "CreateNode", "id": id, "labels": ["Person"],
-                        "properties": {"age": {"t": "int", "v": age},
-                            "name": {"t": "string", "v": name}}}]})
-        );
-        offset += len as usize;
-    }
-    assert_eq!(offset, frames.len(), "no unverified WAL tail");
+    let (manifest, snapshot, frames) = legacy_fixture::verified_pre_adr0084_bytes();
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("legacy");
     let wal_path = root.join("wal/00000001.log");
-    std::fs::create_dir_all(root.join("wal")).unwrap();
-    std::fs::write(root.join("manifest.json"), &manifest).unwrap();
-    std::fs::write(root.join("graph.json"), &snapshot).unwrap();
-    std::fs::write(&wal_path, &frames).unwrap();
+    // The one fixture materializer (ADR-0738's test kit): the byte
+    // reads above feed this test's own verification and stability
+    // asserts, the build itself is shared.
+    super::marker_adoption::tests::materialize_pre_adr0084_store(&root);
 
     for result in [
         parse_uri(root.to_str().unwrap()).map(|_| ()),
@@ -199,32 +155,32 @@ fn offline_adoption_recovers_pre_adr_snapshot_and_wal_without_lock_files() {
     assert_eq!(restored.live_node_count(), 2);
     assert_eq!(
         restored.node(0).unwrap(),
-        relate_core::Node {
-            id: 0,
-            labels: vec!["Person".into()].into(),
-            properties: relate_core::PropertyMap::share(std::collections::BTreeMap::from([
+        relate_core::Node::new(
+            0,
+            vec!["Person".into()].into(),
+            relate_core::PropertyMap::share(std::collections::BTreeMap::from([
                 ("age".into(), relate_core::Value::Int(37)),
                 ("name".into(), relate_core::Value::String("Ada".into())),
-            ])),
-        }
+            ]))
+        )
     );
     assert_eq!(
         restored.node(1).unwrap(),
-        relate_core::Node {
-            id: 1,
-            labels: vec!["Person".into()].into(),
-            properties: relate_core::PropertyMap::share(std::collections::BTreeMap::from([
+        relate_core::Node::new(
+            1,
+            vec!["Person".into()].into(),
+            relate_core::PropertyMap::share(std::collections::BTreeMap::from([
                 ("age".into(), relate_core::Value::Int(42)),
                 ("name".into(), relate_core::Value::String("Bob".into())),
-            ])),
-        }
+            ]))
+        )
     );
     drop((restored, replayed, target));
     // Migration rewrote the snapshot at the current format: graph.json
-    // carries `value_encoding` 2 and the WAL is a single fresh segment.
+    // carries `value_encoding` 4 and the WAL is a single fresh segment.
     let migrated: serde_json::Value =
         serde_json::from_slice(&std::fs::read(root.join("graph.json")).unwrap()).unwrap();
-    assert_eq!(migrated["value_encoding"], 2);
+    assert_eq!(migrated["value_encoding"], 4);
     assert_eq!(migrated["nodes"].as_array().unwrap().len(), 2);
     assert!(!wal_path.exists());
     assert_eq!(
@@ -263,10 +219,14 @@ fn offline_adoption_checks_ownership_evidence_and_other_nested_owners() {
     std::fs::remove_file(wal.join("graph.json")).unwrap();
     let child = wal.join("nested.rl");
     std::fs::write(&child, b"independent bundle").unwrap();
-    assert!(matches!(
-        adopt_native_default_wal(&root),
-        Err(Error::Storage(_))
-    ));
+    let adopt_err = adopt_native_default_wal(&root).unwrap_err();
+    assert!(
+        matches!(
+            adopt_err,
+            Error::Storage(ref msg) if msg.starts_with("offline adoption refuses nested .rl bundle ")
+        ),
+        "{adopt_err}"
+    );
     assert!(!root.join(LOCK_MARKER).exists());
     assert!(!wal.join(LOCK_MARKER).exists());
     assert_eq!(std::fs::read(child).unwrap(), b"independent bundle");
@@ -322,7 +282,7 @@ fn legacy_root_with_typed_direct_wal_opens_then_reset_migrates_root() {
     std::fs::create_dir(root.join("wal")).unwrap();
     std::fs::write(root.join(LOCK_MARKER), b"").unwrap();
     std::fs::write(root.join("wal").join(LOCK_MARKER), WAL_ROLE).unwrap();
-    let (resolved, wal, owner) = lease(&root, &root.join("wal")).unwrap();
+    let (resolved, wal, owner) = lease_adopting(&root, &root.join("wal")).unwrap();
     assert_eq!(
         read_locked(owner.root_file(), &resolved.join(LOCK_MARKER)),
         b""
@@ -332,7 +292,7 @@ fn legacy_root_with_typed_direct_wal_opens_then_reset_migrates_root() {
         WAL_ROLE
     );
     drop(owner);
-    drop(lease(&root, &root.join("wal")).unwrap());
+    drop(lease_adopting(&root, &root.join("wal")).unwrap());
     assert!(parse_uri(root.to_str().unwrap()).is_err());
     assert_eq!(std::fs::read(root.join(LOCK_MARKER)).unwrap(), b"");
     assert_eq!(
@@ -374,7 +334,7 @@ fn markerless_root_with_evidence_adopts_empty_marker_beside_typed_wal() {
     std::fs::write(missing.join("manifest.json"), b"root evidence").unwrap();
     std::fs::create_dir(missing.join("wal")).unwrap();
     std::fs::write(missing.join("wal").join(LOCK_MARKER), WAL_ROLE).unwrap();
-    drop(lease(&missing, &missing.join("wal")).unwrap());
+    drop(lease_adopting(&missing, &missing.join("wal")).unwrap());
     assert_eq!(std::fs::read(missing.join(LOCK_MARKER)).unwrap(), b"");
     assert_eq!(
         std::fs::read(missing.join("wal").join(LOCK_MARKER)).unwrap(),
@@ -397,32 +357,6 @@ fn reset_refuses_a_wal_aliasing_its_own_root() {
 }
 
 #[test]
-fn wal_segment_magic_evidence_admits_both_readable_magics() {
-    // ADR-0120 §4 / ADR-0090: ownership admission and the WAL scanner share
-    // the registry's one readable-magic classification (ADR-0127 Decision
-    // 5), so an `MDBWAL02` segment is WAL evidence exactly like `MDBWAL01`,
-    // and a still-future magic is not.
-    for (magic, adopts) in [
-        (crate::wal::MAGIC, true),
-        (crate::version::wal::ONTOLOGY_MAGIC, true),
-        (b"MDBWAL03", false),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("legacy");
-        let wal = root.join("wal");
-        std::fs::create_dir_all(&wal).unwrap();
-        std::fs::write(root.join("manifest.json"), b"root evidence").unwrap();
-        std::fs::write(wal.join("00000001.log"), magic).unwrap();
-        let result = adopt_native_default_wal(&root);
-        if adopts {
-            result.unwrap();
-        } else {
-            assert!(matches!(result, Err(Error::Storage(_))), "{result:?}");
-        }
-    }
-}
-
-#[test]
 fn segment_magic_cannot_upgrade_a_disjoint_untyped_wal_or_same_directory_root() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("root");
@@ -441,7 +375,7 @@ fn segment_magic_cannot_upgrade_a_disjoint_untyped_wal_or_same_directory_root() 
         std::fs::read(wal.join("00000001.log")).unwrap(),
         crate::wal::MAGIC
     );
-    assert!(matches!(lease(&wal, &wal), Err(Error::Storage(_))));
+    assert!(matches!(lease_adopting(&wal, &wal), Err(Error::Storage(_))));
     assert!(!wal.join(LOCK_MARKER).exists());
 }
 
@@ -585,11 +519,23 @@ fn typed_wal_with_root_evidence_and_unknown_roles_fail_without_rewriting_marker(
 // The reset-refusal and reset-process arcs: sibling files keeping this
 // module under the no-1k-line rule (LABS-311). Each shares this file's
 // imports and helpers through `use super::*`.
+#[path = "tests_adoption.rs"]
+mod adoption;
+
 #[path = "tests_reset_refusal.rs"]
 mod reset_refusal;
 
 #[path = "tests_reset_process.rs"]
 mod reset_process;
+
+#[path = "tests_preflight.rs"]
+mod preflight;
+
+#[path = "tests_segment_magic.rs"]
+mod segment_magic;
+
+#[path = "tests_legacy_fixture.rs"]
+mod legacy_fixture;
 
 #[test]
 fn native_writable_files_retain_both_leases_after_vfs_and_target_drop() {
@@ -901,14 +847,19 @@ mod native_tests {
         for existing_lock in [false, true] {
             let wal = dir.path().join(format!("disjoint-wal-{existing_lock}"));
             let mut marker_inode = None;
-            let error = lease_with(&root, &wal, || {
-                // Between both preflights and final-component creation.
-                fs::create_dir(&wal).unwrap();
-                if existing_lock {
-                    fs::write(wal.join(LOCK_MARKER), b"").unwrap();
-                    marker_inode = Some(fs::metadata(wal.join(LOCK_MARKER)).unwrap().ino());
-                }
-            })
+            let error = lease_with(
+                &root,
+                &wal,
+                || {
+                    // Between both preflights and final-component creation.
+                    fs::create_dir(&wal).unwrap();
+                    if existing_lock {
+                        fs::write(wal.join(LOCK_MARKER), b"").unwrap();
+                        marker_inode = Some(fs::metadata(wal.join(LOCK_MARKER)).unwrap().ino());
+                    }
+                },
+                LeaseAdmit::AdoptOrCreate,
+            )
             .err()
             .unwrap();
             assert!(matches!(error, Error::Storage(_)), "{error}");
@@ -954,11 +905,44 @@ mod native_tests {
         let marker = wal.join(LOCK_MARKER);
         fs::write(&marker, DirectoryRole::Wal.marker()).unwrap();
         let owner = NativeVfs::lock_regular_file(&marker).unwrap();
-        let error = lease(&root, &wal).err().unwrap();
+        let error = lease_adopting(&root, &wal).err().unwrap();
         assert!(matches!(error, Error::Locked(_)), "{error}");
         assert!(!root.join(LOCK_MARKER).exists());
         assert_eq!(fs::read(&marker).unwrap(), DirectoryRole::Wal.marker());
         drop(owner);
-        drop(lease(&root, &wal).unwrap());
+        drop(lease_adopting(&root, &wal).unwrap());
+    }
+
+    #[test]
+    fn lease_build_unlocks_on_drop_and_transfers_to_writer_and_shared_leases() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let wal = dir.path().join("wal");
+        let (_, root_lock) = NativeVfs::lock_directory_shared(&root, LOCK_MARKER).unwrap();
+        let (_, wal_lock) = NativeVfs::lock_directory_shared(&wal, LOCK_MARKER).unwrap();
+        let held = LeaseBuild::from_root(root_lock);
+        assert!(held.wal_file().is_none());
+        let held = held.with_wal(wal_lock);
+        assert!(held.wal_file().is_some());
+        drop(held);
+
+        let (_, root_ex) = NativeVfs::lock_directory(&root, LOCK_MARKER).unwrap();
+        let (_, wal_ex) = NativeVfs::lock_directory(&wal, LOCK_MARKER).unwrap();
+        drop((root_ex, wal_ex));
+
+        let (_, root_lock) = NativeVfs::lock_directory_shared(&root, LOCK_MARKER).unwrap();
+        let (_, wal_lock) = NativeVfs::lock_directory_shared(&wal, LOCK_MARKER).unwrap();
+        let held = LeaseBuild::from_root(root_lock).with_wal(wal_lock);
+        let shared_lease = held.into_shared_lease();
+        let writer = take_writer_lease(&root, &wal).unwrap();
+        drop((writer, shared_lease));
+
+        let (_, root_lock) = NativeVfs::lock_directory_shared(&root, LOCK_MARKER).unwrap();
+        let held = LeaseBuild::from_root(root_lock);
+        let writer = take_writer_lease(&root, &root).unwrap();
+        let writer_lease = held.into_writer_lease(writer);
+        assert!(take_writer_lease(&root, &root).is_err());
+        drop(writer_lease);
+        drop(take_writer_lease(&root, &root).unwrap());
     }
 }

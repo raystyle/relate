@@ -32,6 +32,28 @@ pub(crate) fn is_prefix(entries: &BTreeMap<String, u32>, path: &str) -> bool {
     entries.keys().any(|key| key.starts_with(&prefix))
 }
 
+/// The directory family at `path`: the bare entry plus every
+/// `<path>/`-prefixed key, each WITH its suffix under the family (the
+/// bare entry's suffix is empty) — the family rename's own decision:
+/// it composes the new name from the suffix. (The family *removal*
+/// selects through `relate_storage::Removal` like every backend; only
+/// the rename needs the suffix.)
+pub(crate) fn family_keys(entries: &BTreeMap<String, u32>, path: &str) -> Vec<(String, String)> {
+    let prefix = format!("{path}/");
+    entries
+        .keys()
+        .filter(|key| path.is_empty() || key.as_str() == path || key.starts_with(&prefix))
+        .map(|key| {
+            let suffix = if path.is_empty() || key.as_str() == path {
+                String::new()
+            } else {
+                key[prefix.len()..].to_string()
+            };
+            (key.clone(), suffix)
+        })
+        .collect()
+}
+
 pub(crate) fn check_path(path: &str) -> relate::Result<()> {
     let ok = !path.is_empty()
         && !path.contains('\0')

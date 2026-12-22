@@ -13,16 +13,16 @@
 
 use std::collections::BTreeMap;
 
+use super::kernels::with_kernels_disabled;
 use super::test_support::{
-    agg_eval_rows, agg_fn, agg_fn_over, assert_crossing_element, assert_crossing_row,
-    assert_expression_cap, group_with_vals, group_with_xs, try_exec_cypher,
+    agg_eval_rows, agg_fn, agg_fn_over, assert_charge_partition, assert_crossing_element,
+    assert_crossing_row, assert_expression_cap, distinct_fn, group_with_vals, group_with_xs,
+    try_exec_cypher,
 };
 use crate::graph::Graph;
 use crate::overlay::ExecGraph;
 use relate_core::Value;
-use relate_ir::{classify_aggregate, Expr, SINGLE_INPUT_AGGREGATES};
-
-use crate::eval::StreamFold;
+use relate_ir::Expr;
 
 /// A non-retaining aggregate keeps constant-size state: the group's row
 /// count never reaches the expression budget. Every kind in the canonical
@@ -35,23 +35,7 @@ use crate::eval::StreamFold;
 /// allocator's lap.
 #[test]
 fn only_retaining_aggregates_charge_per_row() {
-    let cap = 1_024;
-    let mut g = Graph::default();
-    g.configure_expression_memory_limit(Some(cap));
-    let graph = ExecGraph::read(&g);
-    let group = group_with_xs(&(0..100_000).collect::<Vec<_>>());
-    let names = ["count"]
-        .into_iter()
-        .chain(SINGLE_INPUT_AGGREGATES.iter().copied());
-    for name in names {
-        let kind = classify_aggregate(name).expect("the table names aggregate kinds");
-        let result = agg_eval_rows(&graph, &group, &agg_fn(name), &BTreeMap::new(), None);
-        if StreamFold::for_kind(kind).is_some() {
-            result.unwrap_or_else(|error| panic!("{name} streams, yet refused: {error}"));
-        } else {
-            assert_expression_cap(&result.unwrap_err(), cap);
-        }
-    }
+    assert_charge_partition("plain", 1_024, agg_fn);
 }
 
 /// A DISTINCT call that has a streaming accumulator keeps no operand per
@@ -60,23 +44,10 @@ fn only_retaining_aggregates_charge_per_row() {
 /// (which retains its operands) crosses.
 #[test]
 fn distinct_streaming_aggregates_retain_no_operands() {
-    let cap = 64 * 1_024;
-    let mut g = Graph::default();
-    g.configure_expression_memory_limit(Some(cap));
-    let graph = ExecGraph::read(&g);
-    let group = group_with_xs(&(0..100_000).collect::<Vec<_>>());
-    let distinct = |name: &str| Expr::Function {
-        name: name.into(),
-        distinct: true,
-        args: vec![Expr::Variable("x".into())],
-    };
-    for name in ["count", "sum", "avg", "stDev", "min", "max"] {
-        agg_eval_rows(&graph, &group, &distinct(name), &BTreeMap::new(), None)
-            .unwrap_or_else(|error| panic!("{name}(DISTINCT) streams, yet refused: {error}"));
-    }
-    let error =
-        agg_eval_rows(&graph, &group, &distinct("collect"), &BTreeMap::new(), None).unwrap_err();
-    assert_expression_cap(&error, cap);
+    // Both halves of the partition: a stream-folding kind keeps only its
+    // seen-set under DISTINCT, while a retaining kind (`collect`) keeps its
+    // distinct operands and refuses.
+    assert_charge_partition("DISTINCT", 64 * 1_024, distinct_fn);
 }
 
 /// A DISTINCT call folds only first-seen operands through its seen-set, so
@@ -91,23 +62,17 @@ fn distinct_state_is_proportional_to_distinct_values() {
     g.configure_expression_memory_limit(Some(cap));
     let graph = ExecGraph::read(&g);
     let few = group_with_xs(&(0..200_000).map(|i| i % 10).collect::<Vec<_>>());
-    let distinct = |name: &str| Expr::Function {
-        name: name.into(),
-        distinct: true,
-        args: vec![Expr::Variable("x".into())],
-    };
-    let counted = agg_eval_rows(&graph, &few, &distinct("count"), &BTreeMap::new(), None)
+    let counted = agg_eval_rows(&graph, &few, &distinct_fn("count"), &BTreeMap::new())
         .expect("ten distinct values fit the cap");
     assert_eq!(counted, Value::Int(10));
-    let collected = agg_eval_rows(&graph, &few, &distinct("collect"), &BTreeMap::new(), None)
+    let collected = agg_eval_rows(&graph, &few, &distinct_fn("collect"), &BTreeMap::new())
         .expect("ten distinct values fit the cap");
     assert!(matches!(collected, Value::List(items) if items.len() == 10));
-    let error =
-        agg_eval_rows(&graph, &few, &agg_fn("collect"), &BTreeMap::new(), None).unwrap_err();
+    let error = agg_eval_rows(&graph, &few, &agg_fn("collect"), &BTreeMap::new()).unwrap_err();
     assert_expression_cap(&error, cap);
     let many = group_with_xs(&(0..200_000).collect::<Vec<_>>());
     let error =
-        agg_eval_rows(&graph, &many, &distinct("collect"), &BTreeMap::new(), None).unwrap_err();
+        agg_eval_rows(&graph, &many, &distinct_fn("collect"), &BTreeMap::new()).unwrap_err();
     assert_expression_cap(&error, cap);
 }
 
@@ -142,7 +107,7 @@ fn retaining_folds_keep_the_exact_cumulative_charge() {
     let graph = ExecGraph::read(&g);
     // The shared operand passes: the row still holds the payload, so the
     // exact walk is one `Arc` count read per row — the O(1) common case.
-    let collected = agg_eval_rows(&graph, &shared, &agg_fn("collect"), &BTreeMap::new(), None)
+    let collected = agg_eval_rows(&graph, &shared, &agg_fn("collect"), &BTreeMap::new())
         .expect("a shared operand charges nothing per row");
     assert!(matches!(collected, Value::List(items) if items.len() == 100));
     // The retaining `collect` over constructed operands refuses through
@@ -163,7 +128,6 @@ fn retaining_folds_keep_the_exact_cumulative_charge() {
                 }]),
             ),
             &BTreeMap::new(),
-            None,
         )
     };
     assert_expression_cap(&constructed_over("collect").unwrap_err(), cap);
@@ -305,7 +269,7 @@ const TWO_HOP_COLLECT: &str = "MATCH (a:A)-[:E]->(m:M)-[:E]->(b:B) RETURN size(c
 /// on this shape); the pin bounds the overshoot at one landed row.
 #[test]
 fn an_aggregating_group_is_capped_by_its_running_total() {
-    let cap = 64_000;
+    let cap = 50_000;
     let mut g = two_hop_fan(4_000, 12);
     g.configure_expression_memory_limit(Some(cap));
     let error = try_exec_cypher(&g, TWO_HOP_COLLECT)
@@ -318,14 +282,19 @@ fn an_aggregating_group_is_capped_by_its_running_total() {
     assert_crossing_row(used, cap, 16);
 }
 
-/// LABS-781 end to end at the default cap: a three-hop pattern over a
-/// tiny shared-middle graph (50 x 50 x 1200 = 3M rows) feeds one
+/// LABS-781 end to end near the default cap: a three-hop pattern over a
+/// tiny shared-middle graph (50 x 50 x 2000 = 5M rows) feeds one
 /// aggregate group; every landed row retains its value buffer, so the
-/// running total crosses the 256 MiB default cap mid-population and the
-/// refusal reports the crossing row — not the multi-gigabyte whole-group
-/// figure the fold-time pre-charge produced on the wire repro.
+/// running total crosses the 200 MB cap mid-population and the refusal
+/// reports the crossing row — not the multi-gigabyte whole-group figure
+/// the fold-time pre-charge produced on the wire repro. The pin runs at
+/// a configured 200 MB rather than the 256 MiB default because ADR-0904's
+/// 32-byte `Value` moves the default-cap crossing onto a group-buffer
+/// reserve doubling (a ~96 MiB charge step), which the one-row overshoot
+/// bound cannot straddle; the running-total and crossing-row contract is
+/// what is pinned, and it is cap-agnostic.
 #[test]
-fn an_aggregating_group_populated_by_a_large_pattern_scan_refuses_near_the_default_cap() {
+fn an_aggregating_group_populated_by_a_large_pattern_scan_refuses_near_the_cap() {
     let builder = crate::exec::test_support::Builder::new();
     let a = builder.anon(&["A"]);
     let m1s: Vec<_> = (0..50)
@@ -341,24 +310,24 @@ fn an_aggregating_group_populated_by_a_large_pattern_scan_refuses_near_the_defau
             builder.rel(*m1, *m2, "E", &[]);
         }
     }
-    let bs: Vec<_> = (0..1_200).map(|_| builder.anon(&["B"])).collect();
+    let bs: Vec<_> = (0..2_000).map(|_| builder.anon(&["B"])).collect();
     for m2 in &m2s {
         for b in &bs {
             builder.rel(*m2, *b, "E", &[]);
         }
     }
-    let g = builder.done();
+    let mut g = builder.done();
+    g.configure_expression_memory_limit(Some(200_000_000));
     let error = try_exec_cypher(
         &g,
         "MATCH (a:A)-[:E]->(m1:M1)-[:E]->(m2:M2)-[:E]->(b:B) RETURN size(collect(b)) AS c",
     )
     .err()
-    .expect("a group over the default cap must be refused while it populates");
-    let cap = crate::memory::EXPRESSION_BUDGET_BYTES;
+    .expect("a group over the cap must be refused while it populates");
+    let cap = 200_000_000;
     let used = assert_expression_cap(&error, cap);
-    // Small overshoot at the 256 MiB cap: one landed row (a generous
-    // 8-binding figure bounds this shape's narrow rows), never the
-    // whole group.
+    // Small overshoot: one landed row (a generous 8-binding figure bounds
+    // this shape's narrow rows), never the whole group.
     assert_crossing_row(used, cap, 8);
 }
 
@@ -463,17 +432,7 @@ fn a_streaming_fold_group_table_is_capped_by_its_running_total() {
 fn a_one_hop_fold_served_grouped_count_is_capped_by_its_keys_running_total() {
     let cap = 50_000;
     let pad = "p".repeat(2_000);
-    let builder = crate::exec::test_support::Builder::new();
-    for i in 0..40 {
-        let a = builder.prop_node(
-            &format!("a{i}"),
-            &["A"],
-            &[("name", Value::String(format!("n{i}").into()))],
-        );
-        let b = builder.node(&format!("b{i}"), &["B"]);
-        builder.edge(a, b);
-    }
-    let mut g = builder.done();
+    let mut g = crate::exec::test_support::named_a_to_b_pairs(40);
     g.configure_expression_memory_limit(Some(cap));
     let query = format!("MATCH (a:A)-[:E]->(b:B) RETURN a.name + '{pad}' AS k, count(*) AS c");
     let error = try_exec_cypher(&g, &query)
@@ -505,17 +464,7 @@ fn a_one_hop_fold_served_grouped_count_is_capped_by_its_keys_running_total() {
 fn a_fold_served_distinct_count_is_capped_by_its_running_total() {
     let cap = 50_000;
     let pad = "p".repeat(2_000);
-    let builder = crate::exec::test_support::Builder::new();
-    for i in 0..40 {
-        let a = builder.prop_node(
-            &format!("a{i}"),
-            &["A"],
-            &[("name", Value::String(format!("n{i}").into()))],
-        );
-        let b = builder.node(&format!("b{i}"), &["B"]);
-        builder.edge(a, b);
-    }
-    let mut g = builder.done();
+    let mut g = crate::exec::test_support::named_a_to_b_pairs(40);
     g.configure_expression_memory_limit(Some(cap));
     let query = format!("MATCH (a:A)-[:E]->(b:B) RETURN count(DISTINCT a.name + '{pad}') AS c");
     let error = try_exec_cypher(&g, &query)
@@ -527,6 +476,32 @@ fn a_fold_served_distinct_count_is_capped_by_its_running_total() {
     // largest key this pin constructs.
     let one_landing = relate_core::str_logical_bytes(&format!("n39{pad}"));
     assert_crossing_element(used, cap, one_landing);
+}
+
+/// The path fold's keyless seed group lands through the same charge a
+/// row-loop landing pays: the map entry and key half *and* the per-group
+/// seats buffer. A cap equal to the entry-and-key figure alone (what the
+/// seed paid before it billed the seats buffer) must refuse the seed when
+/// nothing matched.
+#[test]
+fn a_path_fold_keyless_seed_bills_its_seats_buffer_like_a_landing() {
+    let builder = crate::exec::test_support::Builder::new();
+    builder.node("a0", &["A"]);
+    let mut g = builder.done();
+    let entry_and_key = crate::workspace::group_entry_insert_delta(0, &[])
+        + crate::workspace::value_buffer_bytes(0);
+    g.configure_expression_memory_limit(Some(entry_and_key));
+    // The two-hop tally fold takes this shape first (ADR-0693); stand the
+    // kernels down so the path fold's seed is the one under test.
+    let error = with_kernels_disabled(|| {
+        try_exec_cypher(
+            &g,
+            "MATCH (a:A)-[:E]->(:M)-[:E]->(b:B) RETURN count(*) AS c",
+        )
+    })
+    .err()
+    .expect("the seed's seats buffer must cross a cap sized to the entry alone");
+    assert_expression_cap(&error, entry_and_key);
 }
 
 /// LABS-781 (security round, folded from the bindings session's
@@ -641,4 +616,24 @@ fn an_aggregating_group_under_the_cap_completes() {
     let result = try_exec_cypher(&g, TWO_HOP_COLLECT).expect("a group under the cap completes");
     assert_eq!(result.rows.len(), 1);
     assert_eq!(result.rows[0][0], Value::Int(48_000));
+}
+
+/// The keyless landing bills nothing per row beyond the seed: a streaming
+/// keyless aggregate over 20,000 rows passes a 4 KiB cap that 20,000 new
+/// groups (the per-row cost of a table keyed per row) would cross by orders
+/// of magnitude.
+#[test]
+fn a_keyless_landing_bills_no_group_per_row() {
+    let builder = crate::exec::test_support::Builder::new();
+    for i in 0..20_000_i64 {
+        builder.prop_node(&format!("p{i}"), &["P"], &[("v", Value::Int(i))]);
+    }
+    let mut g = builder.done();
+    g.configure_expression_memory_limit(Some(4 * 1_024));
+    let r = with_kernels_disabled(|| {
+        try_exec_cypher(&g, "MATCH (n:P) RETURN max(n.v) AS m, sum(n.v) AS s")
+    })
+    .expect("a keyless group lands its rows in one group, billing no group per row");
+    assert_eq!(r.rows.len(), 1);
+    assert_eq!(r.rows[0][0], Value::Int(19_999));
 }

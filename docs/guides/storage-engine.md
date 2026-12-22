@@ -1,14 +1,14 @@
 # Storage Engine
 
 The matcher runs on an **in-memory** labeled property graph (interned records,
-typed CSR, MVCC). Disk is for crash recovery, not for scanning.
+typed adjacency chunks, MVCC). Disk is for crash recovery, not for scanning.
 
 There is **one** write path ([ADR-0014](https://github.com/relatedb/relate/blob/main/docs/adr/0014-single-wal-write-path.md)):
 
 1. **Open** — load one snapshot codec from the directory and validate its
-   format version (Parquet manifest `format_version` 1–4, where 4 marks a
+   format version (Parquet manifest `format_version` 1–10, where 4, 6, 8 and 10 mark a
    manifest selecting the store's immutable ontology object; JSON
-   `value_encoding` absent, 2 or 3, where 3 is encoding 2 plus the inline
+   `value_encoding` absent or 2–5, where 3 and 5 add the inline
    ontology document, `read_only` false) before WAL recovery
    ([ADR-0114](https://github.com/relatedb/relate/blob/main/docs/adr/0114-wal-recovery-rejects-undecodable-records.md),
    [ADR-0120](https://github.com/relatedb/relate/blob/main/docs/adr/0120-ontology-document-persistence.md)),
@@ -37,7 +37,7 @@ Mixing `graph.json` with Parquet shards is an error. A mismatched
 |-------|---------------------------|---------------------|------------|
 | **parquet** (default; requires the `parquet` feature) | omit flag, `--snapshot-format parquet`, or `RELATE_SNAPSHOT_FORMAT=parquet` | `manifest.json`, `nodes/{lo}-{hi}.parquet`, `relationships/…` | Rewrite dirty id windows ([ADR-0022](https://github.com/relatedb/relate/blob/main/docs/adr/0022-id-window-checkpoint-shards.md)) |
 | **json** (default without the `parquet` feature) | `--snapshot-format json` or `RELATE_SNAPSHOT_FORMAT=json` | `manifest.json`, `graph.json` | Full rewrite of GraphData |
-| **markdown** ([ADR-0406](https://github.com/relatedb/relate/blob/main/docs/adr/0406-markdown-vault-snapshot-codec.md)) | `--snapshot-format markdown` or `RELATE_SNAPSHOT_FORMAT=markdown` — an empty directory becomes the vault root | One `Label/name.md` per node (frontmatter properties, body text, `[[wikilinks]]`), regenerated `index.md`/`log.md` views, and a `.cypherlite/` engine sidecar (manifest, WAL, journal) | Rewrite changed guarded files, regenerate views wholesale; hand edits made while the database was closed are picked up at the next open — see the [Obsidian vault guide](obsidian-vault.md) |
+| **markdown** ([ADR-0406](https://github.com/relatedb/relate/blob/main/docs/adr/0406-markdown-vault-snapshot-codec.md)) | `--snapshot-format markdown` or `RELATE_SNAPSHOT_FORMAT=markdown` — an empty directory becomes the vault root | One `Label/name.md` per node (frontmatter properties, body text, `[[wikilinks]]`), regenerated `index.md`/`log.md` views, and a `.relate/` engine sidecar (manifest, WAL, journal) | Rewrite changed guarded files, regenerate views wholesale; hand edits made while the database was closed are picked up at the next open — see the [Obsidian vault guide](obsidian-vault.md) |
 | **`:memory:`** | URI `:memory:` | In-process `MemoryVfs` + WAL | Process-ephemeral; no OS files. Automatic checkpoints only recycle the WAL; an explicit `checkpoint()` writes an in-process snapshot |
 
 The durable forms — Parquet for machine efficiency, JSON for readable
@@ -46,15 +46,15 @@ single-file `.rl` bundle — are compared in the
 [storage formats reference](../reference/storage-formats.md).
 
 Every codec's checkpoint also rewrites the store's **schema text mirror**
-under `.cypherlite/schema/` (ADR-0481) — the graph type, the ontology
+under `.relate/schema/` (ADR-0481) — the graph type, the ontology
 document, and the index/constraint catalog as canonical text files. See the
 [schema folder guide](schema-as-files.md).
 
-WAL layout (`wal/`, segment magic `MDBWAL01`, or `MDBWAL02` for segments
+WAL layout (`wal/`, segment magic `MDBWAL03`, or `MDBWAL04` for segments
 created while the store holds an ontology —
 [ADR-0120](https://github.com/relatedb/relate/blob/main/docs/adr/0120-ontology-document-persistence.md))
 does not change with the codec.
-The markdown store records its codec in the `.cypherlite/manifest.json`
+The markdown store records its codec in the `.relate/manifest.json`
 sidecar, not a root `manifest.json`; directory codecs record
 `"codec": "parquet" | "json"` there (absent codec means
 parquet). Existing files win over the flag.
@@ -66,7 +66,7 @@ each note's body is configured per label
 `--markdown-body-properties summary,notes;Book=summary,review` renders the
 list's first entry as the bare body and each subsequent one as a
 `## <property>` section — Obsidian-readable, hand-editable, and recorded in
-the vault's `.cypherlite/manifest.json` so later opens need no flag. The
+the vault's `.relate/manifest.json` so later opens need no flag. The
 unconfigured form is the single `body` property. See the
 [Obsidian vault guide](obsidian-vault.md).
 
@@ -119,20 +119,38 @@ binary writes (`CURRENT_VERSION`) and the oldest version it can read
 
 | Subsystem | Version marker | Writes | Readable |
 | --- | --- | --- | --- |
-| Parquet snapshot | manifest `format_version` | 3 (4 while the store holds an ontology) | 1–4 |
-| JSON snapshot | `graph.json` `value_encoding` | 2 (3 while the store holds an ontology) | absent (1), 2 or 3 |
-| WAL | segment magic | `MDBWAL01` (`MDBWAL02` while the store holds an ontology) | `MDBWAL01`, `MDBWAL02` |
+| Parquet snapshot | manifest `format_version` | 9 (10 while the store holds an ontology) | 1–10 |
+| JSON snapshot | `graph.json` `value_encoding` | 4 (5 while the store holds an ontology) | absent (1), 2, 3, 4 or 5 |
+| WAL | segment magic | `MDBWAL03` (`MDBWAL04` while the store holds an ontology) | `MDBWAL01`–`MDBWAL04` |
 | `.rl` bundle container | superblock magic + `VERSION` | `MDBCLB01` / 1 | `MDBCLB01` / 1 |
 
 The ontology-dependent markers follow the content
 ([ADR-0120](https://github.com/relatedb/relate/blob/main/docs/adr/0120-ontology-document-persistence.md)
 §8): a store that never sets an ontology stays byte-for-byte in the
-v3/encoding-2/`MDBWAL01` format, and after the ontology is dropped, a
-checkpoint publishes and the `MDBWAL02` segments are recycled, the store is
-back at it. A v4 manifest is a v3 manifest plus `ontology_path`; encoding 3
-is encoding 2 plus the inline `ontology` field. Older binaries fail closed
-on an ontology-carrying store — at the `MDBWAL02` segment, the v4 manifest
-or `value_encoding: 3` — before modifying any data.
+v9/encoding-4/`MDBWAL03` format, and after the ontology is dropped, a
+checkpoint publishes and the `MDBWAL04` segments are recycled, the store is
+back at it. A v10 manifest is a v9 manifest plus `ontology_path`; encoding 5
+is encoding 4 plus the inline `ontology` field. Older binaries fail closed
+on an ontology-carrying store — at the `MDBWAL04` segment, the v10 manifest
+or `value_encoding: 5` — before modifying any data.
+
+The current Parquet wide-column format (manifest 9/10) also promotes uniform
+vector property keys to typed Arrow `FixedSizeList` columns
+([ADR-0818](https://github.com/relatedb/relate/blob/main/docs/adr/0818-promoted-vector-parquet-columns.md)):
+each promoted key writes at its packed element width (`Float32` 4 B, `Float16`
+2 B, `FixedSizeBinary(2)` 2 B for `BFloat16`, `Float64` / `Int8`..`Int64`)
+with the declared coordinate kind in `relate.value_type` field metadata and
+dictionary encoding disabled. Unpromoted or mixed-shape vectors in Parquet,
+and all vectors in WAL and JSON snapshots, carry the packed base64 buffer
+([ADR-0735](https://github.com/relatedb/relate/blob/main/docs/adr/0735-vector-compact-durable-encoding.md)):
+a family tag (`f32`, `f64`, `i64`, and the half-width `f16` / `bf16` of a
+FLOAT16 / BFLOAT16 vector, two bytes per coordinate,
+[ADR-0736](https://github.com/relatedb/relate/blob/main/docs/adr/0736-vector-stored-precision.md))
+and the little-endian coordinate bytes as base64, instead of one JSON number
+per coordinate. A FLOAT16 / BFLOAT16 vector an earlier build wrote under the
+`f32` tag reads back into its own half-width family. Stores written before it
+(manifest 5–8, encoding 2/3, `MDBWAL01`/`MDBWAL02`) stay readable and are
+rewritten at the next checkpoint (or migrated on writable open).
 
 The contract is **migrate-on-open: hands-off, forward-only**. There is one
 legacy reader per readable version plus the current writer, and detection
@@ -157,10 +175,12 @@ at its version markers.
 - `:memory:` never migrates — no durable state.
 - The `.rl` container format is frozen: a bundle migrates the payload
   files inside it, never the container layout.
-- The WAL has two readable segment magics. `MDBWAL01` is the default write
-  magic; `MDBWAL02` heads segments created while the store holds an
-  ontology (ADR-0120, implemented), so older binaries fail closed before
-  they could misread an ontology record. Both magics are current content,
+- The WAL has two write magics. `MDBWAL03` is the default; `MDBWAL04` heads
+  segments created while the store holds an ontology (ADR-0120,
+  implemented), so older binaries fail closed before they could misread an
+  ontology record. `MDBWAL01` and `MDBWAL02` are the same pair before
+  ADR-0735: readable, never written to a new segment. Both write magics are
+  current content,
   not format ages: the WAL scanner and the native-ownership admission
   accept either, and migrate-on-open never rewrites WAL segments — a fresh
   segment simply takes the magic matching the store's current ontology
@@ -223,7 +243,7 @@ On a filesystem directory URI:
 <dir>/nodes/{lo}-{hi}.parquet    # parquet codec
 <dir>/relationships/{lo}-{hi}.parquet
 <dir>/graph.json                 # json codec instead of shards
-<dir>/.cypherlite/schema/        # schema text mirror (ADR-0481)
+<dir>/.relate/schema/        # schema text mirror (ADR-0481)
 <dir>/wal/NNNNNNNN.log
 ```
 
@@ -233,7 +253,11 @@ let db = Database::open("./graph.rl")?; // one host file (ADR-0074)
 ```
 
 - `full` durability (the default) barriers the WAL before acknowledging a
-  group. `everysecond` acknowledges after apply and barriers dirty WAL records
+  group. One exception: a statement in a pipelined write batch (ADR-0642) is
+  answered as it runs, and the batch's single barrier lands at the framed
+  batch's end, so a crash inside that window loses writes whose `SUCCESS` the
+  client already saw. A lone `RUN` keeps the per-statement guarantee.
+  `everysecond` acknowledges after apply and barriers dirty WAL records
   approximately once per second; a failure can lose the latest approximately
   one second of acknowledged writes, and slow scheduling/storage can extend
   that window. `snapshot` acknowledges without a WAL barrier; only a completed
@@ -241,6 +265,27 @@ let db = Database::open("./graph.rl")?; // one host file (ADR-0074)
 - Select a persistent database policy with
   `--durability-mode full|everysecond|snapshot` or
   `OpenOptions::durability_mode`. This setting is not stored in the database.
+
+What each mode changes, on a durable store (a directory or `.rl` file) and on
+`:memory:`:
+
+| Mode | Acknowledged after | Durable store | `:memory:` |
+| --- | --- | --- | --- |
+| `full` | WAL append, then a WAL barrier (fsync) | One barrier per commit group; a crash loses no acknowledged write (a pipelined batch excepted, above) | No barrier: the in-memory WAL's sync is a no-op |
+| `everysecond` | WAL append and apply | A timer barriers dirty WAL about once per second; a crash can lose about one second | The timer is never started |
+| `snapshot` | WAL append and apply | WAL rotation skips the barrier; only a completed checkpoint is durable | Rotation is the same as the other modes; nothing is durable either way |
+
+No mode skips the WAL record: encoding, admission, the WAL frame write and
+apply run in all three. The mode only decides whether and when a barrier
+follows. On `:memory:` there is no durable medium, so **the mode has no effect
+on throughput or on what survives** (nothing survives the process); a load
+measured on `:memory:` with `full`, `everysecond` and `snapshot` lands within
+noise. On a durable store, batch size usually matters more than the mode: one
+statement or transaction is one barrier, so put many rows in one statement
+(see [Bulk import](import-csv.md#bulk-import-durability-and-batch-size)).
+
+From Python, `relate.connect()` takes no durability argument: set
+`RELATE_DURABILITY_MODE` in the environment before the first open.
 - Crash recovery: load snapshot, replay the log. Uncheckpointed committed
   statements survive; an overlay that never reached WAL does not. A
   checksum-valid WAL record that does not decode fails open
@@ -261,6 +306,15 @@ recycle the WAL (nothing can recover from that snapshot); an explicit
 In `snapshot` mode, use `--checkpoint-interval-secs N` to set the normal
 time-based loss window. `0` disables only timed checkpoints; size/count,
 explicit, and clean-close checkpoints still run.
+
+**Memory after many committed updates.** A checkpoint is also when the engine
+collects the superseded versions that earlier updates left behind, so memory
+after a long run of committed writes tracks the live graph plus the history
+since the last checkpoint, not the graph alone. On a 50k-node graph updated in
+repeated `CALL { ... } IN TRANSACTIONS` rounds, footprint grew until the
+automatic checkpoint fired and then held at that level; calling
+`CALL db.checkpoint()` between rounds kept it near the live-graph size. In a
+workload of long update phases, checkpoint between phases.
 
 ## Autocommit vs explicit transactions
 
@@ -284,7 +338,7 @@ openCypher TCK scenarios stay auto-commit.
 ## Live graph
 
 - Labels, relationship types, and property keys are **interned**.
-- Adjacency is **typed CSR**: `type_id → Vec<RelId>`. Deletes do not punch
+- Adjacency is **typed chunks**: per node, `type_id → Vec<RelId>`. Deletes do not punch
   holes; visibility is `rel_at` / `node_at` at `snapshot_ts`.
 - Versions carry `xmin` / `xmax`. Incremental GC drops versions no pin still
   needs.

@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use crate::{Database, DurabilityMode, OpenOptions, SnapshotCodecKind, Value};
 
-fn no_timer() -> OpenOptions {
+pub(super) fn no_timer() -> OpenOptions {
     OpenOptions {
         checkpoint_interval: Some(Duration::ZERO),
         ..OpenOptions::default()
@@ -54,14 +54,14 @@ fn constraint_validation_survives_reopen_on_a_shared_memory_vfs() {
         conn.query("CREATE ()-[:R {id: 1}]->()")
             .expect_err("the relationship duplicate must be rejected after reopen")
             .to_string(),
-        "semantic error: ConstraintValidationFailed: `r_id` uniqueness"
+        "semantic error: ConstraintValidationFailed: `r_id` uniqueness (label `R`, properties `id`)"
     );
     conn.query("CREATE ()-[:R {id: 2}]->()").unwrap();
     assert_eq!(
         conn.query("CREATE (:P {a: 10, b: 10})")
             .expect_err("the duplicate tuple must be rejected after reopen")
             .to_string(),
-        "semantic error: ConstraintValidationFailed: `p_abk` uniqueness"
+        "semantic error: ConstraintValidationFailed: `p_abk` uniqueness (label `P`, properties `a`, `b`)"
     );
     conn.query("CREATE (:P {a: 10, b: 11})").unwrap();
 }
@@ -122,7 +122,7 @@ fn checkpoint_recycles_enforced_label_and_show_theater_for_every_compiled_codec(
                 .unwrap();
             conn.query("CREATE GRAPH TYPE social AS { (:Member => {name :: STRING}) }")
                 .unwrap();
-            conn.query("ALTER DATABASE neo4j SET DEFAULT LANGUAGE CYPHER 5")
+            conn.query("ALTER DATABASE neo4j SET DEFAULT LANGUAGE CYPHER 25")
                 .unwrap();
             conn.query("CREATE TEXT INDEX people FOR (n:Person) ON (n.name)")
                 .unwrap();
@@ -194,7 +194,7 @@ fn legacy_untyped_label_constraint_survives_checkpoint_and_wal_recycle() {
         let mut old: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         if codec == SnapshotCodecKind::Parquet {
-            assert_eq!(old["format_version"], 5);
+            assert_eq!(old["format_version"], 9);
         } else {
             old["constraints"][0]
                 .as_object_mut()
@@ -216,7 +216,7 @@ fn legacy_untyped_label_constraint_survives_checkpoint_and_wal_recycle() {
                 vec![vec![Value::String("label_rule".into()), Value::Null]]
             );
             conn.query("CREATE (:Person {name: 'Per'})").unwrap();
-            conn.query("ALTER DATABASE neo4j SET DEFAULT LANGUAGE CYPHER 5")
+            conn.query("ALTER DATABASE neo4j SET DEFAULT LANGUAGE CYPHER 25")
                 .unwrap();
             conn.query("CREATE CONSTRAINT known_rule FOR (n:Known) REQUIRE n:Verified")
                 .unwrap();
@@ -256,7 +256,7 @@ fn legacy_untyped_label_constraint_survives_checkpoint_and_wal_recycle() {
                 Value::String("Verified".into())
             ]]
         );
-        conn.query("CREATE (:Person)").unwrap();
+        conn.query("CREATE (:Person {name: 'Ann'})").unwrap();
         assert!(matches!(
             conn.query("CREATE (:Known)"),
             Err(crate::Error::Execution(_))
@@ -601,4 +601,41 @@ fn pre_generated_name_checkpoint_reopens_and_keeps_alter_idempotent() {
             "{codec:?}"
         );
     }
+}
+
+/// ADR-0900 decisions 7-9: a node's labels are one interned set, and a
+/// checkpoint roundtrip rebuilds the same set from the restored names —
+/// `labels(n)` answers the same list after the reopen, whatever order the
+/// create request used.
+#[test]
+fn node_label_sets_survive_a_checkpoint_and_restore() {
+    use std::sync::Arc;
+
+    use relate_storage::MemoryVfs;
+
+    let vfs: Arc<dyn relate_storage::Vfs> = Arc::new(MemoryVfs::new());
+    let labels_before = {
+        let db = Database::open_vfs(Arc::clone(&vfs), no_timer()).unwrap();
+        let mut c = db.connect().unwrap();
+        c.query("CREATE (:Zeta:Alpha {id: 1})").unwrap();
+        c.query("CREATE (:Alpha:Zeta {id: 2})").unwrap();
+        let r = c
+            .query("MATCH (n) RETURN labels(n) AS l ORDER BY n.id")
+            .unwrap();
+        let rows: Vec<Value> = r.rows.iter().map(|row| row[0].clone()).collect();
+        db.checkpoint().unwrap();
+        rows
+    };
+    assert_eq!(
+        labels_before[0], labels_before[1],
+        "the two request orders name one set"
+    );
+
+    let db = Database::open_vfs(vfs, no_timer()).unwrap();
+    let mut c = db.connect().unwrap();
+    let r = c
+        .query("MATCH (n) RETURN labels(n) AS l ORDER BY n.id")
+        .unwrap();
+    let rows: Vec<Value> = r.rows.iter().map(|row| row[0].clone()).collect();
+    assert_eq!(rows, labels_before, "the restored sets answer the same");
 }

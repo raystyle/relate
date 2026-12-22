@@ -1,16 +1,19 @@
 //! The walk module's tests (split out of `walk.rs`, LABS-311 size gate).
+use std::collections::HashSet;
+
 use super::*;
-use crate::{NodePattern, PatternElement, RelPattern};
+use crate::{Clause, NodePattern, PathPattern, PatternElement, RelPattern, SubqueryOrigin};
 
 fn var(name: &str) -> Expr {
     Expr::Variable(name.into())
 }
 
 #[test]
-fn scope_bearing_variants_match_children_skip_set() {
+fn scope_bearing_variants_read_the_graph_and_match_children_skip_set() {
     let path = crate::PathPattern {
         variable: None,
         subpath_variable: None,
+        length_variable: None,
         elements: vec![],
         nodes: vec![],
         rels: vec![],
@@ -20,29 +23,40 @@ fn scope_bearing_variants_match_children_skip_set() {
         is_shortest_path_function: false,
     };
     let query = || crate::Query {
+        value_defs: vec![],
         parts: vec![],
         union_all: vec![],
         next: None,
-        cypher_version: None,
+        authored_alias_calls: Vec::new(),
     };
     let bearing: Vec<Expr> = vec![
         Expr::PatternPred { path: path.clone() },
-        Expr::PatternComp {
-            path: path.clone(),
-            predicate: None,
-            projection: Box::new(var("n")),
-        },
         Expr::ShortestPath { all: false, path },
-        Expr::ExistsSubquery { query: query() },
-        Expr::CountSubquery { query: query() },
-        Expr::CollectSubquery { query: query() },
+        Expr::ExistsSubquery {
+            query: query(),
+            origin: SubqueryOrigin::Subquery,
+        },
+        Expr::CountSubquery {
+            query: query(),
+            origin: SubqueryOrigin::Subquery,
+        },
+        Expr::CollectSubquery {
+            query: query(),
+            origin: SubqueryOrigin::Subquery,
+        },
     ];
     for expr in &bearing {
         assert!(expr.is_scope_bearing(), "{expr:?} must be scope-bearing");
         assert!(expr.children().is_empty(), "{expr:?} has no children");
+        // [`Expr::reads_graph`] delegates to the scope-bearing
+        // classification — this pins today's agreement, so a future
+        // scope-bearing variant that does not read the graph diverges
+        // here loudly.
+        assert!(expr.reads_graph(), "{expr:?} reads the graph");
     }
     for expr in [var("n"), Expr::CountStar, Expr::Int(1)] {
         assert!(!expr.is_scope_bearing(), "{expr:?} is scope-transparent");
+        assert!(!expr.reads_graph(), "{expr:?} reads no graph state");
     }
 }
 
@@ -52,6 +66,7 @@ fn map_children_visits_every_traversable_subtree() {
     // must reach every one, not just Unary/Binary/Function.
     let marker = Expr::Variable("marker".into());
     let expr = Expr::Case {
+        operand: Some(Box::new(Expr::List(vec![marker.clone()]))),
         when_then: vec![(
             Expr::List(vec![marker.clone()]),
             Expr::List(vec![marker.clone()]),
@@ -155,16 +170,12 @@ fn children_do_not_descend_into_patterns_or_subqueries() {
         }),
         direction: crate::Direction::Outgoing,
         properties: Some(var("rp")),
-        prop_keys: Vec::new(),
-        var_length: false,
-        min_hops: 1,
-        max_hops: None,
-        where_clause: None,
-        quantified: false,
+        ..RelPattern::anonymous()
     };
     let path = PathPattern {
         variable: None,
         subpath_variable: None,
+        length_variable: None,
         elements: vec![
             PatternElement::Node(node("a", Some(var("p")))),
             PatternElement::Relationship(rel()),
@@ -225,6 +236,74 @@ fn expr_vars_excludes_comprehension_bound_idents() {
     assert!(vars.contains("x"));
 }
 
+/// `COLLECT { MATCH (a) WHERE a.v = n RETURN m }`: the body binds `a`, so
+/// only `n` and `m` are correlated reads, while [`expr_vars`] keeps its
+/// mentions over-approximation.
+#[test]
+fn correlated_reads_drop_the_names_a_subquery_body_binds() {
+    use crate::ast::body_descent_fixtures::{body, return_clause};
+    let node = NodePattern {
+        variable: Some("a".into()),
+        labels: Vec::new(),
+        label_expr: None,
+        properties: None,
+        prop_keys: Vec::new(),
+        where_clause: None,
+        force_scan: false,
+    };
+    let path = PathPattern {
+        variable: None,
+        subpath_variable: None,
+        length_variable: None,
+        elements: vec![PatternElement::Node(node.clone())],
+        nodes: vec![node],
+        rels: Vec::new(),
+        where_clause: None,
+        mode: None,
+        selector: None,
+        is_shortest_path_function: false,
+    };
+    let matched = Clause::Match {
+        optional: false,
+        match_mode: crate::MatchMode::DifferentRelationships,
+        patterns: vec![path],
+        where_clause: Some(Expr::Binary {
+            op: crate::BinaryOp::Eq,
+            left: Box::new(Expr::Property {
+                expr: Box::new(var("a")),
+                key: "v".into(),
+                key_id: relate_names::Token::Unresolved,
+            }),
+            right: Box::new(var("n")),
+        }),
+        using_index: Vec::new(),
+        using_join: Vec::new(),
+        search: None,
+    };
+    let expr = Expr::CollectSubquery {
+        query: body(vec![
+            matched,
+            return_clause(vec![crate::Projection {
+                expr: var("m"),
+                alias: None,
+                source_text: None,
+            }]),
+        ]),
+        origin: SubqueryOrigin::Comprehension { path_shadow: None },
+    };
+    let sorted = |vars: HashSet<String>| {
+        let mut names: Vec<String> = vars.into_iter().collect();
+        names.sort_unstable();
+        names
+    };
+    let mut mentions = HashSet::new();
+    expr_vars(&expr, &mut mentions);
+    assert_eq!(sorted(mentions), ["a", "m", "n"]);
+    assert!(all_correlated_vars_satisfy(&expr, |name| name != "a"));
+    assert!(!all_correlated_vars_satisfy(&expr, |name| name != "n"));
+    assert!(!all_vars_satisfy(&expr, |name| name != "a"));
+}
+
 #[test]
 fn expr_vars_collects_map_projection_variable_items() {
     let expr = Expr::MapProjection {
@@ -248,6 +327,32 @@ fn expr_vars_collects_map_projection_variable_items() {
 }
 
 #[test]
+fn single_var_probes_answer_over_the_one_fold() {
+    // `single_var_of`: the sole variable, or `None` for zero and for two
+    // or more distinct variables.
+    assert_eq!(single_var_of(&var("x")), Some("x".into()));
+    assert_eq!(single_var_of(&Expr::List(vec![])), None);
+    let two = Expr::Binary {
+        op: crate::BinaryOp::Add,
+        left: Box::new(var("x")),
+        right: Box::new(var("y")),
+    };
+    assert_eq!(single_var_of(&two), None);
+    let same_twice = Expr::List(vec![var("x"), var("x")]);
+    assert_eq!(single_var_of(&same_twice), Some("x".into()));
+    // `single_var_of_besides` with a membership-excluded name: the same
+    // probe over every variable but `skip` — the skipped name alone
+    // contributing nothing.
+    let skip: SmallName = "x".into();
+    let but_skip = |name: &SmallName| name == &skip;
+    assert_eq!(single_var_of_besides(&two, but_skip), Some("y".into()));
+    assert_eq!(single_var_of_besides(&var("x"), but_skip), None);
+    assert_eq!(single_var_of_besides(&same_twice, but_skip), None);
+    let x_and_y = Expr::List(vec![var("x"), var("y")]);
+    assert_eq!(single_var_of_besides(&x_and_y, but_skip), Some("y".into()));
+}
+
+#[test]
 fn needs_gpm_is_the_single_shared_predicate() {
     let node = || NodePattern {
         variable: None,
@@ -258,22 +363,11 @@ fn needs_gpm_is_the_single_shared_predicate() {
         where_clause: None,
         force_scan: false,
     };
-    let rel = || RelPattern {
-        variable: None,
-        types: Vec::new(),
-        type_expr: None,
-        direction: crate::Direction::Outgoing,
-        properties: None,
-        prop_keys: Vec::new(),
-        var_length: false,
-        min_hops: 1,
-        max_hops: None,
-        where_clause: None,
-        quantified: false,
-    };
+    let rel = RelPattern::anonymous;
     let compact = PathPattern {
         variable: None,
         subpath_variable: None,
+        length_variable: None,
         elements: vec![
             PatternElement::Node(node()),
             PatternElement::Relationship(rel()),
@@ -388,7 +482,9 @@ fn references_any_treats_a_subquery_body_as_opaque() {
     use std::collections::HashSet;
 
     let query = crate::Query {
+        value_defs: Vec::new(),
         parts: vec![crate::SingleQuery {
+            value_defs: Vec::new(),
             clauses: vec![Clause::Return {
                 distinct: false,
                 group_by: None,
@@ -404,9 +500,12 @@ fn references_any_treats_a_subquery_body_as_opaque() {
         }],
         union_all: Vec::new(),
         next: None,
-        cypher_version: None,
+        authored_alias_calls: Vec::new(),
     };
-    let expr = Expr::ExistsSubquery { query };
+    let expr = Expr::ExistsSubquery {
+        query,
+        origin: SubqueryOrigin::Subquery,
+    };
     let names: HashSet<String> = ["outer".to_string()].into_iter().collect();
     assert!(!references_any(&expr, &names));
 }
@@ -419,8 +518,9 @@ fn references_any_treats_a_subquery_body_as_opaque() {
 // The keeping-test linking `binds_identifiers` to `walk_scope_children`'s
 // arms: every binding variant opens an Element-scoped body, so a new
 // binding variant must grow both the predicate and the walk (the same
-// role `scope_bearing_variants_match_children_skip_set` plays for
-// `is_scope_bearing`). The exact per-variant child/scope expectations
+// role `scope_bearing_variants_read_the_graph_and_match_children_skip_set`
+// plays for `is_scope_bearing` and `reads_graph`). The exact per-variant
+// child/scope expectations
 // live in `walk_scope_children_classifies_every_binding_variant` below.
 #[test]
 fn every_identifier_binding_variant_opens_an_element_scope() {
@@ -599,4 +699,25 @@ fn walk_scope_children_classifies_every_binding_variant() {
         right: Box::new(var("y")),
     };
     assert_eq!(seen(&sum), vec![pair(call, &[]), pair(var("y"), &[])]);
+}
+
+/// A deeply nested subquery body is contained in one pass: the earlier
+/// recursive form re-expanded each body once per ancestor node, so
+/// nesting of this depth (a subquery-DoS shape) could not finish. Only
+/// completion is asserted — an exponential walk would hang.
+#[test]
+fn deeply_nested_subquery_bodies_contain_in_one_pass() {
+    // The containment walk re-expands each subquery body once; the
+    // recursive form re-expanded a nested body once per ancestor node —
+    // exponential in nesting depth, reachable during validation where no
+    // cancel token is polled. 40 levels deep, driven through
+    // `Expr::contains_deep` itself: the recursive form would still be
+    // expanding long after these asserts.
+    use crate::body_descent_fixtures::count_subquery;
+    let mut body = var("x");
+    for _ in 0..40 {
+        body = count_subquery(body);
+    }
+    assert!(body.contains_deep(&var("x")));
+    assert!(!body.contains_deep(&var("y")));
 }

@@ -8,12 +8,11 @@ use std::sync::Arc;
 #[test]
 fn to_display_string_matches_neo4j_2026_09() {
     let m = |pairs: &[(&str, Value)]| {
-        Value::Map(
+        Value::map(
             pairs
                 .iter()
                 .map(|(k, v)| ((*k).to_string(), v.clone()))
-                .collect::<BTreeMap<_, _>>()
-                .into(),
+                .collect::<BTreeMap<_, _>>(),
         )
     };
     let cases: Vec<(Value, &str)> = vec![
@@ -31,7 +30,7 @@ fn to_display_string_matches_neo4j_2026_09() {
             m(&[("z", Value::Int(1)), ("a", Value::Int(2))]),
             "{a: 2, z: 1}",
         ),
-        (Value::Map(BTreeMap::new().into()), "{}"),
+        (Value::map(BTreeMap::new()), "{}"),
         (Value::List(vec![].into()), "[]"),
         (
             Value::List(vec![Value::Int(1), Value::Null, Value::String("a".into())].into()),
@@ -42,45 +41,42 @@ fn to_display_string_matches_neo4j_2026_09() {
         // A point renders the CRS name and float coordinates (the harness's
         // `toString(point())` and `'hi' + point(...)` pins).
         (
-            Value::Point(PointValue::cartesian_2d(1.0, 2.5)),
+            Value::point(PointValue::cartesian_2d(1.0, 2.5)),
             "point({x: 1.0, y: 2.5, crs: 'cartesian'})",
         ),
         (
-            Value::Point(PointValue::cartesian_3d(0.0, 4.0, 1.5)),
+            Value::point(PointValue::cartesian_3d(0.0, 4.0, 1.5)),
             "point({x: 0.0, y: 4.0, z: 1.5, crs: 'cartesian-3d'})",
         ),
         (
-            Value::Point(PointValue::wgs84_2d(-73.9857, 40.7484)),
+            Value::point(PointValue::wgs84_2d(-73.9857, 40.7484)),
             "point({x: -73.9857, y: 40.7484, crs: 'wgs-84'})",
         ),
         (Value::Null, "null"),
         (Value::Bool(true), "true"),
         (
-            Value::from_node(Node {
-                id: 1,
-                labels: Arc::new(vec!["X".into()]),
-                properties: crate::PropertyMap::share(BTreeMap::new()),
-            }),
+            Value::from_node(Node::new(
+                1,
+                Arc::new(vec!["X".into()]),
+                crate::PropertyMap::share(BTreeMap::new()),
+            )),
             "(:X)",
         ),
         (
-            Value::from_relationship(Relationship {
-                id: 1,
-                start: 1,
-                end: 2,
-                rel_type: "REL".into(),
-                properties: crate::PropertyMap::share(BTreeMap::new()),
-            }),
+            Value::from_relationship(Relationship::new(
+                1,
+                1,
+                2,
+                "REL".into(),
+                crate::PropertyMap::share(BTreeMap::new()),
+            )),
             "[:REL]",
         ),
         // A vector renders as its value constructor: the coordinate type is
         // `vector()`'s argument, never a `NOT NULL` type expression
         // (TypeConversion4 [3], StringInterpolation [1.10]).
         (
-            Value::Vector {
-                coord: VectorCoordKind::Int8,
-                values: vec![Value::Int(1), Value::Int(2)].into(),
-            },
+            Value::vector(VectorCoordKind::Int8, VectorCoords::from_int(vec![1, 2])),
             "vector([1, 2], 2, INTEGER8)",
         ),
     ];
@@ -91,54 +87,105 @@ fn to_display_string_matches_neo4j_2026_09() {
 
 #[test]
 fn vector_literal_is_a_value_constructor() {
-    let vector = |coord, values: Vec<Value>| Value::Vector {
-        coord,
-        values: values.into(),
-    };
-    assert_eq!(
-        vector(VectorCoordKind::Int8, vec![Value::Int(1), Value::Int(2)]).to_cypher_literal(),
-        "vector([1, 2], 2, INTEGER8)"
-    );
-    assert_eq!(
-        vector(
-            VectorCoordKind::Float32,
-            vec![Value::Float(1.0), Value::Float(2.5)]
-        )
-        .to_cypher_literal(),
-        "vector([1.0, 2.5], 2, FLOAT32)"
-    );
-    assert_eq!(
-        vector(VectorCoordKind::BFloat16, vec![Value::Float(257.0)]).to_cypher_literal(),
-        "vector([257.0], 1, BFLOAT16)"
-    );
+    let vector = |coord, values: VectorCoords| Value::vector(coord, values);
+    for (v, expected) in [
+        (
+            vector(VectorCoordKind::Int8, VectorCoords::from_int(vec![1, 2])),
+            "vector([1, 2], 2, INTEGER8)",
+        ),
+        (
+            vector(VectorCoordKind::Int16, VectorCoords::from_int(vec![1, 2])),
+            "vector([1, 2], 2, INTEGER16)",
+        ),
+        (
+            vector(VectorCoordKind::Int32, VectorCoords::from_int(vec![1, 2])),
+            "vector([1, 2], 2, INTEGER32)",
+        ),
+        (
+            vector(
+                VectorCoordKind::Int64,
+                VectorCoords::from_int(vec![1, 2, 3]),
+            ),
+            "vector([1, 2, 3], 3, INTEGER64)",
+        ),
+        (
+            vector(
+                VectorCoordKind::Float16,
+                VectorCoords::from_f16_bits(vec![0x3c00u16]),
+            ),
+            "vector([1.0], 1, FLOAT16)",
+        ),
+        // 256.0 is BFLOAT16-exact; the hand-built 257.0 this case used before
+        // ADR-0706 was a shape no engine path could produce (the `vector()`
+        // coercion narrows to the kind), and the checked constructor now
+        // refuses it.
+        (
+            vector(
+                VectorCoordKind::BFloat16,
+                VectorCoords::from_bf16_bits(vec![0x4380u16]),
+            ),
+            "vector([256.0], 1, BFLOAT16)",
+        ),
+        (
+            vector(
+                VectorCoordKind::Float32,
+                VectorCoords::from_f32(vec![1.0, 2.5]),
+            ),
+            "vector([1.0, 2.5], 2, FLOAT32)",
+        ),
+        (
+            vector(
+                VectorCoordKind::Float64,
+                VectorCoords::from_f64(vec![1.0, 2.0]),
+            ),
+            "vector([1.0, 2.0], 2, FLOAT64)",
+        ),
+    ] {
+        assert_eq!(v.to_cypher_literal(), expected);
+        assert_eq!(v.to_display_string(), expected);
+    }
 }
 
-/// The one float policy at the old vector-only `1e16` boundary: the
-/// scalar, literal and display forms agree, and the decimal spelling parses
-/// back to the same value (the scientific form is not needed to
-/// round-trip).
+/// The one float policy at the old vector-only `1e16` boundary: pinned
+/// through the value's own forms, so the test proves the scalar literal, the
+/// scalar display and the vector coordinate spelling all read one policy —
+/// not merely that one helper returns the expected text.
 #[test]
 fn float_literal_policy_is_shared_by_scalars_and_vector_coordinates() {
-    assert_eq!(float_literal(1.0), "1.0");
-    assert_eq!(float_literal(1.5), "1.5");
-    assert_eq!(float_literal(1.0e16), "10000000000000000.0");
-    assert_eq!(float_literal(9.007199254740992e15), "9007199254740992.0");
-    assert_eq!(float_literal(f64::NAN), "NaN");
-    assert_eq!(float_literal(f64::INFINITY), "Infinity");
-    assert_eq!(float_literal(f64::NEG_INFINITY), "-Infinity");
+    // One spelling table, both accessors: a scalar's literal and display
+    // forms must agree with each other and with the vector coordinate text.
+    let cases: [(f64, &str); 7] = [
+        (1.0, "1.0"),
+        (1.5, "1.5"),
+        (1.0e16, "10000000000000000.0"),
+        (9.007199254740992e15, "9007199254740992.0"),
+        (f64::NAN, "NaN"),
+        (f64::INFINITY, "Infinity"),
+        (f64::NEG_INFINITY, "-Infinity"),
+    ];
+    for (value, expected) in cases {
+        let scalar = Value::Float(value);
+        assert_eq!(scalar.to_cypher_literal(), expected, "{value:?}");
+        assert_eq!(scalar.to_display_string(), expected, "{value:?}");
+    }
     for value in [1.0e16, 9.007199254740992e15, 1.7976931348623157e308] {
         assert_eq!(
-            float_literal(value).parse::<f64>().expect("round-trips"),
+            Value::Float(value)
+                .to_cypher_literal()
+                .parse::<f64>()
+                .expect("round-trips"),
             value
         );
     }
-    let vector = Value::Vector {
-        coord: VectorCoordKind::Float64,
-        values: vec![Value::Float(1.0e16)].into(),
-    };
+    let vector = Value::vector(
+        VectorCoordKind::Float64,
+        VectorCoords::from_f64(vec![1.0e16]),
+    );
+    // The vector's literal embeds the very coordinate spelling the table
+    // pins above.
     assert_eq!(
         vector.to_cypher_literal(),
-        "vector([10000000000000000.0], 1, FLOAT)"
+        "vector([10000000000000000.0], 1, FLOAT64)"
     );
     assert_eq!(vector.to_display_string(), vector.to_cypher_literal());
 }
@@ -149,11 +196,11 @@ fn float_literal_policy_is_shared_by_scalars_and_vector_coordinates() {
 #[test]
 fn to_display_string_quotes_special_names_and_sorts_labels() {
     let node = |labels: &[&str]| {
-        Value::from_node(Node {
-            id: 1,
-            labels: Arc::new(labels.iter().map(|l| (*l).to_string()).collect()),
-            properties: crate::PropertyMap::share(BTreeMap::new()),
-        })
+        Value::from_node(Node::new(
+            1,
+            Arc::new(labels.iter().map(|l| (*l).to_string()).collect()),
+            crate::PropertyMap::share(BTreeMap::new()),
+        ))
     };
     // A node created as (:B:A:`special label`) renders sorted, with only the
     // name that needs escaping quoted.
@@ -162,17 +209,17 @@ fn to_display_string_quotes_special_names_and_sorts_labels() {
         "(:A:B:`special label`)"
     );
     assert_eq!(node(&["X"]).to_display_string(), "(:X)");
-    let rel = Value::from_relationship(Relationship {
-        id: 2,
-        start: 1,
-        end: 3,
-        rel_type: "REL TYPE".into(),
-        properties: crate::PropertyMap::share(BTreeMap::new()),
-    });
+    let rel = Value::from_relationship(Relationship::new(
+        2,
+        1,
+        3,
+        "REL TYPE".into(),
+        crate::PropertyMap::share(BTreeMap::new()),
+    ));
     assert_eq!(rel.to_display_string(), "[:`REL TYPE`]");
     // A map prints sorted, and only the keys outside the plain identifier
     // shape are backticked.
-    let map = Value::Map(
+    let map = Value::map(
         [
             ("first name".to_string(), Value::String("Alice".into())),
             ("123".to_string(), Value::String("digit key".into())),
@@ -180,8 +227,7 @@ fn to_display_string_quotes_special_names_and_sorts_labels() {
             ("z".to_string(), Value::Int(1)),
         ]
         .into_iter()
-        .collect::<BTreeMap<_, _>>()
-        .into(),
+        .collect::<BTreeMap<_, _>>(),
     );
     assert_eq!(
         map.to_display_string(),
@@ -189,27 +235,31 @@ fn to_display_string_quotes_special_names_and_sorts_labels() {
     );
 }
 
-// CIP-271 / TypeConversion4 [6][8][10]: `toString(path)` is the bare
-// traversal chain — no enclosing `<…>` and no properties — while the
-// round-trippable literal keeps both. Verified against Neo4j 2026.10.1:
+// `toString(path)` is the bare traversal chain — no enclosing `<…>` and
+// no properties — while the round-trippable literal keeps both. Verified
+// against Neo4j 2026.10.1:
 // `toString(p)` of (:A {name:'a'})-[:FIRST]->(:B)<-[:SECOND]-(:C) is
 // `(:A)-[:FIRST]->(:B)<-[:SECOND]-(:C)`.
 #[test]
 fn to_display_string_of_a_path_is_the_bare_traversal_chain() {
-    let node = |id, label: &str| Node {
-        id,
-        labels: Arc::new(vec![label.into()]),
-        properties: crate::PropertyMap::share(BTreeMap::from([(
-            "name".into(),
-            Value::String(label.to_ascii_lowercase().into()),
-        )])),
+    let node = |id, label: &str| {
+        Node::new(
+            id,
+            Arc::new(vec![label.into()]),
+            crate::PropertyMap::share(BTreeMap::from([(
+                "name".into(),
+                Value::String(label.to_ascii_lowercase().into()),
+            )])),
+        )
     };
-    let rel = |id, start, end, ty: &str| Relationship {
-        id,
-        start,
-        end,
-        rel_type: ty.into(),
-        properties: crate::PropertyMap::share(BTreeMap::from([("w".into(), Value::Int(1))])),
+    let rel = |id, start, end, ty: &str| {
+        Relationship::new(
+            id,
+            start,
+            end,
+            ty.into(),
+            crate::PropertyMap::share(BTreeMap::from([("w".into(), Value::Int(1))])),
+        )
     };
     // The second relationship is traversed backwards.
     let path = Value::from_path(Path {
@@ -253,20 +303,23 @@ fn clone_shares_arc_payloads() {
     };
     assert!(Arc::ptr_eq(a, b));
 
-    let map = Value::Map(BTreeMap::from([("k".to_string(), Value::Int(1))]).into());
+    let map = Value::map(BTreeMap::from([("k".to_string(), Value::Int(1))]));
     let (Value::Map(a), Value::Map(b)) = (&map, &map.clone()) else {
         panic!("clone changed the variant");
     };
     assert!(Arc::ptr_eq(a, b));
 
-    let vector = Value::Vector {
-        coord: VectorCoordKind::Float32,
-        values: vec![Value::Float(1.0), Value::Float(2.0)].into(),
-    };
-    let (Value::Vector { values: a, .. }, Value::Vector { values: b, .. }) =
+    let vector = Value::vector(
+        VectorCoordKind::Float32,
+        VectorCoords::from_f32(vec![1.0, 2.0]),
+    );
+    let (Value::Vector { coords: a, .. }, Value::Vector { coords: b, .. }) =
         (&vector, &vector.clone())
     else {
         panic!("clone changed the variant");
+    };
+    let (VectorCoords::F32(a), VectorCoords::F32(b)) = (a, b) else {
+        panic!("clone changed the family");
     };
     assert!(Arc::ptr_eq(a, b));
 }
@@ -318,36 +371,24 @@ fn vector_eq_is_elementwise_numeric() {
     // elements compare by mathematical value, so an Int element matches
     // the Float it denotes. A derived `av == bv` (the old code) was
     // variant-strict and disagreed with DISTINCT/GROUP BY.
-    let int_backed = Value::Vector {
-        coord: VectorCoordKind::Float64,
-        values: vec![Value::Int(1)].into(),
-    };
-    let float_backed = Value::Vector {
-        coord: VectorCoordKind::Float64,
-        values: vec![Value::Float(1.0)].into(),
-    };
+    let int_backed = Value::vector(VectorCoordKind::Float64, VectorCoords::from_int(vec![1]));
+    let float_backed = Value::vector(VectorCoordKind::Float64, VectorCoords::from_f64(vec![1.0]));
     assert!(int_backed.eq_non_null(&float_backed));
     assert!(float_backed.eq_non_null(&int_backed));
     // ... including the exact large-magnitude rule elementwise.
-    let big_int_backed = Value::Vector {
-        coord: VectorCoordKind::Float64,
-        values: vec![Value::Int(9_007_199_254_740_993)].into(),
-    };
-    let near_float_backed = Value::Vector {
-        coord: VectorCoordKind::Float64,
-        values: vec![Value::Float(9_007_199_254_740_992.0)].into(),
-    };
+    let big_int_backed = Value::vector(
+        VectorCoordKind::Float64,
+        VectorCoords::from_int(vec![9_007_199_254_740_993]),
+    );
+    let near_float_backed = Value::vector(
+        VectorCoordKind::Float64,
+        VectorCoords::from_f64(vec![9_007_199_254_740_992.0]),
+    );
     assert!(!big_int_backed.eq_non_null(&near_float_backed));
     // Different values and different coordinate kinds stay unequal.
-    let two = Value::Vector {
-        coord: VectorCoordKind::Float64,
-        values: vec![Value::Float(2.0)].into(),
-    };
+    let two = Value::vector(VectorCoordKind::Float64, VectorCoords::from_f64(vec![2.0]));
     assert!(!int_backed.eq_non_null(&two));
-    let other_kind = Value::Vector {
-        coord: VectorCoordKind::Int32,
-        values: vec![Value::Int(1)].into(),
-    };
+    let other_kind = Value::vector(VectorCoordKind::Int32, VectorCoords::from_int(vec![1]));
     assert!(!int_backed.eq_non_null(&other_kind));
 }
 
@@ -358,21 +399,18 @@ fn logical_bytes_string_header() {
 }
 
 fn logical_bytes_cases() -> Vec<(Value, u64)> {
-    let node = Node {
-        id: 1,
-        labels: Arc::new(vec!["L".into()]),
-        properties: crate::PropertyMap::share(BTreeMap::from([(
-            "name".into(),
-            Value::String("x".into()),
-        )])),
-    };
-    let rel = Relationship {
-        id: 2,
-        start: 1,
-        end: 1,
-        rel_type: "R".into(),
-        properties: crate::PropertyMap::share(BTreeMap::from([("w".into(), Value::Float(0.5))])),
-    };
+    let node = Node::new(
+        1,
+        Arc::new(vec!["L".into()]),
+        crate::PropertyMap::share(BTreeMap::from([("name".into(), Value::String("x".into()))])),
+    );
+    let rel = Relationship::new(
+        2,
+        1,
+        1,
+        "R".into(),
+        crate::PropertyMap::share(BTreeMap::from([("w".into(), Value::Float(0.5))])),
+    );
     vec![
         (Value::Null, 1),
         (Value::Bool(true), 1),
@@ -384,7 +422,7 @@ fn logical_bytes_cases() -> Vec<(Value, u64)> {
             16 + 8 + 18,
         ),
         (
-            Value::Map(BTreeMap::from([("k".into(), Value::Int(1))]).into()),
+            Value::map(BTreeMap::from([("k".into(), Value::Int(1))])),
             16 + 17 + 8,
         ),
         (Value::from_node(node.clone()), 17 + 20 + 17),
@@ -398,11 +436,35 @@ fn logical_bytes_cases() -> Vec<(Value, u64)> {
         ),
         (Value::Uuid(7), 16),
         (
-            Value::Vector {
-                coord: VectorCoordKind::Float64,
-                values: vec![Value::Float(1.0), Value::Float(2.0)].into(),
-            },
+            Value::vector(
+                VectorCoordKind::Float64,
+                VectorCoords::from_f64(vec![1.0, 2.0]),
+            ),
             16 + 16,
+        ),
+        // The charge is the buffer's real footprint: 4 B per FLOAT32 coord.
+        (
+            Value::vector(
+                VectorCoordKind::Float32,
+                VectorCoords::from_f32(vec![1.0, 2.0]),
+            ),
+            16 + 8,
+        ),
+        // ADR-0736: a half-width vector charges 2 B per coord, the real
+        // footprint — half of the FLOAT32 pin above, for either kind.
+        (
+            Value::vector(
+                VectorCoordKind::Float16,
+                VectorCoords::from_f16_bits(vec![0x3c00u16, 0x4000]),
+            ),
+            16 + 4,
+        ),
+        (
+            Value::vector(
+                VectorCoordKind::BFloat16,
+                VectorCoords::from_bf16_bits(vec![0x3f80u16, 0x4000]),
+            ),
+            16 + 4,
         ),
     ]
 }
@@ -411,6 +473,17 @@ fn logical_bytes_cases() -> Vec<(Value, u64)> {
 fn logical_bytes_formula_is_pinned_per_variant() {
     for (value, expected) in logical_bytes_cases() {
         assert_eq!(value.logical_bytes(), expected, "{value:?}");
+    }
+}
+
+#[test]
+fn an_entity_counts_what_its_value_counts() {
+    for (value, expected) in logical_bytes_cases() {
+        match &value {
+            Value::Node(node) => assert_eq!(node.logical_bytes(), expected),
+            Value::Relationship(rel) => assert_eq!(rel.logical_bytes(), expected),
+            _ => {}
+        }
     }
 }
 
@@ -481,31 +554,7 @@ fn list_map_three_valued_eq() {
     );
     let mut a = BTreeMap::new();
     a.insert("k".into(), Value::Null);
-    assert_eq!(
-        Value::Map(a.clone().into()).cypher_eq(&Value::Map(a.into())),
-        Value::Null
-    );
-}
-
-#[test]
-fn tagged_roundtrip() {
-    let v = Value::List(vec![Value::Int(1), Value::String("a".into())].into());
-    let j = v.to_json_tagged();
-    assert_eq!(Value::from_json_tagged(&j).unwrap(), v);
-
-    let point = Value::Point(PointValue::cartesian_3d(1.0, 2.0, 3.0));
-    assert_eq!(
-        Value::from_json_tagged(&point.to_json_tagged()).unwrap(),
-        point
-    );
-    let vector = Value::Vector {
-        coord: VectorCoordKind::Int32,
-        values: vec![Value::Int(1), Value::Int(2)].into(),
-    };
-    assert_eq!(
-        Value::from_json_tagged(&vector.to_json_tagged()).unwrap(),
-        vector
-    );
+    assert_eq!(Value::map(a.clone()).cypher_eq(&Value::map(a)), Value::Null);
 }
 
 #[test]
@@ -537,16 +586,16 @@ fn order_by_temporal_kind_ranks() {
     let date = NaiveDate::from_ymd_opt(2023, 5, 24).unwrap();
     let time = NaiveTime::from_hms_opt(2, 2, 2).unwrap();
     let ordered = [
-        Value::Temporal(Temporal::DateTime {
+        Value::temporal(Temporal::DateTime {
             utc: NaiveDateTime::new(date, time),
             offset: 0,
             zone: None,
         }),
-        Value::Temporal(Temporal::LocalDateTime(NaiveDateTime::new(date, time))),
-        Value::Temporal(Temporal::Date(date)),
-        Value::Temporal(Temporal::Time { time, offset: 0 }),
-        Value::Temporal(Temporal::LocalTime(time)),
-        Value::Temporal(Temporal::Duration {
+        Value::temporal(Temporal::LocalDateTime(NaiveDateTime::new(date, time))),
+        Value::temporal(Temporal::Date(date)),
+        Value::temporal(Temporal::Time { time, offset: 0 }),
+        Value::temporal(Temporal::LocalTime(time)),
+        Value::temporal(Temporal::Duration {
             months: 0,
             days: 0,
             nanos: 3 * 3_600 * 1_000_000_000,
@@ -563,7 +612,7 @@ fn order_by_temporal_kind_ranks() {
         assert_eq!(pair[1].order_by_cmp(&pair[0]), Ordering::Greater);
     }
     // The whole block still sits between POINT and STRING.
-    let point = Value::Point(PointValue::cartesian_2d(0.5, 0.5));
+    let point = Value::point(PointValue::cartesian_2d(0.5, 0.5));
     assert_eq!(point.order_by_cmp(&ordered[0]), Ordering::Less);
     assert_eq!(
         ordered[ordered.len() - 1].order_by_cmp(&Value::String("a".into())),
@@ -573,25 +622,29 @@ fn order_by_temporal_kind_ranks() {
 
 #[test]
 fn uuid_compare_and_order() {
-    // CIP-246: comparison operators do NOT order UUIDs -- only equality is
-    // defined, so a distinct pair is incomparable (NULL), while an equal
-    // pair is `Equal` (so `>=`/`<=` hold). ORDER BY / min / max DO order
-    // them by numeric value.
+    // Comparison operators do NOT order UUIDs -- only equality is
+    // defined, so every pair, equal or not, is incomparable (NULL for
+    // `<`/`>`; `>=`/`<=` hold for an equal pair through equality, see
+    // `cmp_bool`). ORDER BY / min / max DO order them by numeric value.
     let a = Value::Uuid(0x0000_0000_0000_0000_0000_0000_0000_000a);
     let b = Value::Uuid(0x0000_0000_0000_0000_0000_0000_0000_000b);
     assert_eq!(a.compare(&b), None);
     assert_eq!(b.compare(&a), None);
-    assert_eq!(a.compare(&a), Some(Ordering::Equal));
+    assert_eq!(a.compare(&a), None);
     assert!(a.eq_non_null(&a));
-    // A list of incomparable UUIDs is incomparable too.
+    // A list of incomparable UUIDs is incomparable too, equal or not.
     assert_eq!(
         Value::List(vec![a.clone()].into()).compare(&Value::List(vec![b.clone()].into())),
+        None
+    );
+    assert_eq!(
+        Value::List(vec![a.clone()].into()).compare(&Value::List(vec![a.clone()].into())),
         None
     );
     // ORDER BY uses order_by_cmp, which must not fall back to Equal.
     assert_eq!(a.order_by_cmp(&b), Ordering::Less);
     assert_eq!(b.order_by_cmp(&a), Ordering::Greater);
-    // Rank: BOOLEAN < UUID < NUMBER (CIP-246's `true < uuid < 1`).
+    // Rank: BOOLEAN < UUID < NUMBER (`true < uuid < 1`).
     assert_eq!(Value::Bool(true).order_by_cmp(&a), Ordering::Less);
     assert_eq!(
         a.order_by_cmp(&Value::Int(1)),
@@ -640,163 +693,6 @@ fn cypher_literal_string() {
     );
 }
 
-#[test]
-fn from_json_tagged_rejects_malformed_payloads() {
-    use serde_json::json;
-    // Tag without a matching `v` payload must not silently default.
-    assert!(Value::from_json_tagged(&json!({"t": "bool"})).is_err());
-    assert!(Value::from_json_tagged(&json!({"t": "int"})).is_err());
-    assert!(Value::from_json_tagged(&json!({"t": "int", "v": "nope"})).is_err());
-    assert!(Value::from_json_tagged(&json!({"t": "float"})).is_err());
-    assert!(Value::from_json_tagged(&json!({"t": "float", "v": "1.5"})).is_err());
-    assert!(Value::from_json_tagged(&json!({"t": "string"})).is_err());
-    assert!(Value::from_json_tagged(&json!({"t": "list"})).is_err());
-    assert!(Value::from_json_tagged(&json!({"t": "list", "v": {}})).is_err());
-    assert!(Value::from_json_tagged(&json!({"t": "map"})).is_err());
-    assert!(Value::from_json_tagged(&json!({"t": "map", "v": []})).is_err());
-    assert!(Value::from_json_tagged(&json!({"t": "point"})).is_err());
-    assert!(Value::from_json_tagged(&json!({"t": "point", "v": {"srid": 4326}})).is_err());
-    assert!(Value::from_json_tagged(&json!({"t": "vector", "coord": "float32"})).is_err());
-    assert!(Value::from_json_tagged(&json!({"t": "vector", "v": []})).is_err());
-    assert!(Value::from_json_tagged(&json!({"t": "date"})).is_err());
-    assert!(Value::from_json_tagged(&json!({"t": "date", "v": 7})).is_err());
-    // Unknown tags are errors, not Null.
-    assert!(Value::from_json_tagged(&json!({"t": "bogus", "v": 1})).is_err());
-    assert!(Value::from_json_tagged(&json!({"v": 1})).is_err());
-    assert!(Value::from_json_tagged(&json!(7)).is_err());
-    // Well-formed payloads still decode.
-    assert_eq!(
-        Value::from_json_tagged(&json!({"t": "int", "v": 7})).unwrap(),
-        Value::Int(7)
-    );
-    assert!(matches!(
-        Value::from_json_tagged(&json!({"t": "float", "v": "NaN"})).unwrap(),
-        Value::Float(f) if f.is_nan()
-    ));
-    assert_eq!(
-        Value::from_json_tagged(&json!({"t": "list", "v": []})).unwrap(),
-        Value::List(vec![].into())
-    );
-    assert_eq!(
-        Value::from_json_tagged(&json!({"t": "map", "v": {}})).unwrap(),
-        Value::Map(Default::default())
-    );
-    assert!(matches!(
-        Value::from_json_tagged(&json!({"t": "point", "v": {"srid": 4326, "x": 1.0, "y": 2.0}}))
-            .unwrap(),
-        Value::Point(_)
-    ));
-}
-
-#[test]
-fn from_json_scalars_keeps_type_tags_as_map_keys() {
-    use serde_json::json;
-    let wire = json!({"_type": "node", "id": 5, "nested": {"_type": "point", "x": 1}});
-    let Value::Map(m) = Value::from_json_scalars(&wire) else {
-        panic!("scalars decoder returned a non-map");
-    };
-    assert_eq!(m.get("_type"), Some(&Value::String("node".into())));
-    assert_eq!(m.get("id"), Some(&Value::Int(5)));
-    let Value::Map(nested) = m.get("nested").unwrap() else {
-        panic!("nested object was not a map");
-    };
-    assert_eq!(nested.get("_type"), Some(&Value::String("point".into())));
-    assert!(matches!(
-        Value::from_json_plain(&json!({"_type": "node", "id": 5})),
-        Value::Node(_)
-    ));
-}
-
-// The tagged WAL/checkpoint encoder rejects graph entities instead of
-// silently writing a null tag; `to_json_tagged` maps that internal
-// error to Null.
-#[test]
-fn tagged_encoder_rejects_graph_entities() {
-    let node = Value::from_node(Node {
-        id: 1,
-        labels: Arc::new(vec!["L".into()]),
-        properties: crate::PropertyMap::share(BTreeMap::new()),
-    });
-    let rel = Value::from_relationship(Relationship {
-        id: 2,
-        start: 1,
-        end: 1,
-        rel_type: "R".into(),
-        properties: crate::PropertyMap::share(BTreeMap::new()),
-    });
-    let path = Value::from_path(Path {
-        nodes: vec![],
-        rels: vec![],
-    });
-    for v in [&node, &rel, &path] {
-        let err = serde_json::to_value(v).expect_err("entity must not encode");
-        assert_eq!(
-            err.to_string(),
-            "graph entity is not a persistence property"
-        );
-        assert_eq!(v.to_json_tagged(), serde_json::Value::Null);
-    }
-    // Nested inside a property container, the error propagates.
-    let nested = Value::List(vec![node].into());
-    assert!(serde_json::to_value(&nested).is_err());
-}
-
-// The Path arm renders each element through the node/relationship
-// helpers directly; the output shape is unchanged.
-#[test]
-fn to_json_plain_path_renders_elements_directly() {
-    let node = Node {
-        id: 1,
-        labels: Arc::new(vec!["L".into()]),
-        properties: crate::PropertyMap::share(BTreeMap::from([(
-            "name".into(),
-            Value::String("x".into()),
-        )])),
-    };
-    let rel = Relationship {
-        id: 2,
-        start: 1,
-        end: 1,
-        rel_type: "R".into(),
-        properties: crate::PropertyMap::share(BTreeMap::new()),
-    };
-    let path = Value::from_path(Path {
-        nodes: vec![node],
-        rels: vec![rel],
-    });
-    assert_eq!(
-        path.to_json_plain(),
-        serde_json::json!({
-            "_type": "path",
-            "nodes": [
-                {"_type": "node", "id": 1, "labels": ["L"], "properties": {"name": "x"}}
-            ],
-            "relationships": [
-                {"_type": "relationship", "id": 2, "start": 1, "end": 1, "type": "R",
-                 "properties": {}}
-            ],
-        })
-    );
-}
-
-// The single `_type` probe: unknown tags and a "vector" with an
-// invalid coordinate type fall through to a plain map.
-#[test]
-fn from_json_plain_falls_through_to_map() {
-    use serde_json::json;
-    let Value::Map(m) = Value::from_json_plain(&json!({"_type": "bogus", "id": 1})) else {
-        panic!("unknown _type did not fall through to a map");
-    };
-    assert_eq!(m.get("id"), Some(&Value::Int(1)));
-    assert_eq!(m.get("_type"), Some(&Value::String("bogus".into())));
-    let Value::Map(m) =
-        Value::from_json_plain(&json!({"_type": "vector", "coordinateType": "bogus"}))
-    else {
-        panic!("invalid vector did not fall through to a map");
-    };
-    assert_eq!(m.get("_type"), Some(&Value::String("vector".into())));
-}
-
 // ADR-0327: the statement-scoped byte array. Byte-wise equality and
 // ordering, its own ORDER BY rank right after LIST, the String logical-size
 // formula, BINARY as the column type, and the LIST<INTEGER> crossing
@@ -843,21 +739,12 @@ fn bytes_value_semantics() {
     );
     assert_eq!(
         crate::value_to_cypher(&bytes(&[0, 255])),
-        relate_model::CypherValue::List(vec![
-            relate_model::CypherValue::Int(0),
-            relate_model::CypherValue::Int(255),
-        ])
+        relate_model::CypherValue::Bytes(vec![0, 255].into())
     );
-}
-
-// ADR-0327: the tagged WAL/checkpoint encoder has no byte-array tag; it
-// rejects a byte array, also nested, instead of writing a null tag.
-#[test]
-fn tagged_encoder_rejects_byte_arrays() {
-    let value = Value::Bytes(vec![1].into());
-    let err = serde_json::to_value(&value).expect_err("bytes must not encode");
-    assert_eq!(err.to_string(), "byte array is not a persistence property");
-    assert!(serde_json::to_value(Value::List(vec![value].into())).is_err());
+    assert_eq!(
+        crate::cypher_to_value(&relate_model::CypherValue::Bytes(vec![0, 255].into())),
+        bytes(&[0, 255])
+    );
 }
 
 // Maps have a total order (size, then sorted keys, then values), so the
@@ -866,12 +753,11 @@ fn tagged_encoder_rejects_byte_arrays() {
 #[test]
 fn maps_compare_by_size_then_sorted_keys_then_values() {
     let m = |pairs: &[(&str, Value)]| {
-        Value::Map(
+        Value::map(
             pairs
                 .iter()
                 .map(|(k, v)| ((*k).to_string(), v.clone()))
-                .collect::<BTreeMap<_, _>>()
-                .into(),
+                .collect::<BTreeMap<_, _>>(),
         )
     };
     assert_eq!(
@@ -899,4 +785,27 @@ fn maps_compare_by_size_then_sorted_keys_then_values() {
     );
     // Across types a map stays incomparable.
     assert_eq!(m(&[("k", Value::Int(1))]).compare(&Value::Int(1)), None);
+}
+
+// An empty path (public fields; any decoder or foreign binding can
+// produce one) renders the empty chain — never a panic: the walk's
+// pinned shape admits "nothing" beside the node-then-links alternation.
+#[test]
+fn an_empty_path_renders_the_empty_chain() {
+    let empty = Value::from_path(Path {
+        nodes: vec![],
+        rels: vec![],
+    });
+    assert_eq!(empty.to_display_string(), "");
+}
+
+/// ADR-0904: `Temporal` and `Point` are boxed so `Value` is 32 bytes —
+/// `Vector`'s 32-byte payload is the pinning variant. Every property
+/// slot, row slot and relationship payload pays this size; the
+/// memory-calibration tests (`relate::tests::processing_limits`,
+/// `memory`) charge it, so a change here is a change there and fails
+/// loudly instead.
+#[test]
+fn the_enum_stays_at_the_vector_variant_footprint() {
+    assert_eq!(std::mem::size_of::<Value>(), 32);
 }

@@ -3,6 +3,7 @@
 
 use relate_splitter::split_executable_statements;
 
+use crate::diff::StatementOrder;
 use crate::record::SkipReason;
 
 /// One extracted Cypher block from the adoc.
@@ -83,19 +84,22 @@ pub struct Classified {
     pub kind: ClassifiedKind,
 }
 
+/// How a runnable statement's rows are compared against the reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComparisonMode {
+    Rows(StatementOrder),
+    SchemaVisualization,
+}
+
 /// The classification kinds one statement can carry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClassifiedKind {
-    /// Runs differentially with exact row comparison.
-    Plain,
-    /// An apoc statement with the on-demand apoc flag on (ADR-0144): runs
-    /// differentially like `Plain`; the kind itself is the apoc marker
-    /// the capture consumes (F-1-10: apoc-ness is decided here, at
-    /// classification time).
-    Apoc,
-    /// `LIMIT`/`SKIP` without `ORDER BY`: the engines may pick different
-    /// rows, so the run compares against the reference's *full* result set
-    /// (subset check) instead of the limited one.
+    /// Runs differentially with the pre-computed comparison mode.
+    Plain(ComparisonMode),
+    /// An apoc statement with the on-demand apoc flag on (ADR-0144).
+    Apoc(ComparisonMode),
+    /// `LIMIT`/`SKIP` without `ORDER BY`: compare against the reference's
+    /// full result set (subset check) instead of the limited one.
     LimitedSelection,
     /// Skipped; the reason is reported, never silently dropped.
     Skipped(SkipReason),
@@ -134,8 +138,7 @@ fn classified_kind(trimmed: &str, normalized: &str, apoc_enabled: bool) -> Class
     // `x.apoc.foo()` does not misroute to the Apoc skip.
     if contains_namespace(normalized, "apoc.") || contains_namespace(normalized, "apocf.") {
         return if apoc_enabled {
-            // apoc flag on: runnable, marked apoc by the kind itself.
-            ClassifiedKind::Apoc
+            ClassifiedKind::Apoc(comparison_mode_of(normalized))
         } else {
             ClassifiedKind::Skipped(SkipReason::Apoc)
         };
@@ -171,43 +174,31 @@ fn classified_kind(trimmed: &str, normalized: &str, apoc_enabled: bool) -> Class
     // point); two engines may legitimately return different rows, so the
     // run checks every returned row against the reference's full result set
     // (subset check) instead of comparing the limited rows directly. The
-    // whitespace-normalized match is the same one `is_ordered` uses, so
-    // classification and row comparison never disagree on `ORDER\nBY` /
+    // whitespace-normalized match is the same one `comparison_mode_of` uses,
+    // so classification and row comparison never disagree on `ORDER\nBY` /
     // `ORDER  BY` spellings.
     if (contains_keyword(normalized, "limit") || contains_keyword(normalized, "skip"))
         && !order_by_present(normalized)
     {
         return ClassifiedKind::LimitedSelection;
     }
-    ClassifiedKind::Plain
+    ClassifiedKind::Plain(comparison_mode_of(normalized))
 }
 
-/// Does the statement carry an `ORDER BY` (positional comparison)?
-/// Shares the classifier's word-boundary matcher on the same
-/// literal-stripped, whitespace-normalized form `classify` uses, so row
-/// comparison and statement classification can never disagree:
-/// `ORDER\nBY` and `ORDER  BY` detect, a word-boundary miss like
-/// `reorder by` does not, and a quoted `'order by'` misleads neither.
-pub fn is_ordered(statement: &str) -> bool {
-    order_by_present(&classification_form(statement))
-}
-
-/// `db.schema.visualization()` presence on a whitespace-normalized
-/// lowercase statement — the single predicate `run_both` uses to route to
-/// the visualization comparison ([`crate::diff::compare_rows_schema_viz`],
-/// LABS-257). Shares `classification_form` with `is_ordered`, so statement
-/// classification lives in this layer only.
-pub fn is_schema_visualization(statement: &str) -> bool {
-    // The canonical boundary-aware namespace matcher (the same left-edge-
-    // bounded procedure check the apoc/gds skips use), not a bare
-    // `contains` (F-5-1).
-    contains_namespace(&classification_form(statement), "db.schema.visualization")
+fn comparison_mode_of(normalized: &str) -> ComparisonMode {
+    if contains_namespace(normalized, "db.schema.visualization") {
+        ComparisonMode::SchemaVisualization
+    } else if order_by_present(normalized) {
+        ComparisonMode::Rows(StatementOrder::Ordered)
+    } else {
+        ComparisonMode::Rows(StatementOrder::Unordered)
+    }
 }
 
 /// `ORDER BY` presence on a whitespace-normalized lowercase statement —
-/// the single predicate `classify`'s limit/skip branch and `is_ordered`
-/// both run, so statement classification and row comparison can never
-/// disagree on whether a statement carries an `ORDER BY`.
+/// the single predicate `classify`'s limit/skip branch and
+/// `comparison_mode_of` both run, so statement classification and row
+/// comparison can never disagree on whether a statement carries `ORDER BY`.
 fn order_by_present(normalized: &str) -> bool {
     contains_keyword(normalized, "order by")
 }
@@ -284,7 +275,7 @@ impl Classified {
     pub fn is_apoc(&self) -> bool {
         matches!(
             self.kind,
-            ClassifiedKind::Apoc | ClassifiedKind::Skipped(SkipReason::Apoc)
+            ClassifiedKind::Apoc(_) | ClassifiedKind::Skipped(SkipReason::Apoc)
         )
     }
 
@@ -385,20 +376,18 @@ fn contains_keyword(lower: &str, kw: &str) -> bool {
 /// The single normalized form every classification check matches on:
 /// string literals blanked (`strip_string_literals`), then whitespace
 /// runs collapsed and lowercased (`whitespace_normalized_lower`).
-/// `classify` computes it once and `is_ordered` matches on the same
-/// form, so statement classification and row comparison can never
-/// disagree — and a quoted lookalike (`'gds.x'`, `'limit 5'`,
-/// `'order by'`) can not misroute either.
+/// `classify` computes it once for skip routing and `comparison_mode_of`,
+/// so statement classification and row comparison can never disagree —
+/// and a quoted lookalike (`'gds.x'`, `'limit 5'`, `'order by'`) can not
+/// misroute either.
 fn classification_form(statement: &str) -> String {
     whitespace_normalized_lower(&strip_string_literals(statement))
 }
 
 /// Lowercase with every whitespace run collapsed to a single space, so a
 /// multi-word keyword matches across newlines and double spaces
-/// (`ORDER\nBY`, `ORDER  BY`). The building block of the single form
-/// `classify` and `is_ordered` both match on (`classification_form`),
-/// so the two can never disagree on whether a statement carries an
-/// `ORDER BY`.
+/// (`ORDER\nBY`, `ORDER  BY`). The building block of `classification_form`,
+/// shared by skip routing and `comparison_mode_of`.
 fn whitespace_normalized_lower(statement: &str) -> String {
     statement
         .split_whitespace()
@@ -501,9 +490,13 @@ RETURN value;
         );
     }
 
-    /// The statement classifies `Plain` (runs differentially, exact rows).
+    fn assert_kind_matching(c: &Classified, predicate: impl Fn(&ClassifiedKind) -> bool) {
+        assert!(predicate(&c.kind), "{}: {c:?}", c.statement);
+    }
+
     fn assert_plain(query: &str) {
-        assert_kind_of(&classify(1, query, false), ClassifiedKind::Plain);
+        let c = classify(1, query, false);
+        assert_kind_matching(&c, |k| matches!(k, ClassifiedKind::Plain(_)));
     }
 
     /// The statement classifies `LimitedSelection` (subset check).
@@ -528,7 +521,7 @@ RETURN value;
             .flat_map(|b| classify_block(b, false))
             .collect();
         assert_eq!(classified.len(), 3, "{classified:?}");
-        assert_kind_of(&classified[0], ClassifiedKind::Plain);
+        assert_kind_matching(&classified[0], |k| matches!(k, ClassifiedKind::Plain(_)));
         assert_kind_of(&classified[1], ClassifiedKind::Skipped(SkipReason::Gds));
         assert_kind_of(&classified[2], ClassifiedKind::Skipped(SkipReason::Apoc));
     }
@@ -541,7 +534,7 @@ RETURN value;
         // the sample's plain block (no $params) stays plain
         let plain = classify_block(&blocks[0], false);
         for c in &plain {
-            assert_kind_of(c, ClassifiedKind::Plain);
+            assert_kind_matching(c, |k| matches!(k, ClassifiedKind::Plain(_)));
         }
     }
 
@@ -575,7 +568,7 @@ RETURN value;
         }
         // LIMIT with ORDER BY stays plain (deterministic) — including the
         // multi-whitespace spellings, so classification agrees with
-        // `is_ordered`.
+        // `comparison_mode_of`.
         for q in [
             "MATCH (n) RETURN n ORDER BY n.name LIMIT 5",
             "MATCH (n) RETURN n ORDER\nBY n.name LIMIT 5",
@@ -657,9 +650,11 @@ RETURN value;
     /// the marker the apoc capture consumes.
     #[test]
     fn apoc_classifies_as_runnable_under_the_flag() {
-        // Flag on: runnable, and the kind itself is the apoc marker.
         let c = classify(1, "CALL apoc.meta.stats()", true);
-        assert_kind_of(&c, ClassifiedKind::Apoc);
+        assert_kind_of(
+            &c,
+            ClassifiedKind::Apoc(ComparisonMode::Rows(StatementOrder::Unordered)),
+        );
         assert!(c.is_apoc(), "{c:?}");
         // Flag off: the apoc skip, still marked.
         assert_skips("CALL apoc.meta.stats()", SkipReason::Apoc);
@@ -687,9 +682,10 @@ RETURN value;
         assert_skips("CALL apoc.meta.stats()", SkipReason::Apoc);
         // A LIMIT inside a string literal is not a row-selection limit.
         assert_plain("RETURN 'return limit 5' AS s");
-        // `is_ordered` shares the literal-stripped form, so a quoted
-        // 'order by' misleads neither classification nor row comparison.
-        assert!(!is_ordered("RETURN 'order by' AS s"));
+        assert_kind_of(
+            &classify(1, "RETURN 'order by' AS s", false),
+            ClassifiedKind::Plain(ComparisonMode::Rows(StatementOrder::Unordered)),
+        );
     }
 
     /// F-8-5: `is_runnable` is the single enumeration of the runnable
@@ -713,13 +709,38 @@ RETURN value;
 
     #[test]
     fn order_by_detection() {
-        assert!(is_ordered("MATCH (n) RETURN n ORDER BY n.name"));
-        assert!(!is_ordered("MATCH (n) RETURN n"));
-        // Multi-whitespace/newline spellings detect (formatted suite files).
-        assert!(is_ordered("MATCH (n)\nRETURN n\nORDER\nBY n.name"));
-        assert!(is_ordered("MATCH (n) RETURN n ORDER  BY n.name"));
-        // A word-boundary miss does not detect.
-        assert!(!is_ordered("MATCH (n) RETURN n reorder by n.name"));
+        for (query, expected) in [
+            (
+                "MATCH (n) RETURN n ORDER BY n.name",
+                ClassifiedKind::Plain(ComparisonMode::Rows(StatementOrder::Ordered)),
+            ),
+            (
+                "MATCH (n) RETURN n",
+                ClassifiedKind::Plain(ComparisonMode::Rows(StatementOrder::Unordered)),
+            ),
+            (
+                "MATCH (n)\nRETURN n\nORDER\nBY n.name",
+                ClassifiedKind::Plain(ComparisonMode::Rows(StatementOrder::Ordered)),
+            ),
+            (
+                "MATCH (n) RETURN n ORDER  BY n.name",
+                ClassifiedKind::Plain(ComparisonMode::Rows(StatementOrder::Ordered)),
+            ),
+            (
+                "MATCH (n) RETURN n reorder by n.name",
+                ClassifiedKind::Plain(ComparisonMode::Rows(StatementOrder::Unordered)),
+            ),
+        ] {
+            assert_kind_of(&classify(1, query, false), expected);
+        }
+    }
+
+    #[test]
+    fn schema_visualization_mode_detected() {
+        assert_kind_of(
+            &classify(1, "CALL db.schema.visualization()", false),
+            ClassifiedKind::Plain(ComparisonMode::SchemaVisualization),
+        );
     }
 
     #[test]

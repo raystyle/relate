@@ -1,0 +1,12 @@
+id = "B437"
+prs = [1537]
+fix_sha = "6f16121f097492a7b5259f579a92a47aebd86289"
+class = "WRONG-RESULT"
+components = ["relate-core"]
+kind = "switch"
+base_sha = "ddaa520f288d26e4fe572915eb19dcd09c34c678"
+port_tier = 1
+witness = ["relate-core::path_equality_ignores_nan_properties"]
+fix_tests = ["path_equality_ignores_nan_properties", "a_zero_hop_path_is_never_unequal_to_itself", "a_zero_hop_variable_length_path_equals_itself_with_a_nan_node", "multi_hop_paths_with_nan_node_and_relationship_properties_equal_themselves", "paths_over_the_same_nodes_through_different_relationships_differ", "two_matches_of_the_same_path_are_equal_and_different_paths_are_not"]
+predicate_kind = "guard"
+status = "verified"

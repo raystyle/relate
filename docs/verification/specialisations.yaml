@@ -1,0 +1,47 @@
+# Specialisations inventory: the shrink-only list ADR-1010 point 6 seeds.
+#
+# A specialisation is code that applies only to a particular data shape,
+# schema, property, label or relationship-type name, benchmark query or
+# dataset size, where a general mechanism would also handle that input
+# (ADR-1010). The periodic overfit audit proposes entries; the
+# deterministic pre-pass (scripts/overfit/prepass.py) supplies candidates
+# and scripts/overfit/verify.py checks every claim below against the tree.
+# The list is empty until the first audit lands its seed.
+#
+# Entry schema (`entries:` is a list of mappings):
+#
+#   id                crate:path-under-src::symbol, the pre-pass candidate
+#                     id (no line number); crate is the directory under
+#                     relate/, path is under that crate's src/
+#   kind              storage-form | rung | threshold | constant |
+#                     name-match | bench-shape
+#   applies_to        what input shape the special path serves (free text,
+#                     or a list of ids)
+#   adr               the accepted ADR that declares it (ADR-NNNN), or none
+#   adr_status        the status that ADR carries now (checked against the
+#                     ADR frontmatter)
+#   switch            the switch that stands the specialisation down, typed
+#                     as in the switch catalog (env:NAME, preview:name,
+#                     open-option:field, feature:crate/name), or none
+#   differential_test the test (path::fn from the tests catalog) that runs
+#                     the specialisation on and off and compares answers,
+#                     or none
+#   status            open | switchable | tested | switchable+tested |
+#                     removed
+#   first_seen        the audit or commit that first listed it
+#   last_seen         the audit or commit that last confirmed it
+#   evidence          why it is a specialisation: the pre-pass detector
+#                     and the line that shows it
+#
+# Shrink-only rule: an entry leaves the list, or moves to
+# `switchable+tested`, only in a PR that deletes the symbol, or adds the
+# named switch AND the named differential test, with
+# `python3 -I scripts/overfit/verify.py docs/verification/specialisations.yaml
+# --root . --base <previous inventory>` listing it OK. A status that claims
+# a switch or a test must name one verify.py finds in the catalogs. An
+# audit that does not list an entry never removes it: omission is not
+# evidence, and an entry dropped while its symbol still exists is
+# UNVERIFIED. An entry is never added to make a gate pass.
+#
+# Governing decision: ADR-1010. Tool usage: scripts/overfit/README.md.
+entries: []

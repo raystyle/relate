@@ -7,6 +7,9 @@ description = "Headless agent A/B harness: measures the tokens a coding agent re
 publish = false
 license.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 relate-formatter = { workspace = true }
 relate-test-support = { workspace = true }

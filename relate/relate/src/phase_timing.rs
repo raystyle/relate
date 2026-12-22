@@ -91,19 +91,13 @@ impl PhaseTimings {
     /// the fine sub-windows as the stages that own them measured them. A
     /// split is never built half-measured, so no stage ever carries a
     /// zero placeholder for work still ahead of it.
-    fn complete(
-        parse: Duration,
-        plan: Duration,
-        execute: Duration,
-        stages: ParseStages,
-        result_generation: Duration,
-    ) -> Self {
+    fn complete(admission: AdmissionTiming, windows: DispatchWindows) -> Self {
         Self {
-            parse,
-            plan,
-            execute,
-            parse_stages: stages,
-            result_generation,
+            parse: admission.parse,
+            plan: admission.plan,
+            execute: windows.execute,
+            parse_stages: admission.stages,
+            result_generation: windows.result_generation,
         }
     }
 
@@ -140,7 +134,7 @@ impl PhaseTimings {
 /// same-typed fields beside it), what `DispatchCtx` forwards, and what
 /// [`TimingStamp::stamped`] consumes, so the admission's timing facts
 /// have exactly one shape between the admission and the stamping tail
-/// (the carrier convention of `AdmitPreamble`) and a fact cannot be
+/// (the carrier convention of `AdmitClocks`) and a fact cannot be
 /// stamped without the facts it partitions.
 #[derive(Clone, Copy)]
 pub(crate) struct AdmissionTiming {
@@ -191,7 +185,8 @@ pub(crate) struct TimingStamp {
 impl TimingStamp {
     /// The one spelling of the LABS-832 stamping policy (ADR-0491,
     /// extended by LABS-1120): the total is measured from the statement's
-    /// start instant (`started.elapsed()`), PARSE and PLAN (with the fine
+    /// start instant to the tail instant (`tail.duration_since(started)`),
+    /// PARSE and PLAN (with the fine
     /// sub-split and the plan-cache outcome) are the admission's measured
     /// facts, and EXECUTE is the duration the dispatch stage closed at its
     /// own boundary — with `result_generation` the window the result build
@@ -202,18 +197,13 @@ impl TimingStamp {
     /// being re-spelled per tail.
     pub(crate) fn stamped(
         started: Instant,
+        tail: Instant,
         windows: DispatchWindows,
         admission: AdmissionTiming,
     ) -> Self {
         Self {
-            elapsed: started.elapsed(),
-            phases: PhaseTimings::complete(
-                admission.parse,
-                admission.plan,
-                windows.execute,
-                admission.stages,
-                windows.result_generation,
-            ),
+            elapsed: tail.duration_since(started),
+            phases: PhaseTimings::complete(admission, windows),
             plan_cache: admission.plan_cache,
         }
     }

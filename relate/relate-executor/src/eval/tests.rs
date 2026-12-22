@@ -7,6 +7,9 @@
 use super::*;
 use crate::graph::Graph;
 use relate_core::VectorCoordKind;
+use relate_ir::MapProjectionItem;
+use relate_model::VectorCoords;
+use std::sync::Arc;
 
 /// CIP-272: a map comprehension's key must be a non-null string. Live
 /// Neo4j 2026.10.1 rejects a null key with 22G03/22N01; it does not drop
@@ -55,7 +58,7 @@ fn aggregate_backstop_is_a_syntax_error() {
             args: vec![Expr::Int(1)],
         },
     ] {
-        let err = eval(&graph, &row, &expr, &params, None).unwrap_err();
+        let err = eval(&graph, &row, &expr, &params).unwrap_err();
         assert!(
             matches!(err, relate_core::Error::Syntax(_)),
             "{expr:?}: {err:?}"
@@ -122,28 +125,24 @@ fn variable_read_and_row_carry_share_payloads() {
     );
     row.insert(
         "map".into(),
-        Value::Map(
-            BTreeMap::from([
-                ("a".to_string(), Value::Int(1)),
-                ("b".to_string(), Value::String("two".into())),
-            ])
-            .into(),
-        ),
+        Value::map(BTreeMap::from([
+            ("a".to_string(), Value::Int(1)),
+            ("b".to_string(), Value::String("two".into())),
+        ])),
     );
     row.insert("string".into(), Value::String("x".repeat(1_000).into()));
     row.insert(
         "vector".into(),
-        Value::Vector {
-            coord: VectorCoordKind::Float64,
-            values: vec![Value::Float(1.0), Value::Float(2.0), Value::Float(3.0)].into(),
-        },
+        Value::vector(
+            VectorCoordKind::Float64,
+            VectorCoords::from_f64(vec![1.0, 2.0, 3.0]),
+        ),
     );
 
     let g = Graph::default();
     let graph = ExecGraph::read(&g);
     let params = BTreeMap::new();
-    let read =
-        |name: &str| eval(&graph, &row, &Expr::Variable(name.into()), &params, None).unwrap();
+    let read = |name: &str| eval(&graph, &row, &Expr::Variable(name.into()), &params).unwrap();
 
     let (Value::List(bound), Value::List(read_back)) = (&row["list"], read("list")) else {
         panic!("list variable did not read back as a list");
@@ -163,13 +162,16 @@ fn variable_read_and_row_carry_share_payloads() {
     assert!(Arc::ptr_eq(bound, &read_back));
 
     let (
-        Value::Vector { values: bound, .. },
+        Value::Vector { coords: bound, .. },
         Value::Vector {
-            values: read_back, ..
+            coords: read_back, ..
         },
     ) = (&row["vector"], read("vector"))
     else {
         panic!("vector variable did not read back as a vector");
+    };
+    let (VectorCoords::F64(bound), VectorCoords::F64(read_back)) = (bound, read_back) else {
+        panic!("vector variable changed family on read back");
     };
     assert!(Arc::ptr_eq(bound, &read_back));
 
@@ -192,14 +194,7 @@ fn unbound_variables_fail_with_undefined_variable() {
     let params = BTreeMap::new();
     let row = Row::new();
 
-    let error = eval(
-        &graph,
-        &row,
-        &Expr::Variable("missing".into()),
-        &params,
-        None,
-    )
-    .unwrap_err();
+    let error = eval(&graph, &row, &Expr::Variable("missing".into()), &params).unwrap_err();
     assert_eq!(error, Error::undefined_variable("missing"));
     assert_eq!(
         error.to_string(),
@@ -213,7 +208,7 @@ fn unbound_variables_fail_with_undefined_variable() {
         }],
     };
     assert_eq!(
-        eval(&graph, &row, &projection, &params, None).unwrap_err(),
+        eval(&graph, &row, &projection, &params).unwrap_err(),
         Error::undefined_variable("missing")
     );
 }
@@ -235,23 +230,26 @@ fn all_properties_map_projection_reads_the_store_entry() {
     // bound value; the builder's anonymous nodes carry no properties.
     assert_eq!(
         exec_cypher(&g, "MATCH (n:Person) RETURN n{.*, k: 1} AS p").rows,
-        vec![vec![Value::Map(
-            BTreeMap::from([("k".to_string(), Value::Int(1))]).into()
-        )]]
+        vec![vec![Value::map(BTreeMap::from([(
+            "k".to_string(),
+            Value::Int(1)
+        )]))]]
     );
     // The relationship arm follows the same policy: the stored property
     // is projected, and an explicit key overrides it.
     assert_eq!(
         exec_cypher(&g, "MATCH ()-[r:KNOWS]->() RETURN r{.*} AS p").rows,
-        vec![vec![Value::Map(
-            BTreeMap::from([("since".to_string(), Value::Int(2020))]).into()
-        )]]
+        vec![vec![Value::map(BTreeMap::from([(
+            "since".to_string(),
+            Value::Int(2020)
+        )]))]]
     );
     assert_eq!(
         exec_cypher(&g, "MATCH ()-[r:KNOWS]->() RETURN r{.*, since: 7} AS p").rows,
-        vec![vec![Value::Map(
-            BTreeMap::from([("since".to_string(), Value::Int(7))]).into()
-        )]]
+        vec![vec![Value::map(BTreeMap::from([(
+            "since".to_string(),
+            Value::Int(7)
+        )]))]]
     );
 }
 
@@ -273,12 +271,14 @@ fn a_retaining_projection_result_is_capped_by_its_running_total() {
 
 /// ADR-0463 round 4: a retaining container's running total is enforced,
 /// even when every element and the slot buffer are individually small.
-/// One million ~200-byte strings in a comprehension cross 256 MiB of
+/// 1.2 million ~200-byte strings in a comprehension cross 256 MiB of
 /// retained payload and must hit the typed refusal, not the allocator.
+/// (The count rose from one million when ADR-0904's 32-byte `Value`
+/// shrank the slot buffer's share of the total.)
 #[test]
 fn a_retaining_comprehension_is_capped_by_its_running_total() {
     let pad = "p".repeat(200);
-    let query = format!("RETURN [x IN range(1, 1000000) | x + '{pad}'] AS v");
+    let query = format!("RETURN [x IN range(1, 1200000) | x + '{pad}'] AS v");
     let error = crate::exec::test_support::try_exec_cypher(&Graph::default(), &query)
         .err()
         .expect("the retaining comprehension must be refused");
@@ -292,7 +292,7 @@ fn a_retaining_comprehension_is_capped_by_its_running_total() {
 #[test]
 fn a_retaining_collect_is_capped_by_its_running_total() {
     let pad = "p".repeat(200);
-    let query = format!("UNWIND range(1, 1000000) AS x RETURN size(collect(x + '{pad}')) AS n");
+    let query = format!("UNWIND range(1, 1200000) AS x RETURN size(collect(x + '{pad}')) AS n");
     let error = crate::exec::test_support::try_exec_cypher(&Graph::default(), &query)
         .err()
         .expect("the retaining collect must be refused");
@@ -316,4 +316,62 @@ fn a_long_streaming_statement_stays_under_the_per_allocation_cap() {
     .unwrap();
     assert_eq!(result.rows.len(), 1);
     assert_eq!(result.rows[0][0], Value::Int(1_000_000));
+}
+
+/// `all_vars_satisfy` (`relate_ir::all_vars_satisfy`) tests the expression's
+/// read set in place. Each entry carries its read set written out by hand —
+/// an oracle independent of the walker — and for every subset of the names
+/// bound the verdict must be "all of the reads are bound". The shapes cover
+/// the names a comprehension, quantifier or `reduce` binds for itself (not
+/// reads), a map projection's shorthand reads, and the subquery and pattern
+/// forms' over-approximation (every name they mention).
+#[test]
+fn names_all_bound_matches_the_hand_written_read_sets() {
+    const CASES: &[(&str, &[&str])] = &[
+        ("a", &["a"]),
+        ("a.x = 1 AND b.y > c", &["a", "b", "c"]),
+        ("a IN [b, c]", &["a", "b", "c"]),
+        ("[x IN a | x + b]", &["a", "b"]),
+        ("[x IN a WHERE x > b | x]", &["a", "b"]),
+        ("all(x IN a WHERE x > b)", &["a", "b"]),
+        ("reduce(s = 0, x IN a | s + x + b)", &["a", "b"]),
+        ("a { .p, b, k: c }", &["a", "b", "c"]),
+        ("CASE WHEN a THEN b ELSE c END", &["a", "b", "c"]),
+        ("coalesce(a.x, b.y, 3)", &["a", "b"]),
+        ("(a)-[:R]->(b)", &["a", "b"]),
+        (
+            "EXISTS { MATCH (a)-[:R]->(z) WHERE z.v > b }",
+            &["a", "b", "z"],
+        ),
+        ("size([(a)-[:R]->(z) | z]) > b", &["a", "b", "z"]),
+        ("1 + 2", &[]),
+    ];
+    // The bindable names are the distinct names the cases read, first seen
+    // first — one vocabulary, not a second list kept beside the cases.
+    let mut names: Vec<&str> = Vec::new();
+    for (_, reads) in CASES {
+        for name in *reads {
+            if !names.contains(name) {
+                names.push(name);
+            }
+        }
+    }
+    for (cypher, reads) in CASES {
+        let parsed = relate_parser::parser::parse_expression_str(cypher).expect(cypher);
+        let expr = relate_front::lower_expr(&parsed).expect(cypher);
+        for mask in 0u32..(1 << names.len()) {
+            let bound = |name: &str| {
+                names
+                    .iter()
+                    .position(|n| *n == name)
+                    .is_some_and(|i| mask & (1 << i) != 0)
+            };
+            let want = reads.iter().all(|name| bound(name));
+            assert_eq!(
+                all_vars_satisfy(&expr, bound),
+                want,
+                "{cypher} with bound mask {mask:04b}"
+            );
+        }
+    }
 }

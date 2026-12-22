@@ -3,6 +3,8 @@
 //! a `CASE WHEN` condition) even in a projection, and a bare pattern value
 //! stays a front-end rejection.
 
+#![forbid(unsafe_code)]
+
 fn planned(src: &str) -> Result<relate_planner::LogicalPlan, relate_core::Error> {
     let query = relate_front::parse_and_lower(src)?;
     relate_planner::plan(query, &mut |_| false)

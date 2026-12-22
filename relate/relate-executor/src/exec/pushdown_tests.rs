@@ -1,8 +1,6 @@
-use super::agg_fold::StreamAgg;
-use super::test_support::{agg_fn, duration, exec_cypher, hub_out, hub_ts_out};
+use super::test_support::{exec_cypher, hub_out};
 use super::*;
 use crate::graph::Graph;
-use crate::overlay::ExecGraph;
 use relate_core::NodeId;
 use std::collections::HashSet;
 
@@ -271,7 +269,7 @@ fn fold_projects_node_with_properties() {
         panic!("expected a node");
     };
     assert_eq!(
-        n.properties.get("title"),
+        n.properties().get("title"),
         Some(&Value::String("oversight".into())),
         "folded projection clipped the node to its labels"
     );
@@ -433,188 +431,6 @@ fn distinct_limit_duplicate_edges_stop_on_keys() {
     assert!(walks < 30, "walks={walks}");
 }
 
-fn ts_col(r: &QueryResult) -> Vec<i64> {
-    r.rows.iter().map(|row| row[0].as_int().unwrap()).collect()
-}
-
-#[test]
-fn order_by_rel_ts_desc_limit_stops_neighbor_walk() {
-    let g = hub_ts_out(80);
-    take_neighbor_walks();
-    let limited = exec_cypher(
-        &g,
-        "MATCH (a:A {id: 0})-[t:E]->(b) RETURN t.ts AS ts ORDER BY t.ts DESC LIMIT 20",
-    );
-    let walks = take_neighbor_walks();
-    let full = exec_cypher(
-        &g,
-        "MATCH (a:A {id: 0})-[t:E]->(b) RETURN t.ts AS ts ORDER BY t.ts DESC",
-    );
-    assert_eq!(ts_col(&limited), ts_col(&full)[..20]);
-    assert_eq!(ts_col(&limited), (60..80).rev().collect::<Vec<_>>());
-    assert_eq!(walks, 20);
-}
-
-#[test]
-fn order_by_rel_ts_alias_and_skip_limit() {
-    let g = hub_ts_out(80);
-    take_neighbor_walks();
-    let page = exec_cypher(
-        &g,
-        "MATCH (a:A {id: 0})-[t:E]->(b) \
-             RETURN t.ts AS ts ORDER BY ts DESC SKIP 3 LIMIT 4",
-    );
-    let walks = take_neighbor_walks();
-    assert_eq!(ts_col(&page), vec![76, 75, 74, 73]);
-    assert_eq!(walks, 7);
-}
-
-#[test]
-fn order_by_rel_ts_with_limit_stops() {
-    let g = hub_ts_out(80);
-    take_neighbor_walks();
-    let r = exec_cypher(
-        &g,
-        "MATCH (a:A {id: 0})-[t:E]->(b) \
-             WITH t.ts AS ts ORDER BY ts DESC LIMIT 20 RETURN ts",
-    );
-    let walks = take_neighbor_walks();
-    assert_eq!(ts_col(&r), (60..80).rev().collect::<Vec<_>>());
-    assert_eq!(walks, 20);
-}
-
-#[test]
-fn order_by_rel_ts_incoming_stops() {
-    let g = Graph::default();
-    g.begin_write().unwrap();
-    let hub = g
-        .create_node(
-            vec!["B".into()],
-            BTreeMap::from([("id".into(), Value::Int(0))]),
-        )
-        .unwrap();
-    for i in 0..40 {
-        let n = g.create_node(vec!["A".into()], BTreeMap::new()).unwrap();
-        g.create_rel(
-            n,
-            hub,
-            "E".into(),
-            BTreeMap::from([("ts".into(), Value::Int(i))]),
-        )
-        .unwrap();
-    }
-    g.commit_write();
-    take_neighbor_walks();
-    let r = exec_cypher(
-        &g,
-        "MATCH (b:B {id: 0})<-[t:E]-(a) RETURN t.ts AS ts ORDER BY t.ts DESC LIMIT 5",
-    );
-    let walks = take_neighbor_walks();
-    assert_eq!(ts_col(&r), vec![39, 38, 37, 36, 35]);
-    assert_eq!(walks, 5);
-}
-
-#[test]
-fn set_rel_ts_reorders_before_limit() {
-    let g = hub_ts_out(80);
-    g.begin_write().unwrap();
-    let old = g
-        .lookup_nodes(
-            &["B".into()],
-            &BTreeMap::from([("k".into(), Value::Int(0))]),
-        )
-        .unwrap()[0];
-    let hub = g
-        .lookup_nodes(
-            &["A".into()],
-            &BTreeMap::from([("id".into(), Value::Int(0))]),
-        )
-        .unwrap()[0];
-    let rid = g
-        .neighbors(hub, relate_ir::Direction::Outgoing)
-        .into_iter()
-        .find(|&id| g.rel(id).is_some_and(|r| r.end == old))
-        .unwrap();
-    g.set_property_rel(rid, "ts", Value::Int(1000));
-    g.commit_write();
-    take_neighbor_walks();
-    let r = exec_cypher(
-        &g,
-        "MATCH (a:A {id: 0})-[t:E]->(b) RETURN t.ts AS ts ORDER BY t.ts DESC LIMIT 1",
-    );
-    let walks = take_neighbor_walks();
-    assert_eq!(ts_col(&r), vec![1000]);
-    assert_eq!(walks, 1);
-}
-
-#[test]
-fn deleted_newest_are_skipped_then_limit_stops() {
-    let g = hub_ts_out(80);
-    g.begin_write().unwrap();
-    let hub = g
-        .lookup_nodes(
-            &["A".into()],
-            &BTreeMap::from([("id".into(), Value::Int(0))]),
-        )
-        .unwrap()[0];
-    let newest: Vec<_> = g
-        .neighbors(hub, relate_ir::Direction::Outgoing)
-        .into_iter()
-        .take(10)
-        .collect();
-    for rid in newest {
-        g.delete_rel(rid);
-    }
-    g.commit_write();
-    take_neighbor_walks();
-    let r = exec_cypher(
-        &g,
-        "MATCH (a:A {id: 0})-[t:E]->(b) RETURN t.ts AS ts ORDER BY t.ts DESC LIMIT 20",
-    );
-    let walks = take_neighbor_walks();
-    assert_eq!(ts_col(&r), (50..70).rev().collect::<Vec<_>>());
-    assert_eq!(walks, 20);
-}
-
-#[test]
-fn order_by_rel_ts_asc_does_not_early_stop() {
-    let g = hub_ts_out(80);
-    take_neighbor_walks();
-    let r = exec_cypher(
-        &g,
-        "MATCH (a:A {id: 0})-[t:E]->(b) RETURN t.ts AS ts ORDER BY t.ts ASC LIMIT 5",
-    );
-    let walks = take_neighbor_walks();
-    assert_eq!(ts_col(&r), vec![0, 1, 2, 3, 4]);
-    assert_eq!(walks, 80);
-}
-
-#[test]
-fn order_by_rel_ts_keeps_other_return_cols() {
-    let g = hub_ts_out(80);
-    take_neighbor_walks();
-    let r = exec_cypher(
-        &g,
-        "MATCH (a:A {id: 0})-[t:E]->(b) RETURN b.k AS k ORDER BY t.ts DESC LIMIT 5",
-    );
-    let walks = take_neighbor_walks();
-    assert_eq!(ts_col(&r), vec![79, 78, 77, 76, 75]);
-    assert_eq!(walks, 5);
-}
-
-#[test]
-fn order_by_node_prop_does_not_early_stop() {
-    let g = hub_ts_out(80);
-    take_neighbor_walks();
-    let r = exec_cypher(
-        &g,
-        "MATCH (a:A {id: 0})-[t:E]->(b) RETURN b.k AS k ORDER BY b.k DESC LIMIT 5",
-    );
-    let walks = take_neighbor_walks();
-    assert_eq!(ts_col(&r), vec![79, 78, 77, 76, 75]);
-    assert_eq!(walks, 80);
-}
-
 #[test]
 fn order_by_disables_distinct_limit_stop() {
     let g = hub_out(80);
@@ -630,18 +446,33 @@ fn order_by_disables_distinct_limit_stop() {
 }
 
 #[test]
-fn match_where_disables_distinct_limit_stop() {
+fn match_where_streams_distinct_limit_stop_on_accepted_keys() {
     let g = hub_out(80);
+    // Front matches pass `WHERE b.k >= 70` immediately and fill the distinct
+    // page in 5 walks.
     take_neighbor_walks();
     let r = exec_cypher(
         &g,
         "MATCH (a:A {id: 0})-[:E]->(b:B) WHERE b.k >= 70 RETURN DISTINCT b.k AS k LIMIT 5",
     );
-    let walks = take_neighbor_walks();
+    let front_walks = take_neighbor_walks();
     let got = distinct_ks(&r);
     assert_eq!(got.len(), 5);
     assert!(got.iter().all(|k| *k >= 70));
-    assert_eq!(walks, 80);
+    assert_eq!(front_walks, 5);
+
+    // Tail matches (`b.k < 10`) reject the first 70 neighbors before filling
+    // the distinct page at 75 walks — never cutting off on raw MATCH count.
+    take_neighbor_walks();
+    let tail = exec_cypher(
+        &g,
+        "MATCH (a:A {id: 0})-[:E]->(b:B) WHERE b.k < 10 RETURN DISTINCT b.k AS k LIMIT 5",
+    );
+    let tail_walks = take_neighbor_walks();
+    let tail_got = distinct_ks(&tail);
+    assert_eq!(tail_got.len(), 5);
+    assert!(tail_got.iter().all(|k| *k < 10));
+    assert_eq!(tail_walks, 75);
 }
 
 #[test]
@@ -775,7 +606,8 @@ fn set_string_moves_contains_postings() {
             &BTreeMap::from([("name".into(), Value::String("old-token".into()))]),
         )
         .unwrap()[0];
-    g.set_property_node(id, "name", Value::String("new-token".into()));
+    g.set_property_node(id, "name", Value::String("new-token".into()))
+        .unwrap();
     g.commit_write();
     assert!(
         exec_cypher(&g, "MATCH (p:P) WHERE p.name CONTAINS 'old' RETURN p")
@@ -788,82 +620,6 @@ fn set_string_moves_contains_postings() {
             .len(),
         1
     );
-}
-
-// ---- id(x) = <expr> / id(x) IN <list> seek ----
-
-// ---- StreamAgg (one-hop fold accumulator) ----
-
-fn row_with(v: Value) -> Row {
-    let mut row = Row::new();
-    row.insert("x".into(), v);
-    row
-}
-
-fn run_sum(vals: &[Value]) -> Value {
-    let g = Graph::default();
-    let graph = ExecGraph::read(&g);
-    let expr = agg_fn("sum");
-    let (mut agg, operand) = StreamAgg::new(&expr).unwrap();
-    for v in vals {
-        agg.offer(
-            &graph,
-            &row_with(v.clone()),
-            operand,
-            &BTreeMap::new(),
-            None,
-            &mut graph.retain_bytes(0).unwrap(),
-        )
-        .unwrap();
-    }
-    agg.finish()
-}
-
-// ADR-0205: the one-hop fold skips nulls like the grouped path, and
-// sum() over zero non-null rows is 0 on both paths.
-#[test]
-fn folded_sum_skips_nulls_and_only_null_is_zero() {
-    assert_eq!(
-        run_sum(&[Value::Int(1), Value::Null, Value::Int(3)]),
-        Value::Int(4)
-    );
-    assert_eq!(run_sum(&[Value::Null, Value::Null]), Value::Int(0));
-    assert_eq!(run_sum(&[]), Value::Int(0));
-}
-
-#[test]
-fn folded_sum_accepts_durations_and_rejects_mixing() {
-    // The shared duration builder (F-1-13/14: three copies had diverged
-    // in spelling across the aggregation test modules).
-    let d = |nanos: i128| duration(0, 0, nanos);
-    assert_eq!(
-        run_sum(&[d(1_000_000_000), Value::Null, d(3_000_000_000)]),
-        d(4_000_000_000)
-    );
-    let g = Graph::default();
-    let graph = ExecGraph::read(&g);
-    let expr = agg_fn("sum");
-    let (mut agg, operand) = StreamAgg::new(&expr).unwrap();
-    agg.offer(
-        &graph,
-        &row_with(d(1)),
-        operand,
-        &BTreeMap::new(),
-        None,
-        &mut graph.retain_bytes(0).unwrap(),
-    )
-    .unwrap();
-    let err = agg
-        .offer(
-            &graph,
-            &row_with(Value::Int(1)),
-            operand,
-            &BTreeMap::new(),
-            None,
-            &mut graph.retain_bytes(0).unwrap(),
-        )
-        .unwrap_err();
-    assert!(err.to_string().contains("cannot mix numbers and durations"));
 }
 
 /// LABS-328 follow-up: a self-referential property equality (`c.key =

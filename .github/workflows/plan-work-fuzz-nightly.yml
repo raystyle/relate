@@ -1,0 +1,316 @@
+name: plan-work fuzz nightly
+
+# Planning-work fuzzer (ADR-0978): seeded, structure-aware statements are
+# planned with EXPLAIN and the allocation count of each is held to a bound
+# linear in its length, and (ADR-0984) so is the walk-visit count of the shared
+# IR walker, counted under the `fuzz-counters` feature. One run is one seed (the run id) for 20 minutes or
+# until the first finding. A finding is a red lane with the seed, input index
+# and statement text in the log and the job summary; the lane files nothing.
+# Triage: replay the statement as a row of
+# relate/relate/tests/plan_work_fuzz/corpus. Tier T3: a scheduled lane, never
+# a PR gate (the PR smoke is the plan_work_fuzz test).
+#
+# The `ffi-fuzz` job runs the C ABI's cargo-fuzz targets (surfaces/relate-ffi/
+# fuzz) on the same schedule: 10 minutes per target, plus a seeded defect the
+# fuzzer must find within 2 minutes (the lane's proof that it can catch a
+# crash). cargo-fuzz and the nightly toolchain are pinned below and used by
+# this job only; the corpus is cached from main runs only.
+
+on:
+  schedule:
+    # 04:10 UTC daily, off the other nightlies.
+    - cron: "10 4 * * *"
+  # The scheduled trigger only fires on the default branch; a manual run lets a
+  # feature branch exercise the lane before merge.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# CI is not a user session: the CLI's anonymous usage metrics
+# (ADR-0079) are opted out on every relate spawn of this lane.
+env:
+  DO_NOT_TRACK: "1"
+  CARGO_TERM_COLOR: always
+
+# One run at a time: a second would only measure on a shared runner.
+concurrency:
+  group: plan-work-fuzz-nightly
+  cancel-in-progress: false
+
+jobs:
+  fuzz:
+    name: plan-work fuzz (20 minutes)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      # One query thread: the allocation counts are exact only then.
+      RELATE_QUERY_THREADS: "1"
+      RELATE_PLAN_FUZZ_SEED: ${{ github.run_id }}
+      RELATE_PLAN_FUZZ_SECONDS: "1200"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The canonical Rust preamble (pinned toolchain, mold,
+      # rust-cache), not a hand-copied block.
+      - uses: ./.github/actions/setup-rust-ci
+
+      # Build apart from the timed run: the first build is minutes of compile
+      # that must not eat the fuzz budget (the first run's 1500 s step spent
+      # 400 s compiling and was killed mid-fuzz).
+      - name: Build the fuzzer
+        run: timeout 1500 cargo test --release -p relate --features fuzz-counters --test plan_work_fuzz --no-run
+
+      # The run budget is the fuzz seconds plus 300 s of slack for the
+      # warm-up and the final report. A budget that fires is a CUTOFF, a wrong
+      # sized run or a hang to investigate, never a clean pass and never a
+      # finding: the step says so and fails.
+      - name: Run the fuzzer
+        run: |
+          set -o pipefail
+          status=0
+          timeout 1500 cargo test --release -p relate --features fuzz-counters --test plan_work_fuzz plan_work_fuzz_nightly -- --ignored --nocapture 2>&1 | tee fuzz.log || status=$?
+          if [ "$status" -eq 124 ]; then
+            echo "CUTOFF: the run exceeded its 1500 s budget without finishing or printing a finding" | tee -a fuzz.log
+            echo "::error::CUTOFF: fuzz run killed by its time budget, not a fuzz finding"
+          fi
+          exit "$status"
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "### plan-work fuzz nightly"
+            echo
+            echo "Seed: \`$RELATE_PLAN_FUZZ_SEED\`, budget: ${RELATE_PLAN_FUZZ_SECONDS} s"
+            echo
+            echo '```'
+            grep -E '^plan-work-fuzz' -A 40 fuzz.log | head -n 60 || echo "no fuzzer output"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # The same fuzzer seeded from the public openCypher TCK: each
+  # `When executing query:` statement is wrapped in a seeded CALL/EXISTS/COUNT
+  # nesting. The corpus is Apache-2.0 and public, pinned to one commit so a
+  # run is reproducible (bump the pin deliberately); no secret is involved.
+  fuzz-tck:
+    name: plan-work fuzz, TCK-seeded (10 minutes)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      RELATE_QUERY_THREADS: "1"
+      RELATE_PLAN_FUZZ_SEED: ${{ github.run_id }}
+      RELATE_PLAN_FUZZ_SECONDS: "600"
+      RELATE_PLAN_FUZZ_TCK_DIR: ${{ github.workspace }}/openCypher/tck/features
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: opencypher/openCypher
+          ref: 677cbafabb8c3c5eed458fd3b1ec0daec8d67d23
+          path: openCypher
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust-ci
+
+      # Build apart from the timed run: the first build is minutes of compile
+      # that must not eat the fuzz budget (the first run's 1500 s step spent
+      # 400 s compiling and was killed mid-fuzz).
+      - name: Build the fuzzer
+        run: timeout 1500 cargo test --release -p relate --features fuzz-counters --test plan_work_fuzz --no-run
+
+      # The run budget is the fuzz seconds plus 300 s of slack for the
+      # warm-up and the final report. A budget that fires is a CUTOFF, a wrong
+      # sized run or a hang to investigate, never a clean pass and never a
+      # finding: the step says so and fails.
+      - name: Run the TCK-seeded fuzzer
+        run: |
+          set -o pipefail
+          status=0
+          timeout 900 cargo test --release -p relate --features fuzz-counters --test plan_work_fuzz plan_work_fuzz_tck_nightly -- --ignored --nocapture 2>&1 | tee fuzz.log || status=$?
+          if [ "$status" -eq 124 ]; then
+            echo "CUTOFF: the run exceeded its 900 s budget without finishing or printing a finding" | tee -a fuzz.log
+            echo "::error::CUTOFF: fuzz run killed by its time budget, not a fuzz finding"
+          fi
+          exit "$status"
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "### plan-work fuzz TCK-seeded nightly"
+            echo
+            echo "Seed: \`$RELATE_PLAN_FUZZ_SEED\`, budget: ${RELATE_PLAN_FUZZ_SECONDS} s"
+            echo
+            echo '```'
+            grep -E '^plan-work-fuzz' -A 40 fuzz.log | head -n 60 || echo "no fuzzer output"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # The C ABI fuzz targets (cargo-fuzz). Three matrix legs, one runner each:
+  # the two real targets for 600 s, and the seeded defect, which must CRASH
+  # within 120 s (a leg that finishes its budget without a crash is red:
+  # the lane could not find a known bug).
+  ffi-fuzz:
+    name: ffi fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: params_builder
+            seconds: 600
+            seeded: false
+          - target: query_params
+            seconds: 600
+            seeded: false
+          - target: seeded_defect
+            seconds: 120
+            seeded: true
+    env:
+      # Pins: change both together with the register row for cargo-fuzz.
+      CARGO_FUZZ_VERSION: "0.13.2"
+      FUZZ_NIGHTLY: nightly-2026-12-01
+      TARGET: ${{ matrix.target }}
+      BUDGET_S: ${{ matrix.seconds }}
+      SEEDED: ${{ matrix.seeded }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The pinned stable toolchain and linker preamble; this lane's own
+      # target dir is the fuzz crate's, so the shared workspace cache and
+      # mold (sanitizer flags) stay off.
+      - uses: ./.github/actions/setup-rust-ci
+        with:
+          cache: "false"
+          mold: "false"
+
+      - name: Install the nightly toolchain (this lane only)
+        run: rustup toolchain install "$FUZZ_NIGHTLY" --profile minimal
+
+      - name: Restore cargo-fuzz
+        id: cargo-fuzz
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: cargo-fuzz-${{ env.CARGO_FUZZ_VERSION }}-${{ runner.os }}
+
+      - name: Install cargo-fuzz (pinned)
+        if: steps.cargo-fuzz.outputs.cache-hit != 'true'
+        run: timeout 1200 cargo install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked
+
+      - name: Save cargo-fuzz
+        if: steps.cargo-fuzz.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: cargo-fuzz-${{ env.CARGO_FUZZ_VERSION }}-${{ runner.os }}
+
+      # The corpus grows on main only; a branch dispatch restores it and
+      # never saves.
+      - name: Restore the corpus
+        id: corpus
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: surfaces/relate-ffi/fuzz/corpus/${{ matrix.target }}
+          key: ffi-fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: ffi-fuzz-corpus-${{ matrix.target }}-
+
+      # The fuzz crate's own target dir (sanitizer builds of the engine) is
+      # more than half of a leg's runner time cold. Keyed on the fuzz lock,
+      # the nightly and the ISO week, so dependencies stay warm and the
+      # workspace crates refresh weekly; saved from main only.
+      - name: Cache key week
+        id: week
+        run: echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the fuzz build
+        id: fuzz-build
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: surfaces/relate-ffi/fuzz/target
+          key: ffi-fuzz-build-${{ env.FUZZ_NIGHTLY }}-${{ matrix.seeded }}-${{ steps.week.outputs.week }}-${{ hashFiles('surfaces/relate-ffi/fuzz/Cargo.lock') }}
+          restore-keys: ffi-fuzz-build-${{ env.FUZZ_NIGHTLY }}-${{ matrix.seeded }}-
+
+      # Build apart from the timed run (the compile must not eat the fuzz
+      # budget); the seeded leg builds with its feature.
+      - name: Build the target
+        working-directory: surfaces/relate-ffi/fuzz
+        run: |
+          features=""
+          if [ "$SEEDED" = "true" ]; then features="--features seeded-defect"; fi
+          timeout 1500 cargo +"$FUZZ_NIGHTLY" fuzz build $features "$TARGET"
+
+      - name: Save the fuzz build
+        if: steps.fuzz-build.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: surfaces/relate-ffi/fuzz/target
+          key: ffi-fuzz-build-${{ env.FUZZ_NIGHTLY }}-${{ matrix.seeded }}-${{ steps.week.outputs.week }}-${{ hashFiles('surfaces/relate-ffi/fuzz/Cargo.lock') }}
+
+      # A real target must finish its budget without a crash; the seeded
+      # defect must crash. A timeout that fires (exit 124) is a CUTOFF,
+      # never a pass and never a finding.
+      - name: Run the target
+        working-directory: surfaces/relate-ffi/fuzz
+        run: |
+          set +e
+          features=""
+          if [ "$SEEDED" = "true" ]; then features="--features seeded-defect"; fi
+          timeout $(( BUDGET_S + 300 )) cargo +"$FUZZ_NIGHTLY" fuzz run $features "$TARGET" -- -max_total_time=$BUDGET_S -timeout=30 2>&1 | tee ../../../fuzz.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -eq 124 ]; then
+            echo "::error::CUTOFF: the run exceeded its budget without finishing; not a finding"
+            exit 124
+          fi
+          if [ "$SEEDED" = "true" ]; then
+            if [ "$status" -ne 0 ] && grep -q "seeded defect reached" ../../../fuzz.log; then
+              echo "The fuzzer found the seeded defect."
+              exit 0
+            fi
+            echo "::error::the fuzzer did not find the seeded defect within ${BUDGET_S} s (exit $status)"
+            exit 1
+          fi
+          exit "$status"
+
+      - name: Save the corpus
+        if: always() && github.ref == 'refs/heads/main' && matrix.seeded == false
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: surfaces/relate-ffi/fuzz/corpus/${{ matrix.target }}
+          key: ffi-fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "### ffi fuzz: ${TARGET}"
+            echo
+            echo "Budget: ${BUDGET_S} s (cargo-fuzz ${CARGO_FUZZ_VERSION}, ${FUZZ_NIGHTLY})"
+            echo
+            echo '```'
+            tail -n 30 fuzz.log 2>/dev/null || echo "no fuzzer output"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep a crash artifact
+        if: failure() && matrix.seeded == false
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ffi-fuzz-artifacts-${{ matrix.target }}
+          path: surfaces/relate-ffi/fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore

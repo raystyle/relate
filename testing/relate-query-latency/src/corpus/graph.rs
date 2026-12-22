@@ -4,7 +4,10 @@
 //! each entry to, and the lane interface itself ([`CorpusLane`]) every
 //! workload's lane module implements — lane-neutral state and vocabulary
 //! only (a lane's check-specific data, like the fraud lane's
-//! planted-cycle ids, lives beside the handle, in the lane). Every lane
+//! planted-cycle ids, lives beside the handle, in the lane). Every store
+//! constructor here names the workload it opens for and resolves that
+//! workload's preview features ([`super::Workload::preview`]) itself, so
+//! no lane re-spells the opt-in. Every lane
 //! and the runner import from here; no lane imports another.
 
 use std::collections::BTreeMap;
@@ -12,7 +15,7 @@ use std::path::Path;
 
 use relate::{Connection, Database, OpenOptions, QueryResult, Value};
 
-use super::files::{row_of, Oracle, ParamsTable};
+use super::files::{OracleFile, ParamsTable};
 use super::report::{FraudReport, SeedDiff};
 use super::{Classification, CorpusQuery};
 
@@ -50,8 +53,20 @@ impl GraphHandle {
     }
 
     /// A graph opened in `:memory:`.
+    #[cfg(test)]
     pub(super) fn memory(step: &str) -> Result<Self> {
         Self::open_memory(step, OpenOptions::default())
+    }
+
+    /// A graph opened in `:memory:` for `workload`.
+    pub(super) fn memory_for(step: &str, workload: super::Workload) -> Result<Self> {
+        Self::open_memory(
+            step,
+            OpenOptions {
+                preview: workload.preview(),
+                ..OpenOptions::default()
+            },
+        )
     }
 
     /// A graph opened in `:memory:` with local LOAD CSV enabled and
@@ -69,12 +84,20 @@ impl GraphHandle {
 
     /// A graph opened from the graph-benchmark-ldbc-store options — the
     /// open-connect wrap every graph-benchmark-ldbc-store lane runs
-    /// (pathdb, snb-bi, agg-stress), the connect step owned by the
+    /// (pathdb, snb-bi, agg-stress, equi-join), the connect step owned by the
     /// suite layer's [`connect`]. The store origin rides along for the
     /// lane's provenance line
-    /// ([`super::report::graph_benchmark_ldbc_store_line`]).
-    pub(super) fn open_graph_benchmark_ldbc(opts: &GraphOptions) -> Result<(Self, StoreOrigin)> {
-        let (db, origin) = open_graph(opts)?;
+    /// ([`super::report::graph_benchmark_ldbc_store_line`]). The
+    /// workload's preview features are added to the caller's.
+    pub(super) fn open_graph_benchmark_ldbc(
+        opts: &GraphOptions,
+        workload: super::Workload,
+    ) -> Result<(Self, StoreOrigin)> {
+        let opts = GraphOptions {
+            preview: opts.preview.union(workload.preview()),
+            ..opts.clone()
+        };
+        let (db, origin) = open_graph(&opts)?;
         Ok((Self::from_db("the graph-benchmark-ldbc store", db)?, origin))
     }
 }
@@ -82,7 +105,7 @@ impl GraphHandle {
 /// An executed entry's answer check as ONE value the runner applies
 /// uniformly: the difference when the answer does not match, `None`
 /// when it does. The fraud lane's value holds its own check and
-/// planted-cycle data, the ukrailway and agg-stress lanes' their
+/// planted-cycle data, the ukrailway, agg-stress and equi-join lanes' their
 /// verified-rows checks; the pathdb and snb-bi lanes attach none
 /// (pathdb's oracle is the row count, snb-bi's entries run with no
 /// answer oracle).
@@ -91,7 +114,7 @@ pub(super) type AnswerCheck<'a> = Box<dyn Fn(&QueryResult) -> Option<String> + '
 /// An entry's execution target: the connection it runs on, the
 /// parameters it runs with (the lane resolves them at route — the
 /// pathdb lane's seed and the snb-bi lane's recorded table; the
-/// fraud, ukrailway and agg-stress lanes' literal-anchored entries
+/// fraud, ukrailway, agg-stress and equi-join lanes' literal-anchored entries
 /// carry none),
 /// and, when the lane answer-checks executed entries, its
 /// [`AnswerCheck`].
@@ -135,26 +158,24 @@ impl<'a> Routed<'a> {
     }
 
     /// The rows-oracle lanes' full disposition, stated ONCE for both
-    /// (ukrailway, agg-stress): an `ok` entry runs
+    /// (ukrailway, agg-stress, equi-join): an `ok` entry runs
     /// answer-checked against its oracle entry (resolved through the one
-    /// lookup, [`row_of`]), everything else resolving through the shared
+    /// lookup, [`OracleFile::row`]), everything else resolving through the shared
     /// non-executing table. The constant-inline lanes' queries genuinely
     /// carry no parameters and bind an empty map. An `ok` id with no
     /// oracle entry fails loudly (the fraud lane's rule). Each lane's
     /// route is its own oracle path derivation plus this.
     pub(super) fn rows_checked(
         conn: &'a mut Connection,
-        params: Option<BTreeMap<String, Value>>,
-        oracle: &'a Oracle,
-        path: &Path,
+        oracle: &'a OracleFile,
         q: &'a CorpusQuery,
     ) -> Result<Routed<'a>> {
         Ok(match &q.classification {
             Classification::Ok => {
-                let entry = row_of(oracle, &q.id, path)?;
+                let entry = oracle.row(&q.id)?;
                 Routed::Run(Target {
                     conn,
-                    params: params.unwrap_or_default(),
+                    params: BTreeMap::new(),
                     check: Some(Box::new(move |result| {
                         answers::diff(result, &entry.expected)
                     })),
@@ -210,8 +231,9 @@ pub(super) fn evaluate_table(
 
 /// A corpus lane: the one interface every workload's lane module
 /// implements (`pathdb::PathdbLane`, `fraud::FraudGraphs`,
-/// `snbbi::SnbBiLane`, `ukrailway::UkrailwayLane`,
-/// `aggstress::AggStressLane`), so the runner holds
+/// `snbbi::SnbBiLane`, `ukrailway::UkrailwayLane`, and the shared
+/// `oracle_store::RowsOracleStoreLane` the rows-oracle workloads
+/// build), so the runner holds
 /// ONE lane — built once, routed per entry, read once for the report —
 /// with no lane enum to thread through a match per fact. Construction
 /// stays each lane's own `new` (a lane's setup reads its own knobs, so
@@ -242,12 +264,14 @@ pub(super) trait CorpusLane {
 
 #[cfg(test)]
 mod tests {
-    use super::super::files::OracleEntry;
-    use super::super::{ok_query, query};
+    use std::path::PathBuf;
+
+    use super::super::files::{Oracle, OracleEntry};
+    use super::super::fixtures::{ok_query, query};
     use super::*;
 
     /// The rows-oracle route, the one disposition every rows-oracle lane
-    /// (ukrailway, agg-stress) resolves through: an `ok` entry runs
+    /// (ukrailway, agg-stress, equi-join) resolves through: an `ok` entry runs
     /// with its oracle entry as the answer check and the parameters its
     /// lane resolved (`None` here — this test's lane binds none), a kept
     /// entry plans, and an `ok` id with no oracle row is refused naming
@@ -256,20 +280,22 @@ mod tests {
     #[test]
     fn rows_oracle_routes_run_check_plan_and_refuse_a_missing_row() {
         let mut handle = GraphHandle::memory("the rows-oracle route test's graph").unwrap();
-        let oracle = Oracle::from([(
-            "q1".to_string(),
-            OracleEntry {
-                expected: crate::answers::Expected {
-                    rows: vec![],
-                    order_sensitive: false,
+        let path = PathBuf::from("oracle.json");
+        let oracle = OracleFile::new(
+            Oracle::from([(
+                "q1".to_string(),
+                OracleEntry {
+                    expected: crate::answers::Expected {
+                        rows: vec![],
+                        order_sensitive: false,
+                    },
+                    query_sha256: "aa".into(),
                 },
-                query_sha256: "aa".into(),
-            },
-        )]);
-        let path = Path::new("oracle.json");
+            )]),
+            path.clone(),
+        );
         let q1 = ok_query("q1", "RETURN 1");
-        let Routed::Run(target) =
-            Routed::rows_checked(&mut handle.conn, None, &oracle, path, &q1).unwrap()
+        let Routed::Run(target) = Routed::rows_checked(&mut handle.conn, &oracle, &q1).unwrap()
         else {
             panic!("an ok entry with an oracle row runs");
         };
@@ -280,9 +306,7 @@ mod tests {
         assert!(matches!(
             Routed::rows_checked(
                 &mut handle.conn,
-                None,
                 &oracle,
-                path,
                 &query("q1", Classification::Kept, "RETURN 1")
             )
             .unwrap(),
@@ -293,9 +317,7 @@ mod tests {
         // `unwrap_err`.
         let err = match Routed::rows_checked(
             &mut handle.conn,
-            Some(BTreeMap::new()),
-            &Oracle::new(),
-            path,
+            &OracleFile::new(Oracle::new(), path),
             &ok_query("q9-not-in-the-oracle", "RETURN 1"),
         ) {
             Err(err) => err,

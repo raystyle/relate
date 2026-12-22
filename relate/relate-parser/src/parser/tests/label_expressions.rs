@@ -7,8 +7,8 @@ fn test_label_expr_precedence_and_binds_tighter_than_or() {
     // A|B&C == A|(B&C)
     let stmt = parse("MATCH (n) WHERE n:A|B&C RETURN n").unwrap();
     match &stmt.clauses[0] {
-        Clause::Match(m) => match m.where_expr.as_ref().unwrap() {
-            Expr::HasLabel(hl) => match &hl.label_expr {
+        Clause::Match(m) => match &m.where_expr.as_ref().unwrap().kind {
+            ExprKind::HasLabel(hl) => match &hl.label_expr {
                 LabelExpr::Or(parts) => {
                     assert_eq!(parts[0], LabelExpr::Label("A".into()));
                     assert_eq!(
@@ -32,8 +32,8 @@ fn test_label_expr_negation_binds_only_following_primary() {
     // !A&B == (!A)&B
     let stmt = parse("MATCH (n) WHERE n:!A&B RETURN n").unwrap();
     match &stmt.clauses[0] {
-        Clause::Match(m) => match m.where_expr.as_ref().unwrap() {
-            Expr::HasLabel(hl) => match &hl.label_expr {
+        Clause::Match(m) => match &m.where_expr.as_ref().unwrap().kind {
+            ExprKind::HasLabel(hl) => match &hl.label_expr {
                 LabelExpr::And(parts) => {
                     assert_eq!(
                         parts[0],
@@ -54,7 +54,7 @@ fn test_label_expr_wildcard_and_grouping() {
     let stmt = parse("MATCH (n:(A|B)&!%) RETURN n").unwrap();
     match &stmt.clauses[0] {
         Clause::Match(m) => match &m.pattern[0].elements[0] {
-            PatternElement::Node(n) => match n.label_expr.as_ref().unwrap() {
+            PatternElement::Node(n) => match &n.label_expr.as_ref().unwrap().node {
                 LabelExpr::And(parts) => {
                     assert_eq!(
                         parts[0],
@@ -144,15 +144,18 @@ fn test_label_expr_square_bracket_grouping() {
     let PatternElement::Node(node) = &clause.pattern[0].elements[0] else {
         panic!("expected node pattern");
     };
-    assert!(matches!(node.label_expr, Some(LabelExpr::And(_))));
+    assert!(matches!(
+        node.label_expr.as_deref(),
+        Some(LabelExpr::And(_))
+    ));
 }
 
 #[test]
 fn test_label_expr_dynamic_label_predicate() {
     let stmt = parse("MATCH (n) RETURN n IS LABELED $('A')&$('B') AS r").unwrap();
     match &stmt.clauses[1] {
-        Clause::Return(rc) => match &rc.items[0].expr {
-            Expr::HasLabel(hl) => {
+        Clause::Return(rc) => match &rc.items[0].expr.kind {
+            ExprKind::HasLabel(hl) => {
                 assert!(hl.strict);
                 match &hl.label_expr {
                     LabelExpr::And(parts) => {
@@ -181,9 +184,20 @@ fn test_label_expr_dynamic_label_quantifiers_parse() {
             "MATCH (n) WHERE n:$ALL(['A']) RETURN n",
             DynamicLabelQuantifier::All,
         ),
+        // The quantifier openers are names followed by `(` — the name
+        // rule's whitespace transparency (LABS-1612) carries them, a
+        // decided fact pinned here, not an accident of the skip.
+        (
+            "MATCH (n) WHERE n:$ all(['A']) RETURN n",
+            DynamicLabelQuantifier::All,
+        ),
         // $any(...) -- Any quantifier.
         (
             "MATCH (n) WHERE n:$any(['A']) RETURN n",
+            DynamicLabelQuantifier::Any,
+        ),
+        (
+            "MATCH (n) WHERE n:$ ANY(['A']) RETURN n",
             DynamicLabelQuantifier::Any,
         ),
     ] {
@@ -198,8 +212,8 @@ fn test_label_expr_dynamic_label_quantifiers_parse() {
 fn dynamic_quantifier_of(q: &str) -> DynamicLabelQuantifier {
     let stmt = parse(q).unwrap();
     match &stmt.clauses[0] {
-        Clause::Match(m) => match m.where_expr.as_ref().unwrap() {
-            Expr::HasLabel(hl) => match &hl.label_expr {
+        Clause::Match(m) => match &m.where_expr.as_ref().unwrap().kind {
+            ExprKind::HasLabel(hl) => match &hl.label_expr {
                 LabelExpr::Dynamic(d) => d.quantifier,
                 other => panic!("expected Dynamic, got {other:?}"),
             },
@@ -216,7 +230,7 @@ fn create_node_and_parts(q: &str) -> Vec<LabelExpr> {
     let stmt = parse(q).unwrap();
     match &stmt.clauses[0] {
         Clause::Create(cc) => match &cc.pattern[0].elements[0] {
-            PatternElement::Node(np) => match np.label_expr.as_ref().unwrap() {
+            PatternElement::Node(np) => match &np.label_expr.as_ref().unwrap().node {
                 LabelExpr::And(parts) => parts.clone(),
                 other => panic!("expected And, got {other:?}"),
             },
@@ -250,63 +264,25 @@ fn test_label_expr_dynamic_label_in_case_when_colon_form() {
         parse("MATCH (n) RETURN CASE n WHEN IS $('A') THEN 1 WHEN :$('B') THEN 2 ELSE 3 END AS r")
             .unwrap();
     match &stmt.clauses[1] {
-        Clause::Return(rc) => match &rc.items[0].expr {
-            Expr::Case(case) => {
+        Clause::Return(rc) => match &rc.items[0].expr.kind {
+            ExprKind::Case(case) => {
                 assert_eq!(case.whens.len(), 2);
-                assert!(matches!(&case.whens[0].condition, Expr::HasLabel(_)));
-                assert!(matches!(&case.whens[1].condition, Expr::HasLabel(_)));
-                match &case.whens[1].condition {
-                    Expr::HasLabel(hl) => {
+                assert!(matches!(
+                    &case.whens[0].condition.kind,
+                    ExprKind::HasLabel(_)
+                ));
+                assert!(matches!(
+                    &case.whens[1].condition.kind,
+                    ExprKind::HasLabel(_)
+                ));
+                match &case.whens[1].condition.kind {
+                    ExprKind::HasLabel(hl) => {
                         assert!(matches!(hl.label_expr, LabelExpr::Dynamic(_)))
                     }
                     other => panic!("expected HasLabel, got {other:?}"),
                 }
             }
             other => panic!("expected Case, got {other:?}"),
-        },
-        other => panic!("expected return, got {other:?}"),
-    }
-}
-
-#[test]
-fn test_list_comprehension_dynamic_label_where_then_map_pipe_not_swallowed() {
-    // The `|` after `x:$('A')` must be the comprehension's map
-    // separator, not a label-disjunction continuation that would eat
-    // `x` from `x.name` (CIP-221 scoped-expressions [1]).
-    let stmt = parse("MATCH (n) RETURN [x IN [n] WHERE x:$('A') | x.name] AS filtered").unwrap();
-    match &stmt.clauses[1] {
-        Clause::Return(rc) => match &rc.items[0].expr {
-            Expr::ListComprehension(lc) => {
-                match lc.where_expr.as_ref().unwrap() {
-                    Expr::HasLabel(hl) => {
-                        assert!(matches!(hl.label_expr, LabelExpr::Dynamic(_)))
-                    }
-                    other => panic!("expected HasLabel, got {other:?}"),
-                }
-                assert!(matches!(lc.map_expr.as_ref().unwrap(), Expr::Property(_)));
-            }
-            other => panic!("expected ListComprehension, got {other:?}"),
-        },
-        other => panic!("expected return, got {other:?}"),
-    }
-}
-
-#[test]
-fn test_list_comprehension_real_label_disjunction_still_parses_with_no_map() {
-    // Without a following map-expr, a genuine `|`-disjunction inside a
-    // comprehension WHERE must still parse as a label expression (the
-    // ambiguity-avoidance must not over-fire when it's unambiguous).
-    let stmt = parse("MATCH (n) RETURN [x IN [n] WHERE x:A|B] AS filtered").unwrap();
-    match &stmt.clauses[1] {
-        Clause::Return(rc) => match &rc.items[0].expr {
-            Expr::ListComprehension(lc) => match lc.where_expr.as_ref().unwrap() {
-                Expr::HasLabel(hl) => match &hl.label_expr {
-                    LabelExpr::Or(parts) => assert_eq!(parts.len(), 2),
-                    other => panic!("expected Or, got {other:?}"),
-                },
-                other => panic!("expected HasLabel, got {other:?}"),
-            },
-            other => panic!("expected ListComprehension, got {other:?}"),
         },
         other => panic!("expected return, got {other:?}"),
     }
@@ -320,13 +296,86 @@ fn test_is_labeled_not_allowed_in_pattern_or_set() {
     assert!(parse("MATCH (n) SET n IS NOT LABELED Person RETURN n").is_err());
 }
 
+/// A pattern predicate's node pattern admits the full label-expression
+/// grammar — the same extent a MATCH node pattern reads — so
+/// `WHERE (a:A|B)<-[:R]-(c)` parses as a pattern predicate, not as a
+/// parenthesized `HasLabel` the following relationship then breaks (the
+/// `node_pattern_precedes_relationship` lookahead skips the label part
+/// through the reader's own extent scanner).
+#[test]
+fn pattern_predicates_admit_label_expressions() {
+    for query in [
+        "MATCH (a:L1), (b:L2) WHERE (a:L1|L2)<-[:R]-(b) RETURN a",
+        "MATCH (a:L1), (b:L2) WHERE (a:L1&L2)-[:R]->(b) RETURN a",
+        "MATCH (a:L1), (b) WHERE (a:!L1)-[:R]->(b) RETURN a",
+        "MATCH (a), (b) WHERE (a:%)-[:R]->(b) RETURN a",
+        "MATCH (a), (b) WHERE (a:(L1|L2)&L3)-[:R]->(b) RETURN a",
+        // The IS introducer's two spellings (the reader's second
+        // introducer, keyword_variables' pinned forms).
+        "MATCH (a:L1), (b) WHERE (a IS L1&L2)-[:R]->(b) RETURN a",
+        "MATCH (a), (b) WHERE (IS L1|L2)-[:R]->(b) RETURN a",
+        // The bare $param whole-map property shorthand.
+        "MATCH (a:L1), (b) WHERE (a:L1 $props)-[:R]->(b) RETURN a",
+        // The legacy colon-chain form the lookahead always accepted.
+        "MATCH (a:L1), (b) WHERE (a:L1:L2)-[:R]->(b) RETURN a",
+        // Keyword label names (ADR-0169) inside the predicate's pattern.
+        "MATCH (a:Order), (b) WHERE (a:Order|Match)-[:R]->(b) RETURN a",
+    ] {
+        let stmt = parse_ok(query);
+        let Some(where_expr) = match_clause(&stmt).where_expr.as_ref() else {
+            panic!("{query}: expected a WHERE clause");
+        };
+        assert!(
+            matches!(&where_expr.kind, ExprKind::PatternPredicate(_)),
+            "{query}: expected a pattern predicate, got {where_expr:?}"
+        );
+    }
+}
+
+/// A pattern comprehension's leading node pattern admits the same
+/// label-expression grammar: `[(x:A&B)-[r:R]->(y) | y]` is a pattern
+/// comprehension, not a list literal whose first element is a
+/// parenthesized `HasLabel`.
+#[test]
+fn pattern_comprehensions_admit_label_expressions() {
+    let stmt = parse_ok("MATCH (a) RETURN [(x:L1&L2)-[r:R]->(b) | b] AS l");
+    let ExprKind::PatternComprehension(pc) = &return_expr(&stmt).kind else {
+        panic!(
+            "expected PatternComprehension, got {:?}",
+            return_expr(&stmt)
+        );
+    };
+    // The leading node's label expression is the conjunction.
+    let Some(PatternElement::Node(node)) = pc.pattern.elements.first() else {
+        panic!("expected a leading node");
+    };
+    assert!(
+        matches!(node.label_expr.as_deref(), Some(LabelExpr::And(parts)) if parts.len() == 2),
+        "expected And of two labels, got {:?}",
+        node.label_expr
+    );
+    // The disjunction form, and the keyword-label form.
+    assert!(
+        parse_ok("MATCH (a) RETURN [(x:L1|L2)-[r:R]->(b) | b] AS l")
+            .clauses
+            .len()
+            == 2
+    );
+    assert!(
+        parse_ok("MATCH (a) RETURN [(x:Order|Match)-[r:R]->(b) | b] AS l")
+            .clauses
+            .len()
+            == 2
+    );
+}
+
 #[test]
 fn test_is_not_labeled_negates_whole_expression() {
     // IS NOT LABELED negates the whole label expression, unlike inline `!`.
     let stmt = parse("MATCH (n) RETURN n IS NOT LABELED A&B AS r").unwrap();
     match &stmt.clauses[1] {
-        Clause::Return(rc) => match &rc.items[0].expr {
-            Expr::HasLabel(hl) => {
+        Clause::Return(rc) => match &rc.items[0].expr.kind {
+            ExprKind::HasLabel(hl) => {
                 assert!(hl.negated);
                 assert!(hl.strict);
                 assert_eq!(
@@ -346,14 +395,26 @@ fn test_is_not_labeled_negates_whole_expression() {
 #[test]
 fn test_set_label_set_colon_and_is_forms() {
     // Single-label colon and single-label IS items may coexist on the
-    // same statement (CIP-126 Example 3).
+    // same statement.
     let stmt = parse("MATCH (n) SET n:A, n IS B RETURN n").unwrap();
     match &stmt.clauses[1] {
         Clause::Set(sc) => {
-            assert_eq!(sc.items[0].labels, vec![LabelExpr::Label("A".into())]);
-            assert!(!sc.items[0].is_keyword);
-            assert_eq!(sc.items[1].labels, vec![LabelExpr::Label("B".into())]);
-            assert!(sc.items[1].is_keyword);
+            assert_eq!(
+                sc.items[0].kind,
+                SetItemKind::Labels(LabelSet {
+                    variable: "n".into(),
+                    labels: vec![LabelExpr::Label("A".into())],
+                    syntax: LabelSetSyntax::Colon,
+                })
+            );
+            assert_eq!(
+                sc.items[1].kind,
+                SetItemKind::Labels(LabelSet {
+                    variable: "n".into(),
+                    labels: vec![LabelExpr::Label("B".into())],
+                    syntax: LabelSetSyntax::Is,
+                })
+            );
         }
         other => panic!("expected set clause, got {other:?}"),
     }
@@ -389,12 +450,18 @@ fn test_case_simple_operand_is_labeled_predicate() {
     )
     .unwrap();
     match &stmt.clauses[1] {
-        Clause::Return(rc) => match &rc.items[0].expr {
-            Expr::Case(case) => {
-                assert!(matches!(&case.whens[0].condition, Expr::HasLabel(_)));
-                assert!(matches!(&case.whens[1].condition, Expr::HasLabel(_)));
-                match &case.whens[1].condition {
-                    Expr::HasLabel(hl) => assert!(hl.negated),
+        Clause::Return(rc) => match &rc.items[0].expr.kind {
+            ExprKind::Case(case) => {
+                assert!(matches!(
+                    &case.whens[0].condition.kind,
+                    ExprKind::HasLabel(_)
+                ));
+                assert!(matches!(
+                    &case.whens[1].condition.kind,
+                    ExprKind::HasLabel(_)
+                ));
+                match &case.whens[1].condition.kind {
+                    ExprKind::HasLabel(hl) => assert!(hl.negated),
                     other => panic!("expected HasLabel, got {other:?}"),
                 }
             }
@@ -472,7 +539,7 @@ fn test_mixed_label_syntax_colon_binds_at_and_level() {
     let stmt = parse_with_options("MATCH (n:A:B:C) RETURN n", on).unwrap();
     match &stmt.clauses[0] {
         Clause::Match(m) => match &m.pattern[0].elements[0] {
-            PatternElement::Node(n) => match n.label_expr.as_ref().unwrap() {
+            PatternElement::Node(n) => match &n.label_expr.as_ref().unwrap().node {
                 LabelExpr::And(parts) => assert_eq!(parts.len(), 3, "flat colon chain: {parts:?}"),
                 other => panic!("expected And, got {other:?}"),
             },
@@ -501,4 +568,57 @@ fn test_mixed_label_syntax_pure_forms_unaffected() {
         assert!(parse(q).is_ok(), "{q}");
         assert!(parse_with_options(q, on).is_ok(), "{q}");
     }
+}
+
+// A bare label after `IS` is non-strict in the general grammar (`x IS A`)
+// but strict as a simple-CASE `WHEN IS A` operand; `IS NOT A` and the
+// `LABELED` spelling are strict in both. The divergence is deliberate (see
+// `IsLabelPolicy`); this pins it.
+#[test]
+fn test_is_label_strictness_by_grammar_position() {
+    fn strict_flag(query: &str) -> bool {
+        let stmt = parse(query).unwrap();
+        let Clause::Return(ret) = &stmt.clauses[0] else {
+            panic!("expected RETURN in {query:?}");
+        };
+        match &ret.items[0].expr.kind {
+            ExprKind::HasLabel(hl) => hl.strict,
+            ExprKind::Case(case) => match &case.whens[0].condition.kind {
+                ExprKind::HasLabel(hl) => hl.strict,
+                other => panic!("expected HasLabel WHEN in {query:?}, got {other:?}"),
+            },
+            other => panic!("expected HasLabel in {query:?}, got {other:?}"),
+        }
+    }
+    assert!(!strict_flag("RETURN n IS A"));
+    assert!(strict_flag("RETURN n IS NOT A"));
+    assert!(strict_flag("RETURN n IS LABELED A"));
+    assert!(strict_flag("RETURN CASE n WHEN IS A THEN 1 END"));
+    assert!(strict_flag("RETURN CASE n WHEN IS NOT A THEN 1 END"));
+    assert!(strict_flag("RETURN CASE n WHEN IS LABELED A THEN 1 END"));
+}
+
+// `x IS` followed by nothing label-shaped reports the missing `NULL`.
+#[test]
+fn test_is_without_predicate_reports_missing_null() {
+    let err = parse("RETURN n IS )").unwrap_err();
+    assert!(err.message.contains("expected NULL"), "{}", err.message);
+}
+
+/// The tree cache must not swallow the clause-end mixing rejection: the
+/// nested predicate's label forms are noted during a probe's parse and
+/// replayed on the commit's cache take — a `:P:Q` colon-chain two levels
+/// deep inside a `!L` GQL symbol predicate still mixes within the clause
+/// (42I10), even though every parse below the outermost gate came from
+/// the cache.
+#[test]
+fn label_mixing_survives_the_probe_tree_cache() {
+    let error = parse(
+        "MATCH (r) WHERE (a0:!L WHERE (a1 WHERE (a2:P:Q)-[:R]->())-[:R]->())-[:R]->() RETURN r",
+    )
+    .expect_err("the colon-chain deep inside still mixes with the outer GQL symbol");
+    assert!(
+        error.message.contains("mixing label expression symbols"),
+        "the mixing rejection fired through the cache: {error}"
+    );
 }

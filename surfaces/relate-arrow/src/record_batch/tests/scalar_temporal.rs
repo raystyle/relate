@@ -1,7 +1,7 @@
 use super::super::*;
 use super::{make_rows, one_col};
 use arrow_array::{Time64NanosecondArray, TimestampNanosecondArray};
-use chrono::TimeZone;
+use chrono::{TimeZone, Timelike};
 use relate_model::value::IsoDuration;
 
 #[test]
@@ -373,8 +373,8 @@ fn native_datetime_fixed_offset_roundtrips_offset_and_utc_instant() {
     );
     assert_eq!(schema::infer_column_type("dt", &rows), ColType::DateTime);
     assert_eq!(
-        plan_columns(&cols, &rows).unwrap()[0].tz.as_deref(),
-        Some("+02:30")
+        plan_columns(&cols, &rows).unwrap()[0].kind,
+        PlannedColumn::DateTime(*instant.offset())
     );
     let batch = result_to_record_batch(&cols, &rows).unwrap();
     assert_eq!(
@@ -510,16 +510,22 @@ fn localdatetime_maps_to_timestamp() {
 fn native_timestamps_preserve_historical_instants_and_reject_out_of_range_plans() {
     let historical = chrono::DateTime::parse_from_rfc3339("1800-01-01T12:34:56+02:00").unwrap();
     let ancient = chrono::DateTime::parse_from_rfc3339("1500-01-01T12:34:56+02:00").unwrap();
-    for (kind, valid, invalid) in [
+    for (kind, valid, invalid, expected) in [
         (
-            ColType::DateTime,
+            PlannedColumn::DateTime(*historical.offset()),
             CypherValue::DateTime(historical, None),
             CypherValue::DateTime(ancient, None),
+            historical.timestamp_nanos_opt().unwrap(),
         ),
         (
-            ColType::LocalDateTime,
+            PlannedColumn::LocalDateTime,
             CypherValue::LocalDateTime(historical.naive_local()),
             CypherValue::LocalDateTime(ancient.naive_local()),
+            historical
+                .naive_local()
+                .and_utc()
+                .timestamp_nanos_opt()
+                .unwrap(),
         ),
     ] {
         let (cols, rows) = one_col("dt", vec![CypherValue::Null, valid.clone()]);
@@ -530,11 +536,6 @@ fn native_timestamps_preserve_historical_instants_and_reject_out_of_range_plans(
             .downcast_ref::<TimestampNanosecondArray>()
             .unwrap();
         assert!(arr.is_null(0));
-        let expected = match &valid {
-            CypherValue::DateTime(dt, _) => dt.timestamp_nanos_opt().unwrap(),
-            CypherValue::LocalDateTime(dt) => dt.and_utc().timestamp_nanos_opt().unwrap(),
-            _ => unreachable!(),
-        };
         assert!(expected < 0);
         assert_eq!(arr.value(1), expected);
 
@@ -559,8 +560,6 @@ fn native_timestamps_preserve_historical_instants_and_reject_out_of_range_plans(
             &ColPlan {
                 name: cols[0].clone(),
                 kind,
-                srid: None,
-                tz: None,
             },
             &rows,
             0,
@@ -664,9 +663,7 @@ fn native_duration_keeps_signed_bounds_and_rejects_unrepresentable_plans() {
         let err = build_column(
             &ColPlan {
                 name: cols[0].clone(),
-                kind: ColType::Duration,
-                srid: None,
-                tz: None,
+                kind: PlannedColumn::Duration,
             },
             &rows,
             0,

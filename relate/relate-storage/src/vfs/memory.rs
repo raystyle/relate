@@ -80,7 +80,7 @@ impl Vfs for MemoryVfs {
         let files = self.lock();
         virtual_entry_meta(
             files.get(path).map(|b| b.len() as u64),
-            is_prefix(&files, path),
+            files.keys().map(String::as_str),
             path,
         )
     }
@@ -121,13 +121,14 @@ impl Vfs for MemoryVfs {
     }
 
     fn remove_dir_all(&self, path: &str) -> Result<()> {
+        let removal = super::Removal::family(&super::removal_segments(path)?);
         let mut files = self.lock();
-        if path.is_empty() {
-            files.clear();
-            return Ok(());
-        }
-        let prefix = format!("{path}/");
-        files.retain(|k, _| k != path && !k.starts_with(&prefix));
+        files.retain(|k, _| !removal.selects(k));
+        Ok(())
+    }
+
+    fn empty_namespace(&self) -> Result<()> {
+        self.lock().clear();
         Ok(())
     }
 

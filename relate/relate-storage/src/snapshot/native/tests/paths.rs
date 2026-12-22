@@ -41,7 +41,7 @@ fn mixed_fixed_name_v3_and_generation_paths_reopen_and_sweep_only_orphans() {
     let restored = load_with_wal::<relate_executor::Graph>(&store, &wal).unwrap();
     assert_eq!(restored.live_node_count(), 2);
     assert_eq!(
-        restored.node(300_000).unwrap().properties["x"],
+        restored.node(300_000).unwrap().properties()["x"],
         relate_core::Value::Int(8)
     );
     sweep_orphans(&store).unwrap();
@@ -75,19 +75,30 @@ fn invalid_manifest_paths_fail_before_read_retirement_or_wal_recycle_and_keep_lo
     let part = original.node_parts[0].path.clone();
     let part_bytes = get_object(&target, &part).unwrap();
 
-    for path in [
-        ".cypherlite.lock",
-        "wal/.cypherlite.lock",
-        "nodes/../.cypherlite.lock",
-        "nodes/../../wal/.cypherlite.lock",
-        "/tmp/0-4096.parquet",
-        "nodes\\0-4096.parquet",
-        "nodes/00-4096.parquet",
-        "nodes/0-4096-ABCDEF0123456789abcdef0123456789.parquet",
-        "relationships/0-4096.parquet",
-    ] {
+    // The lock-marker path spellings — both names, bare, under `wal/`,
+    // and behind traversal prefixes — derive from the engine's one
+    // marker table, not from literals: these are reserved names, and
+    // the reserved-name fact has one home.
+    let marker_paths: Vec<String> = [crate::LEGACY_LOCK_MARKER, crate::LOCK_MARKER]
+        .into_iter()
+        .flat_map(|name| {
+            [
+                name.to_string(),
+                format!("wal/{name}"),
+                format!("nodes/../{name}"),
+                format!("nodes/../../wal/{name}"),
+            ]
+        })
+        .collect();
+    for path in marker_paths.into_iter().chain([
+        "/tmp/0-4096.parquet".to_string(),
+        "nodes\\0-4096.parquet".to_string(),
+        "nodes/00-4096.parquet".to_string(),
+        "nodes/0-4096-ABCDEF0123456789abcdef0123456789.parquet".to_string(),
+        "relationships/0-4096.parquet".to_string(),
+    ]) {
         let mut forged = original.clone();
-        forged.node_parts[0].path = path.into();
+        forged.node_parts[0].path = path.clone();
         put_manifest(&target, &forged);
         for err in [
             load(&target).err().unwrap(),
@@ -154,14 +165,21 @@ fn lock_named_objects_with_valid_parquet_bytes_are_not_manifest_parts() {
     checkpoint_at(&target, &graph, wal.lsn, graph.commit_ts(), MAX_FILE).unwrap();
     let original = manifest(&target);
     let valid_parquet = get_object(&target, &original.node_parts[0].path).unwrap();
-    for name in [".cypherlite.lock", "wal/.cypherlite.lock"] {
-        put_object(&target, name, &valid_parquet).unwrap();
+    // The marker path spellings — both names, bare and under `wal/` —
+    // derive from the engine's one marker table: reserved names, one
+    // home (the same derivation the forged-shard corpus above uses).
+    let marker_names: Vec<String> = [crate::LEGACY_LOCK_MARKER, crate::LOCK_MARKER]
+        .into_iter()
+        .flat_map(|name| [name.to_string(), format!("wal/{name}")])
+        .collect();
+    for name in marker_names {
+        put_object(&target, &name, &valid_parquet).unwrap();
         let mut forged = original.clone();
-        forged.node_parts[0].path = name.into();
+        forged.node_parts[0].path = name.clone();
         put_manifest(&target, &forged);
         assert!(matches!(load(&target), Err(Error::Storage(_))));
         assert!(matches!(sweep_orphans(&target), Err(Error::Storage(_))));
-        assert_eq!(get_object(&target, name).unwrap(), valid_parquet);
+        assert_eq!(get_object(&target, &name).unwrap(), valid_parquet);
     }
     put_manifest(&target, &original);
     assert_eq!(load(&target).unwrap().live_node_count(), 2);
@@ -400,6 +418,7 @@ fn shard_parser_governs_manifest_deletion_and_sweep_on_all_vfs() {
             "nodes/12-34-0123456789abcdef0123456789abcdef.parquet.bak",
             "nodes/12-34-0123456789abcdef0123456789abcdef.parquet/extra",
             "nodes/../.cypherlite.lock",
+            "nodes/../.relate.lock",
             "nodes\\12-34.parquet",
         ] {
             assert!(ShardName::parse(bad).is_none(), "{bad}");
@@ -428,7 +447,7 @@ fn shard_parser_governs_manifest_deletion_and_sweep_on_all_vfs() {
         assert!(object_exists(&target, fixed_orphan).unwrap());
         assert!(object_exists(&target, spoof).unwrap());
         assert!(object_exists(&target, spoof_suffix).unwrap());
-        if !deferred_retire(&target) {
+        if !keeps_superseded(&target) {
             assert!(!object_exists(&target, orphan_node).unwrap());
             assert!(!object_exists(&target, orphan_rel).unwrap());
             assert!(!object_exists(&target, &selected_rel).unwrap());

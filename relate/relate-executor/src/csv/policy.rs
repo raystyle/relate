@@ -1,25 +1,111 @@
-//! The validated local-file capability behind `LOAD CSV` (ADR-0081,
-//! ADR-0108): source-spelling classification and normalization, root
-//! confinement, and the re-verified read. A local target is opened and then
-//! verified against the physical identity recorded at validation, so a
-//! concurrent filesystem mutation between inspection and open cannot
-//! substitute the file that is read.
+//! The validated source capability behind `LOAD CSV`: the local-file half
+//! (ADR-0081, ADR-0108) — source-spelling classification and normalization,
+//! root confinement and the re-verified read, where a local target is opened
+//! and then verified against the physical identity recorded at validation,
+//! so a concurrent filesystem mutation cannot substitute the file that is
+//! read — and the http(s) half (ADR-0723): the validation and bounded read
+//! of a URL behind the host's fetcher ([`super::remote`]). The two are
+//! independent capabilities under one byte limit.
 
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use relate_core::file_identity::{self, FileIdentity};
-use relate_core::{Error, Result};
+use relate_core::{parse_positive_memory_limit, Error, Result};
 
-pub(crate) const DEFAULT_MAX_BYTES: u64 = 8_388_608;
-const MAX_BYTES_CEILING: u64 = 67_108_864;
+use super::errors::{
+    byte_limit_exceeded, credentials_refused, local_files_not_enabled, malformed_url, not_enabled,
+};
+use super::remote::{CsvRemote, RemoteUrl};
+use super::LOAD_CSV_MAX_BYTES_CEILING;
 
-/// Validated, immutable local-file capability for `LOAD CSV` (ADR-0081).
+/// The default per-file byte limit (8 MiB, ADR-0081), named here so every
+/// surface's help and spec can cite the one constant.
+pub const DEFAULT_LOAD_CSV_MAX_BYTES: u64 = 8_388_608;
+
+/// The scheme of a local-file URL, the one prefix [`local_url_path`] and
+/// [`reported_source`] share.
+const LOCAL_URL_SCHEME: &str = "file:";
+
+/// Whether `source` is spelled with a URL scheme (`name:` over letters,
+/// digits and `+-.`).
+fn has_scheme(source: &str) -> bool {
+    source.split_once(':').is_some_and(|(prefix, _)| {
+        prefix.starts_with(|c: char| c.is_ascii_alphabetic())
+            && prefix
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+    })
+}
+
+/// Whether `source` reads as a local file: a `file://` URL, or a bare path
+/// (no other scheme, no `?` or `#`). The one fact [`CsvPolicy::classify`]
+/// rejects a bare spelling by and [`CsvPolicy::target`] picks its
+/// no-directory denial by.
+fn reads_as_local(source: &str) -> bool {
+    local_url_path(source).is_some() || !(has_scheme(source) || source.contains(['?', '#']))
+}
+
+/// The text after a local-file URL's `file://`, or `None` for any other
+/// spelling: the form [`CsvPolicy::classify`] validates.
+fn local_url_path(spelled: &str) -> Option<&str> {
+    spelled.strip_prefix(LOCAL_URL_SCHEME)?.strip_prefix("//")
+}
+
+/// The source `file()` reports (ADR-0861): the spelling the query used minus
+/// the local `file:` scheme, so `file:///a.csv` reads `///a.csv`. Every other
+/// spelling is returned as written; none carries a resolved host path.
+pub(crate) fn reported_source(spelled: &str) -> &str {
+    spelled.strip_prefix(LOCAL_URL_SCHEME).unwrap_or(spelled)
+}
+
+/// The range rule itself (ADR-0081): a cap is `1 <= n <= 64 MiB` — zero
+/// is never unlimited and the ceiling is never lifted. One predicate
+/// behind both of its error wordings: [`require_load_csv_max_bytes`]'s
+/// source-naming refusal and [`CsvPolicy::new`]'s generic one.
+fn within_byte_ceiling(n: u64) -> bool {
+    (1..=LOAD_CSV_MAX_BYTES_CEILING).contains(&n)
+}
+
+/// Validate a caller-supplied per-file byte limit. `name` is the flag,
+/// variable, or field the value came from, so the error is self-explaining
+/// — the shape of [`relate_core::require_traversal_depth`]. The open
+/// routes the typed `OpenOptions` value through this naming the field,
+/// beside the surfaces' flags and the environment seam; the generic
+/// invalid-configuration refusal stays only as [`CsvPolicy::new`]'s
+/// backstop for direct executor-level callers.
+pub fn require_load_csv_max_bytes(name: &str, n: u64) -> Result<u64> {
+    if within_byte_ceiling(n) {
+        Ok(n)
+    } else {
+        Err(Error::semantic(format!(
+            "invalid {name}: must be between 1 and {LOAD_CSV_MAX_BYTES_CEILING} bytes ({} MiB)",
+            LOAD_CSV_MAX_BYTES_CEILING >> 20
+        )))
+    }
+}
+
+/// Parse and validate a caller-supplied per-file byte limit in one step:
+/// the SIZE grammar (bytes or mb/mib/gb/gib) plus the range, `name` the
+/// flag, variable, or field the value came from. The one composite the
+/// CLI flag, the Bolt parser, and the environment seam all parse through
+/// — each source's rejection names itself, and the grammar and the range
+/// can never drift between spellings.
+pub fn parse_load_csv_max_bytes(name: &str, s: &str) -> Result<u64> {
+    parse_positive_memory_limit(name, s).and_then(|n| require_load_csv_max_bytes(name, n))
+}
+
+/// Validated, immutable source capability for `LOAD CSV`: the local-file root
+/// (ADR-0081) and, independently, the host's remote fetcher (ADR-0723).
 #[derive(Debug, Clone)]
 pub struct CsvPolicy {
     root: Option<PathBuf>,
     max_bytes: u64,
+    /// The host's fetcher for http(s) sources (ADR-0723); `None` denies
+    /// them. Independent of `root`: neither capability enables the other.
+    remote: Option<Arc<dyn CsvRemote>>,
 }
 
 impl Default for CsvPolicy {
@@ -44,6 +130,14 @@ fn invalid_config() -> Error {
 pub(super) struct VerifiedTarget {
     pub(super) path: PathBuf,
     identity: FileIdentity,
+}
+
+/// An http(s) source that passed [`CsvPolicy::remote_target`]: the host's
+/// fetcher and the canonical URL to hand it (fragment dropped, scheme and host
+/// lowercased).
+pub(super) struct RemoteTarget<'a> {
+    remote: &'a dyn CsvRemote,
+    url: &'a str,
 }
 
 /// Canonicalize `candidate`, returning it only when it resolves to a regular
@@ -90,9 +184,13 @@ fn windows_drive_path(url_path: &str) -> Result<&str> {
 impl CsvPolicy {
     /// Validate the byte limit and canonicalize an existing CSV directory.
     /// A missing root denies local files, even when a limit is configured.
+    /// An out-of-range limit is the generic invalid-configuration error —
+    /// the constructor's backstop for direct executor-level callers; the
+    /// open routes the typed option and the variable through
+    /// [`require_load_csv_max_bytes`], whose refusal names the source.
     pub fn new(root: Option<PathBuf>, max_bytes: Option<u64>) -> Result<Self> {
-        let max_bytes = max_bytes.unwrap_or(DEFAULT_MAX_BYTES);
-        if !(1..=MAX_BYTES_CEILING).contains(&max_bytes) {
+        let max_bytes = max_bytes.unwrap_or(DEFAULT_LOAD_CSV_MAX_BYTES);
+        if !within_byte_ceiling(max_bytes) {
             return Err(invalid_config());
         }
         let root = root
@@ -104,7 +202,21 @@ impl CsvPolicy {
                 Ok(canonical)
             })
             .transpose()?;
-        Ok(Self { root, max_bytes })
+        Ok(Self {
+            root,
+            max_bytes,
+            remote: None,
+        })
+    }
+
+    /// Allow http(s) `LOAD CSV` sources, read through the host's `remote`
+    /// fetcher under the same byte limit as a local file (ADR-0723). Without
+    /// it every http(s) source is denied. This does not enable local files,
+    /// and a root does not enable remote sources.
+    #[must_use]
+    pub fn with_remote(mut self, remote: Arc<dyn CsvRemote>) -> Self {
+        self.remote = Some(remote);
+        self
     }
 
     /// The configured per-file byte limit.
@@ -120,7 +232,15 @@ impl CsvPolicy {
     }
 
     pub(super) fn target(&self, source: &str) -> Result<VerifiedTarget> {
-        let root = self.root.as_ref().ok_or_else(unavailable)?;
+        let Some(root) = self.root.as_ref() else {
+            // Only a source that reads as a local file is told how to enable
+            // local files; any other scheme keeps the generic denial.
+            return Err(if reads_as_local(source) {
+                local_files_not_enabled()
+            } else {
+                unavailable()
+            });
+        };
         // One resolution rule for every spelling: each classified
         // candidate, in order, must canonicalize to a regular file confined
         // to the root (`confined`); anything else is a denial.
@@ -146,7 +266,7 @@ impl CsvPolicy {
     ///   or a parent component; otherwise its one candidate is the path
     ///   joined to `root`.
     fn classify(source: &str, root: &Path) -> Result<Vec<PathBuf>> {
-        if let Some(url_path) = source.strip_prefix("file://") {
+        if let Some(url_path) = local_url_path(source) {
             // The only accepted URL form is file:///absolute/path. In
             // particular, file://localhost and file:////host are rejected.
             if !url_path.starts_with('/')
@@ -169,13 +289,7 @@ impl CsvPolicy {
             let relative = path.strip_prefix("/").unwrap_or(path);
             Ok(vec![path.to_path_buf(), root.join(relative)])
         } else {
-            let scheme = source.split_once(':').is_some_and(|(prefix, _)| {
-                prefix.starts_with(|c: char| c.is_ascii_alphabetic())
-                    && prefix
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
-            });
-            if scheme || source.contains(['?', '#']) {
+            if !reads_as_local(source) {
                 return Err(unavailable());
             }
             let path = Path::new(source);
@@ -189,6 +303,52 @@ impl CsvPolicy {
             }
             Ok(vec![root.join(path)])
         }
+    }
+
+    /// The one cap rule for a source's bytes, local or remote: at most
+    /// `max_bytes`, never truncated. The refusal names the configured cap
+    /// and the ways past it (the extended wording, one sentence for both
+    /// source kinds).
+    fn within_limit(&self, len: usize) -> Result<()> {
+        if len as u64 > self.max_bytes {
+            return Err(byte_limit_exceeded(self.max_bytes));
+        }
+        Ok(())
+    }
+
+    /// Validate an http(s) source for a fetch: the remote capability must be
+    /// enabled, the URL free of control characters and spaces, and carry no
+    /// credentials. The checks run in this fixed order and never touch the
+    /// network, so a denial cannot depend on the source — the remote
+    /// counterpart of [`CsvPolicy::target`].
+    pub(super) fn remote_target<'a>(
+        &'a self,
+        url: &RemoteUrl<'_>,
+        canonical: &'a str,
+    ) -> Result<RemoteTarget<'a>> {
+        let remote = self.remote.as_deref().ok_or_else(not_enabled)?;
+        if !url.is_well_formed() {
+            return Err(malformed_url());
+        }
+        if url.carries_credentials() {
+            return Err(credentials_refused());
+        }
+        Ok(RemoteTarget {
+            remote,
+            url: canonical,
+        })
+    }
+
+    /// The body of a validated http(s) source through the host's fetcher. The
+    /// engine re-checks the length itself: the host's answer is not trusted to
+    /// honour the cap.
+    pub(super) fn read_remote(&self, target: &RemoteTarget<'_>) -> Result<String> {
+        let bytes = target
+            .remote
+            .fetch(target.url, self.max_bytes)
+            .map_err(|failure| failure.into_error(self.max_bytes))?;
+        self.within_limit(bytes.len())?;
+        Ok(decode_lossy(bytes))
     }
 
     pub(super) fn read(&self, target: &VerifiedTarget) -> Result<String> {
@@ -208,11 +368,16 @@ impl CsvPolicy {
         file.take(self.max_bytes.saturating_add(1))
             .read_to_end(&mut bytes)
             .map_err(|_| unavailable())?;
-        if bytes.len() as u64 > self.max_bytes {
-            return Err(Error::execution("LOAD CSV file exceeds byte limit"));
-        }
-        String::from_utf8(bytes).map_err(|_| unavailable())
+        self.within_limit(bytes.len())?;
+        Ok(decode_lossy(bytes))
     }
+}
+
+/// Source bytes as text: valid UTF-8 is taken over without a copy, and each
+/// malformed sequence becomes U+FFFD, as Neo4j reads it.
+fn decode_lossy(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
 }
 
 #[cfg(test)]
@@ -220,6 +385,22 @@ mod tests {
     use super::super::{local_file_url, test_root};
     use super::*;
     use std::fs;
+
+    #[test]
+    fn reported_source_drops_only_the_local_file_scheme() {
+        assert_eq!(reported_source("file:///people.csv"), "///people.csv");
+        assert_eq!(reported_source("file:///a/b.csv"), "///a/b.csv");
+        assert_eq!(reported_source("people.csv"), "people.csv");
+        assert_eq!(
+            reported_source("https://x.example/a.csv"),
+            "https://x.example/a.csv"
+        );
+        assert_eq!(
+            reported_source("http://x.example/a.csv"),
+            "http://x.example/a.csv"
+        );
+        assert_eq!(reported_source("FILE:///a.csv"), "FILE:///a.csv");
+    }
 
     /// `CsvPolicy::new`'s own validation: the byte-limit range and the
     /// existing-directory root rule. The Graph-side surface (defaults,
@@ -247,7 +428,36 @@ mod tests {
         // relative; neither callers nor Graph can manufacture an unchecked one.
         let relative = CsvPolicy::new(Some(PathBuf::from(".")), None).unwrap();
         assert!(relative.root.as_ref().unwrap().is_absolute());
-        assert!(CsvPolicy::new(None, Some(MAX_BYTES_CEILING)).is_ok());
+        assert!(CsvPolicy::new(None, Some(LOAD_CSV_MAX_BYTES_CEILING)).is_ok());
+    }
+
+    /// The source-naming enforcer shares the constructor's range but not
+    /// its wording: each source's refusal names itself, the way
+    /// `require_traversal_depth` does for the hop bound.
+    #[test]
+    fn the_enforcer_names_the_source_and_the_range() {
+        for (name, n) in [
+            ("--load-csv-max-bytes", 0),
+            ("RELATE_LOAD_CSV_MAX_BYTES", LOAD_CSV_MAX_BYTES_CEILING + 1),
+            ("load_csv_max_bytes", u64::MAX),
+        ] {
+            let error = require_load_csv_max_bytes(name, n).unwrap_err();
+            let text = error.to_string();
+            assert!(
+                text.contains(&format!(
+                    "invalid {name}: must be between 1 and {LOAD_CSV_MAX_BYTES_CEILING} bytes"
+                )),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            require_load_csv_max_bytes("--load-csv-max-bytes", 1).unwrap(),
+            1
+        );
+        assert_eq!(
+            require_load_csv_max_bytes("--load-csv-max-bytes", LOAD_CSV_MAX_BYTES_CEILING).unwrap(),
+            LOAD_CSV_MAX_BYTES_CEILING
+        );
     }
 
     #[cfg(windows)]

@@ -1,0 +1,7 @@
+# cargo-about config for THIRDPARTY-NOTICES.md (scripts/third-party-licenses.py).
+# The license list is not spelled here: deny.toml's `[licenses] allow` is the
+# one table, and the script appends it to this file's text when it builds the
+# config it hands cargo-about (about_config).
+# Only what ships: dev-dependencies never reach a release binary.
+ignore-dev-dependencies = true
+ignore-build-dependencies = false

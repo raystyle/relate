@@ -28,16 +28,27 @@
 //! helpers, the hasher seam and `relate_core` — never the exec tree or
 //! the pattern walker (a unit test greps this source to hold that).
 
-use std::collections::HashSet;
-
 use relate_core::tokens::WorkspaceCharge;
-use relate_core::Result;
+use relate_core::{NodeId, Result};
 
-use crate::hash_seed::{shared_random_state, FxBuildHasher, SeededState};
-use crate::workspace::{charge_distinct_delta, word_insert_delta, word_set_bytes};
+use crate::hash_seed::{id_set_with_capacity, seeded_set_with_capacity, IdSet, SeededSet};
+#[cfg(test)]
+use crate::workspace::word_set_bytes;
+use crate::workspace::{charge_set_delta, word_insert_delta};
+
+/// A node id as the raw word [`TieredWordSet`] holds: `NodeId` is `i64` and
+/// the bit-pattern cast is injective over its whole range, so distinct ids
+/// stay distinct words whatever their sign.
+#[inline]
+pub(crate) fn id_word(id: NodeId) -> u64 {
+    id as u64
+}
 
 /// T1's capacity: `2^4` words, 128 B — two cache lines.
 const INLINE_WORDS: usize = 16;
+
+// The inline probe's mask is a `u32`, one bit per lane.
+const _: () = assert!(INLINE_WORDS <= u32::BITS as usize);
 
 /// The promoted table's presize: `2^5`, the next power of two above T1.
 const PROMOTED_CAPACITY: usize = 32;
@@ -62,23 +73,17 @@ enum Tier {
 #[derive(Clone)]
 enum WordTable {
     /// Engine-allocated ids: no client can choose them, so Fx.
-    Id(HashSet<u64, FxBuildHasher>),
+    Id(IdSet<u64>),
     /// Client-derivable words: the seeded hasher (HashDoS).
-    Value(HashSet<u64, SeededState>),
+    Value(SeededSet<u64>),
 }
 
 impl WordTable {
     /// One table under `hash`, presized to [`PROMOTED_CAPACITY`].
     fn for_hash(hash: WordHash) -> Self {
         match hash {
-            WordHash::Id => Self::Id(HashSet::with_capacity_and_hasher(
-                PROMOTED_CAPACITY,
-                FxBuildHasher::default(),
-            )),
-            WordHash::Value => Self::Value(HashSet::with_capacity_and_hasher(
-                PROMOTED_CAPACITY,
-                shared_random_state(),
-            )),
+            WordHash::Id => Self::Id(id_set_with_capacity(PROMOTED_CAPACITY)),
+            WordHash::Value => Self::Value(seeded_set_with_capacity(PROMOTED_CAPACITY)),
         }
     }
 
@@ -140,16 +145,17 @@ impl TieredWordSet {
         }
     }
 
-    /// Insert one word. `Ok(true)` when new, `Ok(false)` for a duplicate;
-    /// a refused workspace charge leaves the set unchanged — the tier
+    /// Insert one word, charging under the owner's peak-hold `family` (so
+    /// a raw-key consumer never bills as DISTINCT). `Ok(true)` when new,
+    /// `Ok(false)` for a duplicate; a refused workspace charge leaves the set unchanged — the tier
     /// `Empty` or untouched when the write had not happened yet, the word
     /// removed again when it had.
-    pub(crate) fn insert(&mut self, word: u64) -> Result<bool> {
+    pub(crate) fn insert(&mut self, word: u64, family: &'static str) -> Result<bool> {
         match &mut self.tier {
             Tier::Empty => {
                 // Charge first: a refusal leaves the tier Empty, so no
                 // rollback can strand a stale tier.
-                charge_distinct_delta(&mut self.charge, || word_insert_delta(0))?;
+                charge_set_delta(&mut self.charge, family, || word_insert_delta(0))?;
                 let mut slots = [0; INLINE_WORDS];
                 slots[0] = word;
                 self.tier = Tier::Inline { len: 1, slots };
@@ -162,7 +168,7 @@ impl TieredWordSet {
                 if usize::from(*len) < INLINE_WORDS {
                     let old_len = usize::from(*len);
                     // Charge first: a refusal leaves the tier untouched.
-                    charge_distinct_delta(&mut self.charge, || word_insert_delta(old_len))?;
+                    charge_set_delta(&mut self.charge, family, || word_insert_delta(old_len))?;
                     slots[old_len] = word;
                     *len += 1;
                     return Ok(true);
@@ -173,11 +179,11 @@ impl TieredWordSet {
                 // and a refused charge for the new word does not undo it.
                 let slots = *slots;
                 let mut table = promoted_table(self.hash, &slots);
-                let inserted = insert_table_word(&mut self.charge, &mut table, word);
+                let inserted = insert_table_word(&mut self.charge, family, &mut table, word);
                 self.tier = Tier::Promoted(table);
                 inserted
             }
-            Tier::Promoted(table) => insert_table_word(&mut self.charge, table, word),
+            Tier::Promoted(table) => insert_table_word(&mut self.charge, family, table, word),
         }
     }
 
@@ -192,15 +198,14 @@ impl TieredWordSet {
 
     /// The accounted bytes of the live representation — the stride-8
     /// figure T1 and the promoted table share, so promotion is free.
+    #[cfg(test)]
     pub(crate) fn bytes(&self) -> u64 {
         word_set_bytes(self.len())
     }
 
-    /// Whether the set has promoted to its table (T2). The distinct set
-    /// consults this from its test-only tier probe today; the utility's
-    /// raw-key consumers (the label-union planner work) arrive with
-    /// their own call sites.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Whether the set has promoted to its table (T2): a test-only probe,
+    /// like [`Self::charged`].
+    #[cfg(test)]
     pub(crate) fn promoted(&self) -> bool {
         matches!(self.tier, Tier::Promoted(_))
     }
@@ -220,6 +225,7 @@ impl TieredWordSet {
 
     /// The contents without a workspace reservation: the copy a consumer
     /// falls back to when a refused retain must not fail.
+    #[cfg(test)]
     pub(crate) fn clone_contents(&self) -> Self {
         Self {
             tier: self.tier.clone(),
@@ -231,6 +237,7 @@ impl TieredWordSet {
     /// Clone with the workspace retain propagated: an empty set reserves
     /// nothing, a filled one retains its [`TieredWordSet::bytes`], and a
     /// refusal is the caller's to decide (no silent fallback in the set).
+    #[cfg(test)]
     pub(crate) fn try_clone(&self) -> Result<Self> {
         let mut copy = self.clone_contents();
         copy.charge = WorkspaceCharge::retain_with(|| copy.bytes())?;
@@ -238,7 +245,6 @@ impl TieredWordSet {
     }
 
     /// The bytes this set's own workspace charge holds.
-    #[cfg(test)]
     pub(crate) fn charged(&self) -> u64 {
         self.charge.bytes()
     }
@@ -249,6 +255,7 @@ impl TieredWordSet {
 /// removed again when the budget refuses it.
 fn insert_table_word(
     charge: &mut WorkspaceCharge,
+    family: &'static str,
     table: &mut WordTable,
     word: u64,
 ) -> Result<bool> {
@@ -256,7 +263,7 @@ fn insert_table_word(
         return Ok(false);
     }
     let old_len = table.len() - 1;
-    charge_distinct_delta(charge, || word_insert_delta(old_len))
+    charge_set_delta(charge, family, || word_insert_delta(old_len))
         .inspect_err(|_| table.remove(word))?;
     Ok(true)
 }

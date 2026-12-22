@@ -21,12 +21,14 @@ use crate::pattern_walk::{
 };
 use crate::row::{row_bound, Row};
 
-use super::candidates::node_ok;
+use super::completion::{conjuncts_hold_at, Completion};
 use super::expand::{admit_candidate, admit_far_node_at, match_node, PathMatch};
+use super::graph_stats::element_estimate;
 use super::predicate_spec;
 use super::pushdown::residual_ok_skipping;
 use super::rel_seek::RelSeek;
 use super::rider::BindingSink;
+use super::walk_plans::{StartPlan, WalkPlans};
 
 #[cfg(test)]
 thread_local! {
@@ -61,27 +63,29 @@ pub(super) fn with_pivot_disabled<R>(f: impl FnOnce() -> R) -> R {
 /// site records one value.
 pub(super) fn walk_start(
     selection: Option<&Selection>,
-    seek_anchored: bool,
-) -> crate::ctx::WalkStart {
+    seek: &RelSeek,
+) -> crate::metrics::WalkStart {
     match selection {
-        Some(Selection::Pivot((k, _))) => crate::ctx::WalkStart {
+        Some(Selection::Pivot((k, _))) => crate::metrics::WalkStart {
             element: *k,
             backward: true,
-            reason: crate::ctx::StartReason::BoundPivot,
+            reason: crate::metrics::StartReason::BoundPivot,
         },
-        Some(Selection::Cheapest(k)) => crate::ctx::WalkStart {
+        Some(Selection::Cheapest(k)) => crate::metrics::WalkStart {
             element: *k,
             backward: false,
-            reason: crate::ctx::StartReason::Cheapest,
+            reason: crate::metrics::StartReason::Cheapest,
         },
-        None => crate::ctx::WalkStart {
-            element: 0,
-            backward: false,
-            reason: if seek_anchored {
-                crate::ctx::StartReason::SeekAnchored
+        None => crate::metrics::WalkStart {
+            // The index-0 start, forward — `seed_side_forward`'s one
+            // spelling — with the seek-anchored reason when the walk
+            // rides a relationship seek.
+            reason: if matches!(seek, RelSeek::Anchored(..)) {
+                crate::metrics::StartReason::SeekAnchored
             } else {
-                crate::ctx::StartReason::IndexZero
+                crate::metrics::StartReason::IndexZero
             },
+            ..crate::metrics::WalkStart::seed_side_forward()
         },
     }
 }
@@ -98,30 +102,45 @@ pub(super) fn cheapest_start_expansion(
     used: UsedRels,
     sink: &mut dyn BindingSink,
 ) -> Result<()> {
+    let np = &pm.path.nodes[k];
+    let candidates = node_candidates(pm.graph, np, &row, pm.params, pm.residual.conjuncts)?;
+    forced_pivot_expansion(pm, k, &row, &used, candidates, sink)
+}
+
+/// Bind each forced candidate at pivot node `k` (running gate, node admission,
+/// binding, and ready-conjunct checks) and drive the backward walker into `sink`.
+pub(super) fn forced_pivot_expansion(
+    pm: &PathMatch<'_, '_>,
+    k: usize,
+    row: &Row,
+    used: &UsedRels,
+    candidates: impl IntoIterator<Item = NodeId>,
+    sink: &mut dyn BindingSink,
+) -> Result<()> {
     let PathMatch {
         graph,
         path,
         params,
-        cypher_version,
         residual,
         ..
     } = *pm;
     let np = &path.nodes[k];
-    let candidates = node_candidates(graph, np, &row, params, cypher_version, residual.conjuncts)?;
     // The residual's ready conjuncts, derived once for the whole candidate
     // loop (every candidate binds the same names before the residual
     // runs), not re-derived per scanned node — with the gate-settled
     // conjuncts already skipped (predicate_spec.rs: the gate evaluated
     // them under the candidate's own read, so the re-run is redundant).
-    let ready = super::pushdown::ready_conjuncts(
+    let ready = super::pushdown::ready_conjuncts_ordered(
         residual,
-        &row,
+        row,
         np.variable.as_ref(),
         pm.spec.settled_conjuncts(),
     );
     // The scan-predicate gate, hoisted out of the loop (predicate_spec.rs);
-    // a gated candidate's one store read covers `node_ok`'s checks too.
-    let gate = pm.spec.gate_spec(np, &row);
+    // the admission pair below (`candidate_ok` + `admit`) owns what it
+    // settles.
+    let gate = pm.spec.gate_spec(np, row);
+    let completion = residual.completion_at(path.rels.is_empty());
     // The start bind's rung — the schema after the walk binds node k from
     // the entry row.
     let node_rung = &pm.ladder.node[k];
@@ -130,61 +149,39 @@ pub(super) fn cheapest_start_expansion(
         if sink.halted() {
             break;
         }
-        if !predicate_spec::candidate_ok(graph, gate, id)? {
+        if !predicate_spec::candidate_ok(graph, gate, id, completion)? {
             continue;
         }
-        if gate.is_none() && !node_ok(graph, id, np, &row, params, cypher_version)? {
+        // The admission's second half (predicate_spec.rs): a gated
+        // candidate's one store read already covered `node_ok`'s
+        // checks, so the pattern's own check runs only ungated.
+        if !predicate_spec::admit(graph, gate, id, np, row, params)? {
             continue;
         }
         let mut row2 = row.clone();
-        if !bind_pattern_node(graph, &mut row2, np, id, k, path.has_path_name(), node_rung) {
+        if !bind_pattern_node(
+            graph,
+            &mut row2,
+            np,
+            id,
+            k,
+            path.binds_path_value(),
+            node_rung,
+        ) {
             continue;
         }
-        if !super::pushdown::conjuncts_hold(graph, &row2, &ready, params, cypher_version)? {
+        // The pivot is never the path's completion unless the path has no
+        // hop: the backward walk and the forward resume follow it.
+        if !conjuncts_hold_at(graph, &row2, &ready, params, completion)? {
             continue;
         }
-        // LABS-448: the walk phase, through the one wrapper — inclusive
-        // of its nested phases.
+        // The walk phase, through the one wrapper — inclusive of its nested phases.
         crate::ctx::phase_walk(|| match_backward(pm, k, k, id, row2, used.clone(), sink))?;
         if sink.halted() {
             break;
         }
     }
     Ok(())
-}
-
-/// One element's degree-scaled start estimate with its adjacent first
-/// hop — the comparison both start selections run, spelled once
-/// (stellar F-1-1/F-1-2/F-1-4): the bound-pivot gate and
-/// `cheapest_start` rank candidates with the same numbers. Element 0's
-/// first hop is the path's first rel; element k walks `rels[k - 1]`
-/// backward. Element 0 is the start node the parsed-pattern invariant
-/// guarantees (F-8-4's boundary, stated once here). Private to this
-/// module: `choose_start` and `cheapest_start` are its callers.
-fn element_estimate<'g, 'a>(
-    stats: &crate::exec::graph_stats::GraphStats<'g>,
-    path: &'a PathPattern,
-    bound: relate_planner::Bound<'_>,
-    conjuncts: impl Iterator<Item = &'a relate_ir::Expr> + Clone,
-    k: usize,
-) -> u64 {
-    // The walk, derived once (round 2, F-2-1: one branch on `k == 0`, not
-    // three spellings of it): k == 0 is the forward walker (seed
-    // nodes[0], hop rels[0]); k > 0 is the backward walker's pivot
-    // candidate — the walk from nodes[k] back through rels[k-1], the
-    // reversed evaluation of the planned spelling (LABS-426).
-    let (np, first_hop, reversed) = if k == 0 {
-        (
-            path.nodes
-                .first()
-                .expect("a parsed path pattern always has a start node"),
-            path.rels.first(),
-            false,
-        )
-    } else {
-        (&path.nodes[k], path.rels.get(k - 1), true)
-    };
-    stats.estimate(np, bound, conjuncts, first_hop, reversed)
 }
 
 /// The walk's start selection, orchestrated in one place — the
@@ -208,133 +205,238 @@ fn element_estimate<'g, 'a>(
 /// forward walk's left-to-right binding. `RepeatableElements` and GPM
 /// paths never reach `match_resolved_path`: `match_one_path` and
 /// `exists_probe`'s `plain_match` route them away before this point.
-pub(super) fn choose_start(
+pub(crate) fn choose_start(
     graph: &ExecGraph<'_>,
     path: &PathPattern,
     row: &Row,
     params: &BTreeMap<String, Value>,
     conjuncts: &[Expr],
     seek: &RelSeek,
+    plans: Option<&WalkPlans>,
 ) -> Option<Selection> {
     #[cfg(test)]
     if pivot_disabled() {
         return None;
     }
-    // ADR-0350: the LABS-161 first-rel seek anchors node 0's walk
-    // specifically, so BOTH start-selection mechanisms — the bound
-    // pivot and the ADR-0351 cheapest start — stand down in its
-    // presence and keep today's index-0 start. `Gone` returned at the
-    // caller, so any non-`Decline` seek is the whole stand-down
-    // condition.
-    if !matches!(seek, RelSeek::Decline) {
+    // ADR-0350: the first-rel seek anchors node 0's walk specifically, so
+    // BOTH start-selection mechanisms — the bound pivot and the ADR-0351
+    // cheapest start — stand down in its presence and keep index-0 start.
+    // `Gone` returned at the caller, so any non-`Decline` seek is the whole
+    // stand-down condition.
+    if !matches!(seek, RelSeek::Decline) || path.is_shortest_path_function {
         return None;
     }
-    if path.is_shortest_path_function {
-        return None;
+    if let Some(plans) = plans {
+        return match plans.start_plan(graph, path, params, conjuncts, row) {
+            StartPlan::Dynamic => {
+                let stats = crate::exec::graph_stats::GraphStats::with_row(graph, row, params);
+                let bound = row_bound(row);
+                select_start(path, row, &stats, &bound, conjuncts)
+            }
+            plan => resolve_start_plan(plan, path, row),
+        };
     }
-    // The order-safety gate is k-independent and decided once, as an
-    // early return before any estimate runs (the estimate can descend
-    // an index; a gate that voids every candidate must not pay for it
-    // first — stellar F-2-14, and the per-k filter must not re-decide
-    // it per candidate index — F-2-4). A non-self-contained pattern
-    // takes no alternative start at all.
+    // The order-safety gate is k-independent and decided once, as an early
+    // return before any estimate runs. A non-self-contained pattern takes no
+    // alternative start at all.
     if !pattern_self_contained(path, row) {
         return None;
     }
-    // A start selection can actually run (a bound pivot to gate, or
-    // the cheapest-start arm): the compound estimate inputs derive
-    // once per row and are shared by both — the estimate can descend
-    // indexes, so a dead derivation per row is not a small cost
-    // (stellar F-8-x; q19 measured the unconditional form at 2x).
-    // `est0` derives once, for the bound pivot's beats-element-0 gate
-    // and the cheapest arm's per-element comparison alike.
-    let stats = crate::exec::graph_stats::GraphStats::new(graph.base(), params);
+    let stats = crate::exec::graph_stats::GraphStats::with_row(graph, row, params);
     let bound = row_bound(row);
-    let est0 = element_estimate(&stats, path, &bound, conjuncts.iter(), 0);
-    if let Some((k, id)) = bound_pivot(path, row) {
-        // The bound pivot only wins the start when it is genuinely
-        // cheaper after its first hop's degree scaling (LABS-351,
-        // q30's regression): a row-bound element estimates 1, but a
-        // bound creator fanning ~95 posts per row is dearer than a
-        // 1-hop forward start from the other end — the same compound
-        // comparison the cheapest start runs.
-        if element_estimate(&stats, path, &bound, conjuncts.iter(), k) < est0 {
-            return Some(Selection::Pivot((k, id)));
-        }
-    }
-    // ADR-0351: nothing is row-bound (or the bound pivot lost its
-    // gate) — start at the pattern's cheapest element instead of
-    // index 0.
-    cheapest_start(path, &stats, &bound, conjuncts, est0).map(Selection::Cheapest)
+    select_start(path, row, &stats, &bound, conjuncts)
 }
 
-/// ADR-0351/LABS-351: the pattern's cheapest element when no element is
-/// row-bound (or the bound pivot lost its gate) — scored by the
-/// planner's one canonical endpoint ladder
-/// ([`relate_planner::endpoint_estimate`] over [`GraphStats`]): a
-/// bound variable is 1, then the best measured index signal (RANGE
-/// equality hits, the RANGE comparison window of ADR-0486, TEXT
-/// CONTAINS candidates, label rows), then the unmeasured rank
-/// sentinels, all on one scale. Only elements carrying
-/// a variable are eligible: the start element's row binding is what
-/// short-circuits the suffix walk's re-enumeration (`match_node`'s
-/// bound arm), and an anonymous element cannot provide it. The
-/// compound inputs — stats, the bound view, element 0's estimate, the
-/// residual conjuncts — arrive derived once per row from
-/// [`choose_start`], shared with the bound pivot's gate; only the
-/// per-element estimates run here. `None` keeps today's index-0
-/// start: index 0 is already (or ties as) cheapest, or every
-/// alternative element's prefix is variable-length or quantified (the
-/// backward walker is single-hop only).
-fn cheapest_start(
+/// Compute the schema-level [`StartPlan`] for `path` under `row`'s entry
+/// schema (called on a [`WalkPlans::start_plan`] cache miss).
+pub(super) fn plan_start(
+    graph: &ExecGraph<'_>,
+    path: &PathPattern,
+    params: &BTreeMap<String, Value>,
+    conjuncts: &[Expr],
+    row: &Row,
+) -> StartPlan {
+    if !pattern_self_contained(path, row) {
+        StartPlan::IndexZero
+    } else if has_row_dependent_node_predicate(path, conjuncts, row) {
+        StartPlan::Dynamic
+    } else {
+        let stats = crate::exec::graph_stats::GraphStats::new(graph.base(), params);
+        let bound = row_bound(row);
+        select_start_plan(path, &stats, &bound, conjuncts)
+    }
+}
+
+/// Resolve a schema-level [`StartPlan`] against `row`'s concrete bindings.
+fn resolve_start_plan(plan: StartPlan, path: &PathPattern, row: &Row) -> Option<Selection> {
+    match plan {
+        StartPlan::IndexZero | StartPlan::Dynamic => None,
+        StartPlan::BoundPivot(k) => Some(match bound_node(&path.nodes[k], row) {
+            Some(id) => Selection::Pivot((k, id)),
+            None => Selection::Cheapest(k),
+        }),
+        StartPlan::Cheapest(k) => Some(Selection::Cheapest(k)),
+    }
+}
+
+/// Schema-level start-selection ranker shared by [`select_start`] and
+/// [`plan_start`]: scores element 0 and every eligible element `k >= 1` and
+/// returns the winning [`StartPlan`].
+fn select_start_plan(
     path: &PathPattern,
     stats: &crate::exec::graph_stats::GraphStats<'_>,
     bound: relate_planner::Bound<'_>,
     conjuncts: &[Expr],
-    est0: u64,
-) -> Option<usize> {
-    // The estimates run through the one shared `element_estimate`
-    // (the bound-pivot gate ranks with the same numbers — stellar
-    // F-1-1/F-1-2/F-1-4).
-    (1..path.nodes.len())
+) -> StartPlan {
+    // Element 0's price derives once, here, for the beats-element-0 gate
+    // of the bound pivot and the cheapest arm alike.
+    let est0 = element_estimate(stats, path, bound, conjuncts.iter(), 0);
+    let Some((k, _)) = (1..path.nodes.len())
         .filter(|&k| path.nodes[k].variable.is_some() && prefix_plain(path, k))
         .map(|k| (k, element_estimate(stats, path, bound, conjuncts.iter(), k)))
-        .filter(|&(_, est)| est < est0)
-        .min_by_key(|&(k, est)| (est, k))
-        .map(|(k, _)| k)
+        // Strictly fewer rows than element 0: the basis only orders
+        // candidates priced alike (R1), it never admits a dearer one.
+        .filter(|&(_, est)| est.rows < est0.rows)
+        .min_by_key(|&(k, est)| (est.key(), k))
+    else {
+        return StartPlan::IndexZero;
+    };
+    if path.nodes[k]
+        .variable
+        .as_ref()
+        .is_some_and(|v| v.with_str(bound))
+    {
+        StartPlan::BoundPivot(k)
+    } else {
+        // When opt-in budgeted sampling is enabled (ADR-0889), do not let the
+        // static first-hop estimate un-flip the planner's sampled orientation
+        // to the opposite endpoint.
+        if k + 1 == path.nodes.len() {
+            let budget = relate_core::resolve_plan_sample_budget();
+            if budget > 0 {
+                let refs: Vec<&Expr> = conjuncts.iter().collect();
+                if let (Some(fwd), Some(rev)) = (
+                    relate_planner::PatternStats::sample_walk_work(
+                        stats, path, false, &refs, budget,
+                    ),
+                    relate_planner::PatternStats::sample_walk_work(
+                        stats, path, true, &refs, budget,
+                    ),
+                ) {
+                    if fwd <= rev {
+                        return StartPlan::IndexZero;
+                    }
+                }
+            }
+        }
+        StartPlan::Cheapest(k)
+    }
 }
 
-/// The one eligibility fact both start selections consult: the prefix
-/// `rels[..k]` is plain — every hop single, no variable-length and no
-/// quantified path — so the backward walker can walk it (LABS-351,
-/// stellar F-1-4).
-fn prefix_plain(path: &PathPattern, k: usize) -> bool {
-    !path.rels[..k]
-        .iter()
-        .any(|rp| rp.var_length || rp.quantified)
-}
-
-/// ADR-0350: the smallest pattern index `k > 0` whose variable is row-bound
-/// to a node — the pivot the expansion starts at instead of rescanning
-/// index 0 — when the prefix `rels[..k]` is plain; the first row-bound
-/// element is the candidate, and a variable-length or quantified prefix
-/// rel declines the pivot (the backward walker is single-hop only in
-/// this first cut — a documented gap, not a silent fallback). The other
-/// eligibility facts — the rel-seek stand-down, a shortest-path
-/// function, the order-safety gate — are [`choose_start`]'s, spelled
-/// once for both start selections before this runs: the gate's term
-/// that used to ride here was redundant (choose_start had already
-/// returned on a non-self-contained pattern), and it is gone.
-fn bound_pivot(path: &PathPattern, row: &Row) -> Option<(usize, NodeId)> {
-    for k in 1..path.nodes.len() {
-        // The canonical row-bound-node classification (the same one the
-        // walk's candidate checks read), never a second `Value::Node`
-        // shape-match here.
-        if let Some(id) = bound_node(&path.nodes[k], row) {
-            return prefix_plain(path, k).then_some((k, id));
+/// Whether any eligible unbound labeled node in `path` has an inline property
+/// map, inline `WHERE`, or clause `WHERE` property predicate referencing a
+/// variable already bound in `row` (which can supply row-derived index seeks
+/// and alter per-row cardinality estimates).
+fn has_row_dependent_node_predicate(path: &PathPattern, conjuncts: &[Expr], row: &Row) -> bool {
+    if row.is_empty() {
+        return false;
+    }
+    let entry_bound = row_bound(row);
+    let mut refs: HashSet<String> = HashSet::new();
+    for (k, np) in path.nodes.iter().enumerate() {
+        if k > 0 && (np.variable.is_none() || !prefix_plain(path, k)) {
+            continue;
+        }
+        if np.labels.is_empty() {
+            continue;
+        }
+        if np
+            .variable
+            .as_ref()
+            .is_some_and(|v| v.with_str(&entry_bound))
+        {
+            continue;
+        }
+        for expr in [np.properties.as_ref(), np.where_clause.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            refs.clear();
+            crate::eval::expr_vars(expr, &mut refs);
+            if refs.iter().any(|v| entry_bound(v)) {
+                return true;
+            }
+        }
+        if let Some(var) = np.variable.as_ref() {
+            for expr in conjuncts {
+                if !conjunct_prices_var_property(expr, var) {
+                    continue;
+                }
+                refs.clear();
+                crate::eval::expr_vars(expr, &mut refs);
+                if refs.iter().any(|v| entry_bound(v)) {
+                    return true;
+                }
+            }
         }
     }
-    None
+    false
+}
+
+fn is_var_property(expr: &Expr, var: &relate_names::SmallName) -> bool {
+    matches!(
+        expr,
+        Expr::Property { expr: inner, .. }
+            if matches!(inner.as_ref(), Expr::Variable(v) if v == var)
+    )
+}
+
+fn conjunct_prices_var_property(expr: &Expr, var: &relate_names::SmallName) -> bool {
+    matches!(
+        expr,
+        Expr::Binary { left, right, .. }
+            if is_var_property(left, var) || is_var_property(right, var)
+    )
+}
+
+/// The one start-selection ranker (ADR-0351/LABS-351, ADR-0350): every
+/// eligible element — a variable present, the prefix `rels[..k]` plain
+/// ([`prefix_plain`]) — is scored by the planner's one canonical endpoint
+/// ladder ([`relate_planner::endpoint_estimate`] over [`GraphStats`]): a
+/// bound variable is 1, then the best measured index signal (RANGE
+/// equality hits, the RANGE comparison window of ADR-0486, TEXT CONTAINS
+/// candidates, label rows), then the unmeasured rank sentinels, all on one
+/// scale. The minimum by `(estimate, k)` wins when it strictly beats
+/// element 0's `est0`; a row-bound winner is the bound pivot (its
+/// estimate is exactly one candidate under the bound view, ADR-0350's
+/// rewind-free start, after its first hop's degree scaling — LABS-351,
+/// q30), any other winner is the cheapest start. Only elements carrying a
+/// variable are eligible: the start element's row binding is what
+/// short-circuits the suffix walk's re-enumeration (`match_node`'s bound
+/// arm), and an anonymous element cannot provide it. The compound inputs
+/// — stats, the bound view, the residual conjuncts — arrive derived once
+/// per row from [`choose_start`]; element 0's price (`est0`) derives here,
+/// once. `None` keeps today's
+/// index-0 start: index 0 is already (or ties as) cheapest, or every
+/// alternative element's prefix is variable-length or quantified (the
+/// backward walker is single-hop only).
+fn select_start(
+    path: &PathPattern,
+    row: &Row,
+    stats: &crate::exec::graph_stats::GraphStats<'_>,
+    bound: relate_planner::Bound<'_>,
+    conjuncts: &[Expr],
+) -> Option<Selection> {
+    resolve_start_plan(select_start_plan(path, stats, bound, conjuncts), path, row)
+}
+
+/// The prefix `rels[..k]` is plain — every hop single, no variable-length
+/// and no quantified path — so the backward walker can walk it (LABS-351,
+/// stellar F-1-4): the one eligibility fact [`select_start`] consults.
+fn prefix_plain(path: &PathPattern, k: usize) -> bool {
+    path.rels[..k]
+        .iter()
+        .all(|rp| rp.quantification.is_plain_single())
 }
 
 /// The backward walk's evaluation-order gate (the stellar High finding on
@@ -354,7 +456,7 @@ fn bound_pivot(path: &PathPattern, row: &Row) -> Option<(usize, NodeId)> {
 pub(super) fn pattern_self_contained(path: &PathPattern, row: &Row) -> bool {
     // The pattern's own names render once here (per-pattern setup); the
     // cross-reference probe below stays in the String domain of the
-    // expr_vars sink.
+    // expr_vars sink and borrows these.
     let node_vars: Vec<Option<String>> = path
         .nodes
         .iter()
@@ -365,55 +467,51 @@ pub(super) fn pattern_self_contained(path: &PathPattern, row: &Row) -> bool {
         .iter()
         .map(|rp| rp.variable.as_ref().map(|v| v.to_string()))
         .collect();
+    let own_names: HashSet<&str> = node_vars
+        .iter()
+        .chain(&rel_vars)
+        .filter_map(|v| v.as_deref())
+        .collect();
     let entry_bound = row_bound(row);
-    // The one cross-reference predicate, shared by the node and the rel
-    // loop — a correctness gate never spelled twice.
-    let cross_reference = |refs: &HashSet<String>, own: Option<&str>| -> bool {
-        refs.iter().any(|v| {
-            Some(v.as_str()) != own
-                && (node_vars
-                    .iter()
-                    .any(|nv| nv.as_deref().is_some_and(|n| n == v))
-                    || rel_vars
-                        .iter()
-                        .any(|rv| rv.as_deref().is_some_and(|r| r == v)))
-                && !entry_bound(v)
-        })
-    };
-    let mut refs = HashSet::new();
-    for (i, np) in path.nodes.iter().enumerate() {
+    // One scratch set reused (cleared) across every element.
+    let mut refs: HashSet<String> = HashSet::new();
+    // The one element-level gate, shared by every node and rel: does any
+    // predicate of the element (`properties`, `WHERE`, the label/type
+    // expression) reference a peer element's variable the entry row does
+    // not already bind? `own` is the element's own variable, which may
+    // reference itself freely.
+    let mut cross_references = |properties: Option<&Expr>,
+                                where_clause: Option<&Expr>,
+                                names: Option<&relate_ir::LabelExpr>,
+                                own: Option<&str>|
+     -> bool {
         refs.clear();
-        if let Some(e) = &np.properties {
+        for e in [properties, where_clause].into_iter().flatten() {
             crate::eval::expr_vars(e, &mut refs);
         }
-        if let Some(e) = &np.where_clause {
-            crate::eval::expr_vars(e, &mut refs);
-        }
-        if let Some(le) = &np.label_expr {
+        if let Some(le) = names {
             crate::eval::label_expr_vars(le, &mut refs);
         }
-        let own: Option<&str> = node_vars.get(i).and_then(|v| v.as_deref());
-        if cross_reference(&refs, own) {
-            return false;
-        }
-    }
-    for (i, rp) in path.rels.iter().enumerate() {
-        refs.clear();
-        if let Some(e) = &rp.properties {
-            crate::eval::expr_vars(e, &mut refs);
-        }
-        if let Some(e) = &rp.where_clause {
-            crate::eval::expr_vars(e, &mut refs);
-        }
-        if let Some(te) = &rp.type_expr {
-            crate::eval::label_expr_vars(te, &mut refs);
-        }
-        let own: Option<&str> = rel_vars.get(i).and_then(|v| v.as_deref());
-        if cross_reference(&refs, own) {
-            return false;
-        }
-    }
-    true
+        refs.iter()
+            .any(|v| Some(v.as_str()) != own && own_names.contains(v.as_str()) && !entry_bound(v))
+    };
+    let nodes_ok = path.nodes.iter().zip(&node_vars).all(|(np, own)| {
+        !cross_references(
+            np.properties.as_ref(),
+            np.where_clause.as_ref(),
+            np.label_expr.as_ref(),
+            own.as_deref(),
+        )
+    });
+    nodes_ok
+        && path.rels.iter().zip(&rel_vars).all(|(rp, own)| {
+            !cross_references(
+                rp.properties.as_ref(),
+                rp.where_clause.as_ref(),
+                rp.type_expr.as_ref(),
+                own.as_deref(),
+            )
+        })
 }
 
 /// ADR-0350: the backward walker for a pivot's prefix. From the bound node
@@ -444,11 +542,41 @@ pub(super) fn match_backward(
     // the flipped direction travels as a value, so the rel pattern itself
     // is never cloned per step.
     let back = rp.direction.flip();
+    // A backward bind never completes the path: the forward resume from
+    // the pivot binds the rest. Derived once for this activation, read by
+    // every candidate's scan gate below.
+    let completion = pm.residual.completion_at(false);
     if !admit_far_node_at(pm, idx - 1, idx - 1, back, from) {
         return Ok(());
     }
+    match crate::pattern_walk::binding(&path.nodes[idx - 1], &row) {
+        crate::pattern_walk::Binding::Mismatch => return Ok(()),
+        crate::pattern_walk::Binding::Bound(target) => {
+            let np = &path.nodes[idx - 1];
+            let gate = pm.spec.gate_spec(np, &row);
+            if !predicate_spec::candidate_ok(graph, gate, target, completion)? {
+                return Ok(());
+            }
+            return super::expand_into::expand_into_hop(
+                pm,
+                idx - 1,
+                from,
+                target,
+                back,
+                row,
+                used,
+                &mut |row2, used2| {
+                    backward_continue(pm, idx, pivot, target, row2, used2, sink)?;
+                    Ok(sink.halted())
+                },
+            );
+        }
+        crate::pattern_walk::Binding::Unbound(_) | crate::pattern_walk::Binding::Anonymous => {}
+    }
     graph.try_for_each_neighbor_resolved(from, back, &pm.rel_filters[idx - 1].types, |rid| {
-        backward_candidate(pm, idx, pivot, rp, back, from, &row, &used, rid, sink)
+        backward_candidate(
+            pm, idx, pivot, rp, back, from, completion, &row, &used, rid, sink,
+        )
     })
 }
 
@@ -468,6 +596,7 @@ fn backward_candidate(
     rp: &RelPattern,
     traverse: Direction,
     from: NodeId,
+    completion: Completion,
     row: &Row,
     used: &UsedRels,
     rid: RelId,
@@ -477,8 +606,6 @@ fn backward_candidate(
         graph,
         path,
         params,
-        cypher_version,
-        residual,
         ..
     } = *pm;
     graph.cancel_tick()?;
@@ -489,7 +616,6 @@ fn backward_candidate(
         graph,
         row,
         params,
-        cypher_version,
         RelHop {
             pattern: rp,
             filter: &pm.rel_filters[idx - 1],
@@ -505,35 +631,14 @@ fn backward_candidate(
     else {
         return Ok(());
     };
-    // The scan-predicate gate over the reached node, before any of the
-    // binding work below (predicate_spec.rs). The pre-clone `row` is the
-    // right one: the node's variable is unbound in it. A gated
-    // candidate's one store read covers `node_ok`'s label and visibility
-    // checks — the pattern carries no property map and the variable no
-    // binding (the gate's eligibility), so the `node_ok` below only runs
-    // for the ungated.
     let np = &path.nodes[idx - 1];
     let gate = pm.spec.gate_spec(np, row);
-    if !predicate_spec::candidate_ok(graph, gate, prev)? {
+    if !predicate_spec::candidate_ok(graph, gate, prev, completion)? {
         return Ok(());
     }
-    #[cfg(test)]
-    PIVOT_BACKWARD_HOPS.with(|count| count.set(count.get() + 1));
     let rel_idx = idx - 1;
-    // The two binds' rungs — the schemas after rel j's and node j's
-    // backward binds (the rel's stamp lands before `node_ok` reads the
-    // row, preserving the bind/check order both walk directions share).
     let rel_rung = &pm.ladder.rel[rel_idx];
-    let node_rung = &pm.ladder.node[rel_idx];
     let mut row2 = row.clone();
-    // The one commit step (reconcile → bind → consume, stamping the
-    // walk's precomputed rel rung) — the same spelling the forward
-    // walk's `walk` and both engines' exact-trail walks read; the
-    // used-set clone is hoisted above the commit (commit_trail consumes
-    // into it in place), so a candidate the reconciliation rejects pays
-    // one clone it does not use. The original (unflipped) rel pattern
-    // carries the variable, `bind_trail`'s policy for both walk
-    // directions.
     let mut used2 = used.clone();
     if !commit_trail(
         &mut row2,
@@ -542,17 +647,37 @@ fn backward_candidate(
         std::slice::from_ref(&rid),
         graph,
         rel_idx,
-        path.has_path_name(),
+        path.binds_path_value(),
         rel_rung,
     ) {
         return Ok(());
     }
-    // `node_ok` runs BEFORE the node's own binding, matching
-    // `match_node`'s order — a self-referencing property map
-    // (`(a {p: a.q})`) must evaluate identically in both walk
-    // directions, and binding first would let the backward walk see
-    // the candidate's own value where the forward walk sees unbound.
-    if gate.is_none() && !node_ok(graph, prev, np, &row2, params, cypher_version)? {
+    backward_continue(pm, idx, pivot, prev, row2, used2, sink)
+}
+
+fn backward_continue(
+    pm: &PathMatch<'_, '_>,
+    idx: usize,
+    pivot: usize,
+    prev: NodeId,
+    mut row2: Row,
+    used2: UsedRels,
+    sink: &mut dyn BindingSink,
+) -> Result<()> {
+    let PathMatch {
+        graph,
+        path,
+        params,
+        residual,
+        ..
+    } = *pm;
+    let np = &path.nodes[idx - 1];
+    let gate = pm.spec.gate_spec(np, &row2);
+    #[cfg(test)]
+    PIVOT_BACKWARD_HOPS.with(|count| count.set(count.get() + 1));
+    let rel_idx = idx - 1;
+    let node_rung = &pm.ladder.node[rel_idx];
+    if !predicate_spec::admit(graph, gate, prev, np, &row2, params)? {
         return Ok(());
     }
     if !bind_pattern_node(
@@ -561,27 +686,25 @@ fn backward_candidate(
         np,
         prev,
         rel_idx,
-        path.has_path_name(),
+        path.binds_path_value(),
         node_rung,
     ) {
         return Ok(());
     }
-    // The gate-settled conjuncts skip the re-run (predicate_spec.rs): the
-    // gate evaluated them under the candidate's own read.
+    // A backward bind never completes the path (the residual narrowed to a
+    // non-final bind, as every backward site reads it): the forward resume
+    // from the pivot binds the rest, and `match_node`'s last bind decides.
     if !residual_ok_skipping(
         graph,
         &row2,
         params,
-        cypher_version,
-        residual,
+        &residual.for_pattern(false),
         pm.spec.settled_conjuncts(),
     )? {
         return Ok(());
     }
     if rel_idx == 0 {
-        // Prefix complete: the suffix forward walk from the pivot finishes
-        // the path (`bind_named_path` fires at its end as today).
-        match_node(pm, pivot, row2, used2, None, sink)
+        match_node(pm, pivot, row2, used2, None, pivot as u32, sink)
     } else {
         match_backward(pm, rel_idx, pivot, prev, row2, used2, sink)
     }

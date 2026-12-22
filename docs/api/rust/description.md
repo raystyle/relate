@@ -8,7 +8,19 @@ with in-process store and WAL. `Database::open_vfs` runs that path on a caller-s
 (ADR-0074). Persistent URIs use the configured `OpenOptions.durability_mode`
 and checkpoint with
 the snapshot codec (Parquet by default when the `parquet` Cargo feature is
-compiled in, JSON GraphData otherwise; ADR-0050, ADR-0105). Concurrent connections share one database: reads are MVCC snapshots
+compiled in, JSON GraphData otherwise; ADR-0050, ADR-0105). The open's
+create mode (ADR-0890, `OpenOptions::create`) is the embedder's
+per-store guard: a server that serves one `.rl` store per user reads
+with `MustExist` — a request for a user with no store fails with the
+typed store-not-found error instead of minting one, and a store deleted
+underneath the open is never recreated empty — and creates with
+`MustNotExist`, so a duplicate-create race is a typed error, not a
+silent adopt. `IfMissing` (the default of every existing entry point)
+keeps the adopt-or-create behavior. Close paths —
+persist-on-drop and the surfaces' exit checkpoints — run
+`Database::checkpoint_if_pending()`, which writes nothing when the session
+has nothing pending over the published snapshot (ADR-0646); an explicit
+`Database::checkpoint()` always writes. Concurrent connections share one database: reads are MVCC snapshots
 (ADR-0013, ADR-0018); writes are optimistic and serialize at WAL append
 (ADR-0015, ADR-0016 overlay). `begin` / `commit` / `rollback` group statements
 into one WAL commit (ADR-0028); other connections do not see uncommitted
@@ -32,7 +44,18 @@ asserts its explicitly stacked connection threads
 bounded reads run on the connection's own thread without the worker
 handoff, and only the statements that can outlive a keep-alive interval
 — every write among them — escalate (ADR-0259's guarantees hold on both
-paths).
+paths). A caller that cannot hold a large answer — a transport writing rows
+to a socket as they arrive — runs the statement through
+`Connection::query_streaming` (ADR-0682): the consumer sees the result
+columns once, then each bounded batch of rows as the terminal `RETURN`
+produces it, with the pull itself as back-pressure (the next batch is
+pulled only after the consumer returns), and the call returns the
+statement's summary (stats, plan, notifications, timings) after the last
+batch. Statements whose shape cannot stream — a `UNION`, an aggregation or
+unlimited `ORDER BY`, a write, `EXPLAIN`, a catalog command — run
+materialized as ever and replay through the same consumer, so one consumer
+serves every statement; `query` itself is the streaming call with a
+collecting consumer.
 `Full` (the default) shares one WAL barrier among independent waiters
 and acknowledges after it. `EverySecond` acknowledges after apply and can lose
 the latest approximately one second of writes; `Snapshot` can lose everything
@@ -47,7 +70,7 @@ admitted with a pinned safe graph timestamp and schema snapshot can complete
 after a later fence, without waiting for the WAL barrier. SHOW INDEXES,
 SHOW CONSTRAINTS, SHOW GRAPH TYPE, SHOW CURRENT GRAPH TYPE and SHOW DATABASES
 use the schema and theater captured with that pin; the database rows in that
-metadata are the settings of the three fixed namespaces of ADR-0116, the
+metadata are the settings of the fixed namespaces of ADR-0116, the
 only database state the catalog holds. Explicit transactions keep
 their begin-time entity pin and check health and capture committed schema and
 theater at each statement admission; their own DDL metadata stays private in
@@ -105,10 +128,10 @@ timestamps at the same boundary with `Error::Storage`. A valid commit at
 the [compiled example](examples/id_exhaustion.md) exercises these paths.
 
 Independent writable opens, including another process or a root sharing an
-overridden WAL directory, take a shared lock on `.cypherlite.lock` and an
-exclusive `.cypherlite.writer` lease before recovery (ADR-0097, ADR-0136).
+overridden WAL directory, take a shared lock on `.relate.lock` and an
+exclusive `.relate.writer` lease before recovery (ADR-0097, ADR-0136).
 A read-only open takes only the shared identity locks, so it can share a
-native directory with the writer. Native uses a stable `.cypherlite.lock` in
+native directory with the writer. Native uses a stable `.relate.lock` in
 the database root and another in its WAL directory, including an external
 override; `.rl` locks its single host file without a sidecar, and a
 read-only bundle cannot share that file with a writer. Contention promptly
@@ -120,6 +143,13 @@ cannot replay an old WAL. Newly created Native paths are private on Unix
 (directories `0700`, files `0600`); a newly created `.rl` bundle is one `0600`
 host file. Existing permissions are preserved; Windows inherits ACLs. See the
 [runnable exclusive-open example](examples/storage_lock.md).
+
+The executor memoises pure, repeated checks (node-label tests, `datetime(text)`
+parses) in per-statement tables bounded by one shared budget. A host with a tight
+memory ceiling, or a maintainer who wants a control run, sets
+`OpenOptions::expression_memo_budget` (whole MiB, default 16, `0` off) or
+`RELATE_EXPRESSION_MEMO_BUDGET` at open; results never depend on it. See the
+[runnable memo-budget example](examples/memo_budget.md).
 Persistent Native roots cannot contain nested Native databases or `.rl`
 bundles. Reset detects pre-existing nested identities in both the root and any
 disjoint external WAL tree and refuses to delete them, even if an independent
@@ -146,6 +176,62 @@ rejected for a `.rl` source — a bundle embeds its WAL. A writer-held `.rl`
 source fails with `Error::Locked`. See the
 [runnable clone round-trip example](examples/clone_roundtrip.md).
 
+A `.rl` bundle's bytes also open directly, with no file behind them.
+`Database::open_bundle_bytes(bytes, opts)` (ADR-0835) is the ephemeral
+grammar: a downloaded bundle, an attachment, or an in-process buffer loads
+into a read-only view with no host file, no lock, and no filesystem touch —
+the snapshot loads, any in-bundle WAL past the checkpoint replays, writes
+are refused exactly like a read-only open, and the bytes are released once
+the load completes. `Database::clone_from_bytes(bytes, dest, opts)` is the
+durable grammar: the same in-memory source published by clone's machinery
+into a new store, for a writable copy. `Database::clone_from_bytes_into_vfs(bytes, dest, opts)`
+(ADR-0836) is the durable grammar's caller-supplied-VFS destination —
+wasm32's OPFS pool: the destination VFS must be empty (the pool
+spelling of the exclusive create), and a failed publish or open
+empties it back. The bytes are untrusted input either
+way — the container, its embedded WAL, and any committed `relate.yaml`
+validate before anything loads or is created, and a malformed bundle is a
+typed error, never an empty database. The bytes grammars compile on
+wasm32 (ADR-0836), where the browser surface spells them
+`RelateDb.openBundle` and `RelateDb.cloneBundle`; the VFS-destination
+clone takes the destination store's own open request and returns the
+opened clone with its one connection, in the codec it published, every
+failed exit owing the destination the emptiness a failed publish left.
+
+The reverse grammar is `Database::export_bundle()` (ADR-0935): the store's
+committed state as the exact bytes of a `.rl` single-file bundle — the
+container `clone` writes, read back out of an in-memory VFS with no host
+path behind it (wasm32's `exportBundle`). The image keeps the source
+store's own checkpoint codec, the one `clone` keeps, with the markdown
+body-property inheritance a clone applies (ADR-0163, ADR-0460) — so a
+source whose committed `relate.yaml` names a folder codec exports an
+image whose config and checkpoint agree. Every codec a handle can hold is
+compiled into the exporting build, so its `open_bundle_bytes` decodes
+what it exported: a native JSON-codec source exports JSON, a native
+Parquet-codec source exports Parquet (which a wasm `openBundle` refuses
+with the codec-unavailable error — a browser-bound copy is republished
+with `relate clone --to-snapshot-format json`). Commits past the last
+checkpoint are in the image and its WAL tail is not, and an open explicit
+transaction is excluded rather than refused. Export never writes, so
+every handle exports: `:memory:`, a live OPFS store, and the ephemeral
+read-only `openBundle` view.
+
+A folder of foreign files opens as a live store through a folder codec
+(ADR-0834): the embedder hands one in through `OpenOptions.folder_codec`, or
+the store names its own in `relate.yaml` (`folder.codec`, optionally pinned
+to a version requirement and a SHA-256) and the open resolves that name
+through the one provider the process installed with
+`relate::folder_codec::set_codec_provider` — so a committed folder
+repository opens by its path alone. The store names a codec and never
+supplies one: the provider answers only codecs its host already has, and a
+missing provider, an unknown name or a pin miss refuses the open with
+`Error::CodecUnresolved` naming the codec. The engine never runs or
+digests a codec: a provider verifies the `sha256` pin of what it will run,
+and a codec handed in through `OpenOptions` is the embedder's to vouch for.
+`folder_codec::is_codec_name` and `folder_codec::check_view_file_name` are
+the names a store, a sidecar and a codec may use. See the
+[runnable folder codec example](examples/folder_codec.md).
+
 Older Native roots with an untyped direct `wal/` cannot be safely reopened or
 reset automatically: a closed independent root at that path can have the same
 WAL segment layout. The storage crate provides an explicit offline adoption
@@ -155,7 +241,7 @@ leaving WAL and snapshot bytes intact (ADR-0090). See the
 [runnable adoption example](examples/adopt_legacy_wal.md).
 
 Recovery bounds untrusted persisted input rather than treating corrupt bytes
-as an empty database (ADR-0086). WAL frames are limited to 64 MiB of payload;
+as an empty database (ADR-0086). A WAL frame's payload length is a non-zero 32-bit field on replay, while a commit is refused at append once its record crosses the per-commit cap (256 MiB by default, `OpenOptions::wal_payload_limit` / `RELATE_WAL_PAYLOAD_LIMIT`, ADR-0650);
 a torn tail on any segment, or a final frame on the active segment that fails
 its checksum, is omitted after replaying the intact prefix, while interior
 corruption still fails recovery. A checksum-valid frame that does not decode
@@ -257,11 +343,14 @@ form with valid minutes and a chrono-representable offset. It returns `Some`
 for `+02:30` and `None` for malformed input such as `+00:60`, multibyte text,
 or `Z`, without panicking. Persistence `Time` decoding uses this parser and
 reports malformed tagged offsets as decode errors; no database handle is
-needed to call the helper. The
+needed to call the helper, and its inverse
+`relate_model::serde_value::format_numeric_offset(&chrono::FixedOffset) ->
+String` formats a minute-aligned offset back into `[+-]HH:MM` form (`+00:00`
+for zero). The
 [CI-run numeric-offset doctest](examples/decoder_formats.md) demonstrates
 both outcomes.
 
-JSON checkpoints write `value_encoding: 2`, which escapes ordinary
+JSON checkpoints write `value_encoding: 4`, which escapes ordinary
 maps containing `__type`. Old checkpoints without the field remain readable
 under version-1 tag rules, including the unavoidable ambiguity of an old map
 that looks exactly like a valid typed value. Malformed known tags and unknown
@@ -283,6 +372,10 @@ preserves its prior graph and manifest bytes on both Native and Memory VFS.
 JSON **query parameters** are a
 separate format: all objects stay maps, even when they contain `__type`; use
 Cypher constructors for typed values or pass typed Rust values directly. The
+Query API's typed envelope dialect has its own folds: `typed_param_value`
+(request side) and `typed_response_value` (response wire) decode
+`{"$type","_value"}` values to the engine types their tags name — the one
+decoder `relate serve` and `relate pull` share (ADR-0743). The
 [CI-run persistence examples](examples/decoder_formats.md) exercise valid
 map/Point writes and a non-finite write error as well as both decode policies.
 
@@ -369,13 +462,22 @@ restriction applies to Arrow WKB's single-SRID field. See
 the [CI-run spatial doctest](../../../surfaces/relate-arrow/src/record_batch.rs)
 for the round-trip and rejected cases.
 
-Local `LOAD CSV` is a separate, default-denied file capability (ADR-0081).
+Local `LOAD CSV` is a separate, default-denied file capability (ADR-0081). Remote
+(`http`/`https`) sources are a second, independently default-denied capability the host
+supplies through `OpenOptions::load_csv_remote` (ADR-0723): the engine owns the hook and
+the error wording and takes no networking dependency.
 Pass `OpenOptions.load_csv_dir` for a pre-existing CSV directory or set
 `RELATE_LOAD_CSV_DIR`; the explicit option wins. `:memory:` and `.rl`
 databases can import files under that root without granting access to the
 database directory. Reads are confined to canonical regular files, bounded
-per source (8 MiB default, configurable up to 64 MiB), and reused within a
-statement; unavailable or oversized files report generic errors. See the
+per source (8 MiB default, configurable through
+`RELATE_LOAD_CSV_MAX_BYTES` or the option up to 64 MiB), and reused within a
+statement; unavailable or oversized files report generic errors that name
+the configured cap. The default and the ceiling are re-exported as
+`DEFAULT_LOAD_CSV_MAX_BYTES` / `LOAD_CSV_MAX_BYTES_CEILING`, with
+`require_load_csv_max_bytes` / `parse_load_csv_max_bytes` validating a
+caller-supplied value (the `SIZE` grammar plus the range) under whatever
+source name it came from. See the
 [runnable example](examples/load_csv.md).
 The executor's `CsvPolicy::new` validates the same root and limit before a
 `Graph` can install the policy; `Database::open_with` constructs it before
@@ -386,12 +488,10 @@ executor's validated graph configuration.
 `CREATE` / `DROP` / `SHOW INDEX` name a `(label, property)` pair in the
 catalog (ADR-0040). MATCH still seeks without them.
 
-Every store carries three fixed namespaces (ADR-0116): `neo4j` (the user
-data graph and the only writable one), `system` (the CE system database —
-SHOW commands, supported administration commands and procedure calls only,
-holding no graph data) and `system_ontologies` (listed but not queryable,
-ADR-0229: every statement routed to it, reads included, fails with 42N17,
-except the ADR-0116 §2 administration commands). A connection's session
+Every store exposes two fixed namespaces (ADR-0116, ADR-0830): `neo4j`
+(the user data graph and the only writable one) and `system` (the CE
+system database — SHOW commands, supported administration commands and
+procedure calls only, holding no graph data). A connection's session
 namespace (`Database::connect_namespace` —
 or `Database::connect_typed` with a typed `Namespace` (ADR-0150) —
 `Connection::set_namespace` between transactions) selects where its
@@ -410,7 +510,22 @@ the wrapped statement's type, a caller can route read-only from writing
 statements from `EXPLAIN` without executing anything; over Bolt the same
 code rides the `type` key of the SUCCESS that ends the result, which Neo4j
 drivers read as the summary's query type (ADR-0309).
-See the [runnable query-type example](examples/query_type.md).
+`QueryResult::is_write_routed()` reports the engine's conservative write
+classification beside it: `true` for any write clause (a dead write behind a
+constant-false predicate included), `LOAD CSV`, schema DDL or a writing
+procedure. `queryType` follows Neo4j and reports `r` for a dead write and a
+read-only `LOAD CSV` (ADR-0937); a READ gate checks both, so neither slips
+past it.
+A surface that gates statement access — the MCP tools' read/write split,
+the HTTP `READ` transaction guard — classifies through
+`Connection::classify`: the `EXPLAIN` run's result shape (query type, plan
+tree, plan-time notifications) for the statement as sent, with the call's
+parameters bound and no `EXPLAIN` keyword wrapped around the caller's text,
+so a gate syntax error echoes the caller's own statement with the caller's
+own caret column, and a `PROFILE`-prefixed statement classifies as the
+statement it wraps without ever executing. See the
+[runnable query-type example](examples/query_type.md) and the
+[runnable classification example](examples/classify.md).
 
 Parameters and result cells are `relate::Value`s. Strings, lists, maps
 and vectors keep their payload behind a shared, immutable `Arc` (ADR-0154,
@@ -423,3 +538,9 @@ serialized forms, which are unchanged. See the
 
 Use this surface from Rust applications and from the CLI. The C ABI is
 `relate_*` (`relate-ffi`; ADR-0054).
+
+Plan trees from `EXPLAIN` and `PROFILE` describe a seek-started `MATCH` as a pipeline: the clause operator nests display-only fused children — the index seek step and one `Expand` per hop (ADR-0622). They are narration, not executed operators: execution is unchanged, and a child carries a number only where a real counter measured it (the seek step's seek time and node reads), never a share of the parent's rows, time or memory.
+
+An async host runs the synchronous `Connection` on a blocking task (a thread,
+or `tokio::task::spawn_blocking`) and awaits the answer; the crate adds no
+async API. See the spec's `Connection` section and its runnable example.

@@ -1,7 +1,16 @@
-# ADR-0538: Traversal-rung observability in PROFILE and plan args
+---
+type: adr
+area: engine
+claim: 84c55d6c5b438793bd88770b7ecf1591b0a7ac5c
+name: 0538-traversal-rung-observability
+status: proposed
+tags:
+  - observability
+  - pattern-matching
+title: Traversal-rung observability in PROFILE and plan args
+---
 
-Status: Proposed
-Claim: 84c55d6c5b438793bd88770b7ecf1591b0a7ac5c
+# ADR-0538: Traversal-rung observability in PROFILE and plan args
 
 ## Context
 
@@ -76,3 +85,7 @@ non-PROFILEd statement pays nothing beyond the ladder's own dispatch, and
 the hot loop is untouched. The engine mode is diagnostic-only and retires
 with the switch it names; the rung vocabulary is additive and can grow
 with the rungs.
+
+## Later references
+
+[ADR-0814](./0814-shortest-route-profile-rung.md) adds the `shortest-route` value to the rung vocabulary for clauses the shortest-path route served.

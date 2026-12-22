@@ -50,6 +50,10 @@ struct TxRequest {
     include_counters: bool,
     #[serde(default)]
     access_mode: AccessMode,
+    /// The statement budget in seconds (ADR-0692): on a begin it is the
+    /// transaction's, on a later statement that statement's own.
+    #[serde(default)]
+    max_execution_time: Option<f64>,
 }
 
 /// The statement-less transaction answer: `{"bookmarks": []}` (ADR-0237) —
@@ -68,6 +72,7 @@ fn parse_tx_body(body: &[u8]) -> Result<TxRequest, Reply> {
     if body.is_empty() {
         return Ok(TxRequest::default());
     }
+    relate_model::serde_value::check_integer_tokens(body).map_err(crate::reply::bad_request)?;
     serde_json::from_slice(body).map_err(invalid_request_body)
 }
 
@@ -106,8 +111,12 @@ fn expires_at(last_activity: Instant, idle_timeout: Duration) -> String {
 }
 
 /// Run the tx body's optional statement under its access-mode guard. A
-/// `READ` transaction runs read statements only (classified through
-/// EXPLAIN, like the MCP tools); anything else is a failure envelope and
+/// `READ` transaction runs read statements only (classified on the
+/// statement as sent through `Connection::classify` (ADR-0773), like the
+/// MCP tools —
+/// never executed, so a syntax error quotes the caller's own text and a
+/// `PROFILE`-prefixed write is refused as the write it wraps); anything
+/// else is a failure envelope and
 /// the transaction stays open for the client to roll back. The outcome is
 /// `run_on`'s own `Ok`/`Err` — the success/failure fact is never
 /// re-derived from a wire status by a consumer.
@@ -117,7 +126,14 @@ fn run_tx_statement(
     media_type: ResponseMediaType,
     dialect: RequestDialect,
     success_status: u16,
+    timeout: relate::TimeoutPolicy,
 ) -> Result<Reply, Reply> {
+    // ADR-0692: the statement's budget — its own `maxExecutionTime`, else
+    // the one the transaction's begin carried — resolved against the
+    // server policy; each statement has its own clock.
+    let request = crate::query_api::request_budget(body.max_execution_time)?;
+    let limit = timeout.resolve(request.or(entry.max_execution));
+    entry.conn.set_statement_limit(limit);
     // The body is owned: its parameter map moves into the statement run
     // once, never cloned.
     let TxRequest {
@@ -131,32 +147,52 @@ fn run_tx_statement(
         // own success status.
         return Ok(bookmarks_only_reply(success_status, media_type));
     };
-    if matches!(entry.mode, AccessMode::Read) {
-        let explained = match entry.conn.query(&format!("EXPLAIN {statement}")) {
-            Ok(explained) => explained,
+    let read = matches!(entry.mode, AccessMode::Read);
+    if read {
+        // Classified with the statement's own parameters bound — the one
+        // gate policy both READ-gating surfaces share (the MCP tools bind
+        // the call's params the same way), so the plan is exactly the
+        // run's. The fold runs twice for a READ statement (once here, once
+        // in `run_on`) — the one dialect helper both times, and a fold
+        // failure answers the same 400 either way.
+        let params = crate::typed_params::request_params(dialect, parameters.as_ref())
+            .map_err(|message| crate::reply::bad_request(&message))?;
+        let classified = match entry.conn.classify(&statement, params) {
+            Ok(classified) => classified,
             Err(e) => return Err(run_error(&e)),
         };
-        if explained.header.query_type != relate::QueryType::Read {
+        if classified.header.query_type != relate::QueryType::Read || classified.is_write_routed() {
             return Err(crate::reply::bad_request(
                 "writing is not allowed in a READ transaction",
             ));
         }
     }
-    run_on(
-        &mut entry.conn,
-        &statement,
-        parameters,
-        include_counters,
-        media_type,
-        dialect,
-        success_status,
-    )
+    // A READ transaction's statement runs armed read-only: were the
+    // classification ever to drift, the engine's access mode still refuses
+    // a mutation (and the prior mode is restored for the next classify).
+    let run = |conn: &mut relate::Connection| {
+        run_on(
+            conn,
+            &statement,
+            parameters,
+            include_counters,
+            media_type,
+            dialect,
+            success_status,
+        )
+    };
+    if read {
+        entry.conn.with_read_only(run)
+    } else {
+        run(&mut entry.conn)
+    }
 }
 
 /// `POST /db/{db}/query/v2/tx`: open an explicit transaction (the engine's
 /// `Connection::begin`, ADR-0028), run the body's optional statement, and
 /// answer `{"transaction": {id, expires}, …}` with 201. A failing begin
 /// statement rolls the fresh transaction back instead of leaking it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn begin(
     db: &Database,
     database: &str,
@@ -165,8 +201,10 @@ pub(crate) fn begin(
     txs: &TxRegistry,
     owner: Option<&str>,
     dialect: RequestDialect,
+    timeout: relate::TimeoutPolicy,
 ) -> Result<Reply, Reply> {
     let body = parse_tx_body(request_body)?;
+    let max_execution = crate::query_api::request_budget(body.max_execution_time)?;
     // The cap slot is reserved after the sweep and before the connection
     // exists (ADR-0435 §2): an over-cap begin never takes a snapshot pin,
     // an entry the sweep reclaimed frees its slot for this begin, and the
@@ -181,10 +219,15 @@ pub(crate) fn begin(
     // statement ran: nothing can look it up half-open, so the failure
     // path owns the connection outright — one rollback, no registry
     // chase-back.
-    let mut entry = TxEntry::new(conn, body.access_mode, owner.map(str::to_string));
+    let mut entry = TxEntry::new(
+        conn,
+        body.access_mode,
+        owner.map(str::to_string),
+        max_execution,
+    );
     // The route's 201 is the statement run's own success status: the
     // reply is born with it, never edited afterwards.
-    let mut reply = match run_tx_statement(&mut entry, body, media_type, dialect, 201) {
+    let mut reply = match run_tx_statement(&mut entry, body, media_type, dialect, 201, timeout) {
         Ok(reply) => reply,
         Err(reply) => {
             // A failing begin statement rolls the fresh transaction back
@@ -214,6 +257,7 @@ pub(crate) fn run(
     txs: &TxRegistry,
     owner: Option<&str>,
     dialect: RequestDialect,
+    timeout: relate::TimeoutPolicy,
 ) -> Result<Reply, Reply> {
     let body = parse_tx_body(request_body)?;
     // The registry miss folds into the route's 404 through the one lease
@@ -227,7 +271,7 @@ pub(crate) fn run(
     // unlocked: a slow statement in this transaction does not stall
     // another transaction's routes. A statement that unwinds drops the
     // lease, which rolls the transaction back and returns the cap slot.
-    let mut outcome = run_tx_statement(lease.entry(), body, media_type, dialect, 200);
+    let mut outcome = run_tx_statement(lease.entry(), body, media_type, dialect, 200, timeout);
     // The statement completed — failed or not, the client is alive — and
     // returning the lease re-stamps the transaction's activity (ADR-0435
     // §1) and puts it back in the registry.
@@ -252,6 +296,7 @@ pub(crate) fn commit(
     txs: &TxRegistry,
     owner: Option<&str>,
     dialect: RequestDialect,
+    timeout: relate::TimeoutPolicy,
 ) -> Result<Reply, Reply> {
     let body = parse_tx_body(request_body)?;
     // The final statement runs under the same lease as a run's, so the
@@ -265,7 +310,7 @@ pub(crate) fn commit(
     // goes out. No last-activity refresh: the entry leaves the registry, so
     // there is no deadline left to honor (ADR-0435 §1 refreshes operations
     // that keep it alive).
-    let reply = run_tx_statement(lease.entry(), body, media_type, dialect, 200)?;
+    let reply = run_tx_statement(lease.entry(), body, media_type, dialect, 200, timeout)?;
     let mut entry = lease.take();
     if let Err(e) = entry.conn.commit() {
         return Err(run_error(&e));

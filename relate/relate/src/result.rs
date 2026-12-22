@@ -78,13 +78,19 @@ pub struct ResultHeader {
     /// timing it explains; read publicly through
     /// [`QueryResult::plan_cache`].
     pub(crate) plan_cache: crate::PlanCacheOutcome,
+    /// Whether the statement is write-routed: the conservative gate
+    /// classification ([`ResultStamp::write_route`](crate::gate)) — `true`
+    /// for any write clause (a dead write included), `LOAD CSV`, schema DDL
+    /// or a writing procedure. Read publicly through
+    /// [`QueryResult::is_write_routed`].
+    pub(crate) write_route: bool,
 }
 
 impl ResultHeader {
     /// The one construction every result-metadata site builds: `columns` and
     /// the result's own `rows` go in, the ADR-0224 per-column stamp derives
     /// from the first row here, so `QueryResult::from_exec`,
-    /// `explain_result` and `ExecutionFailure::staged` cannot hand-spell the
+    /// `explain_result` and `Executed::staging_failure` cannot hand-spell the
     /// derivation (and its `column_types` length) apart. `rows` is `&[]`
     /// when the statement has none — a staged failure — which stamps every
     /// column `ANY`. `timing` produces the statement's measured timing as
@@ -99,10 +105,11 @@ impl ResultHeader {
         columns: Vec<String>,
         rows: &[Vec<Value>],
         query_type: QueryType,
+        write_route: bool,
         namespace: Namespace,
         timing: impl FnOnce() -> TimingStamp,
     ) -> Self {
-        let column_types = stamp_column_types(columns.len(), rows);
+        let column_types = stamp_column_types(columns.len(), rows.first().map(Vec::as_slice));
         let timing = timing();
         Self {
             columns,
@@ -112,6 +119,7 @@ impl ResultHeader {
             elapsed: timing.elapsed,
             phases: timing.phases,
             plan_cache: timing.plan_cache,
+            write_route,
         }
     }
 }
@@ -147,7 +155,7 @@ pub struct QueryResult {
     /// // An effective write, and a catalog change that leaves every
     /// // mutation counter at zero, both applied a change.
     /// assert!(conn.query("CREATE (:Kept)")?.effect.applied());
-    /// assert!(conn.query("ALTER DATABASE neo4j SET DEFAULT LANGUAGE CYPHER 5")?.effect.applied());
+    /// assert!(conn.query("ALTER DATABASE neo4j SET DEFAULT LANGUAGE CYPHER 25")?.effect.applied());
     /// # Ok::<(), relate::Error>(())
     /// ```
     pub effect: StatementEffect,
@@ -187,9 +195,10 @@ pub struct QueryResult {
     /// The plan tree and the query notifications derived with it, as one
     /// artifact (ADR-0344/0345, ADR-0363): `Some` when the statement was
     /// `EXPLAIN` or `PROFILE`, `None` on every plain run — so a
-    /// non-explained query never constructs a [`crate::PlanNode`] (ADR-0344) and
-    /// a result cannot carry notifications without the tree they derive
-    /// from. A `PROFILE` whose post-run estimates read is refused (the
+    /// non-explained query never constructs a [`crate::PlanNode`] (ADR-0344).
+    /// A plan-derived list never exists without its tree; the one
+    /// plan-less list is a plain schema statement's skip note, held in
+    /// `run_notifications` (ADR-0876). A `PROFILE` whose post-run estimates read is refused (the
     /// store was poisoned while the statement ran) also leaves it `None`:
     /// the executed rows survive that refusal un-enriched, never as an
     /// error. Boxed: the artifact is heavy and rarely populated, and
@@ -223,6 +232,11 @@ pub struct QueryResult {
     /// # Ok::<(), relate::Error>(())
     /// ```
     pub plan: Option<Box<crate::PlanArtifacts>>,
+    /// Execution-time notifications raised on a plain run (schema DDL skip
+    /// notes under ADR-0876 and ontology tool lint warnings under ADR-0912).
+    /// Merged into the plan artifact on `PROFILE`; [`Self::notifications`] is
+    /// the one reader.
+    run_notifications: Vec<Notification>,
     /// Peak logical workspace, in bytes, when admission is on. `None` when
     /// it is off, and on `EXPLAIN` (the peak rides
     /// [`crate::PlanNode::token_estimate`]).
@@ -249,9 +263,17 @@ impl QueryResult {
         r: ExecResult,
         namespace: Namespace,
         query_type: QueryType,
+        write_route: bool,
         timing: impl FnOnce() -> TimingStamp,
     ) -> Self {
-        let header = ResultHeader::new(r.columns, &r.rows, query_type, namespace, timing);
+        let header = ResultHeader::new(
+            r.columns,
+            &r.rows,
+            query_type,
+            write_route,
+            namespace,
+            timing,
+        );
         Self {
             header,
             rows: r.rows,
@@ -259,6 +281,7 @@ impl QueryResult {
             effect: r.effect,
             bookmark: None,
             plan: None,
+            run_notifications: r.notifications,
             receipt: None,
             _retained_ledger: None,
         }
@@ -278,6 +301,7 @@ impl QueryResult {
             effect: StatementEffect::None,
             bookmark: None,
             plan: None,
+            run_notifications: Vec::new(),
             receipt: None,
             _retained_ledger: None,
         }
@@ -324,11 +348,27 @@ impl QueryResult {
     /// pairs collapse to the first. Empty on a plain run, because no tree
     /// is built there (ADR-0363 decision 3); each entry's code, GQLSTATUS,
     /// title, severity, category and canonical remedy come from its
-    /// [`crate::NotificationKind`].
+    /// [`crate::NotificationKind`]. A plain *schema* statement is the one
+    /// exception: its skip notification (`CREATE ... IF NOT EXISTS` over an
+    /// existing object, `DROP ... IF EXISTS` of a missing one) rides the run.
     pub fn notifications(&self) -> &[Notification] {
         self.plan
             .as_deref()
-            .map_or(&[], |artifacts| &artifacts.notifications)
+            .map_or(self.run_notifications.as_slice(), |artifacts| {
+                &artifacts.notifications
+            })
+    }
+
+    /// Append plain-run notifications (schema DDL skip notes under ADR-0876)
+    /// without discarding execution-time notifications already attached to the
+    /// result.
+    pub(crate) fn with_run_notifications(mut self, notifications: Vec<Notification>) -> Self {
+        self.run_notifications.extend(notifications);
+        self
+    }
+
+    pub(crate) fn take_run_notifications(&mut self) -> Vec<Notification> {
+        std::mem::take(&mut self.run_notifications)
     }
 
     /// The engine-reported statement elapsed in wall-clock milliseconds
@@ -407,13 +447,43 @@ impl QueryResult {
 
     /// The statement's plan-cache outcome (LABS-1120): which ADR-0503
     /// stage served the plan — `HitTemplate` / `HitRawFastPath` /
-    /// `ReplanGenerationMismatch` / `Miss` / `Bypassed`,
+    /// `Replan` / `Miss` / `Bypassed`,
     /// rendered on every machine-readable surface through
     /// [`PlanCacheOutcome::as_str`]. The fact that explains a hit's
     /// near-zero [`QueryResult::parse_ms`] and zero fine parse
     /// sub-windows.
     pub fn plan_cache(&self) -> PlanCacheOutcome {
         self.header.plan_cache
+    }
+
+    /// Whether the statement is write-routed: the engine's conservative
+    /// write classification, the one the access-mode gate and the write
+    /// route use. `true` for any write clause — including a data write
+    /// behind a constant-false predicate — `LOAD CSV`, schema DDL or a
+    /// writing procedure; `false` for a pure read.
+    ///
+    /// It is distinct from [`ResultHeader::query_type`], the Neo4j
+    /// `queryType` metadata, which reports `r` for a dead write and for a
+    /// read-only `LOAD CSV` (ADR-0937). A surface that gates READ access on
+    /// the classification checks both: `query_type == Read` and
+    /// `!is_write_routed()`.
+    ///
+    /// ```
+    /// # use std::collections::BTreeMap;
+    /// # use relate::{Database, QueryType};
+    /// let db = Database::open(":memory:").unwrap();
+    /// let mut conn = db.connect().unwrap();
+    /// let read = conn.classify("MATCH (n) RETURN n", BTreeMap::new()).unwrap();
+    /// assert!(!read.is_write_routed());
+    /// // Reports `r`, yet stays write-routed.
+    /// let dead = conn
+    ///     .classify("MATCH (n) WHERE false CREATE (:Zed)", BTreeMap::new())
+    ///     .unwrap();
+    /// assert_eq!(dead.header.query_type, QueryType::Read);
+    /// assert!(dead.is_write_routed());
+    /// ```
+    pub fn is_write_routed(&self) -> bool {
+        self.header.write_route
     }
 }
 
@@ -429,8 +499,7 @@ impl QueryResult {
 /// column order (the CLI's exec path asserts the same) — so a first row
 /// short of `column_count` is a contract break and fails loudly here,
 /// not a column stamped `ANY`.
-fn stamp_column_types(column_count: usize, rows: &[Vec<Value>]) -> Vec<String> {
-    let first = rows.first();
+pub(crate) fn stamp_column_types(column_count: usize, first: Option<&[Value]>) -> Vec<String> {
     (0..column_count)
         .map(|i| {
             let cell = match first {
@@ -473,6 +542,7 @@ mod tests {
                 vec!["a".to_owned(), "b".to_owned()],
                 &ragged,
                 QueryType::Read,
+                false,
                 Namespace::Neo4j,
                 || {
                     taken.set(true);
@@ -490,21 +560,29 @@ mod tests {
         );
     }
 
-    /// A first-row `Value::Uuid` stamps `STRING`, not the reserved `UUID`
-    /// name (ADR-0224: the wire taxonomy cannot distinguish a UUID from a
-    /// string — `value_to_cypher` crosses it as `Str`). Pinned end to end
-    /// through a uuid-producing query: the engine stamp and the wire
-    /// envelope agree.
+    /// A first-row `Value::Uuid` stamps the `UUID` name and the wire
+    /// envelope agrees (ADR-0747: the reserved name went live — the
+    /// crossing carries the kind). Pinned end to end through a
+    /// uuid-producing query.
     #[test]
-    fn uuid_first_row_stamps_string_and_matches_the_wire_envelope() {
+    fn uuid_first_row_stamps_uuid_and_matches_the_wire_envelope() {
         let db = Database::open(":memory:").unwrap();
         let mut conn = db.connect().unwrap();
         let result = conn.query("RETURN uuid() AS id").unwrap();
         assert_eq!(result.header.columns, ["id"]);
-        assert_eq!(result.header.column_types, ["STRING"]);
+        assert_eq!(result.header.column_types, ["UUID"]);
 
-        let envelope = crate::query_result_to_wire(&result);
-        assert_eq!(envelope["columnTypes"], serde_json::json!(["STRING"]));
+        let envelope = crate::query_result_to_wire(&result).unwrap();
+        assert_eq!(envelope["columnTypes"], serde_json::json!(["UUID"]));
+        // The wire VALUE is the canonical hyphenated string (ADR-0747's
+        // recording-stability rule) — shape-pinned, the value is random.
+        let row = &envelope["rows"][0];
+        assert!(
+            row["id"]
+                .as_str()
+                .is_some_and(|s| crate::uuid_parse(s).is_some()),
+            "{row:?}"
+        );
     }
 
     /// Each phase accessor re-sources its header phase through the one
@@ -585,9 +663,10 @@ mod tests {
     /// reachable outcome in one session: the first run of a template
     /// misses; the same text again hits the raw fast path (stage 1); a
     /// different literal on the same template hits the template key
-    /// (stage 2); a write bumps the stats generation, so the next read
-    /// re-plans from the carried AST; and the plan-tree path (EXPLAIN)
-    /// bypasses the cache entirely.
+    /// (stage 2); a schema change (CREATE INDEX) moves ADR-0687's
+    /// full-invalidation epoch, so the next read re-plans from the
+    /// carried AST; and the plan-tree path (EXPLAIN) bypasses the cache
+    /// entirely.
     #[test]
     fn plan_cache_outcome_distinguishes_miss_raw_template_replan_and_bypass() {
         use crate::PlanCacheOutcome;
@@ -597,36 +676,39 @@ mod tests {
         let read = |conn: &mut crate::Connection, name: &str| {
             let statement = format!("MATCH (n:Person {{name: '{name}'}}) RETURN n.age");
             let result = conn.query(&statement).unwrap();
-            (result.plan_cache(), result.parse_ms())
+            (result.plan_cache(), result.lex_parse_ms())
         };
         // No entry yet: the first run of the template compiles and inserts.
-        let (first, first_parse) = read(&mut conn, "a");
+        let (first, _) = read(&mut conn, "a");
         assert_eq!(first, PlanCacheOutcome::Miss);
+        // The unindexed equality priced from the per-key statistics
+        // (ADR-0696), which were not built yet: the consult requested the
+        // build and the publication moved the statistics epoch, so the
+        // entry replans once (ADR-0700) and stamps the settled epoch.
+        let (settled, _) = read(&mut conn, "a");
+        assert_eq!(settled, PlanCacheOutcome::Replan);
         // The same text again: stage 1, the raw fast path — no normalizer.
         let (again, _) = read(&mut conn, "a");
         assert_eq!(again, PlanCacheOutcome::HitRawFastPath);
         // A different literal, same template: stage 2 — and the parse
-        // window collapses to the lookup (the fine parse sub-windows are
-        // zero), which is exactly what the outcome explains.
-        let (templated, templated_parse) = read(&mut conn, "zzz-not-there");
+        // window collapses to the lookup, which is exactly what the outcome
+        // explains: a hit parses nothing, so the fine parse sub-window is
+        // exactly zero. The pin is that structural zero, never a
+        // wall-clock comparison against the first compile (REL8-1808: the
+        // `hit < miss` timing assertion was the flake — two sub-millisecond
+        // windows on a loaded runner reorder at will).
+        let (templated, templated_lex_parse) = read(&mut conn, "zzz-not-there");
         assert_eq!(templated, PlanCacheOutcome::HitTemplate);
         assert_eq!(
-            conn.query("MATCH (n:Person {name: 'a'}) RETURN n.age")
-                .unwrap()
-                .lex_parse_ms(),
-            0.0,
+            templated_lex_parse, 0.0,
             "a hit parses nothing: the fine parse sub-windows are zero"
         );
-        assert!(
-            templated_parse < first_parse,
-            "a hit's parse window ({templated_parse}) must be smaller than the first \
-             compile's ({first_parse}) — otherwise the cache never served it"
-        );
-        // A write bumps the stats generation: the next hit re-plans from
-        // the entry's carried AST under the fresh generation.
-        conn.query("CREATE (:Person {name: 'b', age: 1})").unwrap();
+        // Schema DDL moves ADR-0687's full-invalidation epoch: the next
+        // hit re-plans from the entry's carried AST.
+        conn.query("CREATE INDEX person_name FOR (n:Person) ON (n.name)")
+            .unwrap();
         let (replanned, _) = read(&mut conn, "a");
-        assert_eq!(replanned, PlanCacheOutcome::ReplanGenerationMismatch);
+        assert_eq!(replanned, PlanCacheOutcome::Replan);
         // A caller parameter map carrying the reserved `__AUTO_*__` prefix
         // disables the cache for the statement entirely — no stage, not
         // even the raw lookup — while the statement itself runs normally.

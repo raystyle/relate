@@ -14,6 +14,16 @@
 #            NO faults by default (NEMESIS=kill adds the crash cycle).
 #   bank     the Elle rw-register lane, additionally checked by jepsen's
 #            bank checker (conservation, non-negativity).
+#   write-skew  the G2 probe: two concurrent txns per round read a pair
+#            and each writes only its own half; the lane PASSES only
+#            when write skew is admitted (SI models valid,
+#            [:serializable] invalid with :G2-item, a skew observed).
+#   follow   the follower lane (ADR-1008): one writer container and two
+#            `--read-only=live` follower containers on the same store;
+#            writer kill -9 on a 5s checkpoint period and follower
+#            restarts; checks monotonic reads, no phantoms, convergence.
+#            REL8-4098 can be pinned as an expected failure (PIN_KNOWN_DEFECT=1
+#            pins it, off by default). Dispatch-only (jepsen-follow.yml).
 #   compare  the Neo4j differential workload (on demand only, never
 #            per-PR): a random graph + ops over the shared openCypher
 #            floor against BOTH Relate and the neo4j:5.26.0
@@ -65,7 +75,9 @@ cd "$(dirname "$0")"
 
 WORKLOAD="${WORKLOAD:-set}"
 NEMESIS="${NEMESIS:-}"
-LANE="${LANE:-full}"
+# The follower lane defaults to everysecond (the mode with a window between
+# a frame's write and its sync); every other workload to full.
+if [ "$WORKLOAD" = follow ]; then LANE="${LANE:-everysecond}"; else LANE="${LANE:-full}"; fi
 CONCURRENCY="${CONCURRENCY:-5}"
 NEMESIS_INTERVAL="${NEMESIS_INTERVAL:-5}"
 CHECKPOINT_INTERVAL_SECS="${CHECKPOINT_INTERVAL_SECS:-300}"
@@ -73,8 +85,8 @@ RELATE_IMAGE="${RELATE_IMAGE:-relate-bolt:latest}"
 export RELATE_IMAGE
 
 case "$WORKLOAD" in
-  set|counter|bank|compare) ;;
-  *) echo "unknown WORKLOAD: $WORKLOAD (set|counter|bank|compare)" >&2; exit 2 ;;
+  set|counter|bank|write-skew|follow|compare) ;;
+  *) echo "unknown WORKLOAD: $WORKLOAD (set|counter|bank|write-skew|follow|compare)" >&2; exit 2 ;;
 esac
 
 # The schedule's own compose needs: mid-checkpoint's kills must land on
@@ -89,6 +101,8 @@ case "$NEMESIS" in
     echo "unknown NEMESIS: $NEMESIS (set family: kill9|pause|sigterm-kill9|mid-checkpoint; Elle lanes: kill|none)" >&2
     exit 2 ;;
 esac
+# The follower lane checkpoints every 5s like the mid-checkpoint schedule.
+[ "$WORKLOAD" != follow ] || { NEMESIS=mid-checkpoint; CHECKPOINT_INTERVAL_SECS=5; export RELATE_CHECKPOINT_INTERVAL_SECS=5; }
 export RELATE_CHECKPOINT_INTERVAL_SECS="${RELATE_CHECKPOINT_INTERVAL_SECS:-$CHECKPOINT_INTERVAL_SECS}"
 
 # Per-lane run lengths: the set family's longer schedules need longer
@@ -103,6 +117,8 @@ if [ -z "${TIME_LIMIT:-}" ]; then
         *)                            TIME_LIMIT=70  ;;
       esac ;;
     counter|bank) TIME_LIMIT=330 ;;
+    write-skew)   TIME_LIMIT=60  ;;
+    follow)       TIME_LIMIT=120 ;;
     compare)      TIME_LIMIT=600 ;;
   esac
 fi
@@ -149,6 +165,9 @@ case "$WORKLOAD" in
   counter) LANE_FLAGS+=(--counters "${COUNTERS:-4}") ;;
   bank)    LANE_FLAGS+=(--accounts "${ACCOUNTS:-16}"
                         --max-transfer "${MAX_TRANSFER:-5}") ;;
+  follow)  LANE_FLAGS+=(--follower-containers "${DB_CONTAINER}-f1,${DB_CONTAINER}-f2"
+                        --follower-uris "bolt://follower1:7687,bolt://follower2:7687")
+           [ "${PIN_KNOWN_DEFECT:-0}" = 1 ] || LANE_FLAGS+=(--no-pin-known-defect) ;;
   compare) LANE_FLAGS+=(--ops "${OPS:-300}" --seed "${SEED:-$(date +%s)}") ;;
 esac
 
@@ -157,6 +176,11 @@ esac
 # down through the same profile.
 COMPOSE=(docker compose)
 UP_SERVICES=(db)
+if [ "$WORKLOAD" = follow ]; then
+  COMPOSE+=(--profile follow)
+  # Created, not started: the harness starts them once the writer made the store.
+  "${COMPOSE[@]}" create follower1 follower2
+fi
 if [ "$WORKLOAD" = compare ]; then
   COMPOSE+=(--profile compare)
   # Both DBs must be up before the control container starts comparing.

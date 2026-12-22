@@ -201,7 +201,7 @@ fn malformed_envelopes_are_errors() {
         json!({"columns": [], "rows": [], "error": null}),
     ];
     for env in bad {
-        assert!(render(&[env.clone()]).is_err(), "{env}");
+        assert!(render(std::slice::from_ref(&env)).is_err(), "{env}");
     }
 }
 
@@ -233,6 +233,39 @@ fn a_missing_or_malformed_counter_fails_loudly() {
     let err = render(&[json!({"columns": [], "rows": [], "stats": stats(0), "error": "boom"})])
         .expect_err("counters on an error envelope");
     assert_eq!(err, "envelope 0: an error envelope carries stats");
+
+    let err = render(&[json!({"columns": ["a"], "rows": [], "stats": {}, "error": "boom"})])
+        .expect_err("columns on an error envelope");
+    assert_eq!(err, "envelope 0: an error envelope carries columns");
+
+    let err = render(&[json!({"columns": [], "rows": [{"a": 1}], "stats": {}, "error": "boom"})])
+        .expect_err("rows on an error envelope");
+    assert_eq!(err, "envelope 0: an error envelope carries rows");
+}
+
+#[test]
+fn envelope_decode_separates_result_and_error_variants() {
+    let result_json = env(&["n"], r#"[{"n":42}]"#, 2);
+    let decoded = Envelope::decode(&result_json).expect("valid result envelope");
+    match decoded {
+        Envelope::Result(ref res) => {
+            assert_eq!(res.columns, vec!["n"]);
+            assert_eq!(res.rows.len(), 1);
+            assert_eq!(res.stats.nodes_created, 2);
+            let cells = res.cells(&res.rows[0]).expect("valid row");
+            assert_eq!(cells.len(), 1);
+        }
+        Envelope::Error(msg) => panic!("expected Result, got Error({msg})"),
+    }
+
+    let err_json = json!({"columns": [], "rows": [], "stats": {}, "error": "boom"});
+    let decoded = Envelope::decode(&err_json).expect("valid error envelope");
+    assert!(matches!(decoded, Envelope::Error("boom")));
+
+    let mixed = render(&[result_json, err_json]).expect("script ending in error");
+    assert_eq!(mixed.text, "error: boom");
+    assert_eq!(mixed.view, View::Table(None));
+    assert!(mixed.stats.contains(&("nodes_created", 2)));
 }
 
 #[test]

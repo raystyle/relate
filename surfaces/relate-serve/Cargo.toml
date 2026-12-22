@@ -1,6 +1,6 @@
 [package]
 name = "relate-serve"
-description = "Shared accept loop for Relate network surfaces (ADR-0238): connection cap, resilient accept, thread-per-connection; plus the workspace's one shutdown-signal wait"
+description = "Shared accept loop for Relate network surfaces (ADR-0238): connection cap, resilient accept, thread-per-connection; plus the workspace's one shutdown-signal wait and the served process's allocator policy (glibc returns large query buffers to the OS)"
 version.workspace = true
 edition.workspace = true
 repository.workspace = true
@@ -8,8 +8,16 @@ rust-version.workspace = true
 publish = false
 license.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 signal-hook = { workspace = true }
+
+# The glibc malloc knob the allocator policy sets (`mallopt`); no other target
+# links it.
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = { workspace = true }
 
 [dev-dependencies]
 # The tests' env-var guard (`EnvRestore`): the process environment is

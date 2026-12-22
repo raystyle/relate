@@ -108,7 +108,13 @@ fn envelope_keeps_the_empty_notification_array_on_a_plain_run() {
 #[test]
 fn a_non_empty_list_cannot_ride_a_plain_run() {
     let plain = StatementMeta::default();
-    assert!(plain.plan.is_none());
+    assert!(matches!(
+        plain.kind,
+        StatementKind::Plain {
+            row_cap: None,
+            notifications: []
+        }
+    ));
     assert!(plain.notifications().is_empty());
 
     let cols = vec!["a".to_string()];
@@ -194,6 +200,7 @@ fn table_routes_the_plan_and_its_block_to_the_diagnostic_writer() {
     let plan = profile_fixture();
     let notifications = notifications_fixture();
     let header = explain_header();
+    let kind = notified_presentation(&plan.value, &header, &notifications, plan.profiled);
     let mut data = Vec::new();
     let mut diagnostics = Vec::new();
     Formatter::new(Mode::Table)
@@ -204,14 +211,9 @@ fn table_routes_the_plan_and_its_block_to_the_diagnostic_writer() {
             &ordered_rows(&cols, &rows),
             StatementMeta {
                 column_types: &[],
-                row_cap: None,
-                plan: Some(notified_view(
-                    &plan.value,
-                    &header,
-                    &notifications,
-                    plan.profiled,
-                )),
+                kind,
                 timings: None,
+                outcome: Default::default(),
             },
         )
         .unwrap();
@@ -266,9 +268,9 @@ fn non_table_modes_never_touch_the_diagnostic_writer() {
                 &ordered_rows(&cols, &rows),
                 StatementMeta {
                     column_types: &column_types,
-                    row_cap: None,
-                    plan: None,
+                    kind: StatementKind::default(),
                     timings: None,
+                    outcome: Default::default(),
                 },
             )
             .unwrap();
@@ -334,11 +336,15 @@ fn toon_renders_a_notifications_section_beside_plan() {
     let plan = plan_fixture();
     let notifications = notifications_fixture();
     let out = render_explain(Mode::Toon, &plan, &notifications);
-    let (plan_section, notification_section) = out
+    let (plan_section, rest) = out
         .split_once("\nnotifications:\n")
         .unwrap_or_else(|| panic!("plan then notifications sections: {out}"));
     assert!(plan_section.starts_with("plan:\n  {"), "{out}");
-    let list: serde_json::Value = serde_json::from_str(notification_section.trim()).unwrap();
+    // `entry` writes the list as one indented inline-JSON line: the first
+    // trimmed line of the rest is the list; the queryType entry's own pin
+    // is the formats suite's toon block test, not this one.
+    let list: serde_json::Value = serde_json::from_str(rest.lines().next().unwrap().trim())
+        .unwrap_or_else(|e| panic!("the list line is JSON ({e}): {out}"));
     assert_eq!(list.as_array().unwrap().len(), 3, "complete list: {out}");
     assert_eq!(
         list[0]["code"],
@@ -350,7 +356,10 @@ fn toon_renders_a_notifications_section_beside_plan() {
 fn toon_keeps_the_empty_notifications_section_beside_plan() {
     let plan = plan_fixture();
     let out = render_explain(Mode::Toon, &plan, &[]);
-    assert!(out.ends_with("notifications:\n  []\n"), "{out}");
+    assert!(
+        out.ends_with("notifications:\n  []\nqueryType:\n  r\n"),
+        "{out}"
+    );
 }
 
 #[test]
@@ -420,4 +429,58 @@ fn csv_and_cypher_render_rows_only() {
         assert!(!out.contains("Notification"), "{mode:?}: {out}");
         assert!(!out.contains("Remedy"), "{mode:?}: {out}");
     }
+}
+
+/// Render a zero-column plain result carrying `notes` as its run notifications
+/// (ADR-0876: a skipped schema statement), through the real formatter.
+fn render_plain_with_notes(mode: Mode, notes: &[Notification]) -> String {
+    let mut out = Vec::new();
+    Formatter::new(mode)
+        .format(
+            &mut out,
+            &[],
+            &[],
+            StatementMeta {
+                kind: StatementKind::Plain {
+                    row_cap: None,
+                    notifications: notes,
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+fn skip_note() -> Vec<Notification> {
+    vec![Notification::new(
+        NotificationKind::SchemaIndexOrConstraintAlreadyExists,
+        "the index already exists",
+    )]
+}
+
+#[test]
+fn a_plain_run_carries_its_schema_notes_in_every_machine_and_text_mode() {
+    let notes = skip_note();
+    let code = "Neo.ClientNotification.Schema.IndexOrConstraintAlreadyExists";
+    for mode in [Mode::Envelope, Mode::Json, Mode::Jsonl, Mode::Toon] {
+        let out = render_plain_with_notes(mode.clone(), &notes);
+        assert!(out.contains(code), "{mode:?}: {out}");
+    }
+    for mode in [Mode::Table, Mode::Markdown] {
+        let out = render_plain_with_notes(mode.clone(), &notes);
+        assert!(out.starts_with("Notifications:"), "{mode:?}: {out}");
+        assert!(out.contains("00NA0"), "{mode:?}: {out}");
+    }
+    // Rows-only formats render no notes.
+    for mode in [Mode::Csv, Mode::Cypher] {
+        assert!(!render_plain_with_notes(mode, &notes).contains("00NA0"));
+    }
+}
+
+#[test]
+fn a_plain_run_without_notes_keeps_its_bare_shape() {
+    assert_eq!(render_plain_with_notes(Mode::Json, &[]).trim(), "[]");
+    assert_eq!(render_plain_with_notes(Mode::Jsonl, &[]), "");
+    assert_eq!(render_plain_with_notes(Mode::Table, &[]), "");
 }

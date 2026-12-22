@@ -26,7 +26,8 @@ const MAX_ROWS: usize = 24;
 #[derive(Debug, Clone)]
 struct Frame {
     label: String,
-    rows: u64,
+    /// `None`: the engine did not count this operator's rows.
+    rows: Option<u64>,
     db_hits: u64,
     time_ns: u128,
     children: Vec<Frame>,
@@ -39,13 +40,17 @@ impl Frame {
     fn from_plan(node: &relate::PlanNode) -> Frame {
         let (rows, db_hits, time_ns) = node
             .metrics
-            .map_or((0, 0, 0), |m| (m.rows, m.db_hits, m.time_ns));
+            .as_ref()
+            .map_or((None, 0, 0), |m| (m.rows, m.db_hits, m.time_ns));
         Frame {
             label: node.operator.clone(),
             rows,
             db_hits,
             time_ns,
-            children: node.children.iter().map(Frame::from_plan).collect(),
+            // A fused child is a display-only step of its parent's clause:
+            // its measured pair is a phase of the parent's interval, so
+            // drawing it would double-count the parent's bar.
+            children: node.executed_children().map(Frame::from_plan).collect(),
         }
     }
 
@@ -83,7 +88,8 @@ impl Metric {
         match self {
             Metric::Time => f.time_ns,
             Metric::DbHits => u128::from(f.db_hits),
-            Metric::Rows => u128::from(f.rows),
+            // An uncounted operator weighs nothing in the rows chart.
+            Metric::Rows => u128::from(f.rows.unwrap_or_default()),
             Metric::Leaves => f.leaves(),
         }
     }
@@ -178,7 +184,8 @@ fn place(
 /// `Operator 5 rows 1.2ms`, control and non-ASCII characters replaced so a
 /// label can never move the cursor or widen a cell.
 fn label_of(f: &Frame, metric: Metric) -> String {
-    let mut s = format!("{} {} rows", f.label, f.rows);
+    let rows = f.rows.map_or_else(|| "-".to_owned(), |r| r.to_string());
+    let mut s = format!("{} {rows} rows", f.label);
     if metric == Metric::Time {
         s.push(' ');
         s.push_str(&fmt_ns(f.time_ns, false));
@@ -316,6 +323,7 @@ pub(crate) fn run(ctx: &mut Ctx<'_>, _args: &[&str]) -> Result<(), Refusal> {
     // EXPLAIN executes nothing, and reports the wrapped statement's type.
     let planned = ctx.conn.query(&format!("EXPLAIN {stmt}")).map_err(engine)?;
     let kind = match planned.header.query_type {
+        relate::QueryType::Read if planned.is_write_routed() => Some("write"),
         relate::QueryType::Read => None,
         relate::QueryType::Write => Some("write"),
         relate::QueryType::ReadWrite => Some("read-write"),
@@ -327,7 +335,10 @@ pub(crate) fn run(ctx: &mut Ctx<'_>, _args: &[&str]) -> Result<(), Refusal> {
              statements; refusing a {kind} statement"
         )));
     }
-    let profiled = ctx.conn.query(&format!("PROFILE {stmt}")).map_err(engine)?;
+    let profiled = ctx
+        .conn
+        .with_read_only(|c| c.query(&format!("PROFILE {stmt}")))
+        .map_err(engine)?;
     let root = profiled
         .plan_root()
         .ok_or_else(|| Refusal::Declined("the engine returned no plan tree".into()))?;
@@ -350,7 +361,7 @@ mod tests {
     fn f(label: &str, time_ns: u128, children: Vec<Frame>) -> Frame {
         Frame {
             label: label.into(),
-            rows: 3,
+            rows: Some(3),
             db_hits: 0,
             time_ns,
             children,
@@ -369,10 +380,8 @@ mod tests {
         )
     }
 
-    const PLAIN: Caps = Caps {
-        utf8: true,
-        truecolor: false,
-    };
+    use crate::test_support::{drive, session, PLAIN};
+
     const TRUE: Caps = Caps {
         utf8: true,
         truecolor: true,
@@ -418,7 +427,7 @@ mod tests {
         assert_eq!(Metric::pick(&p), Metric::Rows);
         p.db_hits = 4;
         assert_eq!(Metric::pick(&p), Metric::DbHits);
-        p.rows = 0;
+        p.rows = Some(0);
         p.db_hits = 0;
         assert_eq!(Metric::pick(&p), Metric::Leaves);
         assert_eq!(Metric::pick(&plan()), Metric::Time);
@@ -479,38 +488,11 @@ mod tests {
         assert_eq!(fmt_ns(999_960_000, true), "1.00s");
     }
 
-    fn session() -> (relate::Database, relate::Connection) {
-        let db = relate::Database::open(":memory:").unwrap();
-        let conn = db.connect().unwrap();
-        (db, conn)
-    }
-
-    fn drive(
-        conn: &mut relate::Connection,
-        db: &relate::Database,
-        raw: &str,
-    ) -> (Result<(), Refusal>, String) {
-        let mut out = Vec::new();
-        let r = run(
-            &mut Ctx {
-                db,
-                conn,
-                out: &mut out,
-                caps: PLAIN,
-                raw_args: raw,
-                columns: 60,
-                rows: 24,
-            },
-            &[],
-        );
-        (r, String::from_utf8(out).unwrap())
-    }
-
     #[test]
     fn profiles_a_real_read_query() {
         let (db, mut conn) = session();
         conn.query("CREATE (:P {n: 1}), (:P {n: 2})").unwrap();
-        let (r, out) = drive(&mut conn, &db, " MATCH (n:P) RETURN n.n;");
+        let (r, out) = drive(run, &db, &mut conn, PLAIN, " MATCH (n:P) RETURN n.n;", 60);
         r.unwrap();
         assert!(out.starts_with("plan flame:"), "{out}");
         assert!(out.contains("ProduceResults"), "{out}");
@@ -519,8 +501,13 @@ mod tests {
     #[test]
     fn refuses_writes_without_running_them() {
         let (db, mut conn) = session();
-        for q in ["CREATE (:X)", "CREATE (n:X) RETURN n"] {
-            let (r, out) = drive(&mut conn, &db, q);
+        for q in [
+            "CREATE (:X)",
+            "CREATE (n:X) RETURN n",
+            "MATCH (n) WHERE false CREATE (:Zed)",
+            "LOAD CSV FROM 'file:///x.csv' AS r RETURN r",
+        ] {
+            let (r, out) = drive(run, &db, &mut conn, PLAIN, q, 60);
             assert!(matches!(r, Err(Refusal::Declined(_))), "{q}: {r:?}");
             assert!(out.is_empty());
         }
@@ -538,7 +525,7 @@ mod tests {
             "RETURN 'a  b\tc'  AS s"
         );
         let (db, mut conn) = session();
-        let (r, out) = drive(&mut conn, &db, "RETURN 'a   b' AS s;");
+        let (r, out) = drive(run, &db, &mut conn, PLAIN, "RETURN 'a   b' AS s;", 60);
         r.unwrap();
         assert!(out.starts_with("plan flame:"), "{out}");
     }
@@ -553,7 +540,14 @@ mod tests {
     #[test]
     fn union_queries_draw_despite_metricless_synthetic_nodes() {
         let (db, mut conn) = session();
-        let (r, out) = drive(&mut conn, &db, "RETURN 1 AS x UNION RETURN 2 AS x");
+        let (r, out) = drive(
+            run,
+            &db,
+            &mut conn,
+            PLAIN,
+            "RETURN 1 AS x UNION RETURN 2 AS x",
+            60,
+        );
         r.unwrap();
         assert!(out.starts_with("plan flame:"), "{out}");
     }
@@ -562,15 +556,15 @@ mod tests {
     fn empty_and_broken_input_are_typed_refusals() {
         let (db, mut conn) = session();
         assert!(matches!(
-            drive(&mut conn, &db, "").0,
+            drive(run, &db, &mut conn, PLAIN, "", 60).0,
             Err(Refusal::Usage(_))
         ));
         assert!(matches!(
-            drive(&mut conn, &db, " ; ").0,
+            drive(run, &db, &mut conn, PLAIN, " ; ", 60).0,
             Err(Refusal::Usage(_))
         ));
         assert!(matches!(
-            drive(&mut conn, &db, "MATCH (").0,
+            drive(run, &db, &mut conn, PLAIN, "MATCH (", 60).0,
             Err(Refusal::Declined(_))
         ));
     }

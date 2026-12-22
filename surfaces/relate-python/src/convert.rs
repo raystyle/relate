@@ -3,23 +3,31 @@
 //! [`crate::vector_values`].
 //!
 //! `Value` and `CypherValue` cross only through `relate::value_to_cypher`
-//! and `relate::cypher_to_value`. UUIDs stay strings on this surface
-//! (CIP-246). This module does not convert `Value` itself.
+//! and `relate::cypher_to_value`. A UUID crosses as the stdlib
+//! `uuid.UUID` in both directions (ADR-0747) — the string crossing it
+//! replaces. This module does not convert `Value` itself.
 
 use crate::graph_values::{Node, Path, Point, Relationship};
-use crate::temporal_values::{Duration, Temporal, TemporalParts};
+use crate::temporal_values::{
+    date_to_py, datetime_to_py, localdatetime_to_py, stdlib_lossless, stdlib_year, time_to_py,
+    Duration, Temporal, TemporalParts,
+};
 use crate::vector_values::Vector;
-use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveTime, TimeZone, Timelike};
+use crate::walk::Walk;
+use chrono::{Datelike, FixedOffset, NaiveDate, NaiveTime, TimeZone, Timelike};
 use indexmap::IndexMap;
-use pyo3::exceptions::{PyOverflowError, PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyOverflowError, PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{
-    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyModule, PyString, PyTuple,
+    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple,
 };
 use relate::{node_element_id, rel_element_id, Namespace};
+use relate_core::temporal::zone_region;
 use relate_model::value::{IsoDuration, PointValue};
 use relate_model::CypherValue;
-use std::collections::{HashMap, HashSet};
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::collections::HashMap;
 
 // ============================================================
 // CypherValue -> Python
@@ -127,94 +135,6 @@ pub(super) fn rel_to_pyrel(
     }
 }
 
-/// Build a fixed-offset `datetime.timezone` (abi3-safe: goes through the Python
-/// `datetime` module rather than the datetime C API).
-pub(super) fn py_fixed_tz<'py>(
-    dtmod: &Bound<'py, PyModule>,
-    offset_secs: i32,
-) -> PyResult<Bound<'py, PyAny>> {
-    let td = dtmod.call_method1("timedelta", (0i32, offset_secs))?;
-    dtmod.call_method1("timezone", (td,))
-}
-
-pub(super) fn date_to_py(py: Python<'_>, d: &NaiveDate) -> PyResult<PyObject> {
-    let dtmod = py.import("datetime")?;
-    Ok(dtmod
-        .call_method1("date", (d.year(), d.month(), d.day()))?
-        .unbind())
-}
-
-pub(super) fn time_to_py(
-    py: Python<'_>,
-    t: &NaiveTime,
-    off: &Option<FixedOffset>,
-) -> PyResult<PyObject> {
-    let dtmod = py.import("datetime")?;
-    let micro = (t.nanosecond() / 1000).min(999_999);
-    let tzinfo: PyObject = match off {
-        Some(o) => py_fixed_tz(&dtmod, o.local_minus_utc())?.unbind(),
-        None => py.None(),
-    };
-    Ok(dtmod
-        .call_method1("time", (t.hour(), t.minute(), t.second(), micro, tzinfo))?
-        .unbind())
-}
-
-pub(super) fn datetime_to_py(py: Python<'_>, dt: &DateTime<FixedOffset>) -> PyResult<PyObject> {
-    let dtmod = py.import("datetime")?;
-    let tz = py_fixed_tz(&dtmod, dt.offset().local_minus_utc())?.unbind();
-    let micro = (dt.nanosecond() / 1000).min(999_999);
-    Ok(dtmod
-        .call_method1(
-            "datetime",
-            (
-                dt.year(),
-                dt.month(),
-                dt.day(),
-                dt.hour(),
-                dt.minute(),
-                dt.second(),
-                micro,
-                tz,
-            ),
-        )?
-        .unbind())
-}
-
-pub(super) fn localdatetime_to_py(
-    py: Python<'_>,
-    ndt: &chrono::NaiveDateTime,
-) -> PyResult<PyObject> {
-    let dtmod = py.import("datetime")?;
-    let micro = (ndt.nanosecond() / 1000).min(999_999);
-    Ok(dtmod
-        .call_method1(
-            "datetime",
-            (
-                ndt.year(),
-                ndt.month(),
-                ndt.day(),
-                ndt.hour(),
-                ndt.minute(),
-                ndt.second(),
-                micro,
-            ),
-        )?
-        .unbind())
-}
-
-/// Whether a stdlib temporal carries the value without loss: `datetime` and
-/// `time` hold whole microseconds, and a stdlib `datetime.datetime` has a
-/// fixed offset but no place for an IANA zone name. The zone half is the
-/// engine's own classifier — `zone_region` answers `Some` only for an IANA
-/// region, so the offset-only spellings the engine also stores (`Z`, `UTC`,
-/// `+01:00`, and nothing at all) stay lossless, exactly as the engine's
-/// renderer treats them. The decision is read off the value's own fields,
-/// never off its rendered text.
-fn stdlib_lossless(nanos: u32, zone: Option<&str>) -> bool {
-    nanos % 1_000 == 0 && relate_core::temporal::zone_region(zone).is_none()
-}
-
 /// The engine's canonical ISO-8601 text for a temporal value, plus the
 /// engine's kind name for it. Both come from the engine's one renderer
 /// (`Temporal::iso_string`, ADR-0448) through the inverse bridge, so the
@@ -230,19 +150,32 @@ fn temporal_render(val: &CypherValue) -> PyResult<(String, &'static str)> {
     }
 }
 
+/// The engine's canonical ISO text of `val` as a Python `str`: the crossing
+/// for a year the stdlib cannot hold.
+fn iso_str_to_py(py: Python<'_>, val: &CypherValue) -> PyResult<Py<PyAny>> {
+    let (text, _) = temporal_render(val)?;
+    Ok(text.into_pyobject(py)?.into_any().unbind())
+}
+
 /// Build the rich [`Temporal`] that carries the full fidelity of `val`.
-fn rich_temporal(py: Python<'_>, parts: TemporalParts, val: &CypherValue) -> PyResult<PyObject> {
+fn rich_temporal(py: Python<'_>, parts: TemporalParts, val: &CypherValue) -> PyResult<Py<PyAny>> {
     let (text, kind) = temporal_render(val)?;
     Ok(Py::new(py, Temporal::new(parts, kind, text))?.into_any())
 }
 
 /// Convert a temporal [`CypherValue`]: its stdlib counterpart when that is
-/// lossless, [`Temporal`] when it is not.
-fn temporal_to_py(py: Python<'_>, val: &CypherValue) -> PyResult<PyObject> {
+/// lossless, [`Temporal`] when it is not. A year outside the stdlib's
+/// `1..=9999` (`datetime.MINYEAR..=MAXYEAR`) crosses as the engine's ISO
+/// string — the same spelling the engine bridge uses for a year past
+/// chrono's range, so every far year crosses one way.
+fn temporal_to_py(py: Python<'_>, val: &CypherValue) -> PyResult<Py<PyAny>> {
     match val {
+        CypherValue::Date(d) if !stdlib_year(d.year()) => iso_str_to_py(py, val),
+        CypherValue::DateTime(dt, _) if !stdlib_year(dt.year()) => iso_str_to_py(py, val),
+        CypherValue::LocalDateTime(ndt) if !stdlib_year(ndt.year()) => iso_str_to_py(py, val),
         CypherValue::Date(d) => date_to_py(py, d),
         CypherValue::Time(t, off) => {
-            if stdlib_lossless(t.nanosecond(), None) {
+            if stdlib_lossless(t.nanosecond()) {
                 time_to_py(py, t, off)
             } else {
                 rich_temporal(
@@ -255,8 +188,17 @@ fn temporal_to_py(py: Python<'_>, val: &CypherValue) -> PyResult<PyObject> {
                 )
             }
         }
+        // A stdlib `datetime.datetime` has a fixed offset but no place for
+        // a named-zone id — the engine's own classifier decides:
+        // `zone_region` answers `Some` for a named zone (an IANA region
+        // or a `UTC`/`GMT`-prefixed zone), so the value keeps its id and
+        // crosses as the rich `Temporal`; the offset-only spellings the
+        // engine also stores (`Z`, `+01:00`, and nothing at all) stay
+        // lossless stdlib values, exactly as the engine's renderer treats
+        // them. The decision is read off the value's own fields, never off
+        // its rendered text.
         CypherValue::DateTime(dt, zone) => {
-            if stdlib_lossless(dt.nanosecond(), zone.as_deref()) {
+            if stdlib_lossless(dt.nanosecond()) && zone_region(zone.as_deref()).is_none() {
                 datetime_to_py(py, dt)
             } else {
                 rich_temporal(
@@ -270,7 +212,7 @@ fn temporal_to_py(py: Python<'_>, val: &CypherValue) -> PyResult<PyObject> {
             }
         }
         CypherValue::LocalDateTime(ndt) => {
-            if stdlib_lossless(ndt.nanosecond(), None) {
+            if stdlib_lossless(ndt.nanosecond()) {
                 localdatetime_to_py(py, ndt)
             } else {
                 rich_temporal(py, TemporalParts::LocalDateTime(*ndt), val)
@@ -283,10 +225,27 @@ fn temporal_to_py(py: Python<'_>, val: &CypherValue) -> PyResult<PyObject> {
     }
 }
 
+/// The stdlib `uuid.UUID` class, resolved once — both directions of the
+/// UUID crossing go through this one lookup (ADR-0747).
+fn uuid_class(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+    py.import("uuid")?.getattr("UUID")
+}
+
+/// The stdlib `uuid.UUID` for one engine UUID (ADR-0747): the identity
+/// crosses as bits — `uuid.UUID(int=…)` from the u128 — so a returned
+/// value binds back as a parameter unchanged, with no text round-trip
+/// and no parse branch.
+fn uuid_to_py(py: Python<'_>, u: u128) -> PyResult<Py<PyAny>> {
+    let kwargs = pyo3::types::PyDict::new(py);
+    kwargs.set_item("int", u)?;
+    let uuid = uuid_class(py)?.call((), Some(&kwargs))?;
+    Ok(uuid.into_any().unbind())
+}
+
 /// A duration result: always the lossless [`Duration`] (ADR-0502 §1) —
 /// never a `timedelta`, which would merge `PT36H` into `P1DT12H`, drop
 /// months and floor nanoseconds.
-pub(super) fn duration_to_py(py: Python<'_>, dur: &IsoDuration) -> PyResult<PyObject> {
+pub(super) fn duration_to_py(py: Python<'_>, dur: &IsoDuration) -> PyResult<Py<PyAny>> {
     Ok(Py::new(py, Duration { value: dur.clone() })?.into_any())
 }
 
@@ -300,6 +259,9 @@ pub(super) fn notifications_to_py(
     py: Python<'_>,
     notifications: &[relate::Notification],
 ) -> PyResult<Vec<Py<PyDict>>> {
+    if notifications.is_empty() {
+        return Ok(Vec::new());
+    }
     let wire = relate_model::wire::notifications_to_wire_json(notifications);
     json_to_py(py, &wire)?.bind(py).extract()
 }
@@ -307,7 +269,7 @@ pub(super) fn notifications_to_py(
 /// Convert a `serde_json::Value` (from the canonical wire encoder) to a Python
 /// object. Used for geometries, whose self-describing wire shape is the Python
 /// representation, and for the notification and plan documents.
-pub(super) fn json_to_py(py: Python<'_>, v: &serde_json::Value) -> PyResult<PyObject> {
+pub(super) fn json_to_py(py: Python<'_>, v: &serde_json::Value) -> PyResult<Py<PyAny>> {
     use serde_json::Value as J;
     match v {
         J::Null => Ok(py.None()),
@@ -344,19 +306,42 @@ pub(super) fn json_to_py(py: Python<'_>, v: &serde_json::Value) -> PyResult<PyOb
     }
 }
 
+/// Convert one engine value to its Python object, fast-pathing scalars directly
+/// to Python without intermediate `CypherValue` allocations.
+pub(super) fn engine_value_to_py(
+    py: Python<'_>,
+    val: &relate::Value,
+    ns: Namespace,
+) -> PyResult<Py<PyAny>> {
+    match val {
+        relate::Value::Null => Ok(py.None()),
+        relate::Value::Bool(b) => Ok(b.into_pyobject(py).unwrap().to_owned().into_any().unbind()),
+        relate::Value::Int(i) => Ok(i.into_pyobject(py).unwrap().into_any().unbind()),
+        relate::Value::Float(f) => Ok(f.into_pyobject(py).unwrap().into_any().unbind()),
+        relate::Value::String(s) => Ok(s.as_ref().into_pyobject(py).unwrap().into_any().unbind()),
+        _ => cypher_value_to_py(py, &relate::value_to_cypher(val), ns),
+    }
+}
+
 /// Convert one engine value to its Python object, at every depth. `ns` is the
 /// result's resolved namespace, which entity element ids are spelled in.
 pub(super) fn cypher_value_to_py(
     py: Python<'_>,
     val: &CypherValue,
     ns: Namespace,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     match val {
         CypherValue::Null => Ok(py.None()),
         CypherValue::Bool(b) => Ok(b.into_pyobject(py).unwrap().to_owned().into_any().unbind()),
         CypherValue::Int(i) => Ok(i.into_pyobject(py).unwrap().into_any().unbind()),
         CypherValue::Float(f) => Ok(f.into_pyobject(py).unwrap().into_any().unbind()),
         CypherValue::Str(s) => Ok(s.into_pyobject(py).unwrap().into_any().unbind()),
+        // A UUID crosses as the stdlib `uuid.UUID` object (ADR-0747) —
+        // the parameter side's mirror image, so a returned value binds
+        // back as a parameter unchanged.
+        CypherValue::Uuid(u) => uuid_to_py(py, *u),
+        // A byte array crosses as a Python `bytes` (ADR-0915).
+        CypherValue::Bytes(b) => Ok(PyBytes::new(py, b).into_any().unbind()),
         CypherValue::List(items) => {
             let mut py_items = Vec::with_capacity(items.len());
             for v in items {
@@ -389,14 +374,7 @@ pub(super) fn cypher_value_to_py(
             for r in relationships {
                 rs.push(rel_to_pyrel(py, r, ns)?);
             }
-            Ok(Py::new(
-                py,
-                Path {
-                    nodes: nodes_py,
-                    relationships: rs,
-                },
-            )?
-            .into_any())
+            Ok(Py::new(py, Path::new(nodes_py, rs)?)?.into_any())
         }
         CypherValue::Date(_)
         | CypherValue::Time(..)
@@ -409,8 +387,8 @@ pub(super) fn cypher_value_to_py(
         // The one construction site: `Vector::from_engine` selects the
         // coordinate family from the kind (private fields — a Vector can
         // never carry a kind/payload mismatch).
-        CypherValue::Vector { coord, values, .. } => {
-            Ok(Py::new(py, Vector::from_engine(*coord, values)?)?.into_any())
+        CypherValue::Vector { coord, coords, .. } => {
+            Ok(Py::new(py, Vector::from_engine(*coord, coords))?.into_any())
         }
         // Geometries surface as their canonical, self-describing wire shape
         // (a plain dict), reusing the shared encoder.
@@ -431,14 +409,25 @@ pub(super) fn py_type_name(obj: &Bound<'_, PyAny>) -> String {
         .unwrap_or_else(|_| "unknown".to_string())
 }
 
+fn py_string_key(key: &Bound<'_, PyAny>, kind: &str) -> PyResult<String> {
+    let s = key.cast::<PyString>().map_err(|_| {
+        PyTypeError::new_err(format!(
+            "{kind} keys must be strings, got a key of type '{}'",
+            py_type_name(key)
+        ))
+    })?;
+    Ok(s.to_cow()?.into_owned())
+}
+
 /// Validate and convert the `params` argument of `execute` /
 /// `execute_arrow` (ADR-0219): it must be a dict with string keys. Errors
 /// are worded for DB-API callers (the Python layer maps `TypeError` to
 /// `ProgrammingError`), not in pyo3's internal conversion terms.
+#[cfg(test)]
 pub(super) fn py_params_to_cypher(
     obj: &Bound<'_, PyAny>,
 ) -> PyResult<HashMap<String, CypherValue>> {
-    let dict = obj.downcast::<PyDict>().map_err(|_| {
+    let dict = obj.cast::<PyDict>().map_err(|_| {
         PyTypeError::new_err(format!(
             "query parameters must be a dict mapping string keys to values, got '{}'",
             py_type_name(obj)
@@ -446,13 +435,52 @@ pub(super) fn py_params_to_cypher(
     })?;
     let mut params = HashMap::new();
     for (key, value) in dict.iter() {
-        let k: String = key.extract().map_err(|_| {
-            PyTypeError::new_err(format!(
-                "query parameter keys must be strings, got a key of type '{}'",
-                py_type_name(&key)
-            ))
-        })?;
+        let k = py_string_key(&key, "query parameter")?;
         let v = py_to_cypher_value(&value)?;
+        params.insert(k, v);
+    }
+    Ok(params)
+}
+
+fn py_to_value_fast(obj: &Bound<'_, PyAny>) -> PyResult<relate::Value> {
+    if obj.is_none() {
+        return Ok(relate::Value::Null);
+    }
+    if let Ok(b) = obj.cast::<PyBool>() {
+        return Ok(relate::Value::Bool(b.is_true()));
+    }
+    if let Ok(i) = obj.cast::<PyInt>() {
+        let v = i.extract::<i64>().map_err(|_| {
+            PyOverflowError::new_err(
+                "integer parameter is out of range for a 64-bit Relate integer",
+            )
+        })?;
+        return Ok(relate::Value::Int(v));
+    }
+    if let Ok(f) = obj.cast::<PyFloat>() {
+        return Ok(relate::Value::Float(f.extract::<f64>()?));
+    }
+    if let Ok(s) = obj.cast::<PyString>() {
+        return Ok(relate::Value::String(s.to_cow()?.into_owned().into()));
+    }
+    Ok(relate::cypher_to_value(&py_to_cypher_value(obj)?))
+}
+
+/// Convert query parameters directly into an engine parameter map, using
+/// fast scalar conversions to avoid intermediate `CypherValue` allocations.
+pub(super) fn py_params_to_values(
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<BTreeMap<String, relate::Value>> {
+    let dict = obj.cast::<PyDict>().map_err(|_| {
+        PyTypeError::new_err(format!(
+            "query parameters must be a dict mapping string keys to values, got '{}'",
+            py_type_name(obj)
+        ))
+    })?;
+    let mut params = BTreeMap::new();
+    for (key, value) in dict.iter() {
+        let k = py_string_key(&key, "query parameter")?;
+        let v = py_to_value_fast(&value)?;
         params.insert(k, v);
     }
     Ok(params)
@@ -505,7 +533,7 @@ pub(super) fn try_temporal(obj: &Bound<'_, PyAny>) -> PyResult<Option<CypherValu
 /// pyo3's own out-of-range message names the C width instead of the parameter.
 fn timedelta_component(obj: &Bound<'_, PyAny>, field: &str) -> PyResult<i64> {
     let value = obj.getattr(field)?;
-    let int = value.downcast::<PyInt>().map_err(|_| {
+    let int = value.cast::<PyInt>().map_err(|_| {
         PyTypeError::new_err(format!(
             "timedelta parameter field '{field}' must be an integer, got '{}'",
             py_type_name(&value)
@@ -588,92 +616,81 @@ pub(super) fn py_time_to_cypher(obj: &Bound<'_, PyAny>) -> PyResult<CypherValue>
     Ok(CypherValue::Time(nt, py_utc_offset(obj, "time")?))
 }
 
-/// The `params` argument of `execute` / `execute_arrow`: `None` means no
-/// parameters; anything else must be a valid dict (ADR-0219).
-pub(super) fn optional_params_to_cypher(
+/// The `params` argument of `execute` / `execute_arrow`: `None` or Python `None`
+/// means no parameters; anything else must be a valid dict (ADR-0219).
+pub(super) fn optional_params_to_values(
     params: Option<&Bound<'_, PyAny>>,
-) -> PyResult<HashMap<String, CypherValue>> {
+) -> PyResult<BTreeMap<String, relate::Value>> {
     match params {
-        Some(obj) => py_params_to_cypher(obj),
-        None => Ok(HashMap::new()),
+        Some(obj) if !obj.is_none() => py_params_to_values(obj),
+        _ => Ok(BTreeMap::new()),
     }
 }
 
 /// Recognize a `uuid.UUID` (by `isinstance` against the stdlib `uuid`
-/// module) and render it as its canonical lowercase hyphenated string
-/// (CIP-246: UUIDs stay strings on this surface; ADR-0219). Returns
+/// module) and bind it as the UUID kind, read as bits — `uuid.UUID.int`,
+/// the u128 — so no text rendering or parse sits on the way in
+/// (ADR-0747; ADR-0219's earlier string crossing is retired). Returns
 /// `Ok(None)` for anything else.
 pub(super) fn try_uuid(obj: &Bound<'_, PyAny>) -> PyResult<Option<CypherValue>> {
-    let uuid_cls = obj.py().import("uuid")?.getattr("UUID")?;
-    if obj.is_instance(&uuid_cls)? {
-        let s: String = obj.str()?.extract()?;
-        return Ok(Some(CypherValue::Str(s)));
+    if obj.is_instance(&uuid_class(obj.py())?)? {
+        // The identity crosses as bits (ADR-0747): `uuid.UUID.int` is the
+        // u128 — no text round-trip, no parse branch.
+        let u: u128 = obj.getattr("int")?.extract()?;
+        return Ok(Some(CypherValue::Uuid(u)));
     }
     Ok(None)
 }
 
-/// bytes/bytearray cross as a list of byte values 0-255 — the only
-/// lossless representation while the engine has no binary scalar
-/// (ADR-0219). PEP 249's `Binary` constructor *is* `bytes`.
-fn bytes_to_int_list(bytes: &[u8]) -> CypherValue {
-    CypherValue::List(
-        bytes
-            .iter()
-            .map(|byte| CypherValue::Int(i64::from(*byte)))
-            .collect(),
-    )
+/// The one bytes-like extraction, shared by the parameter arm and the
+/// bundle grammars (ADR-0835): a `bytes` borrows (its buffer is
+/// immutable), a `bytearray` copies through pyo3's safe whole-buffer
+/// form (its buffer may move under Python code); anything else is
+/// `None`, for the caller's typed refusal.
+pub(super) fn py_bytes_like<'py>(
+    obj: &'py Bound<'py, PyAny>,
+) -> Option<std::borrow::Cow<'py, [u8]>> {
+    if let Ok(b) = obj.cast::<PyBytes>() {
+        return Some(std::borrow::Cow::Borrowed(b.as_bytes()));
+    }
+    if let Ok(ba) = obj.cast::<PyByteArray>() {
+        return Some(std::borrow::Cow::Owned(ba.to_vec()));
+    }
+    None
 }
 
 /// The shared list/tuple arm: convert each element of a Python sequence
-/// (already downcast by the caller) into a `LIST`, tracking the container
+/// (already cast by the caller) into a `LIST`, tracking the container
 /// for cycle detection.
 fn py_seq_to_list<'py>(
     obj: &Bound<'py, PyAny>,
     items: impl Iterator<Item = Bound<'py, PyAny>>,
-    depth: usize,
-    visiting: &mut HashSet<usize>,
+    walk: &mut Walk,
 ) -> PyResult<CypherValue> {
-    enter_container(obj, visiting)?;
-    let mut converted = Vec::with_capacity(items.size_hint().0);
-    for item in items {
-        converted.push(py_to_cypher_value_at(&item, depth + 1, visiting)?);
-    }
-    leave_container(obj, visiting);
-    Ok(CypherValue::List(converted))
+    walk.enter(obj, |walk| {
+        let mut converted = Vec::with_capacity(items.size_hint().0);
+        for item in items {
+            converted.push(py_to_cypher_value_at(&item, walk)?);
+        }
+        Ok(CypherValue::List(converted))
+    })
 }
-
-/// Maximum list/dict nesting depth accepted when converting parameters. Deeper
-/// structures raise rather than recursing until the Rust stack overflows and
-/// aborts the host interpreter (LABS-114).
-pub(super) const PY_VALUE_DEPTH_CAP: usize = 128;
 
 /// Convert a Python parameter object to a [`CypherValue`], rejecting nesting
-/// deeper than [`PY_VALUE_DEPTH_CAP`] and self-referential lists/maps.
+/// deeper than [`crate::walk::PY_VALUE_DEPTH_CAP`] and self-referential
+/// lists/maps.
 pub(super) fn py_to_cypher_value(obj: &Bound<'_, PyAny>) -> PyResult<CypherValue> {
-    // `visiting` holds the `PyObject*` of every container on the current
-    // recursion path, so a list/dict that (transitively) contains itself is
-    // rejected instead of recursing forever.
-    let mut visiting = HashSet::new();
-    py_to_cypher_value_at(obj, 0, &mut visiting)
+    py_to_cypher_value_at(obj, &mut Walk::parameter())
 }
 
-pub(super) fn py_to_cypher_value_at(
-    obj: &Bound<'_, PyAny>,
-    depth: usize,
-    visiting: &mut HashSet<usize>,
-) -> PyResult<CypherValue> {
-    if depth > PY_VALUE_DEPTH_CAP {
-        return Err(PyValueError::new_err(format!(
-            "parameter nesting exceeds the maximum depth of {PY_VALUE_DEPTH_CAP}"
-        )));
-    }
+fn py_to_cypher_value_at(obj: &Bound<'_, PyAny>, walk: &mut Walk) -> PyResult<CypherValue> {
     if obj.is_none() {
         return Ok(CypherValue::Null);
     }
-    if let Ok(b) = obj.downcast::<PyBool>() {
+    if let Ok(b) = obj.cast::<PyBool>() {
         return Ok(CypherValue::Bool(b.is_true()));
     }
-    if let Ok(i) = obj.downcast::<PyInt>() {
+    if let Ok(i) = obj.cast::<PyInt>() {
         let v = i.extract::<i64>().map_err(|_| {
             PyOverflowError::new_err(
                 "integer parameter is out of range for a 64-bit Relate integer",
@@ -681,22 +698,22 @@ pub(super) fn py_to_cypher_value_at(
         })?;
         return Ok(CypherValue::Int(v));
     }
-    if let Ok(f) = obj.downcast::<PyFloat>() {
+    if let Ok(f) = obj.cast::<PyFloat>() {
         return Ok(CypherValue::Float(f.extract::<f64>()?));
     }
-    if let Ok(s) = obj.downcast::<PyString>() {
-        return Ok(CypherValue::Str(s.to_string()));
+    if let Ok(s) = obj.cast::<PyString>() {
+        return Ok(CypherValue::Str(s.to_cow()?.into_owned()));
     }
     if let Some(temporal) = try_temporal(obj)? {
         return Ok(temporal);
     }
-    if let Ok(dur) = obj.downcast::<Duration>() {
+    if let Ok(dur) = obj.cast::<Duration>() {
         return Ok(CypherValue::Duration(dur.get().value.clone()));
     }
-    if let Ok(vector) = obj.downcast::<Vector>() {
+    if let Ok(vector) = obj.cast::<Vector>() {
         return Ok(vector.get().to_cypher());
     }
-    if let Ok(pt) = obj.downcast::<Point>() {
+    if let Ok(pt) = obj.cast::<Point>() {
         let p = pt.borrow();
         return Ok(CypherValue::Point(PointValue {
             srid: p.srid,
@@ -708,60 +725,33 @@ pub(super) fn py_to_cypher_value_at(
     if let Some(uuid) = try_uuid(obj)? {
         return Ok(uuid);
     }
-    if let Ok(b) = obj.downcast::<PyBytes>() {
-        return Ok(bytes_to_int_list(b.as_bytes()));
+    if let Some(bytes) = py_bytes_like(obj) {
+        // bytes/bytearray cross as the byte-array value (ADR-0915); PEP
+        // 249's `Binary` constructor *is* `bytes`.
+        return Ok(CypherValue::Bytes(bytes.into_owned().into()));
     }
-    if let Ok(ba) = obj.downcast::<PyByteArray>() {
-        // SAFETY: no Python code runs while the bytes are read.
-        return Ok(bytes_to_int_list(unsafe { ba.as_bytes() }));
-    }
-    if let Ok(list) = obj.downcast::<PyList>() {
-        return py_seq_to_list(obj, list.iter(), depth, visiting);
+    if let Ok(list) = obj.cast::<PyList>() {
+        return py_seq_to_list(obj, list.iter(), walk);
     }
     // Tuples convert exactly like lists (ADR-0219).
-    if let Ok(tuple) = obj.downcast::<PyTuple>() {
-        return py_seq_to_list(obj, tuple.iter(), depth, visiting);
+    if let Ok(tuple) = obj.cast::<PyTuple>() {
+        return py_seq_to_list(obj, tuple.iter(), walk);
     }
-    if let Ok(dict) = obj.downcast::<PyDict>() {
+    if let Ok(dict) = obj.cast::<PyDict>() {
         // Dicts are always maps (ADR-0219): points are made only from an
         // explicit `relate.Point` (above) or in Cypher via `point()`.
-        enter_container(obj, visiting)?;
-        let mut map = IndexMap::new();
-        for (k, v) in dict.iter() {
-            let key: String = k.extract().map_err(|_| {
-                PyTypeError::new_err(format!(
-                    "map keys must be strings, got a key of type '{}'",
-                    py_type_name(&k)
-                ))
-            })?;
-            let value = py_to_cypher_value_at(&v, depth + 1, visiting)?;
-            map.insert(key, value);
-        }
-        leave_container(obj, visiting);
-        return Ok(CypherValue::Map(map));
+        return walk.enter(obj, |walk| {
+            let mut map = IndexMap::new();
+            for (k, v) in dict.iter() {
+                let key = py_string_key(&k, "map")?;
+                map.insert(key, py_to_cypher_value_at(&v, walk)?);
+            }
+            Ok(CypherValue::Map(map))
+        });
     }
 
     Err(PyTypeError::new_err(format!(
         "Relate cannot convert a parameter of Python type '{}' to a graph value",
         py_type_name(obj)
     )))
-}
-
-/// Record `obj` as being on the current recursion path. Errors if it is already
-/// present, i.e. the structure references itself.
-pub(super) fn enter_container(
-    obj: &Bound<'_, PyAny>,
-    visiting: &mut HashSet<usize>,
-) -> PyResult<()> {
-    if !visiting.insert(obj.as_ptr() as usize) {
-        return Err(PyValueError::new_err(
-            "parameter contains a cycle: a list or map references itself",
-        ));
-    }
-    Ok(())
-}
-
-/// Remove `obj` from the current recursion path once its children are handled.
-pub(super) fn leave_container(obj: &Bound<'_, PyAny>, visiting: &mut HashSet<usize>) {
-    visiting.remove(&(obj.as_ptr() as usize));
 }

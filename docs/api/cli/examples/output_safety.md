@@ -60,7 +60,21 @@ CREATE ({v: 'a\u001Bb'})
 
 Newline and tab keep their short forms (`\n`, `\t`) and CR becomes `\u000D`. An
 alias containing a newline is sanitized before it is backticked, so it cannot
-break out of the emitted statement or a `// column … omitted` comment.
+break out of the emitted statement or a `// column … NOT WRITTEN` comment.
+
+A name holding a control or format character cannot be dumped at all: a
+backticked identifier is read byte for byte and decodes no escape, so any
+spelling of it would replay as a different key. `.mode cypher` writes no pair
+for it and says so, never a corrupted key:
+
+```bash
+cargo run -p relate-cli -- --mode cypher :memory: "RETURN 1 AS ok, 2 AS \`a$(printf '\033')b\`"
+```
+
+```text
+// column `a\u{1B}b` (INTEGER) NOT WRITTEN, skipped: a name holds a control or format character, which a backticked identifier cannot carry
+CREATE ({ok: 1})
+```
 
 ## (d) `skill remove`: refuses an unmarked directory, `--force` overrides
 

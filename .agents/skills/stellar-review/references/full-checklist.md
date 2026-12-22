@@ -28,6 +28,8 @@ This is the complete review doctrine: standards, questions, flags, remedies, ton
 
 7. **Flag unnecessary sequential orchestration and non-atomic updates.** If independent work is serialized for no reason, ask for parallelism. If related updates can leave state half-applied, push for atomicity. Don't micro-optimize, but flag avoidable brittleness.
 
+8. **Question every specialisation, including ones an ADR already allows.** Flag code that fires only for one data shape, schema, property/label/type name, benchmark query, dataset size or tuned constant unless an accepted ADR names it, states the general path it shortcuts, and its off switch and its on-vs-off differential test exist (ADR-1010). A benchmark's property, label or relationship-type name in engine code is a finding. An accepted ADR is a claim to check against the tree, not ground truth.
+
 ## Primary Review Questions
 
 - Is there a code-judo move that makes this dramatically simpler?

@@ -119,3 +119,37 @@ fn notifications_key_is_omitted_when_the_list_is_empty_on_both_routes() {
     assert_eq!(run.status, 200, "{run_body}");
     assert!(run_body.get("notifications").is_none(), "{run_body}");
 }
+
+#[test]
+fn a_skipped_schema_create_carries_its_notification_on_a_plain_run() {
+    let db = db();
+    let txs = txs();
+    // (statement, expects the skip notification): the constraint applies, the
+    // full-text index over its name is skipped.
+    for (statement, skipped) in [
+        (
+            "CREATE CONSTRAINT sig FOR (n:A) REQUIRE n.x IS UNIQUE",
+            false,
+        ),
+        (
+            "CREATE FULLTEXT INDEX sig IF NOT EXISTS FOR (n:A) ON EACH [n.t]",
+            true,
+        ),
+    ] {
+        let body = json!({ "statement": statement }).to_string();
+        let reply = dispatch(&db, &post("neo4j", &body), OPEN, &txs);
+        let reply_body = body_json(&reply);
+        assert_eq!(reply.status, 200, "{reply_body}");
+        if skipped {
+            let [notification] = reply_body["notifications"].as_array().unwrap().as_slice() else {
+                panic!("one skip notification: {reply_body}");
+            };
+            assert_eq!(
+                notification["code"],
+                json!("Neo.ClientNotification.Schema.IndexOrConstraintAlreadyExists")
+            );
+        } else {
+            assert!(reply_body.get("notifications").is_none(), "{reply_body}");
+        }
+    }
+}

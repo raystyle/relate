@@ -302,3 +302,98 @@ fn sample_dir_writes_stack_outputs() {
         .contains(';'));
     assert!(std::fs::metadata(out.join("flame.svg")).unwrap().len() > 0);
 }
+
+/// The audit's seeded-wrong-answer proofs: each op's correct final graph
+/// passes, and one corruption per check goes red.
+mod audit_proofs {
+    use super::super::audit::audit;
+    use super::*;
+
+    fn conn() -> (Database, relate::Connection) {
+        let db = Database::open(":memory:").unwrap();
+        let conn = db.connect().unwrap();
+        (db, conn)
+    }
+
+    fn params(n: usize) -> BTreeMap<String, Value> {
+        BTreeMap::from([("n".to_string(), Value::Int(n as i64))])
+    }
+
+    /// Run `op` for real from its defined starting graph.
+    fn run_op(conn: &mut relate::Connection, op: BulkOp, size: usize) -> i64 {
+        conn.query(CONSTRAINT_CYPHER).unwrap();
+        if op.needs_base() {
+            conn.query_with_params(CREATE_CYPHER, params(size)).unwrap();
+        }
+        let before = scalar(conn, "MATCH (n) RETURN count(n) AS n").unwrap();
+        conn.query_with_params(op.cypher(), params(size)).unwrap();
+        before
+    }
+
+    #[test]
+    fn every_op_passes_its_own_audit() {
+        // 250 crosses the age wrap (id % 100) so the closed-form sum is exercised.
+        for size in [1usize, 99, 250] {
+            for op in BulkOp::all() {
+                let (_db, mut c) = conn();
+                let before = run_op(&mut c, op, size);
+                audit(&mut c, op, size, before).unwrap_or_else(|e| panic!("{op} {size}: {e}"));
+            }
+        }
+    }
+
+    fn red(op: BulkOp, corrupt: &[&str], what: &str) {
+        let (_db, mut c) = conn();
+        let before = run_op(&mut c, op, 250);
+        for stmt in corrupt {
+            c.query(stmt).unwrap();
+        }
+        let err = audit(&mut c, op, 250, before).expect_err(what);
+        assert!(err.to_string().contains(what), "{what}: {err}");
+    }
+
+    #[test]
+    fn a_wrong_answer_goes_red_per_check() {
+        // An extra node: wrong count.
+        red(
+            BulkOp::Create,
+            &["CREATE (:Person {id: 100000, age: 1})"],
+            "node count",
+        );
+        // A node missing.
+        red(
+            BulkOp::Create,
+            &["MATCH (p:Person {id: 7}) DETACH DELETE p"],
+            "node count",
+        );
+        // A duplicate id replacing a node: count right, ids wrong.
+        red(
+            BulkOp::MergeWithConstraint,
+            &[
+                "DROP CONSTRAINT bulk_person_id",
+                "MATCH (p:Person {id: 7}) SET p.id = 8",
+            ],
+            "distinct Person ids",
+        );
+        // An update that missed a node: the age sum is short.
+        red(
+            BulkOp::Update,
+            &["MATCH (p:Person {id: 7}) SET p.age = p.age - 1"],
+            "sum of Person.age",
+        );
+        // A delete that left a node behind.
+        red(
+            BulkOp::Delete,
+            &["CREATE (:Person {id: 100000, age: 1})"],
+            "node count",
+        );
+    }
+
+    #[test]
+    fn a_wrong_starting_graph_goes_red() {
+        let (_db, mut c) = conn();
+        let before = run_op(&mut c, BulkOp::Create, 10);
+        let err = audit(&mut c, BulkOp::Create, 10, before + 1).expect_err("start");
+        assert!(err.to_string().contains("nodes before"), "{err}");
+    }
+}

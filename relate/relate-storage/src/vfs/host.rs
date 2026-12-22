@@ -4,6 +4,7 @@ use std::path::Path;
 use relate_core::{Error, Result};
 
 /// Cheapest correct durability barrier on a host `File` (ADR-0077).
+#[expect(clippy::undocumented_unsafe_blocks, reason = "predates the lint")]
 pub(crate) fn host_durability_barrier(file: &File) -> Result<()> {
     #[cfg(target_os = "linux")]
     {

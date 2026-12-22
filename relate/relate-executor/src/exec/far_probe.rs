@@ -3,8 +3,9 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
-use relate_core::{NodeId, Value};
+use relate_core::{NodeId, Result, Value};
 use relate_ir::{NodePattern, PathPattern};
 use relate_names::SmallName;
 
@@ -13,7 +14,9 @@ use crate::pattern_walk::PatternMapRole;
 use crate::row::Row;
 
 use super::pushdown::Residual;
-use crate::pattern_walk::{label_index_seekable, leaf_seek, pattern_props, Seek, ServedIds};
+use super::semi_mask::SemiMask;
+use super::statement_errors::ends_the_statement;
+use crate::pattern_walk::{leaf_seek, pattern_props, Seek, ServedIds};
 
 /// One far node's probe, from the cardinality decision through the built set.
 enum Probe {
@@ -44,11 +47,15 @@ pub(crate) struct FarProbe {
     /// until then: borrowing it on every neighbor regressed Q22 by about 18%
     /// when no set was installed. Written only from [`Self::materialize`].
     filtering: Cell<bool>,
+    /// Optional SemiMask SIP prefilter on a shared join variable.
+    semi_mask: Option<(SmallName, Rc<SemiMask>)>,
 }
 
 #[cfg(test)]
 thread_local! {
     static FAR_RANGE_MATERIALIZATIONS: Cell<u64> = const { Cell::new(0) };
+    /// Equality (`=` / `IN`) seeks the probe built a served set for.
+    static FAR_EQUALITY_MATERIALIZATIONS: Cell<u64> = const { Cell::new(0) };
     /// The far-node index's rejections: one per candidate the prefilter
     /// refused, bumped by the admission path ([`super::expand`]).
     static FAR_NODE_INDEX_REJECTS: Cell<u64> = const { Cell::new(0) };
@@ -65,6 +72,11 @@ pub(super) fn take_far_range_materializations() -> u64 {
 }
 
 #[cfg(test)]
+pub(super) fn take_far_equality_materializations() -> u64 {
+    FAR_EQUALITY_MATERIALIZATIONS.with(|count| count.replace(0))
+}
+
+#[cfg(test)]
 pub(super) fn take_far_node_index_rejects() -> u64 {
     FAR_NODE_INDEX_REJECTS.with(|count| count.replace(0))
 }
@@ -75,9 +87,8 @@ impl FarProbe {
         path: &PathPattern,
         row: &Row,
         params: &BTreeMap<String, Value>,
-        cypher_version: Option<u32>,
         residual: &Residual<'_>,
-    ) -> Self {
+    ) -> Result<Self> {
         let mut nodes = HashMap::new();
         let overlay_dirty = graph.overlay_changes_node_membership();
         for node in path.nodes.iter().skip(1) {
@@ -87,12 +98,13 @@ impl FarProbe {
             if var.with_str(|text| row.contains_key(text)) {
                 continue;
             }
-            let seeks = far_node_seeks(graph, node, var, row, params, cypher_version, residual);
+            // Text render, once: the prefilter's tables and the servability
+            // check are String-keyed.
+            let labels: Vec<String> = node.label_names().map(|label| label.to_string()).collect();
+            let seeks = far_node_seeks(graph, node, &labels, var, row, params, residual)?;
             if seeks.is_empty() {
                 continue;
             }
-            // Text render: the prefilter's tables are String-keyed.
-            let labels: Vec<String> = node.label_names().map(|label| label.to_string()).collect();
             let state = initial_probe(graph, &labels, &seeks, overlay_dirty);
             nodes.insert(
                 var.to_string(),
@@ -103,10 +115,16 @@ impl FarProbe {
                 },
             );
         }
-        Self {
+        Ok(Self {
             nodes,
             filtering: Cell::new(false),
-        }
+            semi_mask: None,
+        })
+    }
+
+    /// Install a SemiMask SIP filter on a shared join variable.
+    pub(crate) fn install_semi_mask(&mut self, var: SmallName, mask: Rc<SemiMask>) {
+        self.semi_mask = Some((var, mask));
     }
 
     /// A mandatory far node is index-proven empty, so the path matches nothing.
@@ -157,6 +175,11 @@ impl FarProbe {
     }
 
     pub(crate) fn rejects(&self, var: &str, id: NodeId) -> bool {
+        if let Some((mask_var, mask)) = &self.semi_mask {
+            if mask_var.with_str(|text| text == var) && !mask.contains(id) {
+                return true;
+            }
+        }
         if !self.filtering.get() {
             return false;
         }
@@ -183,12 +206,18 @@ impl FarProbe {
         // filters by membership only.
         let mut served: Option<ServedIds> = None;
         for seek in &node.seeks {
-            let Some(answer) = seek.serve(graph, &node.labels) else {
+            let Some(answer) = seek.serve(graph, &node.labels, None) else {
                 continue;
             };
             #[cfg(test)]
-            if matches!(seek, Seek::Range(_, crate::graph::RangeSeek::Cmp { .. })) {
-                FAR_RANGE_MATERIALIZATIONS.with(|count| count.set(count.get() + 1));
+            match seek {
+                Seek::Range(_, crate::graph::RangeSeek::Cmp { .. }) => {
+                    FAR_RANGE_MATERIALIZATIONS.with(|count| count.set(count.get() + 1));
+                }
+                Seek::Range(_, crate::graph::RangeSeek::Equals(_)) => {
+                    FAR_EQUALITY_MATERIALIZATIONS.with(|count| count.set(count.get() + 1));
+                }
+                _ => {}
             }
             served = Some(match served.take() {
                 None => answer,
@@ -216,7 +245,17 @@ fn initial_probe(
         match seek.cardinality(graph, labels) {
             Some(0) => return Probe::Empty,
             Some(n) => largest = largest.max(n),
-            None => {}
+            // An equality seek served from the lazy postings has no count
+            // without building its pair (ADR-0614 §6). Its bucket is a
+            // subset of the label's ids, so the label count prices it: the
+            // probe then waits for the frontier like any counted seek
+            // instead of building whole buckets for a handful of neighbors
+            // on every input row.
+            None => {
+                if let Some(bound) = equality_upper_bound(graph, labels, seek) {
+                    largest = largest.max(bound);
+                }
+            }
         }
     }
     // A counted seek is at least one id: zero returned `Empty` above.
@@ -230,50 +269,78 @@ fn initial_probe(
     }
 }
 
+/// An upper bound on the ids an equality (`=` / `IN`) seek can return on a
+/// labelled node: the smallest live count among its labels (each bucket is
+/// a subset of every one of its labels' ids). The labels are the seek's
+/// keyed population — for a mixed expression's base, a superset of the
+/// pattern's matches — so the bound prices what the probe would build,
+/// never the per-candidate-filtered count. `None` for any other seek, an
+/// unlabelled node, or a count of zero — the count is a plan-time estimate
+/// (ADR-0218), never proof of emptiness, so it only ever prices the probe.
+fn equality_upper_bound(graph: &ExecGraph<'_>, labels: &[String], seek: &Seek) -> Option<usize> {
+    if !seek.is_range_equality() {
+        return None;
+    }
+    labels
+        .iter()
+        .map(|label| graph.label_count(label))
+        .min()
+        .filter(|count| *count > 0)
+        .map(|count| usize::try_from(count).unwrap_or(usize::MAX))
+}
+
 fn far_node_seeks(
     graph: &ExecGraph<'_>,
     node: &NodePattern,
+    labels: &[String],
     var: &SmallName,
     row: &Row,
     params: &BTreeMap<String, Value>,
-    cypher_version: Option<u32>,
     residual: &Residual<'_>,
-) -> Vec<Seek> {
-    let label_seekable = label_index_seekable(node);
+) -> Result<Vec<Seek>> {
     let mut seeks = Vec::new();
-    if label_seekable {
-        // The probe is lenient by design: a malformed property map just
-        // means no property seeks (the main funnel's typed error policy
-        // lives in pattern_props itself). The property-map seeks skip
-        // `Seek::servable` deliberately: they mirror the funnel's
-        // property-map lookup (`scan_ids`' label/property arm), which
-        // ADR-0493's crossover never gates — the crossover prices a
-        // WHERE window against the label scan it replaces, and the
-        // pattern map is that scan's own lookup. The label criterion is
-        // the enclosing `if`.
-        if let Ok(properties) = pattern_props(
+    // The label criterion the property-map arm reads is the seek
+    // family's own ([`Seek::labels_key_population`]): the retained
+    // labels key the population the map's lookups serve. The probe is
+    // lenient by design: a malformed property map just means no
+    // property seeks (the main funnel's typed error policy lives in
+    // pattern_props itself). The same evaluation can also fail the whole
+    // statement ([`ends_the_statement`]: cancellation — a statement
+    // deadline included, the connection maps it to a timeout — or a
+    // blown budget), which is no verdict on the map and propagates
+    // instead of degrading the plan into a seekless one; every other
+    // error stays "no seeks" here and is raised by the funnel when it
+    // evaluates the same map. The property-map seeks
+    // skip `Seek::servable` deliberately: they mirror the funnel's
+    // property-map lookup (`scan_ids`' label/property arm), which
+    // ADR-0493's crossover never gates — the crossover prices a
+    // WHERE window against the label scan it replaces, and the
+    // pattern map is that scan's own lookup.
+    if Seek::labels_key_population(labels) {
+        match pattern_props(
             graph,
             row,
             node.properties.as_ref(),
             PatternMapRole::Match,
             params,
-            cypher_version,
         ) {
-            for (key, value) in properties {
-                seeks.push(Seek::Range(key, crate::graph::RangeSeek::Eq(value)));
+            Ok(properties) => {
+                for (key, value) in properties {
+                    seeks.push(Seek::Range(key, crate::graph::RangeSeek::eq(value)));
+                }
             }
+            Err(error) if ends_the_statement(&error) => return Err(error),
+            Err(_) => {}
         }
     }
-    // Text render: the servability check reads the label list as text.
-    let labels: Vec<String> = node.label_names().map(|label| label.to_string()).collect();
     for conjunct in residual.conjuncts {
-        let Some(seek) = leaf_seek(var, conjunct, graph, row, params, cypher_version) else {
+        let Some(seek) = leaf_seek(var, conjunct, graph, row, params) else {
             continue;
         };
-        if !seek.servable(graph, &labels, label_seekable) {
+        if !seek.servable(graph, labels) {
             continue;
         }
         seeks.push(seek);
     }
-    seeks
+    Ok(seeks)
 }

@@ -7,92 +7,83 @@ use crate::ident_hash::IdentHashSet;
 use relate_names::SmallName;
 
 use relate_error::EngineError;
-use relate_parser::{Clause, Expr, ReturnItem, Statement};
+use relate_parser::{Clause, Expr, ExprKind, ReturnItem, Statement};
 
-use super::super::ambiguity::{is_ambiguous_aggregation, GroupingKeys};
+use super::super::ambiguity::{ambiguous_aggregation_at, GroupingKeys};
 use super::super::{
-    ambiguous_aggregation_error, is_direct_aggregation, is_projected_item, star_sliced_names,
-    ProjectionParts,
+    ambiguous_aggregation_error, is_direct_aggregation, is_projected_item, ProjectionParts,
 };
 use super::{projection_mode, ProjectionMode};
 use crate::ast::collect::{
     check_names_allowed, clause_introduced_names, collect_expr_variables, expr_child_reaches_scope,
+    projected_names,
 };
 use crate::ast::stmt_ref::StmtRef;
-use crate::ast::tree::{walk_expr_with, walk_statement_tree};
+use crate::ast::tree::{unparen, walk_expr_with, walk_statement_tree, SubqueryDescent};
 
-/// The clause-level ORDER BY visibility policy for a `RETURN`/`WITH`
-/// projection (LABS-665): a DISTINCT or aggregating projection's ORDER BY
-/// runs over the projected row, so it may name the projected columns and
-/// restate a projected item — nothing else ([`check_post_projection_expr`]).
-/// A plain projection's ORDER BY sees the full pre-projection scope and
-/// [`validate_order_by_aggregation`] has already rejected aggregation in it.
+/// The post-projection subclause driver (LABS-665): one entry for a
+/// `RETURN`/`WITH` projection's ORDER BY and a WITH's `WHERE`, so the
+/// projection is classified once and the restatable-name set is resolved
+/// once for both.
+///
+/// A DISTINCT or aggregating projection's subclauses run over the projected
+/// row, so they may name the projected columns and restate a projected item
+/// — nothing else ([`check_post_projection_expr`]). A plain projection's
+/// ORDER BY and `WHERE` see the full pre-projection scope: nothing to check
+/// here ([`validate_order_by_aggregation`] has already rejected aggregation
+/// in its ORDER BY, and the expression validator owns its `WHERE`). The
+/// aggregating mode adds the ambiguity check to each ORDER BY item.
 ///
 /// Precondition (caller-enforced): [`validate_order_by_aggregation`] has
 /// rejected every aggregating ORDER BY item of a non-aggregating projection
 /// (no aggregate item, no `GROUP BY`, not DISTINCT) before this runs.
-pub(in crate::validate::aggregation) fn check_projection_order_by(
+pub(in crate::validate::aggregation) fn check_projection_subclauses(
     parts: &ProjectionParts,
     grouping_key_exprs: &[&Expr],
     scope: &IdentHashSet<SmallName>,
+    value_consts: &IdentHashSet<SmallName>,
 ) -> Result<(), EngineError> {
-    if parts.order_by.is_empty() {
+    let mode = projection_mode(parts);
+    if matches!(mode, ProjectionMode::Plain)
+        || (parts.order_by.is_empty() && parts.where_expr.is_none())
+    {
         return Ok(());
     }
-    let projected = post_projection_names(parts, scope);
-    let restatable = post_projection_restatable(parts, projected, scope, grouping_key_exprs);
-    // One per-ORDER-BY loop for both post-projection modes (Distinct and
-    // Aggregating): only the aggregating mode adds the ambiguity check,
-    // resolved once here instead of duplicated per arm.
-    let ambiguous_keys = match projection_mode(parts) {
-        ProjectionMode::Plain => return Ok(()),
-        ProjectionMode::Distinct => None,
-        ProjectionMode::Aggregating => {
-            // The ambiguity model still owns the mixed aggregation policy
-            // (ADR-0198, ADR-0453); the visibility rule above owns which
-            // names the subclause may read.
-            Some(
-                GroupingKeys::new(parts.items, grouping_key_exprs)
-                    .with_aliases(parts.items.iter().filter_map(|i| i.alias.as_ref().cloned())),
-            )
-        }
-    };
+    // The VALUE constants' one merge onto the clause's view, stated once
+    // here: the constants ride on top of the incoming scope (an
+    // aggregation's arguments resolve against them) and of the projected
+    // row (a narrowing projection does not delist them) — the fact the
+    // plain `advance_scope` fold drops, re-added by no other channel.
+    let mut incoming = scope.clone();
+    incoming.extend(value_consts.iter().cloned());
+    let mut projected = projected_names(parts.items, &incoming);
+    projected.extend(value_consts.iter().cloned());
+    let restatable = post_projection_restatable(parts, projected, &incoming, grouping_key_exprs);
+    let ambiguous_keys = matches!(mode, ProjectionMode::Aggregating).then(|| {
+        GroupingKeys::new(grouping_key_exprs).with_aliases(
+            parts
+                .items
+                .iter()
+                .filter_map(|i| i.alias.as_ref().cloned())
+                .chain(value_consts.iter().cloned()),
+        )
+    });
     for ob in parts.order_by {
         check_post_projection_expr(&ob.expr, &restatable)?;
+        // The ambiguity predicate self-gates on aggregation-containing
+        // expressions, so it runs unconditionally.
         if let Some(keys) = &ambiguous_keys {
-            // The ambiguity predicate self-gates on
-            // aggregation-containing expressions, so it runs
-            // unconditionally.
-            if is_ambiguous_aggregation(&ob.expr, keys) {
-                return Err(ambiguous_aggregation_error());
+            if let Some(at) = ambiguous_aggregation_at(&ob.expr, keys) {
+                return Err(ambiguous_aggregation_error(at));
             }
         }
     }
-    Ok(())
-}
-
-/// The WITH `WHERE` half of the same policy: a non-aggregating,
-/// non-DISTINCT WITH's WHERE sees the pre-projection scope (the expression
-/// validator owns it); a DISTINCT or aggregating WITH re-evaluates its WHERE
-/// over the projected row, so a pre-projection variable is inaccessible
-/// (Neo4j 42N44) — the same rule as ORDER BY.
-pub(in crate::validate::aggregation) fn check_projection_where(
-    parts: &ProjectionParts,
-    grouping_key_exprs: &[&Expr],
-    scope: &IdentHashSet<SmallName>,
-) -> Result<(), EngineError> {
-    let Some(where_expr) = parts.where_expr else {
-        return Ok(());
-    };
-    match projection_mode(parts) {
-        ProjectionMode::Plain => Ok(()),
-        ProjectionMode::Distinct | ProjectionMode::Aggregating => {
-            let projected = post_projection_names(parts, scope);
-            let restatable =
-                post_projection_restatable(parts, projected, scope, grouping_key_exprs);
-            check_post_projection_expr(where_expr, &restatable)
-        }
+    // A DISTINCT or aggregating WITH's WHERE re-evaluates over the projected
+    // row, exactly like its ORDER BY (Neo4j 42N44).
+    if let Some(where_expr) = parts.where_expr {
+        check_post_projection_expr(where_expr, &restatable)?;
     }
+    Ok(())
 }
 
 /// What a post-projection subclause may restate, resolved once per clause
@@ -129,17 +120,6 @@ fn post_projection_restatable<'a>(
         incoming: scope,
         keys: parts.group_by.is_some().then_some(grouping_key_exprs),
     }
-}
-
-/// The projected row's column names both modes share: the star-aware
-/// projection ([`star_sliced_names`]) — a `*` item carries the *incoming*
-/// scope through, so `WITH *, min(1) AS m WHERE p IS NOT NULL` keeps `p`
-/// visible after the projection (verified live Neo4j 2026.09).
-fn post_projection_names(
-    parts: &ProjectionParts,
-    scope: &IdentHashSet<SmallName>,
-) -> IdentHashSet<SmallName> {
-    star_sliced_names(parts.items, scope)
 }
 
 /// The one post-projection subclause visibility rule, shared by ORDER BY and
@@ -182,11 +162,13 @@ fn check_post_projection_expr(expr: &Expr, restatable: &Restatable<'_>) -> Resul
             collect_expr_variables(node, &mut vars);
             return check_names_allowed(&vars, |v| restatable.incoming.contains(v));
         }
-        match node {
-            Expr::Variable(v)
+        match &node.kind {
+            ExprKind::Variable(v)
                 if !restatable.projected.contains(v) && !restatable.is_variable_key(v) =>
             {
-                Err(v.with_str(EngineError::undefined_variable))
+                Err(v
+                    .with_str(EngineError::undefined_variable)
+                    .located(node.span))
             }
             _ => Ok(()),
         }
@@ -203,43 +185,48 @@ fn check_post_projection_expr(expr: &Expr, restatable: &Restatable<'_>) -> Resul
             && !is_direct_aggregation(parent)
             && !restatable.restates_child(child)
     };
-    walk_expr_with(expr, &mut visit, enter_child)
+    walk_expr_with(expr, &mut visit, enter_child, SubqueryDescent::Opaque)
 }
 
 impl Restatable<'_> {
     /// The whole expression restates a column: a projected item under
     /// implicit grouping (any shape), a `GROUP BY` key under an explicit
-    /// one (any shape).
+    /// one (any shape). Redundant parens are transparent on both sides of
+    /// every comparison — the item `(n.p1)`, the key `(a.p)` and the
+    /// subclause `n.p1` all name the same column (LABS-1615). This is the
+    /// shared core [`restates_child`] builds on: its two gates plus this
+    /// match, so a key-matching change lands once.
     fn restates_whole(&self, expr: &Expr) -> bool {
         match self.keys {
-            Some(keys) => keys.iter().any(|key| **key == *expr),
+            Some(keys) => keys.iter().any(|key| unparen(key) == unparen(expr)),
             None => is_projected_item(self.items, expr),
         }
     }
 
-    /// A subexpression restates a column without being re-resolved: a
-    /// projected item under implicit grouping, or a *simple* (variable or
-    /// property access) explicit grouping key. A subquery never restates —
-    /// it re-evaluates over the projected row ([`is_subquery`]).
+    /// A subexpression restates a column without being re-resolved:
+    /// [`restates_whole`] plus two gates — never a subquery (it
+    /// re-evaluates over the projected row, [`is_subquery`]), and a
+    /// *simple* (variable or property access) shape under an explicit
+    /// `GROUP BY` (a complex key is whole-expression-only).
     fn restates_child(&self, expr: &Expr) -> bool {
-        if is_subquery(expr) {
-            return false;
-        }
-        match self.keys {
-            Some(keys) => {
-                matches!(expr, Expr::Variable(_) | Expr::Property(_))
-                    && keys.iter().any(|key| **key == *expr)
-            }
-            None => is_projected_item(self.items, expr),
-        }
+        // The paren-transparent form is bound once — the subquery gate (a
+        // wrapped subquery, `((COUNT { ... }))`, is still a subquery,
+        // never a restated column), the simple-shape gate and the
+        // restatement core all judge the same value.
+        let expr = unparen(expr);
+        !is_subquery(expr)
+            && (self.keys.is_none()
+                || matches!(&expr.kind, ExprKind::Variable(_) | ExprKind::Property(_)))
+            && self.restates_whole(expr)
     }
 
     /// A bare variable that is itself an explicit grouping key
-    /// (`GROUP BY a ORDER BY 1 + a`).
+    /// (`GROUP BY a ORDER BY 1 + a` — spelled `GROUP BY (a)` too, the
+    /// paren-transparent spelling of the same key).
     fn is_variable_key(&self, name: &SmallName) -> bool {
         self.keys.is_some_and(|keys| {
             keys.iter()
-                .any(|key| matches!(key, Expr::Variable(v) if v == name))
+                .any(|key| matches!(&unparen(key).kind, ExprKind::Variable(v) if v == name))
         })
     }
 }
@@ -250,10 +237,10 @@ impl Restatable<'_> {
 /// expression. The vocabulary is spelled once here; [`is_subquery`] and
 /// the correlation check derive from it.
 fn subquery_statement(expr: &Expr) -> Option<&Statement> {
-    match expr {
-        Expr::ExistsSubquery(e) => Some(&e.statement),
-        Expr::CountSubquery(e) => Some(&e.statement),
-        Expr::CollectSubquery(e) => Some(&e.statement),
+    match &expr.kind {
+        ExprKind::ExistsSubquery(e) => Some(&e.statement),
+        ExprKind::CountSubquery(e) => Some(&e.statement),
+        ExprKind::CollectSubquery(e) => Some(&e.statement),
         _ => None,
     }
 }
@@ -272,28 +259,48 @@ fn check_subquery_correlation(
     projected: &IdentHashSet<SmallName>,
     incoming: &IdentHashSet<SmallName>,
 ) -> Result<(), EngineError> {
-    let mut used = IdentHashSet::default();
-    let mut introduced = IdentHashSet::default();
-    let mut no_stmt = |_: StmtRef<'_>| Ok(());
-    let mut collect_introduced = |clause: &Clause| {
-        introduced.extend(clause_introduced_names(clause));
+    // One visitor, one introduced set: the clause-introduced and the
+    // VALUE-definition names extend the same set directly — the two
+    // introducing callbacks the three-closure walk hands out share it
+    // through interior mutability (the walk cannot give two closures the
+    // same `&mut`), so the second set and its post-walk merge this
+    // replaced could never drift apart.
+    struct CorrelationVisitor {
+        used: IdentHashSet<SmallName>,
+        introduced: std::cell::RefCell<IdentHashSet<SmallName>>,
+    }
+    let mut visitor = CorrelationVisitor {
+        used: IdentHashSet::default(),
+        introduced: std::cell::RefCell::new(IdentHashSet::default()),
+    };
+    let mut collect_stmt = |node: StmtRef<'_>| {
+        node.extend_value_def_names(&mut visitor.introduced.borrow_mut());
+        Ok(())
+    };
+    let mut collect_clause = |clause: &Clause| {
+        visitor
+            .introduced
+            .borrow_mut()
+            .extend(clause_introduced_names(clause));
         Ok(())
     };
     let mut collect_used = |node: &Expr| {
-        if let Expr::Variable(v) = node {
-            used.insert(v.clone());
+        if let ExprKind::Variable(v) = &node.kind {
+            visitor.used.insert(v.clone());
         }
         Ok(())
     };
     walk_statement_tree(
         statement,
-        &mut no_stmt,
-        &mut collect_introduced,
+        &mut collect_stmt,
+        &mut collect_clause,
         &mut collect_used,
     )?;
+    let introduced = visitor.introduced.into_inner();
     // The sorted-first offender (`SmallName`'s `Ord` is name-text order,
     // ADR-0505 §4).
-    let offender = used
+    let offender = visitor
+        .used
         .iter()
         .filter(|v| incoming.contains(*v) && !projected.contains(*v) && !introduced.contains(*v))
         .min();
@@ -403,6 +410,13 @@ mod tests {
             "MATCH (b) RETURN DISTINCT [b.name] AS w ORDER BY [b.name] DESC",
             "MATCH (b) RETURN DISTINCT b.name AS w, b.id ORDER BY b.id",
             "MATCH (b) WITH DISTINCT b.name AS w ORDER BY b.name RETURN w",
+            // REL8-1868 (verified live Neo4j 2026.10.1): a bare-variable
+            // item keeps its base variable resolvable — the item is that
+            // variable, so every row a distinct group collapses shares
+            // its value and any read through it is well-defined.
+            "MATCH (b) RETURN DISTINCT b AS w ORDER BY b.id DESC",
+            "MATCH (b) RETURN DISTINCT b AS w ORDER BY b",
+            "MATCH (b) WITH DISTINCT b AS w ORDER BY b.id RETURN w",
         ] {
             assert_accepted(query);
         }
@@ -415,6 +429,10 @@ mod tests {
             "MATCH (b)-[r]->(d) RETURN DISTINCT b.name AS w ORDER BY r.x DESC",
             "MATCH (b) RETURN DISTINCT coalesce(b.name,'x') AS w ORDER BY b.name DESC",
             "MATCH (b) RETURN DISTINCT toString(b.id) AS w ORDER BY b.id",
+            // REL8-1868 (verified live Neo4j 2026.10.1): the map
+            // projection only derives from `b`, so the base stays
+            // inaccessible.
+            "MATCH (b) RETURN DISTINCT b{.id} AS w ORDER BY b.id DESC",
             "MATCH (b) WITH DISTINCT b.name AS w ORDER BY b.age RETURN w",
         ] {
             assert_undefined(query);
@@ -482,6 +500,13 @@ mod tests {
         let prelude = "UNWIND [1] AS x WITH x AS a ";
         for tail in [
             "RETURN COUNT { RETURN a.p } AS b, sum(a.p) AS s ORDER BY 1 + COUNT { RETURN a.p }",
+            // Paren-wrapped as a sub-expression: the subquery gate reads
+            // the paren-transparent form, so the wrapped spelling refuses
+            // exactly like the bare twin instead of bypassing the
+            // restates_child guard as a "restated column" (the exact
+            // whole-item restatement, wrapped or not, stays accepted —
+            // pinned in the accepted list below).
+            "RETURN COUNT { RETURN a.p } AS b, sum(a.p) AS s ORDER BY 0 + ((COUNT { RETURN a.p }))",
             "RETURN COUNT { RETURN a.p } + 0 AS b, sum(a.p) AS s \
              ORDER BY 0 + COUNT { RETURN a.p } + 0",
             "WITH a.p + 0 AS b, sum(a.p) AS s WHERE 0 < 1 + COUNT { RETURN a.p } RETURN s",
@@ -591,5 +616,77 @@ mod tests {
         assert_undefined(
             "UNWIND [1] AS x WITH x AS a WITH DISTINCT a.p AS w WHERE a.q > 0 RETURN w",
         );
+    }
+
+    // A `*` item carries every incoming binding through a DISTINCT
+    // projection — CALL-procedure yields, MERGE pattern variables, and
+    // `CALL { }` subquery exports included, exactly like MATCH/UNWIND
+    // bindings — so the projection's WHERE and ORDER BY may name them
+    // (live Neo4j 2026.11 accepts every shape here; the scope fold used
+    // to drop these clause kinds, and the WHERE rejected the binding as
+    // undefined).
+    #[test]
+    fn distinct_star_carries_procedure_yields_and_merge_variables() {
+        for query in [
+            "CALL db.labels() YIELD label \
+             WITH DISTINCT * WHERE label = 'City' RETURN count(*) AS c",
+            "CALL db.labels() YIELD label AS p1 \
+             WITH DISTINCT *, 1 AS w WHERE p1 <> 'x' RETURN count(*) AS c",
+            "CALL db.labels() YIELD label AS p1 \
+             WITH DISTINCT * ORDER BY p1 WHERE p1 = 'City' RETURN count(*) AS c",
+            "CALL db.labels() YIELD label \
+             WITH DISTINCT * ORDER BY label RETURN label",
+            "MERGE (n:Person) WITH DISTINCT * WHERE n.name = 'Alice' RETURN count(*) AS c",
+            // The `CALL { }` twin: a subquery's exports join the scope
+            // the `*` item carries through — naked and scope-clause form
+            // alike.
+            "CALL { WITH 1 AS a RETURN a AS x } \
+             WITH DISTINCT * WHERE x > 0 RETURN count(*) AS c",
+            "WITH 1 AS a CALL (a) { RETURN a AS x } \
+             WITH DISTINCT * WHERE x > 0 RETURN count(*) AS c",
+            // A pre-star item is a projected column exactly like a
+            // post-star one (the engine projects both), so the
+            // subclauses may name it.
+            "UNWIND [1, 2] AS p \
+             WITH DISTINCT 9 AS q, * ORDER BY q WHERE q = 9 RETURN count(*) AS c",
+        ] {
+            assert_accepted(query);
+        }
+        // The restriction itself is unchanged: a yield, MERGE variable, or
+        // subquery export the DISTINCT projection does not carry stays
+        // inaccessible to its WHERE.
+        for query in [
+            "CALL db.labels() YIELD label WITH DISTINCT 1 AS x WHERE label = 'City' RETURN x",
+            "MERGE (n:Person) WITH DISTINCT 1 AS x WHERE n.name = 'Alice' RETURN x",
+            "CALL { WITH 1 AS a RETURN a AS x } \
+             WITH DISTINCT 1 AS y WHERE x > 0 RETURN y",
+        ] {
+            assert_undefined(query);
+        }
+    }
+
+    // LABS-1615: redundant parens around a DISTINCT projection item — or
+    // around the ORDER BY key restating it — are transparent: `(n.p1)` and
+    // `n.p1` are the same column on either side of the match, exactly as
+    // Neo4j's paren-free AST sees them.
+    #[test]
+    fn distinct_order_by_matches_parenthesized_projections() {
+        for query in [
+            "MATCH (n:L1) RETURN DISTINCT(n.p1) ORDER BY n.p1",
+            "MATCH (n:L1) RETURN DISTINCT (n.p1) ORDER BY (n.p1)",
+            "MATCH (b) RETURN DISTINCT (b.name) AS w ORDER BY b.name DESC",
+            "MATCH (b) RETURN DISTINCT b.name AS w ORDER BY (b.name) DESC",
+            "MATCH (b) WITH DISTINCT (b.name) AS w ORDER BY b.name RETURN w",
+        ] {
+            assert_accepted(query);
+        }
+        // The restriction itself is unchanged: a non-projected expression
+        // is still refused, however the projected item is spelled.
+        for query in [
+            "MATCH (b) RETURN DISTINCT (b.name) AS w ORDER BY b.age DESC",
+            "MATCH (b) RETURN DISTINCT b.name AS w ORDER BY (b.age) DESC",
+        ] {
+            assert_undefined(query);
+        }
     }
 }

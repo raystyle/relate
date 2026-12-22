@@ -1,0 +1,107 @@
+name: perf-det (report only)
+
+# ADR-0992 slice 1. Measures the exact work counts of the 30-query SF0.1
+# suite (allocations, bytes requested, db_hits; one worker, reused store)
+# on the PR's base and head and prints every count that moved to the job
+# summary. REPORT ONLY: the job never fails on a count. It becomes a gate
+# only after the ten-run zero-variance table on Linux and macOS is in the PR
+# that enables it (the no-flaky-gates rule).
+#
+# What it measures: work done, not speed. Why per PR: a count regression is
+# visible at the change that causes it. Wall-clock budget: one build per
+# tree on a warm shared sccache plus about two minutes of runs; the step
+# budgets below (build 25 min, runs 10 min) and the 60-minute job timeout
+# are hang detectors, and the first runs set the real figure, which the
+# gate-enabling PR must state. It runs only when a PR is ready (drafts run
+# the fast gate only) and only for changes that can move a count.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "relate/**"
+      - "testing/relate-query-latency/**"
+      - "testing/relate-test-support/**"
+      - "scripts/perf_det_*"
+      - ".github/workflows/perf-det.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+
+permissions:
+  contents: read
+
+env:
+  DO_NOT_TRACK: "1"
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  group: perf-det-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  counts:
+    name: Exact work counts (report only)
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out the base
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          git worktree add --detach ../perf-det-base "$BASE_SHA"
+
+      - uses: ./.github/actions/setup-rust-ci
+
+      # Restore on every run, save from the default branch only: an entry
+      # saved from a pull request is readable by that PR alone.
+      - name: Cache the data set
+        id: data-set
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: perf-det-data
+          key: perf-det-data-sf0.1-v1
+
+      - name: Measure the head
+        run: scripts/perf_det_measure.sh . perf-det-out/head.json perf-det-data
+
+      - name: Save the data set (default branch only)
+        if: steps.data-set.outputs.cache-hit != 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: perf-det-data
+          key: perf-det-data-sf0.1-v1
+
+      # Report only: a base that cannot be built with the head's harness
+      # (an engine API moved) is reported as no base, never a red lane.
+      - name: Measure the base
+        continue-on-error: true
+        run: |
+          if [ ! -f ../perf-det-base/scripts/perf_det_measure.sh ]; then
+            echo "The base has no perf-det yet; nothing to compare against."
+            exit 0
+          fi
+          # The head's driver and harness measure the base tree: both sides
+          # run the same measuring code, so a difference is the engine's.
+          cp -R testing/relate-query-latency/. ../perf-det-base/testing/relate-query-latency/
+          scripts/perf_det_measure.sh ../perf-det-base perf-det-out/base.json perf-det-data
+
+      - name: Report
+        run: |
+          if [ -f perf-det-out/base.json ]; then
+            python3 scripts/perf_det_compare.py report perf-det-out/base.json perf-det-out/head.json
+          else
+            echo "perf-det: no base counts; head counts are in the artifact." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: perf-det-counts
+          path: perf-det-out/
+          if-no-files-found: warn

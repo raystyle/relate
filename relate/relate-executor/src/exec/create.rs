@@ -1,15 +1,12 @@
 //! `CREATE`/`MERGE` pattern materialization and property sanitization.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 use relate_core::{Error, ErrorKind, NodeId, Path, RelId, Result, Value};
-use relate_ir::{
-    Direction, DynamicLabelQuantifier, Expr, LabelExpr, NodePattern, PathPattern, PatternElement,
-    RelPattern,
-};
-use relate_names::{NamedToken, SmallName, Token};
+use relate_ir::{Direction, Expr, LabelExpr, NodePattern, PathPattern, PatternElement, RelPattern};
+use relate_names::{NamedToken, SmallName};
 
-use crate::eval::{dynamic_label_names, eval};
+use crate::eval::{eval, resolve_label_list, WriteLabelForm};
 use crate::overlay::ExecGraph;
 use crate::pattern_walk::PatternMapRole;
 use crate::row::Row;
@@ -22,36 +19,25 @@ pub(crate) fn create_patterns(
     row: &mut Row,
     patterns: &[PathPattern],
     params: &BTreeMap<String, Value>,
-    cypher_version: Option<u32>,
 ) -> Result<()> {
     for p in patterns {
-        // A standalone node pattern (`CREATE (n)`, no relationships) is a
-        // declaration, never a reference: a name it reuses from an enclosing
-        // scope is *shadowed* — the new node takes the name — which is what
-        // the `FOREACH` body's fresh scope licenses (Neo4j `ForeachAcceptance`
-        // "Shadow outer variable in CREATE/MERGE"). A node that appears in a
-        // relationship pattern is instead a reference to the existing binding
-        // (the same suite's `(n)-[:R]->(n)` rows), so only the standalone form
-        // is forced fresh.
-        let fresh = p.rels.is_empty();
         let mut node_ids: Vec<NodeId> = Vec::new();
         for np in &p.nodes {
-            let id = create_or_bind_node(graph, row, np, fresh, params, cypher_version)?;
+            // A declaration (standalone, or a node that adds labels or
+            // properties) takes the name fresh, shadowing an enclosing
+            // binding — the `FOREACH` body's fresh scope (Neo4j
+            // `ForeachAcceptance` "Shadow outer variable in CREATE/MERGE");
+            // only a bare node beside a relationship references the existing
+            // binding. The planner's binder reads the same predicate.
+            let fresh = !p.node_reuses_binding(np);
+            let id = create_or_bind_node(graph, row, np, fresh, params)?;
             node_ids.push(id);
         }
         let mut rel_ids = Vec::new();
         for (i, rp) in p.rels.iter().enumerate() {
             let start = node_ids[i];
             let end = node_ids[i + 1];
-            rel_ids.push(create_rel(
-                graph,
-                row,
-                rp,
-                start,
-                end,
-                params,
-                cypher_version,
-            )?);
+            rel_ids.push(create_rel(graph, row, rp, start, end, params)?);
         }
         if let Some(name) = &p.variable {
             let nodes: Vec<_> = node_ids
@@ -73,22 +59,15 @@ pub(crate) fn resolve_create_patterns(
     row: &Row,
     patterns: &[PathPattern],
     params: &BTreeMap<String, Value>,
-    cypher_version: Option<u32>,
 ) -> Result<Vec<PathPattern>> {
     let mut patterns = patterns.to_vec();
     for path in &mut patterns {
         for node in &mut path.nodes {
             if let Some(properties) = &node.properties {
-                node.properties = Some(Expr::RuntimeValue(eval(
-                    graph,
-                    row,
-                    properties,
-                    params,
-                    cypher_version,
-                )?));
+                node.properties = Some(Expr::RuntimeValue(eval(graph, row, properties, params)?));
             }
             if let Some((labels, label_expr)) =
-                resolve_element_names(graph, row, params, node.label_expr.as_ref(), cypher_version)?
+                resolve_element_names(graph, row, params, node.label_expr.as_ref())?
             {
                 node.labels = labels;
                 node.label_expr = Some(label_expr);
@@ -96,16 +75,10 @@ pub(crate) fn resolve_create_patterns(
         }
         for rel in &mut path.rels {
             if let Some(properties) = &rel.properties {
-                rel.properties = Some(Expr::RuntimeValue(eval(
-                    graph,
-                    row,
-                    properties,
-                    params,
-                    cypher_version,
-                )?));
+                rel.properties = Some(Expr::RuntimeValue(eval(graph, row, properties, params)?));
             }
             if let Some((types, type_expr)) =
-                resolve_element_names(graph, row, params, rel.type_expr.as_ref(), cypher_version)?
+                resolve_element_names(graph, row, params, rel.type_expr.as_ref())?
             {
                 rel.types = types;
                 rel.type_expr = Some(type_expr);
@@ -119,30 +92,28 @@ pub(crate) fn resolve_create_patterns(
 /// resolve a node's label (or a rel's type) expression once into the
 /// interner-facing names, returning the classified name list plus the
 /// rebuilt static conjunction — the block the node and rel loops of
-/// [`resolve_create_patterns`] each spelled inline. `None` leaves an
-/// element without an expression untouched.
-fn resolve_element_names(
+/// [`resolve_create_patterns`] each spelled inline. `None` — an
+/// element without an expression, or a resolution that names no
+/// labels — leaves the element untouched: the constructor's one
+/// empty-list decline is this boundary's single "no requirement"
+/// answer for both.
+fn resolve_element_names<K>(
     graph: &ExecGraph<'_>,
     row: &Row,
     params: &BTreeMap<String, Value>,
     expr: Option<&LabelExpr>,
-    cypher_version: Option<u32>,
-) -> Result<Option<(Vec<NamedToken>, LabelExpr)>> {
-    let Some(expr) = expr else {
+) -> Result<Option<(Vec<NamedToken<K>>, LabelExpr)>> {
+    let names = resolve_creation_labels(graph, row, params, expr)?;
+    // The resolved (String, interner-facing) label list enters the IR
+    // pattern's name fields here, classified once — strings interned
+    // through the one bridge (`relate_names::intern_all`), the
+    // requirement rebuilt through the one constructor, the retained
+    // list derived through the one conversion every pairing reads.
+    let names = relate_names::intern_all(&names);
+    let Some(rebuilt) = LabelExpr::conjunction_of(names.iter().cloned()) else {
         return Ok(None);
     };
-    let names = resolve_creation_labels(graph, row, params, Some(expr), cypher_version)?;
-    // The resolved (String, interner-facing) label list enters the IR
-    // pattern's name fields here, classified once.
-    let names: Vec<_> = names
-        .iter()
-        .map(|name| SmallName::from_name(name.as_str()))
-        .collect();
-    let rebuilt = LabelExpr::And(names.iter().cloned().map(LabelExpr::Label).collect());
-    let names = names
-        .into_iter()
-        .map(|name| (name, Token::Unresolved))
-        .collect();
+    let names: Vec<NamedToken<K>> = relate_names::unresolved_all(names);
     Ok(Some((names, rebuilt)))
 }
 
@@ -159,75 +130,24 @@ pub(crate) fn patterns_have_graph_sensitive_expr(patterns: &[PathPattern]) -> bo
 }
 
 pub(crate) fn expr_graph_sensitive(expr: &Expr) -> bool {
-    let mut stack = vec![expr];
-    while let Some(expr) = stack.pop() {
-        if matches!(
-            expr,
-            Expr::ExistsSubquery { .. }
-                | Expr::CountSubquery { .. }
-                | Expr::CollectSubquery { .. }
-                | Expr::PatternComp { .. }
-                | Expr::PatternPred { .. }
-                | Expr::ShortestPath { .. }
-        ) {
-            return true;
-        }
-        stack.extend(expr.children());
-    }
-    false
+    // `is_scope_bearing` owns the vocabulary (pattern-carrying and
+    // subquery forms); consulting it keeps this walk from re-listing the
+    // variants a future `Expr` addition would silently miss.
+    expr.any(&mut |e| e.is_scope_bearing())
 }
 
+/// A CREATE/MERGE pattern's label expression, resolved through the one
+/// shared label-list resolver ([`resolve_label_list`]) — the
+/// conjunctions-allowed position. The `$any()` arm is the backstop: the
+/// front's battery (`validate_dynamic_label_no_any`) owns the
+/// row-independent rule.
 pub(crate) fn resolve_creation_labels(
     graph: &ExecGraph<'_>,
     row: &Row,
     params: &BTreeMap<String, Value>,
     expr: Option<&LabelExpr>,
-    cypher_version: Option<u32>,
 ) -> Result<Vec<String>> {
-    fn append(
-        graph: &ExecGraph<'_>,
-        row: &Row,
-        params: &BTreeMap<String, Value>,
-        expr: &LabelExpr,
-        out: &mut Vec<String>,
-        cypher_version: Option<u32>,
-    ) -> Result<()> {
-        match expr {
-            LabelExpr::Label(name) => out.push(name.to_string()),
-            LabelExpr::And(items) => {
-                for item in items {
-                    append(graph, row, params, item, out, cypher_version)?;
-                }
-            }
-            LabelExpr::Dynamic { expr, quantifier } => {
-                if *quantifier == DynamicLabelQuantifier::Any {
-                    return Err(Error::semantic(
-                        "InvalidLabelExpression: $any() is not allowed in CREATE/MERGE",
-                    ));
-                }
-                out.extend(dynamic_label_names(
-                    graph,
-                    row,
-                    params,
-                    expr,
-                    cypher_version,
-                )?);
-            }
-            _ => {
-                return Err(Error::semantic(
-                    "InvalidLabelExpression: CREATE/MERGE only supports conjunctions",
-                ))
-            }
-        }
-        Ok(())
-    }
-    let mut labels = Vec::new();
-    if let Some(expr) = expr {
-        append(graph, row, params, expr, &mut labels, cypher_version)?;
-    }
-    let mut seen = HashSet::new();
-    labels.retain(|label| seen.insert(label.clone()));
-    Ok(labels)
+    resolve_label_list(graph, row, params, expr, WriteLabelForm::CreateMerge)
 }
 
 /// The pattern MERGE matches (and null-checks) against: a property-map
@@ -298,7 +218,6 @@ pub(crate) fn reject_null_merge_props(
     row: &Row,
     pattern: &PathPattern,
     params: &BTreeMap<String, Value>,
-    cypher_version: Option<u32>,
 ) -> Result<()> {
     let maps = pattern
         .nodes
@@ -306,7 +225,7 @@ pub(crate) fn reject_null_merge_props(
         .filter_map(|n| n.properties.as_ref())
         .chain(pattern.rels.iter().filter_map(|r| r.properties.as_ref()));
     for expr in maps {
-        match eval(graph, row, expr, params, cypher_version)? {
+        match eval(graph, row, expr, params)? {
             Value::Map(m) if m.values().any(Value::is_null) => {
                 return Err(Error::execution(
                     "MergeReadOwnWrites: cannot MERGE with null properties",
@@ -338,17 +257,14 @@ pub(crate) fn create_or_bind_node(
     np: &NodePattern,
     fresh: bool,
     params: &BTreeMap<String, Value>,
-    cypher_version: Option<u32>,
 ) -> Result<NodeId> {
-    let labels =
-        resolve_creation_labels(graph, row, params, np.label_expr.as_ref(), cypher_version)?;
+    let labels = resolve_creation_labels(graph, row, params, np.label_expr.as_ref())?;
     let props = pattern_props(
         graph,
         row,
         np.properties.as_ref(),
         PatternMapRole::Create,
         params,
-        cypher_version,
     )?;
     if let Some((variable, value)) = reusable_binding(np, row, fresh) {
         // A relationship pattern's node position reuses the row's binding, so
@@ -368,14 +284,18 @@ pub(crate) fn create_or_bind_node(
         let id = node.id;
         graph.add_labels(id, &labels);
         graph.merge_properties_node(id, &props);
-        row.insert(variable.to_string(), graph.node_value(id));
+        // Only re-attach the node into the row when this CREATE actually mutated it;
+        // bare reused endpoints stay stubs without materializing full properties.
+        if !labels.is_empty() || !props.is_empty() {
+            row.insert(variable.to_string(), graph.node_value(id));
+        }
         return Ok(id);
     }
     let id = graph.create_node(labels, props)?;
     let name = np
         .variable
         .clone()
-        .unwrap_or_else(|| SmallName::from_name(&anon_name()));
+        .unwrap_or_else(|| SmallName::from_name(&anon_name(graph)));
     row.insert(name.to_string(), graph.node_value(id));
     Ok(id)
 }
@@ -401,24 +321,21 @@ pub(crate) fn create_rel(
     start: NodeId,
     end: NodeId,
     params: &BTreeMap<String, Value>,
-    cypher_version: Option<u32>,
 ) -> Result<RelId> {
     let (s, e) = match rp.direction {
         Direction::Outgoing | Direction::Both => (start, end),
         Direction::Incoming => (end, start),
     };
-    let types = resolve_creation_labels(graph, row, params, rp.type_expr.as_ref(), cypher_version)?;
-    if types.len() != 1 {
+    let types = resolve_creation_labels(graph, row, params, rp.type_expr.as_ref())?;
+    let Ok([rel_type]) = <[_; 1]>::try_from(types) else {
         return Err(Error::syntax("CREATE relationship requires a type"));
-    }
-    let rel_type = types[0].clone();
+    };
     let props = pattern_props(
         graph,
         row,
         rp.properties.as_ref(),
         PatternMapRole::Create,
         params,
-        cypher_version,
     )?;
     let id = graph.create_rel(s, e, rel_type, props)?;
     if let Some(v) = &rp.variable {

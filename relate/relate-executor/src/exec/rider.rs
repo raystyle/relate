@@ -13,6 +13,7 @@
 //! vocabularies, threaded as two arguments (`match_one_path`,
 //! `match_gpm_path`).
 
+use crate::exec::order_basis::OrderBasis;
 use crate::UsedSet;
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -20,14 +21,37 @@ use std::collections::BTreeMap;
 use relate_core::{Result, Value};
 use relate_ir::PathPattern;
 
-use crate::eval::inline_predicates_ok;
 use crate::overlay::ExecGraph;
 use crate::pattern_walk::UsedRels;
 use crate::row::Row;
 
 use super::match_cap::MatchCap;
-use super::pattern_policies::{MatchTail, Matched};
+use super::pattern_policies::{MatchTail, Matched, RowFold};
 use super::pushdown::{residual_ok, Residual};
+
+/// Cheap, copyable fold/cap handle a [`BindingSink`] exposes to start-scan
+/// loops without per-candidate AST walks or clones.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ScanCaps<'a> {
+    /// Single-input folding sink attached to the clause, when any.
+    pub(crate) fold: Option<&'a dyn RowFold>,
+    /// Plain `SKIP+LIMIT` row bound (no `ORDER BY`, no `DISTINCT`).
+    pub(crate) plain_want: Option<usize>,
+}
+
+impl ScanCaps<'_> {
+    pub(crate) fn order_saturated(&self) -> bool {
+        self.fold.is_some_and(RowFold::order_saturated)
+    }
+
+    pub(crate) fn dense_skip_budget(&self) -> usize {
+        self.fold.map_or(0, |fold| fold.dense_skip_budget())
+    }
+
+    pub(crate) fn claim_dense_skip(&self, available: usize) -> usize {
+        self.fold.map_or(0, |fold| fold.claim_dense_skip(available))
+    }
+}
 
 /// One delivery path for a complete binding: collect it, or probe and
 /// stop. The halt fact has ONE channel — the [`BindingSink::halted`]
@@ -38,6 +62,16 @@ use super::pushdown::{residual_ok, Residual};
 pub(crate) trait BindingSink {
     fn offer(&mut self, graph: &ExecGraph<'_>, row: Row, used: &UsedRels) -> Result<()>;
     fn halted(&self) -> bool;
+
+    /// Cheap fold and plain-cap handle for per-candidate stop checks.
+    fn scan_caps(&self) -> ScanCaps<'_> {
+        ScanCaps::default()
+    }
+
+    /// Static bare-node `OrderBasis` resolved once before a start-node walk.
+    fn node_window_basis(&self) -> Option<OrderBasis> {
+        None
+    }
 }
 
 /// Collect bindings, optionally stopping once a [`MatchCap`] is full.
@@ -91,7 +125,18 @@ impl BindingSink for CollectSink<'_, '_, '_, '_> {
     }
 
     fn halted(&self) -> bool {
-        self.cap.as_ref().is_some_and(|cap| cap.full())
+        self.tail.halted(self.cap.as_deref())
+    }
+
+    fn scan_caps(&self) -> ScanCaps<'_> {
+        ScanCaps {
+            fold: self.tail.fold(),
+            plain_want: self.cap.as_ref().and_then(|cap| cap.plain_want()),
+        }
+    }
+
+    fn node_window_basis(&self) -> Option<OrderBasis> {
+        self.tail.window_basis()
     }
 }
 
@@ -154,13 +199,12 @@ impl<'a> PathProbe<'a> {
     }
 
     /// The GPM engine's probe-answer policy (the rider's offer on the
-    /// walk and the materialized rows' answer): the deferred element
-    /// predicates (the row-completion sweep the materializing path's
-    /// callers apply to its candidates), then the residual pass (the
-    /// body's WHERE on the completed row — the walk applied its ready
-    /// conjuncts at the binding points, this pass covers the rest),
-    /// then the answer core; the first accept sets the halt cell, the
-    /// caller's verdict.
+    /// walk and the materialized rows' answer): the residual pass at the
+    /// current pattern's completion (pruning non-raising false conjuncts
+    /// and deferring raising ones on earlier comma patterns), then the
+    /// answer core; once every pattern in the `EXISTS` clause has bound,
+    /// `exists_probe::seek` runs the full inline-predicate and residual
+    /// completion check over all patterns before accepting.
     pub(crate) fn accept_row(
         &self,
         graph: &ExecGraph<'_>,
@@ -168,19 +212,9 @@ impl<'a> PathProbe<'a> {
         used: UsedSet,
         residual: &Residual<'_>,
         params: &BTreeMap<String, Value>,
-        cypher_version: Option<u32>,
     ) -> Result<bool> {
-        if !inline_predicates_ok(
-            graph,
-            std::slice::from_ref(self.pattern),
-            &row,
-            params,
-            cypher_version,
-        )? {
-            return Ok(false);
-        }
-        let accepted = residual_ok(graph, &row, params, cypher_version, residual)?
-            && self.accept_core(row, used)?;
+        let accepted =
+            residual_ok(graph, &row, params, residual)? && self.accept_core(row, used)?;
         Ok(accepted)
     }
 }
@@ -205,6 +239,13 @@ impl BindingSink for &PathProbe<'_> {
     fn halted(&self) -> bool {
         self.halt.get()
     }
+
+    fn scan_caps(&self) -> ScanCaps<'_> {
+        ScanCaps {
+            plain_want: Some(1),
+            ..ScanCaps::default()
+        }
+    }
 }
 
 /// The rider a one-path match carries beside its tail — one enum, one
@@ -213,9 +254,14 @@ impl BindingSink for &PathProbe<'_> {
 /// verdict cell). One argument, not two independent nullable modes —
 /// the invalid both-present combination is unrepresentable, and the
 /// halt cell derives from the rider.
+/// Streaming row consumer riding a one-path match: called with each matched
+/// `(Row, UsedSet)`; returns `Ok(true)` to halt the walk early.
+pub(crate) type StreamRiderFn<'cap> = &'cap mut (dyn FnMut(Row, UsedSet) -> Result<bool> + 'cap);
+
 pub(crate) enum Rider<'a, 'cap> {
     Cap(&'cap mut MatchCap<'a>),
     Probe(&'a PathProbe<'a>),
+    Stream(StreamRiderFn<'cap>),
 }
 
 /// The classic walk's sink for whatever rides the one-path match — the
@@ -230,6 +276,10 @@ pub(crate) enum Rider<'a, 'cap> {
 pub(crate) enum PathSink<'out, 'cap, 'data, 'tail> {
     Probe(&'data PathProbe<'data>),
     Collect(CollectSink<'out, 'cap, 'data, 'tail>),
+    Stream {
+        sink: StreamRiderFn<'cap>,
+        halt: bool,
+    },
 }
 
 impl<'out, 'cap, 'data, 'tail> PathSink<'out, 'cap, 'data, 'tail> {
@@ -243,6 +293,10 @@ impl<'out, 'cap, 'data, 'tail> PathSink<'out, 'cap, 'data, 'tail> {
         match rider {
             Some(Rider::Probe(probe)) => PathSink::Probe(probe),
             Some(Rider::Cap(cap)) => PathSink::Collect(collect_sink(out, Some(cap), tail)),
+            Some(Rider::Stream(sink)) => PathSink::Stream {
+                sink: &mut **sink,
+                halt: false,
+            },
             None => PathSink::Collect(collect_sink(out, None, tail)),
         }
     }
@@ -269,6 +323,12 @@ impl BindingSink for PathSink<'_, '_, '_, '_> {
         match self {
             PathSink::Probe(probe) => probe.offer(graph, row, used),
             PathSink::Collect(sink) => sink.offer(graph, row, used),
+            PathSink::Stream { sink, halt } => {
+                if sink(row, used.to_set())? {
+                    *halt = true;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -276,6 +336,22 @@ impl BindingSink for PathSink<'_, '_, '_, '_> {
         match self {
             PathSink::Probe(probe) => probe.halted(),
             PathSink::Collect(sink) => sink.halted(),
+            PathSink::Stream { halt, .. } => *halt,
+        }
+    }
+
+    fn scan_caps(&self) -> ScanCaps<'_> {
+        match self {
+            PathSink::Probe(probe) => probe.scan_caps(),
+            PathSink::Collect(sink) => sink.scan_caps(),
+            PathSink::Stream { .. } => ScanCaps::default(),
+        }
+    }
+
+    fn node_window_basis(&self) -> Option<OrderBasis> {
+        match self {
+            PathSink::Collect(sink) => sink.node_window_basis(),
+            PathSink::Probe(_) | PathSink::Stream { .. } => None,
         }
     }
 }
@@ -317,9 +393,7 @@ mod tests {
     #[test]
     fn finished_offers_drop_the_carried_rels() {
         // LABS-822: a finish tail's offers arrive with their used-sets
-        // dropped — the offered rels are not carried. (The
-        // shared-empty representation those drops read is the
-        // implementation's own cost story, in `UsedSet::default`.)
+        // dropped — the offered rels are not carried.
         let sets = offered_sets(MatchTail::Finish { reduce: None }, &[&[1, 2], &[3]]);
         assert_eq!(sets.len(), 2);
         assert!(sets.iter().all(|used| used.is_empty()));

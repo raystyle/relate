@@ -43,7 +43,8 @@ use relate::{Database, DurabilityMode, Error, OpenOptions, Result, Value};
 use relate_test_support::sampling::process_rss_bytes;
 use serde::{Deserialize, Serialize};
 
-use crate::loadtest::{scalar, unix_ms};
+use crate::harness::scalar;
+use crate::loadtest::unix_ms;
 use crate::report::{LatencyNs, Rank};
 use relate_test_support::profiler::{sample, DEFAULT_FREQUENCY};
 
@@ -697,6 +698,14 @@ fn measure(
     // moved into the fault only on that arm, so the success path still
     // owns it for the return.
     let post = (|| -> Result<(i64, u64)> {
+        // Untimed, after the loop: the final graph is the op's defined
+        // answer (ADR-1010). A wrong graph fails the entry.
+        // A repetition whose timed statement already failed reports that
+        // error; its graph is not the op's answer, so auditing it would
+        // replace the real error with a misleading one.
+        if reps.errors == 0 {
+            audit::audit(&mut conn, op, size, reps.nodes_before)?;
+        }
         let nodes_after = scalar(&mut conn, "MATCH (n) RETURN count(n) AS n")?;
         let (logical_used_bytes, _) = db.memory_usage()?;
         Ok((nodes_after, logical_used_bytes))
@@ -750,6 +759,8 @@ pub fn write_report(path: &Path, report: &BulkReport) -> Result<()> {
 pub fn run_bulk(cfg: &BulkConfig) -> Result<BulkReport> {
     run(cfg)
 }
+
+mod audit;
 
 #[cfg(test)]
 mod tests;

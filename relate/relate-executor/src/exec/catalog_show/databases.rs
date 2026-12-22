@@ -1,105 +1,18 @@
-//! `SHOW DATABASES` and `SHOW`/`TERMINATE TRANSACTIONS` row producers.
+//! `SHOW DATABASES` row producer.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use relate_core::{Error, Result, Value};
 use relate_parser::{DatabaseFilter, SchemaName};
 
-use crate::ctx::QueryCtx;
-use crate::eval::eval;
 use crate::overlay::ExecGraph;
 use crate::row::Row;
 
-use super::super::catalog::catalog_row;
-
-pub(crate) fn show_transactions_rows(
-    graph: &ExecGraph<'_>,
-    c: &relate_parser::ShowTransactionsClause,
-    rows: &[Row],
-    params: &BTreeMap<String, Value>,
-    qctx: QueryCtx<'_>,
-) -> Result<Vec<Row>> {
-    Ok({
-        let txid = "neo4j-transaction-1".to_string();
-        let mut found = c.ids.is_empty();
-        for expr in &c.ids {
-            let expr = relate_front::lower_expr(expr)?;
-            for row in rows {
-                let value = eval(graph, row, &expr, params, qctx.cypher_version)?;
-                if value.is_null() && qctx.is_cypher5() {
-                    return Err(Error::invalid_argument_type(
-                        "transaction id must be STRING or LIST<STRING>",
-                    ));
-                }
-                found |= match value {
-                    Value::String(ref s) => **s == *txid,
-                    Value::List(ref xs) => xs
-                        .iter()
-                        .any(|v| matches!(v, Value::String(s) if **s == *txid)),
-                    _ => false,
-                };
-            }
-        }
-        if found {
-            vec![catalog_row([
-                ("transactionId", Value::String(txid.into())),
-                ("currentQuery", Value::String(qctx.query_text.into())),
-                ("database", Value::String("neo4j".into())),
-            ])]
-        } else {
-            Vec::new()
-        }
-    })
-}
-
-pub(crate) fn terminate_transactions_rows(
-    graph: &ExecGraph<'_>,
-    c: &relate_parser::TerminateTransactionsClause,
-    rows: &[Row],
-    params: &BTreeMap<String, Value>,
-    qctx: QueryCtx<'_>,
-) -> Result<Vec<Row>> {
-    Ok({
-        let mut out = Vec::new();
-        for expr in &c.ids {
-            let expr = relate_front::lower_expr(expr)?;
-            for outer in rows {
-                let values = match eval(graph, outer, &expr, params, qctx.cypher_version)? {
-                    Value::Null if qctx.is_cypher5() => {
-                        return Err(Error::invalid_argument_type(
-                            "transaction id must be STRING or LIST<STRING>",
-                        ))
-                    }
-                    Value::List(v) => v,
-                    v => Arc::new(vec![v]),
-                };
-                for value in values.iter() {
-                    let id = match value {
-                        Value::String(_) => value.clone(),
-                        _ => Value::Null,
-                    };
-                    if !out
-                        .iter()
-                        .any(|r: &Row| r.get("transactionId") == Some(&id))
-                    {
-                        out.push(catalog_row([
-                            ("transactionId", id),
-                            ("username", Value::Null),
-                            ("message", Value::String("Transaction not found.".into())),
-                        ]));
-                    }
-                }
-            }
-        }
-        out
-    })
-}
+use super::super::catalog::{catalog_row, optional_string_cell};
 
 /// Which fixed namespaces `SHOW DATABASES` may emit: every one, exactly
-/// one, or none (a null name parameter off Cypher 5, or a name no fixed
-/// namespace carries — `Namespace::parse` already matches
-/// case-insensitively).
+/// one, or none (a null name parameter, or a name no fixed namespace
+/// carries — `Namespace::parse` already matches case-insensitively).
 #[derive(Clone, Copy)]
 enum NamespaceFilter {
     All,
@@ -131,7 +44,6 @@ pub(crate) fn show_databases_rows(
     graph: &ExecGraph<'_>,
     c: &relate_parser::ShowDatabasesClause,
     params: &BTreeMap<String, Value>,
-    qctx: QueryCtx<'_>,
 ) -> Result<Vec<Row>> {
     Ok({
         let state = graph.show_schema()?;
@@ -146,94 +58,115 @@ pub(crate) fn show_databases_rows(
             DatabaseFilter::Named(SchemaName::Parameter(p)) => match params.get(p) {
                 None => return Err(Error::parameters_missing([p.as_str()])),
                 Some(Value::String(name)) => NamespaceFilter::named(name),
-                Some(Value::Null) if qctx.is_cypher5() => {
-                    return Err(Error::invalid_argument_type("database name must be STRING"))
-                }
                 Some(Value::Null) => NamespaceFilter::NoMatch,
-                _ => return Err(Error::invalid_argument_type("database name must be STRING")),
+                // Neo4j's `ArgumentError` class, not a runtime type error.
+                Some(other) => {
+                    return Err(Error::argument_error(format!(
+                        "Expected parameter ${p} to have type String but was {}",
+                        other.pretty_print()
+                    )))
+                }
             },
         };
-        // ADR-0116 §1/§6: exactly the three fixed namespaces; an unknown
-        // name returns no rows. The stored `defaultLanguage` comes from the
-        // store-level databases catalog (ADR-0116 §8/§10; `CYPHER 25`
-        // default).
-        relate_core::Namespace::ALL
-            .iter()
-            .filter(|ns| wanted.admits(**ns))
+        // ADR-0116 §1/§6: the fixed namespaces, an unknown name returning
+        // no rows; the stored `defaultLanguage` comes from the store-level
+        // databases catalog (ADR-0116 §8/§10; `CYPHER 25` default).
+        // ADR-0830: only listed namespaces — a hidden one (today
+        // `system_ontologies`) is omitted, so the listing is CE's exact two
+        // rows, and the named filter finds nothing for it, exactly as for
+        // an unknown name (`Namespace::parse` does not resolve it). The
+        // durable catalog entry is untouched.
+        let address = optional_string_cell(graph.advertised_address());
+        // `DatabasesCatalog::default`/`sanitize` guarantee an entry for
+        // every fixed namespace, so indexing cannot miss.
+        relate_core::Namespace::listed_forms()
+            .filter(|ns| wanted.admits(ns.namespace()))
             .map(|ns| {
-                let name = ns.as_str();
-                // `DatabasesCatalog::default`/`sanitize` guarantee an
-                // entry for every fixed namespace, so indexing cannot miss.
-                let language = state.databases[ns].default_language;
-                // ADR-0142: the topology/status columns carry fixed
-                // Browser-compatible constants, not live status — Relate
-                // is a single-node embedded engine, so every namespace is
-                // always online/primary. `default`/`home` are true only for
-                // `neo4j` (ADR-0116). Column order matches relate-front's
-                // DEFAULT_DATABASE_COLUMNS so `YIELD *` exposes the Neo4j
-                // ordering. ADR-0142: `address` is the constant
-                // `localhost:7687` — Neo4j Desktop builds the instance id
-                // `name@address` and rejects an empty address; the value is
-                // a display placeholder correct for the default Bolt bind.
-                let is_neo4j = matches!(ns, relate_core::Namespace::Neo4j);
-                catalog_row([
-                    ("name", Value::String(name.into())),
-                    (
-                        "type",
-                        Value::String(
-                            if matches!(ns, relate_core::Namespace::System) {
-                                "system"
-                            } else {
-                                "standard"
-                            }
-                            .into(),
-                        ),
-                    ),
-                    ("aliases", Value::List(Vec::new().into())),
-                    (
-                        "access",
-                        Value::String(
-                            if ns.is_read_only() {
-                                "read-only"
-                            } else {
-                                "read-write"
-                            }
-                            .into(),
-                        ),
-                    ),
-                    ("address", Value::String("localhost:7687".into())),
-                    ("role", Value::String("primary".into())),
-                    ("writer", Value::Bool(true)),
-                    ("requestedStatus", Value::String("online".into())),
-                    ("currentStatus", Value::String("online".into())),
-                    ("statusMessage", Value::String("".into())),
-                    ("default", Value::Bool(is_neo4j)),
-                    ("home", Value::Bool(is_neo4j)),
-                    ("constituents", Value::List(Vec::new().into())),
-                    (
-                        "creationTime",
-                        Value::Temporal(relate_core::Temporal::DateTime {
-                            utc: chrono::Utc::now().naive_utc() - chrono::Duration::hours(1),
-                            offset: 0,
-                            zone: None,
-                        }),
-                    ),
-                    (
-                        "lastStartTime",
-                        Value::Temporal(relate_core::Temporal::DateTime {
-                            utc: chrono::Utc::now().naive_utc() - chrono::Duration::minutes(30),
-                            offset: 0,
-                            zone: None,
-                        }),
-                    ),
-                    ("lastStopTime", Value::Null),
-                    ("store", Value::String("relate-native-1.0".into())),
-                    (
-                        "defaultLanguage",
-                        Value::String(format!("CYPHER {language}").into()),
-                    ),
-                ])
+                let language = state.databases[&ns.namespace()].default_language;
+                database_row(ns, language, &address)
             })
             .collect()
     })
+}
+
+/// One `SHOW DATABASES` row for a listed namespace — a hidden one cannot
+/// reach here by type (ADR-0830): `language` is its stored
+/// `defaultLanguage` (the store-level databases catalog), `address` the
+/// serving surface's advertised address cell.
+fn database_row(ns: relate_core::ListedNamespace, language: u32, address: &Value) -> Row {
+    let name = ns.namespace().as_str();
+    // ADR-0142: the topology/status columns carry fixed
+    // Browser-compatible constants, not live status — Relate
+    // is a single-node embedded engine, so every namespace is
+    // always online/primary. `default`/`home` are true only for
+    // `neo4j` (ADR-0116). Column order matches relate-front's
+    // DEFAULT_DATABASE_COLUMNS so `YIELD *` exposes the Neo4j
+    // ordering. ADR-0729 (superseding ADR-0142's constant):
+    // `address` is the bound address of the serving surface, or
+    // null for the embedded engine — Desktop and Browser reach
+    // a store only over Bolt/HTTP, where the address is set.
+    // The row's namespace facts, decided once: the `type` label and
+    // whether it is the default/home database.
+    let (kind, is_default) = match ns {
+        relate_core::ListedNamespace::Neo4j => ("standard", true),
+        relate_core::ListedNamespace::System => ("system", false),
+    };
+    catalog_row([
+        ("name", Value::String(name.into())),
+        ("type", Value::String(kind.into())),
+        ("aliases", Value::List(Vec::new().into())),
+        // Every listed namespace is read-write (ADR-0830: the
+        // one read-only namespace is hidden).
+        ("access", Value::String("read-write".into())),
+        ("address", address.clone()),
+        ("role", Value::String("primary".into())),
+        ("writer", Value::Bool(true)),
+        ("requestedStatus", Value::String("online".into())),
+        ("currentStatus", Value::String("online".into())),
+        ("statusMessage", Value::String("".into())),
+        ("default", Value::Bool(is_default)),
+        ("home", Value::Bool(is_default)),
+        ("constituents", Value::List(Vec::new().into())),
+        ("databaseID", Value::String(name.into())),
+        (
+            "serverID",
+            Value::String(crate::exec::procedure_rows::DBMS_INFO_ID.into()),
+        ),
+        (
+            "creationTime",
+            Value::temporal(relate_core::Temporal::DateTime {
+                utc: chrono::Utc::now().naive_utc() - chrono::Duration::hours(1),
+                offset: 0,
+                zone: None,
+            }),
+        ),
+        (
+            "lastStartTime",
+            Value::temporal(relate_core::Temporal::DateTime {
+                utc: chrono::Utc::now().naive_utc() - chrono::Duration::minutes(30),
+                offset: 0,
+                zone: None,
+            }),
+        ),
+        ("lastStopTime", Value::Null),
+        ("store", Value::String("relate-native-1.0".into())),
+        // The verbose id and polled columns (ADR-0142's
+        // constant-column policy): the engine has no instance
+        // identity or replication, so `databaseID` is the
+        // `db.info().id` value (the namespace name), `serverID`
+        // the `dbms.info().id` value, and the polled columns
+        // the single-primary standalone truth — no lag, no
+        // tracked transaction id, one primary, no secondaries,
+        // no requested topology.
+        ("lastCommittedTxn", Value::Null),
+        ("replicationLag", Value::Int(0)),
+        ("currentPrimariesCount", Value::Int(1)),
+        ("currentSecondariesCount", Value::Int(0)),
+        ("requestedPrimariesCount", Value::Null),
+        ("requestedSecondariesCount", Value::Null),
+        (
+            "defaultLanguage",
+            Value::String(format!("CYPHER {language}").into()),
+        ),
+    ])
 }

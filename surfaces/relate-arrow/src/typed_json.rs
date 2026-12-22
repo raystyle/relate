@@ -99,13 +99,15 @@ fn encode_value(value: &CypherValue, path: &str) -> Result<Value, ArrowError> {
                 "relationships": relationships.iter().enumerate().map(|(i, relationship)| encode_value(relationship, &format!("{path}.relationships[{i}]"))).collect::<Result<Vec<_>, _>>()?,
             })
         }
-        CypherValue::Vector { dim, .. } if i32::try_from(*dim).is_err() => {
-            return Err(invalid(format!(
-                "{path}.dim: vector dimension {dim} exceeds i32"
-            )));
-        }
+        // The `FixedSizeList` i32 dimension ceiling is the Arrow column
+        // path's own rule (`check_vector_child_budget`), not a shape of
+        // the typed-json value — the Vector family takes the same single
+        // model-delegation arm as Point/Geometry/the temporals.
         // The model owns every persistence payload shape; Arrow owns only the
         // typed envelope and graph-member recursion around these values.
+        // A UUID joins the delegation arm: the model's `__type: "uuid"`
+        // payload under the `UUID` envelope tag (ADR-0747); a byte array
+        // likewise, the `bytes` payload under the `BINARY` tag (ADR-0915).
         CypherValue::Point(_)
         | CypherValue::Geometry(_)
         | CypherValue::Vector { .. }
@@ -113,14 +115,29 @@ fn encode_value(value: &CypherValue, path: &str) -> Result<Value, ArrowError> {
         | CypherValue::Time(..)
         | CypherValue::DateTime(..)
         | CypherValue::LocalDateTime(_)
-        | CypherValue::Duration(_) => {
+        | CypherValue::Duration(_)
+        | CypherValue::Uuid(_)
+        | CypherValue::Bytes(_) => {
             cypher_value_to_json(value).map_err(|e| model_error_at(path, e))?
         }
     };
     Ok(json!({
-        "type": if matches!(value, CypherValue::Geometry(_)) { "GEOMETRY" } else { value.type_name() },
+        "type": envelope_tag(value),
         "value": payload,
     }))
+}
+
+/// The envelope tag a value's typed-json-v1 cell carries: the model's
+/// `type_name` spellings with this format's one deviation — a Geometry
+/// tags `GEOMETRY` (its type-name spelling names the family, not the
+/// concrete kind). The one derivation the envelope writer and the decode
+/// validity check share, so the tag↔variant pairing is spelled once
+/// (ADR-0747).
+fn envelope_tag(v: &CypherValue) -> &'static str {
+    match v {
+        CypherValue::Geometry(_) => "GEOMETRY",
+        _ => v.type_name(),
+    }
 }
 
 /// Decode a marked typed-json-v1 cell. Unmarked strings never come here.
@@ -190,25 +207,10 @@ fn decode_value(v: &Value) -> Result<CypherValue, ArrowError> {
             .ok_or_else(|| ArrowError::ParseError(format!("invalid {tag} integer")))
     };
     let value = match tag {
-        "NULL" if payload.is_null() => CypherValue::Null,
-        "BOOLEAN" => CypherValue::Bool(
-            payload
-                .as_bool()
-                .ok_or_else(|| ArrowError::ParseError("invalid BOOLEAN".into()))?,
-        ),
-        "INTEGER" => CypherValue::Int(int(payload)?),
-        "FLOAT" => CypherValue::Float(
-            payload
-                .as_f64()
-                .filter(|v| v.is_finite())
-                .ok_or_else(|| ArrowError::ParseError("invalid FLOAT".into()))?,
-        ),
-        "STRING" => CypherValue::Str(
-            payload
-                .as_str()
-                .ok_or_else(|| ArrowError::ParseError("invalid STRING".into()))?
-                .to_owned(),
-        ),
+        "NULL" => match payload {
+            Value::Null => CypherValue::Null,
+            _ => return Err(ArrowError::ParseError("invalid NULL payload".into())),
+        },
         "LIST" => CypherValue::List(
             payload
                 .as_array()
@@ -278,30 +280,19 @@ fn decode_value(v: &Value) -> Result<CypherValue, ArrowError> {
                 relationships,
             }
         }
-        "DATE" | "TIME" | "DATE_TIME" | "LOCAL_DATE_TIME" | "DURATION" | "POINT" | "GEOMETRY"
-        | "VECTOR" => {
+        // The typed family: the model decodes the payload, and the
+        // envelope's own tag derivation validates the pairing — one
+        // table (see [`envelope_tag`]), no re-listed tag↔variant match
+        // beside it. A tag the model does not know decodes as a user map
+        // and fails the pairing check above — one refusal for every
+        // unknown or invalid spelling.
+        _ => {
             let decoded = try_json_to_cypher_value_v2(payload)
                 .map_err(|e| ArrowError::ParseError(e.to_string()))?;
-            let valid = matches!(
-                (&decoded, tag),
-                (CypherValue::Date(_), "DATE")
-                    | (CypherValue::Time(..), "TIME")
-                    | (CypherValue::DateTime(..), "DATE_TIME")
-                    | (CypherValue::LocalDateTime(_), "LOCAL_DATE_TIME")
-                    | (CypherValue::Duration(_), "DURATION")
-                    | (CypherValue::Point(_), "POINT")
-                    | (CypherValue::Geometry(_), "GEOMETRY")
-                    | (CypherValue::Vector { .. }, "VECTOR")
-            );
-            if !valid {
+            if envelope_tag(&decoded) != tag {
                 return Err(ArrowError::ParseError(format!("invalid {tag} payload")));
             }
             decoded
-        }
-        _ => {
-            return Err(ArrowError::ParseError(format!(
-                "unknown or invalid typed value: {tag}"
-            )))
         }
     };
     Ok(value)

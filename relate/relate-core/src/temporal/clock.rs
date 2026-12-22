@@ -3,19 +3,19 @@
 //! `{timezone: …}` map reading, and the per-statement clock pin every
 //! `date()` / `time()` / `now()` reading shares.
 //!
-//! The engine pins one instant per statement ([`QueryClockGuard`]) and keeps
-//! no longer-lived transaction clock, so [`ClockMode::Transaction`] reads
-//! that same pinned instant while [`ClockMode::Realtime`] reads the wall
-//! clock at each call.
-
-use std::collections::BTreeMap;
+//! The engine pins one instant per statement ([`QueryClockGuard`]) and, for an
+//! explicit transaction, one instant at `BEGIN` ([`TransactionClock`]) that
+//! every statement of the transaction carries. [`ClockMode::Transaction`]
+//! reads the transaction instant, [`ClockMode::Statement`] the statement's
+//! own, and [`ClockMode::Realtime`] the wall clock at each call. An
+//! autocommit statement is its own transaction, so both read the one pin.
 
 use chrono::{Local, NaiveDateTime, Offset, TimeZone, Utc};
 
 use crate::{Error, Result, Value};
 
 use super::zone::{add_offset, offset_for_zone, offset_from_map, IanaAt, ResolvedZone};
-use super::Temporal;
+use super::{Temporal, TemporalKind};
 
 /// One of the five temporal kinds whose constructor has clock-access
 /// spellings. The typed vocabulary behind [`clock_access`], so no reader
@@ -55,6 +55,32 @@ impl ClockKind {
         super::lookup(Self::TABLE, name)
     }
 
+    /// [`ClockKind::from_name`] over any ASCII casing, without allocating —
+    /// the one case-insensitive table walk
+    /// ([`super::lookup_ignore_case`]), shared with the temporal-returning
+    /// builtin classification.
+    pub(super) fn from_name_ignore_case(name: &str) -> Option<Self> {
+        super::lookup_ignore_case(Self::TABLE, name)
+    }
+
+    /// The temporal kind this clock kind's values carry — the one
+    /// kind mapping every name classifier over clock kinds reads (the
+    /// constructor vocabulary's `constructor_kind` and the
+    /// temporal-returning builtin classification
+    /// [`super::builtin_returns`] both classify through it), so no two
+    /// classifiers can name different kinds for one spelling. The
+    /// exhaustive, wildcard-free `match` keeps a new `ClockKind` variant
+    /// from passing unnamed.
+    pub(super) fn temporal_kind(self) -> TemporalKind {
+        match self {
+            ClockKind::Date => TemporalKind::Date,
+            ClockKind::Time => TemporalKind::Time,
+            ClockKind::LocalTime => TemporalKind::LocalTime,
+            ClockKind::DateTime => TemporalKind::DateTime,
+            ClockKind::LocalDateTime => TemporalKind::LocalDateTime,
+        }
+    }
+
     /// Whether the kind carries a calendar date. The capability model the
     /// field policy (`accepts` and its guards) and the component readers both
     /// read, so a kind's parts are stated once.
@@ -83,9 +109,28 @@ impl ClockKind {
         matches!(self, ClockKind::DateTime)
     }
 
+    /// The noun the reference engine words a null `time` map key's
+    /// rejection with (`Cannot construct time from: NO_VALUE`, `Cannot
+    /// construct local time from: NO_VALUE`). `None` for the kinds whose
+    /// own time source is the plain `time`.
+    pub(super) fn null_time_noun(self) -> Option<&'static str> {
+        match self {
+            ClockKind::DateTime => Some("time"),
+            ClockKind::LocalDateTime => Some("local time"),
+            ClockKind::Date | ClockKind::Time | ClockKind::LocalTime => None,
+        }
+    }
+
     /// Whether the kind carries both halves (the `datetime` source field).
     pub(super) fn has_date_and_time(self) -> bool {
         self.has_date() && self.has_time()
+    }
+
+    /// Every clock kind, in table order — the one enumeration of the kind
+    /// vocabulary; a kind's spelling always comes from [`ClockKind::name`],
+    /// never a second copy.
+    pub fn all() -> impl Iterator<Item = ClockKind> {
+        Self::TABLE.iter().map(|(_, kind)| *kind)
     }
 }
 
@@ -175,12 +220,14 @@ pub const CLOCK_SPELLINGS: &[(&str, ClockKind, ClockMode)] = &[
 ];
 
 /// The kind and mode a `<kind>.<mode>` spelling names, or `None` for every
-/// other name. Case insensitive, like every Cypher function name.
+/// other name. Case insensitive, like every Cypher function name — and
+/// allocation-free, the one table search every case-insensitive reader of
+/// the spellings shares (the temporal-returning builtin classification
+/// included), so the match predicate is stated once.
 pub fn clock_access(name: &str) -> Option<(ClockKind, ClockMode)> {
-    let lower = name.to_ascii_lowercase();
     CLOCK_SPELLINGS
         .iter()
-        .find(|(spelling, _, _)| *spelling == lower)
+        .find(|(spelling, _, _)| spelling.eq_ignore_ascii_case(name))
         .map(|(_, kind, mode)| (*kind, *mode))
 }
 
@@ -282,11 +329,11 @@ pub(super) fn clock_temporal(
     })
 }
 
-/// The clock-reading map form: the current instant (transaction clock) read
+/// The clock-reading map form: the current instant (statement clock) read
 /// in the map's `timezone`. A present but non-string timezone is
 /// [`offset_from_map`]'s typed rejection, never a silent UTC reading.
-pub(super) fn clock_from_map(kind: ClockKind, m: &BTreeMap<String, Value>) -> Result<Temporal> {
-    let reading = clock_reading(ClockMode::Transaction);
+pub(super) fn clock_from_map(kind: ClockKind, m: &crate::value::ValueMap) -> Result<Temporal> {
+    let reading = clock_reading(ClockMode::Statement);
     let resolved = offset_from_map(m, IanaAt::Utc(reading.utc))?;
     clock_temporal(kind, reading.utc, resolved)
 }
@@ -294,12 +341,12 @@ pub(super) fn clock_from_map(kind: ClockKind, m: &BTreeMap<String, Value>) -> Re
 /// The clock-access form (`date.transaction('Europe/Paris')`, …): its one
 /// argument is a timezone, never a value, so it resolves through the zone
 /// table at the accessor's own instant. Arity is the dispatcher's contract;
-/// the one argument here is either a null, a timezone, or the invalid call
-/// signature (syntax class).
+/// the one argument here is either a null, a timezone, or the call's own
+/// failure — the ProcedureCallFailed class, 42001.
 pub fn construct_clock(kind: ClockKind, mode: ClockMode, arg: Option<&Value>) -> Result<Value> {
     let reading = clock_reading(mode);
     match arg {
-        None => Ok(Value::Temporal(clock_temporal(
+        None => Ok(Value::temporal(clock_temporal(
             kind,
             reading.utc,
             default_zone(kind, reading),
@@ -307,28 +354,64 @@ pub fn construct_clock(kind: ClockKind, mode: ClockMode, arg: Option<&Value>) ->
         Some(Value::Null) => Ok(Value::Null),
         Some(Value::String(zone)) => {
             let resolved = offset_for_zone(zone, IanaAt::Utc(reading.utc))?;
-            Ok(Value::Temporal(clock_temporal(
+            Ok(Value::temporal(clock_temporal(
                 kind,
                 reading.utc,
                 resolved,
             )?))
         }
-        Some(_) => Err(Error::syntax(format!(
+        // Live reports the non-string timezone argument as the call's own
+        // failure — ProcedureCallFailed under 42001 (probed 2026-11-20 on
+        // 2026.10.1: date.realtime(123)).
+        Some(_) => Err(Error::procedure_call(format!(
             "Invalid call signature: {}() takes a timezone STRING",
             clock_spelling(kind, mode)
         ))),
     }
 }
 
+/// The instants the running statement reads. In autocommit mode, one instant is
+/// sampled lazily on first read and shared between statement and transaction
+/// accessors. In an explicit transaction, `transaction` is pinned at `BEGIN`
+/// and `statement` is sampled lazily on first read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pins {
+    Autocommit {
+        statement: Option<ClockReading>,
+    },
+    Explicit {
+        statement: Option<ClockReading>,
+        transaction: ClockReading,
+    },
+}
+
 thread_local! {
-    static PINNED: std::cell::Cell<Option<ClockReading>> =
-        const { std::cell::Cell::new(None) };
+    static PINS: std::cell::Cell<Option<Pins>> = const { std::cell::Cell::new(None) };
+}
+
+/// The instant an explicit transaction began at, captured once at `BEGIN`
+/// and handed to every statement run in it ([`QueryClockGuard::within`]),
+/// so `<kind>.transaction()` reads one instant for the whole transaction
+/// while `<kind>.statement()` still moves with each statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransactionClock(ClockReading);
+
+impl TransactionClock {
+    /// Samples the wall clock as the transaction's instant.
+    pub fn begin() -> Self {
+        Self(ClockReading::wall_clock())
+    }
+
+    /// The UTC instant in nanoseconds since UNIX epoch.
+    pub fn epoch_nanos(&self) -> i128 {
+        super::utc_epoch_nanos(self.0.utc)
+    }
 }
 
 /// Pins `date()` / `datetime()` / `time()` to one instant for a statement,
-/// restoring the previous pin when it drops.
+/// restoring the previous pins when it drops.
 pub struct QueryClockGuard {
-    previous: Option<ClockReading>,
+    previous: Option<Pins>,
 }
 
 impl Default for QueryClockGuard {
@@ -338,14 +421,27 @@ impl Default for QueryClockGuard {
 }
 
 impl QueryClockGuard {
+    /// An autocommit statement: its own instant is also its transaction's.
     pub fn new() -> Self {
-        Self::install(ClockReading::wall_clock())
+        Self::within(None)
     }
 
-    /// Installs `reading` for the guard's lifetime, keeping the previous pin
-    /// so a nested guard restores the outer statement's instant.
-    fn install(reading: ClockReading) -> Self {
-        let previous = PINNED.with(|c| c.replace(Some(reading)));
+    /// A statement of `transaction` (`None` = autocommit): a fresh statement
+    /// instant, and the transaction's instant when it has one.
+    pub fn within(transaction: Option<TransactionClock>) -> Self {
+        Self::install(match transaction {
+            Some(tx) => Pins::Explicit {
+                statement: None,
+                transaction: tx.0,
+            },
+            None => Pins::Autocommit { statement: None },
+        })
+    }
+
+    /// Installs the pins for the guard's lifetime, keeping the previous ones
+    /// so a nested guard restores the outer statement's instants.
+    fn install(pins: Pins) -> Self {
+        let previous = PINS.with(|c| c.replace(Some(pins)));
         Self { previous }
     }
 }
@@ -355,13 +451,25 @@ impl QueryClockGuard {
     /// Test seam: pins the statement clock to `utc` with host local offset
     /// `local_offset`.
     pub fn pinned_at(utc: NaiveDateTime, local_offset: i32) -> Self {
-        Self::install(ClockReading::pinned(utc, local_offset))
+        let reading = ClockReading::pinned(utc, local_offset);
+        Self::install(Pins::Autocommit {
+            statement: Some(reading),
+        })
+    }
+
+    /// Test seam: a statement pinned at `statement` inside a transaction
+    /// that began at `transaction`, both at host local offset 0.
+    pub fn pinned_in_transaction(statement: NaiveDateTime, transaction: NaiveDateTime) -> Self {
+        Self::install(Pins::Explicit {
+            statement: Some(ClockReading::pinned(statement, 0)),
+            transaction: ClockReading::pinned(transaction, 0),
+        })
     }
 }
 
 impl Drop for QueryClockGuard {
     fn drop(&mut self) {
-        PINNED.with(|c| c.set(self.previous));
+        PINS.with(|c| c.set(self.previous));
     }
 }
 
@@ -374,18 +482,50 @@ fn unpinned_reading() -> ClockReading {
     ClockReading::wall_clock()
 }
 
-fn pinned() -> ClockReading {
-    PINNED.with(|c| c.get()).unwrap_or_else(unpinned_reading)
-}
-
-/// The observation `mode` names: the pinned statement instant for
-/// [`ClockMode::Transaction`] and [`ClockMode::Statement`], the live wall
-/// clock for [`ClockMode::Realtime`].
+/// The observation `mode` names: the transaction's instant for
+/// [`ClockMode::Transaction`] (the statement's own pin outside an explicit
+/// transaction), the pinned statement instant for [`ClockMode::Statement`],
+/// the live wall clock for [`ClockMode::Realtime`].
 fn clock_reading(mode: ClockMode) -> ClockReading {
     match mode {
-        ClockMode::Transaction | ClockMode::Statement => pinned(),
         ClockMode::Realtime => ClockReading::wall_clock(),
+        ClockMode::Statement => pinned_statement(),
+        ClockMode::Transaction => pinned_transaction(),
     }
+}
+
+fn pinned_statement() -> ClockReading {
+    PINS.with(|c| match c.get() {
+        None => unpinned_reading(),
+        Some(
+            Pins::Autocommit { statement: Some(r) }
+            | Pins::Explicit {
+                statement: Some(r), ..
+            },
+        ) => r,
+        Some(mut pins) => {
+            let r = ClockReading::wall_clock();
+            match &mut pins {
+                Pins::Autocommit { statement } | Pins::Explicit { statement, .. } => {
+                    *statement = Some(r);
+                }
+            }
+            c.set(Some(pins));
+            r
+        }
+    })
+}
+
+fn pinned_transaction() -> ClockReading {
+    PINS.with(|c| match c.get() {
+        Some(Pins::Explicit { transaction, .. }) => transaction,
+        Some(Pins::Autocommit { .. }) => pinned_statement(),
+        None => unpinned_reading(),
+    })
+}
+
+fn pinned() -> ClockReading {
+    pinned_statement()
 }
 
 /// The pinned clock's value of a kind — the production paths' shared body
@@ -434,4 +574,112 @@ pub(super) fn now_time() -> Temporal {
 /// constructing a `Temporal` (the `time` truncate boundary).
 pub fn now_utc_dt() -> NaiveDateTime {
     pinned().utc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn autocommit_guard_samples_lazily_and_shares_pin_both_orders() {
+        // Order 1: Statement read first, then Transaction read
+        {
+            let _guard = QueryClockGuard::new();
+            assert_eq!(
+                PINS.with(|c| c.get()),
+                Some(Pins::Autocommit { statement: None })
+            );
+            let stmt = clock_reading(ClockMode::Statement);
+            let tx = clock_reading(ClockMode::Transaction);
+            assert_eq!(stmt, tx);
+            assert_eq!(
+                PINS.with(|c| c.get()),
+                Some(Pins::Autocommit {
+                    statement: Some(stmt)
+                })
+            );
+        }
+
+        // Order 2: Transaction read first, then Statement read
+        {
+            let _guard = QueryClockGuard::new();
+            assert_eq!(
+                PINS.with(|c| c.get()),
+                Some(Pins::Autocommit { statement: None })
+            );
+            let tx = clock_reading(ClockMode::Transaction);
+            let stmt = clock_reading(ClockMode::Statement);
+            assert_eq!(tx, stmt);
+            assert_eq!(
+                PINS.with(|c| c.get()),
+                Some(Pins::Autocommit {
+                    statement: Some(stmt)
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_transaction_preserves_tx_clock_and_samples_statement_lazily() {
+        let tx = TransactionClock::begin();
+        let _guard = QueryClockGuard::within(Some(tx));
+
+        assert_eq!(
+            PINS.with(|c| c.get()),
+            Some(Pins::Explicit {
+                statement: None,
+                transaction: tx.0,
+            })
+        );
+
+        let tx_reading = clock_reading(ClockMode::Transaction);
+        assert_eq!(tx_reading, tx.0);
+        assert_eq!(
+            PINS.with(|c| c.get()),
+            Some(Pins::Explicit {
+                statement: None,
+                transaction: tx.0,
+            })
+        );
+
+        let stmt_reading1 = clock_reading(ClockMode::Statement);
+        assert_eq!(
+            PINS.with(|c| c.get()),
+            Some(Pins::Explicit {
+                statement: Some(stmt_reading1),
+                transaction: tx.0,
+            })
+        );
+
+        let stmt_reading2 = clock_reading(ClockMode::Statement);
+        assert_eq!(stmt_reading1, stmt_reading2);
+    }
+
+    #[test]
+    fn nested_guard_restores_outer_pins_cleanly_including_lazy_none() {
+        let outer = QueryClockGuard::new();
+        assert_eq!(
+            PINS.with(|c| c.get()),
+            Some(Pins::Autocommit { statement: None })
+        );
+
+        {
+            let _inner = QueryClockGuard::new();
+            let inner_stmt = clock_reading(ClockMode::Statement);
+            assert_eq!(
+                PINS.with(|c| c.get()),
+                Some(Pins::Autocommit {
+                    statement: Some(inner_stmt),
+                })
+            );
+        }
+
+        assert_eq!(
+            PINS.with(|c| c.get()),
+            Some(Pins::Autocommit { statement: None })
+        );
+
+        drop(outer);
+        assert!(PINS.with(|c| c.get().is_none()));
+    }
 }

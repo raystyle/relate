@@ -477,10 +477,7 @@ fn bound_parameters_are_typed() {
 }
 
 fn map_param() -> Value {
-    Value::Map(std::sync::Arc::new(BTreeMap::from([(
-        "x".to_string(),
-        Value::Int(1),
-    )])))
+    Value::map(BTreeMap::from([("x".to_string(), Value::Int(1))]))
 }
 
 /// Only a *bad* binding is rejected: string bindings and bindings whose

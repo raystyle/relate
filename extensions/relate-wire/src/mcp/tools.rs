@@ -7,31 +7,34 @@
 //!
 //! - the extension mount (`surfaces/relate-cli/src/extensions/mcp.rs`)
 //!   serves its five rows as they are, and
-//! - the product MCP server (`surfaces/relate-mcp/src/tools.rs`) serves
-//!   the three agent-facing rows with its namespace prefix applied and its
-//!   writing tool dropped when it runs read-only.
+//! - the product MCP server (`surfaces/relate-mcp/src/product.rs`) serves
+//!   every row whose [`Served::product_tool`] is `Some` under its own
+//!   exposure policy, applying its namespace prefix and hiding non-read-only
+//!   rows when it runs read-only.
 //!
 //! No second table, no per-mount description, no parallel refusal string:
 //! a rename is an edit here, and every surface's `tools/list` moves with it.
 
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-/// `write_cypher` — execute one writing statement, optionally with a
-/// `rows` array the statement's `$rows` parameter takes.
-pub const WRITE_CYPHER: &str = "write_cypher";
-/// `read_cypher` — execute one read statement and return its columns and
-/// rows.
-pub const READ_CYPHER: &str = "read_cypher";
-/// `get_schema` — the graph's labels, their property types, and the
-/// relationship types between them.
-pub const GET_SCHEMA: &str = "get_schema";
-/// `update_schema` — execute one DDL statement (indexes, constraints).
-pub const UPDATE_SCHEMA: &str = "update_schema";
-/// `batch_cypher` — execute several statements in one transaction.
-pub const BATCH_CYPHER: &str = "batch_cypher";
-/// `report_output` — the child's summary text and starter queries.
-pub const REPORT_OUTPUT: &str = "report_output";
+mod result;
+mod schema;
+
+pub use result::{tool_result, BatchCypherResult, ToolCallResult, ToolContent, WriteCypherResult};
+use schema::{
+    batch_cypher_input_schema, cypher_input_schema, ontology_input_schema, report_input_schema,
+    run_tool_input_schema, schema_input_schema, search_tools_input_schema, statement_only_schema,
+};
+pub use schema::{
+    InputSchema, ARG_ARGUMENTS, ARG_FORMAT, ARG_LIMIT, ARG_MAX_ROWS, ARG_NAME, ARG_PARAMETERS,
+    ARG_QUERY, ARG_ROWS, ARG_SAMPLE_SIZE, ARG_SCOPE, ARG_STARTERS, ARG_STATEMENT, ARG_STATEMENTS,
+    ARG_TEXT, ARG_TIMEOUT_SECONDS, ARG_TYPE,
+};
+
+pub use relate_model::mcp_tools::{
+    BATCH_CYPHER, GET_ONTOLOGY, GET_SCHEMA, READ_CYPHER, REPORT_OUTPUT, RUN_READ_TOOL,
+    RUN_WRITE_TOOL, SEARCH_TOOLS, UPDATE_SCHEMA, WRITE_CYPHER,
+};
 
 /// The read guard's pinned rejection text — the reference `mtp-neo4j-cypher`
 /// server's wording, kept verbatim so a client keying on it behaves the
@@ -48,320 +51,405 @@ pub const WRITE_ONLY_REJECTION: &str = "Only write queries are allowed for write
 /// carries no schema clause is refused before it reaches the graph.
 pub const SCHEMA_ONLY_REJECTION: &str = "Only DDL queries are allowed for update-schema";
 
-/// Which mount serves a tool.
+/// The stream-cap refusals' remedy tail (ADR-0598) — the one spelling
+/// both the host's fatal refusal and the child kit's earlier refusal
+/// print, so the advice cannot drift between the two sides of the mount.
+/// The cap it answers is whole-import framing's whole-run bound; a
+/// `per-batch` session never sees either text.
+pub const STREAM_CAP_REMEDY: &str = "window the import or move the package to per-batch framing";
+
+/// Typed dispatch identity for every built-in row served on the product MCP
+/// server: carried by [`Served`] so adding a product row to [`TOOL_TABLE`]
+/// requires wiring its handler at compile time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mount {
-    /// The extension mount (`relate run <name>`): the importer child's
-    /// five tools.
-    Extension,
-    /// The product MCP server (`relate serve --mcp`): the three tools an
-    /// agent calls.
-    Product,
+pub enum ProductTool {
+    WriteCypher,
+    ReadCypher,
+    GetSchema,
+    GetOntology,
+    SearchTools,
+    RunReadTool,
+    RunWriteTool,
 }
 
-/// The mounts one table row serves: one, or both.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Served {
-    /// Only the extension mount.
-    Extension,
-    /// Only the product MCP server.
-    Product,
-    /// Both mounts, under one name and one schema.
-    Both,
-}
-
-impl Served {
-    /// Whether this row is listed by `mount`.
-    pub fn serves(self, mount: Mount) -> bool {
+impl ProductTool {
+    /// Canonical unprefixed wire name for this product MCP tool, drawn from
+    /// `relate_model::mcp_tools` so `TOOL_TABLE` names and dispatch tags
+    /// cannot drift apart.
+    pub const fn name(self) -> &'static str {
         match self {
-            Self::Both => true,
-            Self::Extension => mount == Mount::Extension,
-            Self::Product => mount == Mount::Product,
+            Self::WriteCypher => WRITE_CYPHER,
+            Self::ReadCypher => READ_CYPHER,
+            Self::GetSchema => GET_SCHEMA,
+            Self::GetOntology => GET_ONTOLOGY,
+            Self::SearchTools => SEARCH_TOOLS,
+            Self::RunReadTool => RUN_READ_TOOL,
+            Self::RunWriteTool => RUN_WRITE_TOOL,
+        }
+    }
+
+    /// Whether this product MCP tool runs a Cypher statement capped by the
+    /// server's per-call `max_rows` property (ADR-0880, ADR-0912).
+    pub const fn caps_rows(self) -> bool {
+        match self {
+            Self::WriteCypher | Self::ReadCypher | Self::RunReadTool | Self::RunWriteTool => true,
+            Self::GetSchema | Self::GetOntology | Self::SearchTools => false,
+        }
+    }
+
+    /// Canonical MCP capability annotations for this product tool — the single
+    /// source of truth shared by `tools/list` annotations, read-only admission,
+    /// and `tools/call` read/write gate selection.
+    pub const fn hints(self) -> ToolHints {
+        match self {
+            Self::WriteCypher | Self::RunWriteTool => ToolHints::DESTRUCTIVE,
+            Self::ReadCypher
+            | Self::GetSchema
+            | Self::GetOntology
+            | Self::SearchTools
+            | Self::RunReadTool => ToolHints::READ_ONLY,
         }
     }
 }
 
-/// One tool of the Relate MCP vocabulary: the name, the client-facing
-/// title and description, the input schema, the capability annotations, and
-/// the mounts that serve it. `input_schema` is a function so the table is a
-/// `const` without building six JSON trees at startup.
+/// Extension-mount-only built-in MCP tool identifiers (the three rows served
+/// only by `relate run <name>`, alongside the two shared Cypher rows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtensionTool {
+    UpdateSchema,
+    BatchCypher,
+    ReportOutput,
+}
+
+impl ExtensionTool {
+    /// Canonical unprefixed wire name for this extension-only MCP tool.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::UpdateSchema => UPDATE_SCHEMA,
+            Self::BatchCypher => BATCH_CYPHER,
+            Self::ReportOutput => REPORT_OUTPUT,
+        }
+    }
+
+    /// Canonical MCP capability annotations for this extension-only tool.
+    pub const fn hints(self) -> ToolHints {
+        match self {
+            Self::UpdateSchema => ToolHints::NON_DESTRUCTIVE_WRITE,
+            Self::BatchCypher => ToolHints::DESTRUCTIVE,
+            Self::ReportOutput => ToolHints::READ_ONLY,
+        }
+    }
+}
+
+/// Capability annotations rendered into every MCP `tools/list` entry.
+///
+/// Named presets encode the server's annotation classes so each [`ToolSpec`]
+/// row and dynamic catalog tool declares its capability class directly:
+/// - [`Self::READ_ONLY`] — never mutates the graph (`idempotent: true`).
+/// - [`Self::NON_DESTRUCTIVE_WRITE`] — mutates schema/metadata without deleting
+///   data (`update_schema`).
+/// - [`Self::DESTRUCTIVE`] — arbitrary write Cypher that may delete or
+///   overwrite data (`write_cypher`, `batch_cypher`, `run_write_tool`, and
+///   `CANONICAL_WRITE_QUERY` ontology tools).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolHints {
+    pub read_only: bool,
+    pub destructive: bool,
+    pub idempotent: bool,
+}
+
+impl ToolHints {
+    /// Read-only, non-destructive, idempotent tool.
+    pub const READ_ONLY: Self = Self {
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+    };
+
+    /// Non-destructive write tool (for example DDL `update_schema`).
+    pub const NON_DESTRUCTIVE_WRITE: Self = Self {
+        read_only: false,
+        destructive: false,
+        idempotent: false,
+    };
+
+    /// Potentially destructive write tool.
+    pub const DESTRUCTIVE: Self = Self {
+        read_only: false,
+        destructive: true,
+        idempotent: false,
+    };
+
+    /// Canonical read/write annotation preset from a tool's declared
+    /// `read_only` flag (`READ_ONLY` when true, `DESTRUCTIVE` otherwise).
+    pub const fn from_read_only(read_only: bool) -> Self {
+        if read_only {
+            Self::READ_ONLY
+        } else {
+            Self::DESTRUCTIVE
+        }
+    }
+}
+
+/// The mounts one table row serves — a closed three-state enum carrying one
+/// typed tool identity (`ExtensionTool` or `ProductTool`) that owns both its
+/// wire name and its [`ToolHints`], so an unserved row or mismatched
+/// name/hint/tag combination cannot be constructed at compile time. Exposure
+/// policy belongs to the product server (`relate_mcp`), not this wire kit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Served {
+    /// Only the extension mount (always exposed there), carrying its
+    /// [`ExtensionTool`] identity.
+    ExtensionOnly(ExtensionTool),
+    /// Only the product MCP server, carrying its [`ProductTool`] identity.
+    ProductOnly(ProductTool),
+    /// Both mounts, exposed under one name and one base `input_schema` builder
+    /// (the product server attaches its live `max_rows` property to both shared
+    /// Cypher tools, ADR-0880).
+    Both(ProductTool),
+}
+
+impl Served {
+    /// The unprefixed wire name derived from this row's single identity tag.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::ExtensionOnly(tool) => tool.name(),
+            Self::Both(tool) | Self::ProductOnly(tool) => tool.name(),
+        }
+    }
+
+    /// The MCP capability annotations derived from this row's single identity.
+    pub const fn hints(self) -> ToolHints {
+        match self {
+            Self::ExtensionOnly(tool) => tool.hints(),
+            Self::Both(tool) | Self::ProductOnly(tool) => tool.hints(),
+        }
+    }
+
+    /// Whether this row belongs to the extension mount (`relate run <name>`).
+    pub const fn serves_extension(self) -> bool {
+        match self {
+            Self::ExtensionOnly(_) | Self::Both(_) => true,
+            Self::ProductOnly(_) => false,
+        }
+    }
+
+    /// The product server's [`ProductTool`] identity when this row belongs to
+    /// the product MCP server (`relate serve --mcp`).
+    pub const fn product_tool(self) -> Option<ProductTool> {
+        match self {
+            Self::ExtensionOnly(_) => None,
+            Self::Both(tool) | Self::ProductOnly(tool) => Some(tool),
+        }
+    }
+}
+
+/// One tool of the Relate MCP vocabulary: its identity, mount membership, and
+/// capability annotations (`served`, which owns [`Self::name`] and
+/// [`Self::hints`]), the client-facing title and description, and the typed
+/// input schema. `input_schema` is a function so the table is a `const` without
+/// building JSON trees at startup.
 #[derive(Debug, Clone, Copy)]
 pub struct ToolSpec {
-    /// The tool name a `tools/call` names (unprefixed; a serving mount may
-    /// add its own namespace prefix).
-    pub name: &'static str,
     /// The MCP annotation title a client shows.
     pub title: &'static str,
     /// The description a client reads — the tool-selection prompt.
     pub description: &'static str,
-    /// The `inputSchema` builder.
-    pub input_schema: fn() -> Value,
-    /// The `readOnlyHint`: the tool never mutates the graph.
-    pub read_only: bool,
-    /// The `destructiveHint`: the tool can delete data.
-    pub destructive: bool,
-    /// The mounts that serve the tool.
+    /// The typed `inputSchema` builder.
+    pub input_schema: fn() -> InputSchema,
+    /// The mounts that serve the tool, carrying its single identity tag and
+    /// capability hints.
     pub served: Served,
+}
+
+impl ToolSpec {
+    /// The unprefixed tool name a `tools/call` names (derived once from
+    /// [`Self::served`]; a serving mount may add its own namespace prefix).
+    pub const fn name(&self) -> &'static str {
+        self.served.name()
+    }
+
+    /// The MCP capability annotations (`readOnlyHint`, `destructiveHint`,
+    /// `idempotentHint`) derived once from [`Self::served`].
+    pub const fn hints(&self) -> ToolHints {
+        self.served.hints()
+    }
+
+    /// Construct one [`TOOL_TABLE`] row.
+    const fn row(
+        served: Served,
+        title: &'static str,
+        description: &'static str,
+        input_schema: fn() -> InputSchema,
+    ) -> Self {
+        Self {
+            title,
+            description,
+            input_schema,
+            served,
+        }
+    }
 }
 
 /// **The table** (ADR-0447 §3): every Relate MCP tool, spelled,
 /// described and schema'd once. Table order is the listing order.
 pub const TOOL_TABLE: &[ToolSpec] = &[
-    ToolSpec {
-        name: WRITE_CYPHER,
-        title: "Write Cypher",
-        description: "Execute one writing Cypher statement (CREATE, MERGE, SET, DELETE, …). \
-             `parameters` is passed as the statement's parameters; an object with a `rows` \
-             array feeds the statement's `$rows` parameter. Returns the mutation counters.",
-        input_schema: cypher_input_schema,
-        read_only: false,
-        destructive: true,
-        served: Served::Both,
-    },
-    ToolSpec {
-        name: READ_CYPHER,
-        title: "Read Cypher",
-        description: "Execute one read-only Cypher statement. Returns the result's rows. \
-             Write and schema (DDL) statements are rejected.",
-        input_schema: cypher_input_schema,
-        read_only: true,
-        destructive: false,
-        served: Served::Both,
-    },
-    ToolSpec {
-        name: GET_SCHEMA,
-        title: "Get Schema",
-        description: "Get the schema of the graph store: node labels with their property \
-             keys and inferred types, and the relationship types between them. `sample_size` \
-             bounds how many nodes and relationships are examined per label (larger is \
-             slower but more accurate; -1 examines all).",
-        input_schema: schema_input_schema,
-        read_only: true,
-        destructive: false,
-        served: Served::Product,
-    },
-    ToolSpec {
-        name: UPDATE_SCHEMA,
-        title: "Update Schema",
-        description: "Execute one DDL statement (an index or a constraint). Returns the \
-             schema object names it created. Data writes and reads are rejected.",
-        input_schema: statement_only_schema,
-        read_only: false,
-        destructive: false,
-        served: Served::Extension,
-    },
-    ToolSpec {
-        name: BATCH_CYPHER,
-        title: "Batch Cypher",
-        description: "Execute several writing statements in one transaction and return \
-             their mutation counters in order. Under `whole-import` a failing statement \
-             fails the run (the session's one transaction cannot roll back a single call); \
-             under `per-batch` the call alone rolls back.",
-        input_schema: batch_cypher_input_schema,
-        read_only: false,
-        destructive: true,
-        served: Served::Extension,
-    },
-    ToolSpec {
-        name: REPORT_OUTPUT,
-        title: "Report Output",
-        description: "Report the run's summary: one line of text plus optional starter \
-             queries for the interactive handoff. Returns an empty object.",
-        input_schema: report_input_schema,
-        read_only: true,
-        destructive: false,
-        served: Served::Extension,
-    },
+    ToolSpec::row(
+        Served::Both(ProductTool::WriteCypher),
+        "Write Cypher",
+        "Execute one writing Cypher statement (CREATE, MERGE, SET, DELETE, …). \
+         `parameters` is passed as the statement's parameters; an object with a `rows` \
+         array feeds the statement's `$rows` parameter. Returns the mutation counters.",
+        cypher_input_schema,
+    ),
+    ToolSpec::row(
+        Served::Both(ProductTool::ReadCypher),
+        "Read Cypher",
+        "Execute one read-only Cypher statement. Returns the result's rows. \
+         Write and schema (DDL) statements are rejected.",
+        cypher_input_schema,
+    ),
+    ToolSpec::row(
+        Served::ProductOnly(ProductTool::GetSchema),
+        "Get Schema",
+        "Get the schema of the graph store: node labels with their property \
+         keys and inferred types, and the relationship types between them. Prefer \
+         `get_ontology` when available for semantic domain context. `sample_size` \
+         bounds how many nodes and relationships are examined per label (larger is \
+         slower but more accurate; -1 examines all).",
+        schema_input_schema,
+    ),
+    ToolSpec::row(
+        Served::ProductOnly(ProductTool::GetOntology),
+        "Get Ontology",
+        "Get the stored Ontology Graph Spec document for semantic domain context \
+         (labels, relationship semantics, descriptions, aliases, and constraints). Returns \
+         null when no ontology is stored.",
+        ontology_input_schema,
+    ),
+    ToolSpec::row(
+        Served::ProductOnly(ProductTool::SearchTools),
+        "Search Ontology Tools",
+        "Search available ontology tools by keyword, scope (model, node, \
+         relationship), or query type (CANONICAL_READ_QUERY, CANONICAL_WRITE_QUERY). \
+         Returns matching tool names, descriptions, and full input schemas.",
+        search_tools_input_schema,
+    ),
+    ToolSpec::row(
+        Served::ProductOnly(ProductTool::RunReadTool),
+        "Run Read Ontology Tool",
+        "Execute a read-only ontology tool (CANONICAL_READ_QUERY) by its resolved \
+         name with typed parameters. Write and schema statements are rejected.",
+        run_tool_input_schema,
+    ),
+    ToolSpec::row(
+        Served::ProductOnly(ProductTool::RunWriteTool),
+        "Run Write Ontology Tool",
+        "Execute a writing ontology tool (CANONICAL_WRITE_QUERY) by its resolved \
+         name with typed parameters. Pure read statements are rejected.",
+        run_tool_input_schema,
+    ),
+    ToolSpec::row(
+        Served::ExtensionOnly(ExtensionTool::UpdateSchema),
+        "Update Schema",
+        "Execute one DDL statement (an index or a constraint). Returns the \
+         schema object names it created. Data writes and reads are rejected.",
+        statement_only_schema,
+    ),
+    ToolSpec::row(
+        Served::ExtensionOnly(ExtensionTool::BatchCypher),
+        "Batch Cypher",
+        "Execute several writing statements in one transaction and return \
+         their mutation counters in order. Under `whole-import` a failing statement \
+         fails the run (the session's one transaction cannot roll back a single call); \
+         under `per-batch` the call alone rolls back.",
+        batch_cypher_input_schema,
+    ),
+    ToolSpec::row(
+        Served::ExtensionOnly(ExtensionTool::ReportOutput),
+        "Report Output",
+        "Report the run's summary: one line of text plus optional starter \
+         queries for the interactive handoff. Returns an empty object.",
+        report_input_schema,
+    ),
 ];
 
-/// The table rows `mount` serves, in table order.
-pub fn tools_for(mount: Mount) -> impl Iterator<Item = &'static ToolSpec> {
+/// The table rows the extension mount serves, in table order.
+pub fn extension_tools() -> impl Iterator<Item = &'static ToolSpec> {
     TOOL_TABLE
         .iter()
-        .filter(move |spec| spec.served.serves(mount))
+        .filter(|spec| spec.served.serves_extension())
 }
 
-/// The `tools/list` result for `specs`, each tool's name prefixed by
-/// `prefix` — the namespace policy a serving mount applies (the product
-/// server's `db1-`, empty on the extension mount). The one renderer, so an
-/// annotation or a schema cannot differ between the mounts.
-pub fn tools_list<'a>(specs: impl Iterator<Item = &'a ToolSpec>, prefix: &str) -> Value {
-    let tools: Vec<Value> = specs
-        .map(|spec| {
-            json!({
-                "name": format!("{prefix}{}", spec.name),
-                "description": spec.description,
-                "inputSchema": (spec.input_schema)(),
-                "annotations": {
-                    "title": spec.title,
-                    "readOnlyHint": spec.read_only,
-                    "destructiveHint": spec.destructive,
-                    "idempotentHint": spec.read_only,
-                    "openWorldHint": false,
-                },
-            })
-        })
-        .collect();
+/// Every built-in table row served on the product MCP server, in table order,
+/// paired with its [`ProductTool`] identity.
+pub fn product_tools() -> impl Iterator<Item = (&'static ToolSpec, ProductTool)> {
+    TOOL_TABLE
+        .iter()
+        .filter_map(|spec| spec.served.product_tool().map(|tool| (spec, tool)))
+}
+
+/// Look up a single row in [`TOOL_TABLE`] by unprefixed tool name.
+pub fn tool_spec(name: &str) -> Option<&'static ToolSpec> {
+    TOOL_TABLE.iter().find(|spec| spec.name() == name)
+}
+
+/// Render one MCP `tools/list` entry with the canonical annotation shape.
+pub fn render_tool_entry(
+    name: String,
+    title: &str,
+    description: &str,
+    input_schema: Value,
+    hints: ToolHints,
+) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": input_schema,
+        "annotations": {
+            "title": title,
+            "readOnlyHint": hints.read_only,
+            "destructiveHint": hints.destructive,
+            "idempotentHint": hints.idempotent,
+            "openWorldHint": false,
+        },
+    })
+}
+
+/// Compose a client-facing MCP tool name from a serving mount's `prefix` and
+/// an unprefixed `name` — the one namespace join shared by static table rows
+/// and dynamic ontology catalog tools.
+pub fn prefixed_name(prefix: &str, name: &str) -> String {
+    format!("{prefix}{name}")
+}
+
+/// Render one [`ToolSpec`] into an MCP `tools/list` entry with `prefix` and a
+/// caller-extended [`InputSchema`] (for example the product server attaching
+/// its live `max_rows` property via [`InputSchema::with_property`]).
+pub fn tool_entry_with_schema(spec: &ToolSpec, prefix: &str, input_schema: InputSchema) -> Value {
+    render_tool_entry(
+        prefixed_name(prefix, spec.name()),
+        spec.title,
+        spec.description,
+        input_schema.into_value(),
+        spec.hints(),
+    )
+}
+
+/// Render one [`ToolSpec`] into an MCP `tools/list` entry with `prefix`.
+pub fn tool_entry(spec: &ToolSpec, prefix: &str) -> Value {
+    tool_entry_with_schema(spec, prefix, (spec.input_schema)())
+}
+
+/// Wrap rendered MCP tool entries in the `tools/list` response envelope — the
+/// single wire-key home shared by the extension mount and the product server.
+pub fn tools_list_result(tools: Vec<Value>) -> Value {
     json!({"tools": tools})
 }
 
-/// The extension mount's `tools/list` result — its five rows, unprefixed.
+/// The extension mount's `tools/list` result, unprefixed.
 pub fn extension_tools_list() -> Value {
-    tools_list(tools_for(Mount::Extension), "")
-}
-
-/// The one statement-argument schema: a `statement` string and an optional
-/// `parameters` object — the shape both cypher tools take, the extension
-/// mount's writing/reading calls and the product server's alike.
-fn cypher_input_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "statement": {
-                "type": "string",
-                "description": "The Cypher statement.",
-            },
-            "parameters": {
-                "type": "object",
-                "description": "The statement's parameters; a `rows` array feeds `$rows`.",
-                "default": {},
-            },
-        },
-        "required": ["statement"],
-    })
-}
-
-/// The `get_schema` argument schema: the optional per-label sample size.
-fn schema_input_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "sample_size": {
-                "type": "integer",
-                "description": "The sample size used to infer the graph schema. Larger \
-                                samples are slower, but more accurate. Smaller samples are \
-                                faster, but might miss information. -1 samples the whole \
-                                graph.",
-            },
-        },
-    })
-}
-
-/// The `update_schema` argument schema: the DDL statement alone.
-fn statement_only_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "statement": {"type": "string", "description": "The DDL statement."},
-        },
-        "required": ["statement"],
-    })
-}
-
-/// The `batch_cypher` argument schema: the statements, each with its
-/// optional parameters.
-fn batch_cypher_input_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "statements": {
-                "type": "array",
-                "description": "The statements, each with its optional parameters.",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "statement": {"type": "string"},
-                        "parameters": {"type": "object", "default": {}},
-                    },
-                    "required": ["statement"],
-                },
-            },
-        },
-        "required": ["statements"],
-    })
-}
-
-/// The `report_output` argument schema: the summary line and the optional
-/// starters.
-fn report_input_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "text": {"type": "string", "description": "The summary line."},
-            "starters": {
-                "type": "array",
-                "items": {"type": "string"},
-                "description": "Starter queries for the REPL handoff.",
-            },
-        },
-        "required": ["text"],
-    })
-}
-
-/// The `write_cypher` result (ADR-0442 §2): the statement's mutation
-/// counters and the host-owned store's remaining byte budget after the
-/// write. One schema for both sides — the host serializes it, a child
-/// decodes it — so the capacity field cannot drift from what the
-/// handshake published.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct WriteCypherResult {
-    /// The mutation counters, in the shared wire vocabulary
-    /// (`nodes_created`, …).
-    pub counts: Value,
-    /// The store's remaining bytes after the write; subtract two of them
-    /// to learn what one call cost (see [`Capacity`](super::protocol::Capacity)).
-    pub store_remaining_bytes: u64,
-}
-
-/// The `batch_cypher` result (ADR-0442 §2): one counter object per
-/// statement in call order, plus the store's remaining byte budget after
-/// the call.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct BatchCypherResult {
-    /// The statements' counters, in call order.
-    pub results: Vec<Value>,
-    /// The store's remaining bytes after the call.
-    pub store_remaining_bytes: u64,
-}
-
-/// The `tools/call` result: MCP's content envelope around the tool's JSON
-/// text. One type for both sides — the host serializes it through
-/// [`tool_result`], the child decodes it — so the shape cannot drift.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ToolCallResult {
-    /// The result's content items.
-    pub content: Vec<ToolContent>,
-    /// Whether the tool reported a failure.
-    #[serde(rename = "isError", default)]
-    pub is_error: bool,
-}
-
-/// One content item of a `tools/call` result: the tagged `type` decides the
-/// variant, so an unknown kind refuses at decode and neither side compares
-/// a runtime string.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
-pub enum ToolContent {
-    /// A text item — the only kind the mount writes.
-    Text {
-        /// The item's text.
-        text: String,
-    },
-}
-
-/// The success `tools/call` result around `text` — the one constructor the
-/// host builds its responses from.
-pub fn tool_result(text: &str) -> Value {
-    serde_json::to_value(ToolCallResult {
-        content: vec![ToolContent::Text {
-            text: text.to_string(),
-        }],
-        is_error: false,
-    })
-    .expect("a tools/call result serializes")
+    tools_list_result(extension_tools().map(|spec| tool_entry(spec, "")).collect())
 }
 
 #[cfg(test)]
@@ -369,10 +457,7 @@ mod tests {
     use super::*;
 
     fn table_row(name: &str) -> &'static ToolSpec {
-        TOOL_TABLE
-            .iter()
-            .find(|spec| spec.name == name)
-            .unwrap_or_else(|| panic!("the table lists '{name}'"))
+        tool_spec(name).unwrap_or_else(|| panic!("the table lists '{name}'"))
     }
 
     /// The vocabulary both mounts serve is spelled once, here: the
@@ -386,6 +471,10 @@ mod tests {
                 WRITE_CYPHER,
                 READ_CYPHER,
                 GET_SCHEMA,
+                GET_ONTOLOGY,
+                SEARCH_TOOLS,
+                RUN_READ_TOOL,
+                RUN_WRITE_TOOL,
                 UPDATE_SCHEMA,
                 BATCH_CYPHER,
                 REPORT_OUTPUT
@@ -394,18 +483,26 @@ mod tests {
                 "write_cypher",
                 "read_cypher",
                 "get_schema",
+                "get_ontology",
+                "search_tools",
+                "run_read_tool",
+                "run_write_tool",
                 "update_schema",
                 "batch_cypher",
                 "report_output"
             ]
         );
-        let names: Vec<&str> = TOOL_TABLE.iter().map(|spec| spec.name).collect();
+        let names: Vec<&str> = TOOL_TABLE.iter().map(ToolSpec::name).collect();
         assert_eq!(
             names,
             [
                 WRITE_CYPHER,
                 READ_CYPHER,
                 GET_SCHEMA,
+                GET_ONTOLOGY,
+                SEARCH_TOOLS,
+                RUN_READ_TOOL,
+                RUN_WRITE_TOOL,
                 UPDATE_SCHEMA,
                 BATCH_CYPHER,
                 REPORT_OUTPUT
@@ -415,7 +512,7 @@ mod tests {
 
     #[test]
     fn each_mount_lists_its_own_rows() {
-        let extension: Vec<&str> = tools_for(Mount::Extension).map(|spec| spec.name).collect();
+        let extension: Vec<&str> = extension_tools().map(ToolSpec::name).collect();
         assert_eq!(
             extension,
             [
@@ -426,8 +523,29 @@ mod tests {
                 REPORT_OUTPUT
             ]
         );
-        let product: Vec<&str> = tools_for(Mount::Product).map(|spec| spec.name).collect();
-        assert_eq!(product, [WRITE_CYPHER, READ_CYPHER, GET_SCHEMA]);
+        let all_product: Vec<&str> = product_tools().map(|(spec, _)| spec.name()).collect();
+        assert_eq!(
+            all_product,
+            [
+                WRITE_CYPHER,
+                READ_CYPHER,
+                GET_SCHEMA,
+                GET_ONTOLOGY,
+                SEARCH_TOOLS,
+                RUN_READ_TOOL,
+                RUN_WRITE_TOOL,
+            ]
+        );
+        for name in &all_product {
+            assert!(
+                relate_model::mcp_tools::is_reserved_product_mcp_tool_name(name),
+                "every product-mount MCP tool must be reserved: {name}"
+            );
+        }
+        assert_eq!(
+            all_product.len(),
+            relate_model::mcp_tools::RESERVED_PRODUCT_MCP_TOOL_NAMES.len()
+        );
     }
 
     #[test]
@@ -472,15 +590,15 @@ mod tests {
             assert_eq!(tool["inputSchema"]["type"], "object");
         }
         assert_eq!(
-            (table_row(UPDATE_SCHEMA).input_schema)()["required"],
+            (table_row(UPDATE_SCHEMA).input_schema)().into_value()["required"],
             json!(["statement"])
         );
         assert_eq!(
-            (table_row(BATCH_CYPHER).input_schema)()["required"],
+            (table_row(BATCH_CYPHER).input_schema)().into_value()["required"],
             json!(["statements"])
         );
         assert_eq!(
-            (table_row(REPORT_OUTPUT).input_schema)()["required"],
+            (table_row(REPORT_OUTPUT).input_schema)().into_value()["required"],
             json!(["text"])
         );
     }
@@ -489,61 +607,24 @@ mod tests {
     /// on top of the table (the product server's namespace policy).
     #[test]
     fn a_prefixed_catalog_prefixes_every_name() {
-        let list = tools_list(tools_for(Mount::Product), "db1-");
-        let names: Vec<&str> = list["tools"]
-            .as_array()
-            .unwrap()
+        let entries: Vec<Value> = product_tools()
+            .map(|(spec, _)| tool_entry(spec, "db1-"))
+            .collect();
+        let names: Vec<&str> = entries
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
         assert_eq!(
             names,
-            ["db1-write_cypher", "db1-read_cypher", "db1-get_schema"]
+            [
+                "db1-write_cypher",
+                "db1-read_cypher",
+                "db1-get_schema",
+                "db1-get_ontology",
+                "db1-search_tools",
+                "db1-run_read_tool",
+                "db1-run_write_tool",
+            ]
         );
-    }
-
-    /// The two writing results spell the capacity member the handshake's
-    /// own way (`storeRemainingBytes`), and their writer and reader share
-    /// one schema.
-    #[test]
-    fn the_writing_results_carry_the_remaining_bytes_camel_cased() {
-        let write = json!({"counts": {"nodes_created": 2}, "storeRemainingBytes": 4096});
-        let decoded: WriteCypherResult = serde_json::from_value(write.clone()).unwrap();
-        assert_eq!(decoded.counts["nodes_created"], json!(2));
-        assert_eq!(decoded.store_remaining_bytes, 4096);
-        assert_eq!(serde_json::to_value(&decoded).unwrap(), write);
-
-        let batch = json!({"results": [{"nodes_created": 1}], "storeRemainingBytes": 2048});
-        let decoded: BatchCypherResult = serde_json::from_value(batch.clone()).unwrap();
-        assert_eq!(decoded.results.len(), 1);
-        assert_eq!(decoded.store_remaining_bytes, 2048);
-        assert_eq!(serde_json::to_value(&decoded).unwrap(), batch);
-
-        // Strict decode: a passed-through snake_case spelling is a foreign
-        // field, not a second wire name.
-        let snake = json!({"counts": {}, "store_remaining_bytes": 1});
-        assert!(serde_json::from_value::<WriteCypherResult>(snake).is_err());
-    }
-
-    /// The writer and the reader share one schema: what `tool_result`
-    /// writes, the tagged decode accepts.
-    #[test]
-    fn the_tool_result_round_trips_through_the_typed_decode() {
-        let written = tool_result("{\"counts\":{}}");
-        let decoded: ToolCallResult = serde_json::from_value(written).unwrap();
-        assert_eq!(
-            decoded,
-            ToolCallResult {
-                content: vec![ToolContent::Text {
-                    text: "{\"counts\":{}}".to_string()
-                }],
-                is_error: false,
-            }
-        );
-        // An unknown content kind refuses at decode — the tagged enum, not
-        // a runtime string compare.
-        let image = json!({"content": [{"type": "image", "data": "…"}], "isError": false});
-        let err = serde_json::from_value::<ToolCallResult>(image).unwrap_err();
-        assert!(err.to_string().contains("unknown variant"), "{err}");
     }
 }

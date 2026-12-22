@@ -1,14 +1,33 @@
 use super::*;
+use crate::redo::PullKind;
 use relate_names::SmallName;
+use relate_planner::DegreeMoments;
 
+mod accounting;
 mod adjacency;
 mod adjacency_model_proptest;
 mod chain;
+mod correctness;
+mod count_snapshot;
+mod degree_stats;
+mod index_lookup;
+mod label_set_counts;
 mod pattern_stats;
 mod point;
+mod poisoned;
+mod prop_capacity;
+mod prop_store;
+mod property_counts;
+mod range;
+mod rebuild;
+mod reclaim;
 mod restore;
+mod sealed;
+mod sealed_arena;
 mod services;
 mod spatial_profile;
+mod token_changes;
+mod vector_cache;
 
 #[test]
 fn schema_capture_never_waits_for_theater_while_holding_catalog() {
@@ -57,7 +76,7 @@ fn write_timestamp_sentinel_rejected_before_changing_graph_state() {
         .unwrap();
     let pending_ts = graph.pending_commit_ts();
     let stats = graph.stats.lock().unwrap().nodes_created;
-    let redo = graph.pending_redo.lock().unwrap().clone();
+    let redo = graph.pending_redo_snapshot();
     graph.set_commit_ts(u64::MAX - 1);
 
     for err in [
@@ -67,11 +86,11 @@ fn write_timestamp_sentinel_rejected_before_changing_graph_state() {
         assert!(
             matches!(err, relate_core::Error::Execution(ref message) if message == "write timestamp exhausted")
         );
-        assert!(graph.in_write.load(Ordering::Acquire));
+        assert!(graph.in_write_window());
         assert_eq!(graph.pending_commit_ts(), pending_ts);
         assert_eq!(graph.stats.lock().unwrap().nodes_created, stats);
-        assert_eq!(*graph.pending_redo.lock().unwrap(), redo);
-        assert!(graph.record_redo.load(Ordering::Acquire));
+        assert_eq!(graph.pending_redo_snapshot(), redo);
+        assert!(graph.recording());
         assert_eq!(graph.commit_ts(), u64::MAX - 1);
     }
 
@@ -84,7 +103,7 @@ fn write_timestamp_sentinel_rejected_before_changing_graph_state() {
         fresh.begin_write(),
         Err(relate_core::Error::Execution(_))
     ));
-    assert!(!fresh.in_write.load(Ordering::Acquire));
+    assert!(!fresh.in_write_window());
 }
 
 #[test]
@@ -99,12 +118,12 @@ fn apply_redo_rejects_max_timestamp_before_installing_any_ops() {
         graph.apply_redo(ops.clone(), u64::MAX),
         Err(relate_core::Error::Storage(_))
     ));
-    assert!(!graph.in_write.load(Ordering::Acquire));
+    assert!(!graph.in_write_window());
     assert_eq!(graph.pending_commit_ts(), 0);
     assert_eq!(graph.commit_ts(), 0);
     assert_eq!(graph.next_node_id(), 0);
     assert!(graph.all_node_ids().is_empty());
-    assert!(graph.pending_redo.lock().unwrap().is_empty());
+    assert!(graph.pending_redo_snapshot().is_empty());
 
     graph.apply_redo(ops, u64::MAX - 1).unwrap();
     assert_eq!(graph.commit_ts(), u64::MAX - 1);
@@ -197,7 +216,7 @@ fn redo_preflight_rejects_zero_and_nonforward_timestamps_without_a_prefix() {
             .for_each(|_, vers| assert!(vers.iter().all(|v| v.xmin != 0)));
         g.rels
             .for_each(|_, vers| assert!(vers.iter().all(|v| v.xmin != 0)));
-        assert!(!g.in_write.load(Ordering::Acquire));
+        assert!(!g.in_write_window());
     }
 }
 
@@ -313,7 +332,7 @@ fn redo_preflight_rejects_later_endpoint_without_installing_prefix() {
         assert_eq!(g.next_rel_id(), 0);
         assert_eq!(g.all_node_ids(), vec![0]);
         assert!(g.all_rel_ids().is_empty());
-        assert!(!g.in_write.load(Ordering::Acquire));
+        assert!(!g.in_write_window());
         assert_eq!(g.pending_commit_ts(), 1);
     }
 }
@@ -344,7 +363,7 @@ fn direct_redo_rejects_incomplete_label_metadata_without_a_prefix() {
     assert_eq!(graph.commit_ts(), 0);
     assert_eq!(graph.next_node_id(), 0);
     assert!(graph.named_constraints().is_empty());
-    assert!(!graph.in_write.load(Ordering::Acquire));
+    assert!(!graph.in_write_window());
 }
 
 #[test]
@@ -413,11 +432,11 @@ fn redo_preflight_catalog_duplicates_and_bad_options_are_atomic() {
         assert_eq!(g.commit_ts(), 1);
         assert_eq!((g.next_node_id(), g.next_rel_id()), (1, 0));
         assert_eq!(g.all_node_ids(), vec![0]);
-        assert_eq!(g.node(0).unwrap().properties["p"], Value::Int(7));
+        assert_eq!(g.node(0).unwrap().properties()["p"], Value::Int(7));
         assert!(g.named_indexes().is_empty());
         assert!(g.named_constraints().is_empty());
         assert!(g.theater.lock().unwrap().index_details.is_empty());
-        assert!(!g.in_write.load(Ordering::Acquire));
+        assert!(!g.in_write_window());
     }
 }
 
@@ -694,7 +713,7 @@ fn node_labels_at_matches_node_at_labels() {
     let ts = g.commit_ts();
 
     let mut a_labels = g.node_labels_at(a, ts).unwrap();
-    let mut expected = (*g.node_at(a, ts).unwrap().labels).clone();
+    let mut expected = g.node_at(a, ts).unwrap().labels().to_vec();
     a_labels.sort();
     expected.sort();
     assert_eq!(a_labels, expected);
@@ -861,8 +880,10 @@ fn string_index_dirty_catchup_after_writes() {
             BTreeMap::from([("name".into(), Value::String("needle-c".into()))]),
         )
         .unwrap();
-    g.set_property_node(b, "name", Value::String("needle-b".into()));
-    g.set_property_node(a, "name", Value::String("gone".into()));
+    g.set_property_node(b, "name", Value::String("needle-b".into()))
+        .unwrap();
+    g.set_property_node(a, "name", Value::String("gone".into()))
+        .unwrap();
     g.commit_write();
     let (grams, dirty) = g.gram_pair_state("C", "name").unwrap();
     assert!(grams > 0);
@@ -942,7 +963,8 @@ fn string_index_serves_pre_build_snapshot() {
     let pin = g.pin_now().unwrap();
     let old_ts = pin.ts();
     g.begin_write().unwrap();
-    g.set_property_node(a, "name", Value::String("renamed".into()));
+    g.set_property_node(a, "name", Value::String("renamed".into()))
+        .unwrap();
     g.commit_write();
     // The index is built after the overwrite and still posts every version,
     // so the pinned snapshot matches the old string.
@@ -992,87 +1014,6 @@ fn string_index_star_pair_covers_all_labels() {
 }
 
 #[test]
-fn range_index_orders_numbers_and_prefix() {
-    let g = Graph::default();
-    g.begin_write().unwrap();
-    let low = g
-        .create_node(
-            vec!["N".into()],
-            BTreeMap::from([("x".into(), Value::Int(1))]),
-        )
-        .unwrap();
-    let high = g
-        .create_node(
-            vec!["N".into()],
-            BTreeMap::from([("x".into(), Value::Int(5))]),
-        )
-        .unwrap();
-    g.commit_write();
-    assert!(g
-        .lookup_range_seek(
-            &["N".into()],
-            "x",
-            &RangeSeek::Cmp {
-                op: relate_ir::BinaryOp::Gt,
-                bound: Value::Int(1),
-            },
-            g.commit_ts(),
-        )
-        .is_none());
-    g.materialize_range_index("N", "x");
-    let ids = g
-        .lookup_range_seek(
-            &["N".into()],
-            "x",
-            &RangeSeek::Cmp {
-                op: relate_ir::BinaryOp::Gt,
-                bound: Value::Int(1),
-            },
-            g.commit_ts(),
-        )
-        .unwrap();
-    assert_eq!(ids, vec![high]);
-    let ids = g
-        .lookup_nodes(
-            &["N".into()],
-            &BTreeMap::from([("x".into(), Value::Int(1))]),
-        )
-        .unwrap();
-    assert_eq!(ids, vec![low]);
-}
-
-#[test]
-fn range_seek_scans_when_a_datetime_does_not_fit_the_order_key() {
-    use chrono::NaiveDate;
-    use relate_core::Temporal;
-
-    let g = Graph::default();
-    g.begin_write().unwrap();
-    let far = NaiveDate::from_ymd_opt(9999, 1, 1)
-        .unwrap()
-        .and_hms_opt(0, 0, 0)
-        .unwrap();
-    g.create_node(
-        vec!["N".into()],
-        BTreeMap::from([("t".into(), Value::Temporal(Temporal::LocalDateTime(far)))]),
-    )
-    .unwrap();
-    g.commit_write();
-    g.materialize_range_index("N", "t");
-    assert!(g
-        .lookup_range_seek(
-            &["N".into()],
-            "t",
-            &RangeSeek::Cmp {
-                op: relate_ir::BinaryOp::Gt,
-                bound: Value::Int(0),
-            },
-            g.commit_ts(),
-        )
-        .is_none());
-}
-
-#[test]
 fn catalog_index_detail_builds_and_drop_discards() {
     let g = Graph::default();
     g.begin_write().unwrap();
@@ -1090,7 +1031,7 @@ fn catalog_index_detail_builds_and_drop_discards() {
                 ("n".into(), Value::Int(4)),
                 (
                     "loc".into(),
-                    Value::Point(relate_core::PointValue {
+                    Value::point(relate_core::PointValue {
                         srid: 7203,
                         x: 1.0,
                         y: 1.0,
@@ -1165,10 +1106,7 @@ fn catalog_index_detail_builds_and_drop_discards() {
         .lookup_range_seek(
             &["Place".into()],
             "n",
-            &RangeSeek::Cmp {
-                op: relate_ir::BinaryOp::Gte,
-                bound: Value::Int(4),
-            },
+            &RangeSeek::cmp(relate_ir::BinaryOp::Gte, Value::Int(4)).unwrap(),
             g.commit_ts(),
         )
         .unwrap();
@@ -1197,13 +1135,13 @@ fn catalog_index_detail_builds_and_drop_discards() {
             &["Place".into()],
             "loc",
             &SpatialSeek::BBox {
-                lo: Value::Point(relate_core::PointValue {
+                lo: Value::point(relate_core::PointValue {
                     srid: 7203,
                     x: 0.0,
                     y: 0.0,
                     z: None,
                 }),
-                hi: Value::Point(relate_core::PointValue {
+                hi: Value::point(relate_core::PointValue {
                     srid: 7203,
                     x: 2.0,
                     y: 2.0,
@@ -1263,7 +1201,7 @@ fn write_set_conflicts_on_later_set() {
     let g = Graph::default();
     g.begin_write().unwrap();
     let id = g.create_node(vec!["A".into()], BTreeMap::new()).unwrap();
-    g.set_property_node(id, "n", Value::Int(0));
+    g.set_property_node(id, "n", Value::Int(0)).unwrap();
     commit_via_replay(&g);
 
     let set = vec![RedoOp::SetNodeProp {
@@ -1373,16 +1311,16 @@ fn gc_drops_superseded_version_after_pin_releases() {
 
     let pin = g.pin_now().unwrap();
     g.begin_write().unwrap();
-    g.set_property_node(id, "n", Value::Int(2));
+    g.set_property_node(id, "n", Value::Int(2)).unwrap();
     commit_via_replay(&g);
 
     g.gc_versions();
     assert_eq!(
-        g.node_at(id, pin.ts()).unwrap().properties["n"],
+        g.node_at(id, pin.ts()).unwrap().properties()["n"],
         Value::Int(1)
     );
     assert_eq!(
-        g.node_at(id, g.commit_ts()).unwrap().properties["n"],
+        g.node_at(id, g.commit_ts()).unwrap().properties()["n"],
         Value::Int(2)
     );
     drop(pin);
@@ -1404,48 +1342,6 @@ fn gc_drops_superseded_version_after_pin_releases() {
         )
         .unwrap();
     assert_eq!(found, vec![id]);
-}
-
-#[test]
-fn claiming_pin_blocks_gc_horizon() {
-    let g = Graph::default();
-    g.begin_write().unwrap();
-    g.create_node(vec!["A".into()], BTreeMap::new()).unwrap();
-    commit_via_replay(&g);
-    assert_eq!(g.gc_horizon(), g.commit_ts());
-    g.pins[0].store(PIN_CLAIMING, Ordering::Release);
-    assert_eq!(g.gc_horizon(), 0);
-    g.pins[0].store(PIN_FREE, Ordering::Release);
-    assert_eq!(g.gc_horizon(), g.commit_ts());
-}
-
-#[test]
-fn full_pin_table_fails_fast_with_snapshot_pin_and_recovers() {
-    let g = Graph::default();
-    let mut held = Vec::new();
-    for _ in 0..PIN_SLOTS {
-        held.push(g.pin_now().unwrap());
-    }
-    // Count the real acquisition loop's retries, not scheduler-dependent elapsed time.
-    let mut retries = 0;
-    let error = g
-        .pin_now_with_retry(|| {
-            retries += 1;
-            assert!(
-                retries <= PIN_ACQUIRE_RETRIES,
-                "pin acquisition exceeded its retry budget"
-            );
-        })
-        .err()
-        .expect("a full pin table must fail");
-    assert_eq!(retries, PIN_ACQUIRE_RETRIES);
-    assert_eq!(
-        error,
-        relate_core::Error::Execution(format!("snapshot pin: all {PIN_SLOTS} slots are held"))
-    );
-    // Releasing one pin lets the next acquisition succeed again (ADR-0111).
-    held.pop();
-    assert!(g.pin_now().is_ok());
 }
 
 #[test]
@@ -1473,7 +1369,7 @@ fn concurrent_pins_survive_gc() {
             let pin = g.pin_now().unwrap();
             barrier.wait();
             assert_eq!(
-                g.node_at(id, pin.ts()).unwrap().properties["n"],
+                g.node_at(id, pin.ts()).unwrap().properties()["n"],
                 Value::Int(1)
             );
             barrier.wait();
@@ -1482,11 +1378,11 @@ fn concurrent_pins_survive_gc() {
     }
     barrier.wait();
     g.begin_write().unwrap();
-    g.set_property_node(id, "n", Value::Int(2));
+    g.set_property_node(id, "n", Value::Int(2)).unwrap();
     commit_via_replay(&g);
     g.gc_versions();
     assert_eq!(
-        g.node_at(id, held.ts()).unwrap().properties["n"],
+        g.node_at(id, held.ts()).unwrap().properties()["n"],
         Value::Int(1)
     );
     barrier.wait();
@@ -1496,7 +1392,7 @@ fn concurrent_pins_survive_gc() {
     }
     g.gc_versions();
     assert_eq!(
-        g.node_at(id, g.commit_ts()).unwrap().properties["n"],
+        g.node_at(id, g.commit_ts()).unwrap().properties()["n"],
         Value::Int(2)
     );
     assert!(g.node_at(id, 1).is_none());
@@ -1535,20 +1431,24 @@ fn compact_transfer_payload_roundtrips() {
     let rid = g.create_rel(a, b, "TRANSFER".into(), p).unwrap();
     g.commit_write();
     let r = g.rel(rid).unwrap();
-    assert_eq!(r.rel_type, "TRANSFER");
-    assert_eq!(r.properties.get("id"), Some(&Value::String("tx-1".into())));
-    assert_eq!(r.properties.get("amount"), Some(&Value::Float(12.5)));
-    assert_eq!(r.properties.get("ts"), Some(&Value::Int(7)));
+    assert_eq!(r.rel_type(), "TRANSFER");
+    assert_eq!(
+        r.properties().get("id"),
+        Some(&Value::String("tx-1".into()))
+    );
+    assert_eq!(r.properties().get("amount"), Some(&Value::Float(12.5)));
+    assert_eq!(r.properties().get("ts"), Some(&Value::Int(7)));
 
     g.begin_write().unwrap();
-    g.set_property_rel(rid, "note", Value::String("held".into()));
+    g.set_property_rel(rid, "note", Value::String("held".into()))
+        .unwrap();
     g.commit_write();
     let r = g.rel(rid).unwrap();
     assert_eq!(
-        r.properties.get("note"),
+        r.properties().get("note"),
         Some(&Value::String("held".into()))
     );
-    assert_eq!(r.properties.get("amount"), Some(&Value::Float(12.5)));
+    assert_eq!(r.properties().get("amount"), Some(&Value::Float(12.5)));
 }
 
 #[test]
@@ -1560,7 +1460,7 @@ fn stub_has_no_props_prop_lookup_does() {
     let id = g.create_node(vec!["P".into()], p).unwrap();
     g.commit_write();
     let stub = g.node_stub_at(id, g.commit_ts()).unwrap();
-    assert!(stub.properties.is_empty());
+    assert!(stub.properties().is_empty());
     assert_eq!(
         g.node_prop_at(id, g.commit_ts(), "name"),
         Some(Value::String("Ada".into()))
@@ -1580,231 +1480,12 @@ fn label_stub_cache_is_charged_once() {
     let charged = g.used_bytes();
     assert!(charged > before, "before={before} charged={charged}");
     let second = g.node_stub_at(id, g.commit_ts()).unwrap();
-    assert!(std::sync::Arc::ptr_eq(&first.labels, &second.labels));
+    assert!(std::sync::Arc::ptr_eq(
+        first.labels_arc(),
+        second.labels_arc()
+    ));
     assert_eq!(g.used_bytes(), charged);
     assert_eq!(g.used_bytes(), g.accounted_bytes());
-}
-
-#[test]
-fn used_bytes_matches_live_walk_after_mutate_and_delete() {
-    let g = Graph::default();
-    g.begin_write().unwrap();
-    let mut p = BTreeMap::new();
-    p.insert("name".into(), Value::String("abcdefghij".into()));
-    let a = g.create_node(vec!["Person".into()], p).unwrap();
-    let b = g
-        .create_node(vec!["Person".into()], BTreeMap::new())
-        .unwrap();
-    g.create_rel(a, b, "KNOWS".into(), BTreeMap::new()).unwrap();
-    g.commit_write();
-    assert_eq!(g.used_bytes(), g.accounted_bytes());
-    assert!(g.used_bytes() > 0);
-
-    g.begin_write().unwrap();
-    g.set_property_node(a, "name", Value::String("x".into()));
-    g.commit_write();
-    assert_eq!(g.used_bytes(), g.accounted_bytes());
-
-    g.begin_write().unwrap();
-    g.delete_node(a, true).unwrap();
-    g.commit_write();
-    assert_eq!(g.used_bytes(), g.accounted_bytes());
-}
-
-/// A relationship stored as `Other` stays in property vectors when a later
-/// `SET` makes the map look like `{id, amount, ts}`. `RelPayload` never
-/// demotes `Other` to `Triple`, so the estimate and the incremental charge
-/// have to keep those vectors or `used_bytes` falls behind the live walk.
-#[test]
-fn other_rel_that_gains_triple_keys_stays_on_the_floor() {
-    let g = Graph::default();
-    g.begin_write().unwrap();
-    let a = g.create_node(Vec::new(), BTreeMap::new()).unwrap();
-    let b = g.create_node(Vec::new(), BTreeMap::new()).unwrap();
-    g.commit_write();
-
-    let partial = BTreeMap::from([
-        ("id".into(), Value::String("a".into())),
-        ("amount".into(), Value::Int(1)),
-    ]);
-    let same_batch = vec![
-        RedoOp::CreateRel {
-            id: 1,
-            start: a,
-            end: b,
-            rel_type: "PAYS".into(),
-            properties: relate_core::PropertyMap::share(partial),
-        },
-        RedoOp::SetRelProp {
-            id: 1,
-            key: "ts".into(),
-            value: Value::Int(5),
-        },
-    ];
-    let before = g.used_bytes();
-    let estimate = g.estimate_redo_delta(&same_batch);
-    g.apply_redo(same_batch, g.commit_ts() + 1).unwrap();
-    assert_eq!(g.used_bytes(), g.accounted_bytes());
-    assert_eq!(g.used_bytes() as i64 - before as i64, estimate);
-
-    let before = g.used_bytes();
-    let set_again = vec![RedoOp::SetRelProp {
-        id: 1,
-        key: "note".into(),
-        value: Value::String("x".into()),
-    }];
-    let estimate = g.estimate_redo_delta(&set_again);
-    g.apply_redo(set_again, g.commit_ts() + 1).unwrap();
-    assert_eq!(g.used_bytes(), g.accounted_bytes());
-    assert_eq!(g.used_bytes() as i64 - before as i64, estimate);
-
-    let triple = BTreeMap::from([
-        ("id".into(), Value::String("b".into())),
-        ("amount".into(), Value::Int(2)),
-        ("ts".into(), Value::Int(9)),
-    ]);
-    let created = vec![RedoOp::CreateRel {
-        id: 2,
-        start: a,
-        end: b,
-        rel_type: "PAYS".into(),
-        properties: relate_core::PropertyMap::share(triple),
-    }];
-    let before = g.used_bytes();
-    let estimate = g.estimate_redo_delta(&created);
-    g.apply_redo(created, g.commit_ts() + 1).unwrap();
-    assert_eq!(g.used_bytes(), g.accounted_bytes());
-    assert_eq!(g.used_bytes() as i64 - before as i64, estimate);
-    assert_eq!(g.rel(1).unwrap().properties.len(), 4);
-    assert_eq!(g.rel(2).unwrap().properties.len(), 3);
-}
-
-/// F-1-30: a self-loop's delete charges both on-demand zero-hop regions —
-/// the two sides share the node, but not their side table. Both tables are
-/// pre-seeded past these ids, so the estimate is the region term alone.
-#[test]
-fn self_loop_delete_charges_both_sealed_regions() {
-    let g = Graph::default();
-    g.begin_write().unwrap();
-    let a = g.create_node(Vec::new(), BTreeMap::new()).unwrap();
-    let b = g.create_node(Vec::new(), BTreeMap::new()).unwrap();
-    let c = g.create_node(Vec::new(), BTreeMap::new()).unwrap();
-    let x1 = g.create_rel(a, c, "X".into(), BTreeMap::new()).unwrap();
-    let x2 = g.create_rel(c, b, "X".into(), BTreeMap::new()).unwrap();
-    let loop_id = g.create_rel(a, a, "T".into(), BTreeMap::new()).unwrap();
-    let pair_id = g.create_rel(a, b, "T".into(), BTreeMap::new()).unwrap();
-    g.commit_write();
-    g.begin_write().unwrap();
-    g.delete_rel(x1);
-    g.delete_rel(x2);
-    g.commit_write();
-
-    let region = crate::adjacency::fresh_sealed_region_bytes() as i64;
-    let self_loop = g.estimate_adj_delta(&[RedoOp::DeleteRel { id: loop_id }]);
-    let pair = g.estimate_adj_delta(&[RedoOp::DeleteRel { id: pair_id }]);
-    assert_eq!(self_loop, 2 * region, "both sides of the self-loop charge");
-    assert_eq!(pair, 2 * region, "one region per endpoint");
-}
-
-/// LABS-370 (security follow-up): the redo-delta estimate includes the
-/// count family's entry growth — one rel between two multi-label nodes
-/// materializes labels(start) × labels(end) pair entries plus the
-/// start-side histogram entries, and a batch creating labeled nodes
-/// materializes label entries — all charged BEFORE the commit applies, so
-/// an oversized-label write is rejected at admission, not after its
-/// entries land past the cap. Exact against the applied delta.
-#[test]
-fn estimate_redo_delta_includes_stats_entry_growth() {
-    let g = Graph::default();
-    g.begin_write().unwrap();
-    let a = g
-        .create_node(vec!["X1".into(), "X2".into()], BTreeMap::new())
-        .unwrap();
-    let b = g
-        .create_node(vec!["Y1".into(), "Y2".into()], BTreeMap::new())
-        .unwrap();
-    g.commit_write();
-    let rel = vec![RedoOp::CreateRel {
-        id: 1,
-        start: a,
-        end: b,
-        rel_type: "KNOWS".into(),
-        properties: relate_core::PropertyMap::share(BTreeMap::new()),
-    }];
-    let before = g.used_bytes();
-    let estimate = g.estimate_redo_delta(&rel);
-    g.apply_redo(rel, g.commit_ts() + 1).unwrap();
-    assert_eq!(g.used_bytes(), g.accounted_bytes());
-    assert_eq!(g.used_bytes() as i64 - before as i64, estimate);
-    // The stats term dominates the rel's own bytes: 2×2 = 4 pair entries
-    // plus 2 (start-label, type) histogram entries.
-    assert!(
-        estimate >= (4 * Graph::PAIR_COUNT_ENTRY_BYTES + 2 * Graph::HISTOGRAM_ENTRY_BYTES) as i64
-    );
-    // A batch creating labeled nodes grows the label-count map too.
-    let node = vec![RedoOp::CreateNode {
-        id: 900,
-        labels: Arc::new(vec!["Z".into()]),
-        properties: relate_core::PropertyMap::share(BTreeMap::new()),
-    }];
-    let before = g.used_bytes();
-    let estimate = g.estimate_redo_delta(&node);
-    g.apply_redo(node, g.commit_ts() + 1).unwrap();
-    assert_eq!(g.used_bytes(), g.accounted_bytes());
-    assert_eq!(g.used_bytes() as i64 - before as i64, estimate);
-    assert!(estimate >= Graph::LABEL_COUNT_ENTRY_BYTES as i64);
-}
-
-/// A batch that creates an index and, in the same batch, deletes, rewrites,
-/// and creates nodes under it must estimate exactly what applying it costs:
-/// the deleted node stays charged until GC, the rewritten one keeps its old
-/// version and adds a new one at the new charge, the untouched one picks up
-/// the new charge, and the created one is charged from the start.
-#[test]
-fn estimate_redo_delta_is_exact_for_ddl_mixed_with_writes() {
-    let g = Graph::default();
-    g.begin_write().unwrap();
-    let title = |s: &str| BTreeMap::from([("title".into(), Value::String(s.into()))]);
-    let doomed = g
-        .create_node(vec!["Book".into()], title("Gone With the Wind"))
-        .unwrap();
-    let rewritten = g.create_node(vec!["Book".into()], title("Emma")).unwrap();
-    g.create_node(vec!["Book".into()], title("War and Peace"))
-        .unwrap();
-    g.create_node(vec!["Person".into()], title("not indexed"))
-        .unwrap();
-    g.commit_write();
-    let before = g.used_bytes();
-    assert_eq!(before, g.accounted_bytes());
-
-    let ops = vec![
-        RedoOp::CatalogIndexDetail {
-            name: "titleIndex".into(),
-            detail: crate::redo::IndexDetailSpec {
-                kind: crate::redo::IndexKindSpec::Text,
-                relationship: false,
-                labels: vec!["Book".into()],
-                properties: vec!["title".into()],
-                with_properties: vec![],
-            },
-            options: redo::props_json(&BTreeMap::new()),
-        },
-        RedoOp::DeleteNode { id: doomed },
-        RedoOp::SetNodeProp {
-            id: rewritten,
-            key: "title".into(),
-            value: Value::String("Emma, or the Misfortunes of Virtue".into()),
-        },
-        RedoOp::CreateNode {
-            id: 1_000,
-            labels: Arc::new(vec!["Book".into()]),
-            properties: relate_core::PropertyMap::share(title("Middlemarch")),
-        },
-    ];
-    let estimate = g.estimate_redo_delta(&ops);
-    g.apply_redo(ops, g.commit_ts() + 1).unwrap();
-    assert_eq!(g.used_bytes(), g.accounted_bytes());
-    assert_eq!(g.used_bytes() as i64 - before as i64, estimate);
 }
 
 fn vector_index_detail() -> crate::redo::IndexDetailSpec {
@@ -1815,62 +1496,6 @@ fn vector_index_detail() -> crate::redo::IndexDetailSpec {
         properties: vec!["embedding".into()],
         with_properties: vec!["ttl".into()],
     }
-}
-
-#[test]
-fn apply_redo_catalog_index_detail_stores_the_typed_model() {
-    let g = Graph::default();
-    let detail = vector_index_detail();
-    let op = RedoOp::CatalogIndexDetail {
-        name: "vec_idx".into(),
-        detail: detail.clone(),
-        options: redo::props_json(&BTreeMap::from([(
-            "indexConfig".to_string(),
-            Value::Map(
-                BTreeMap::from([("vector.dimensions".to_string(), Value::Int(1536))]).into(),
-            ),
-        )])),
-    };
-    g.apply_redo(vec![op], 1).unwrap();
-    let theater = g.theater.lock().unwrap();
-    assert_eq!(theater.index_details.get("vec_idx"), Some(&detail));
-    assert_eq!(
-        theater.index_options["vec_idx"]["indexConfig"],
-        Value::Map(BTreeMap::from([("vector.dimensions".to_string(), Value::Int(1536))]).into())
-    );
-}
-
-#[test]
-fn apply_redo_malformed_index_detail_options_returns_err() {
-    let g = Graph::default();
-    let op = RedoOp::CatalogIndexDetail {
-        name: "idx".into(),
-        detail: crate::redo::IndexDetailSpec {
-            kind: crate::redo::IndexKindSpec::Range,
-            relationship: false,
-            labels: vec!["L".into()],
-            properties: vec!["p".into()],
-            with_properties: vec![],
-        },
-        options: serde_json::json!("corrupted"),
-    };
-    assert!(g.apply_redo(vec![op], 1).is_err());
-    // Nothing was silently stored: the decode failure aborts the op.
-    let theater = g.theater.lock().unwrap();
-    assert!(theater.index_details.is_empty());
-    assert!(theater.index_options.is_empty());
-}
-
-#[test]
-fn apply_redo_malformed_index_detail_option_value_returns_err() {
-    let g = Graph::default();
-    let op = RedoOp::CatalogIndexDetail {
-        name: "idx".into(),
-        detail: vector_index_detail(),
-        options: serde_json::json!({"indexConfig": {"not": "tagged"}}),
-    };
-    assert!(g.apply_redo(vec![op], 1).is_err());
-    assert!(g.theater.lock().unwrap().index_details.is_empty());
 }
 
 #[test]
@@ -2006,276 +1631,4 @@ fn pull_identity_put_survives_apply_and_drops_on_delete() {
         ),
         None
     );
-}
-
-#[test]
-fn range_index_increases_the_node_floor() {
-    let plain = {
-        let g = Graph::default();
-        g.begin_write().unwrap();
-        g.create_node(
-            vec!["Flat".into()],
-            BTreeMap::from([("id".into(), Value::Int(1))]),
-        )
-        .unwrap();
-        g.commit_write();
-        g.used_bytes()
-    };
-    let g = Graph::default();
-    g.apply_redo(
-        vec![RedoOp::CatalogIndexDetail {
-            name: "Flat_id".into(),
-            detail: crate::redo::IndexDetailSpec {
-                kind: crate::redo::IndexKindSpec::Range,
-                relationship: false,
-                labels: vec!["Flat".into()],
-                properties: vec!["id".into()],
-                with_properties: vec![],
-            },
-            options: redo::props_json(&BTreeMap::new()),
-        }],
-        1,
-    )
-    .unwrap();
-    g.begin_write().unwrap();
-    g.create_node(
-        vec!["Flat".into()],
-        BTreeMap::from([("id".into(), Value::Int(1))]),
-    )
-    .unwrap();
-    g.commit_write();
-    let indexed = g.used_bytes();
-    assert!(
-        indexed > plain,
-        "plain={plain} indexed={indexed} delta={}",
-        indexed as i64 - plain as i64
-    );
-}
-
-#[test]
-fn floor_reserves_node_ring_edge_and_dense_node() {
-    let g = Graph::default();
-    assert_eq!(g.used_bytes(), g.accounted_bytes());
-
-    g.begin_write().unwrap();
-    let hub = g
-        .create_node(
-            vec!["Dense".into()],
-            BTreeMap::from([("id".into(), Value::Int(0))]),
-        )
-        .unwrap();
-    let mut leaves = Vec::new();
-    for i in 1..=20 {
-        leaves.push(
-            g.create_node(
-                vec!["Dense".into()],
-                BTreeMap::from([("id".into(), Value::Int(i))]),
-            )
-            .unwrap(),
-        );
-    }
-    let ring_a = g
-        .create_node(
-            vec!["Ring".into()],
-            BTreeMap::from([("id".into(), Value::Int(0))]),
-        )
-        .unwrap();
-    let ring_b = g
-        .create_node(
-            vec!["Ring".into()],
-            BTreeMap::from([("id".into(), Value::Int(1))]),
-        )
-        .unwrap();
-    g.create_rel(ring_a, ring_b, "NEXT".into(), BTreeMap::new())
-        .unwrap();
-    for leaf in &leaves {
-        g.create_rel(hub, *leaf, "LINK".into(), BTreeMap::new())
-            .unwrap();
-    }
-    g.commit_write();
-    assert_eq!(g.used_bytes(), g.accounted_bytes());
-
-    let node = g.nodes.get(&hub).unwrap();
-    assert!(node.is_inline());
-    let live = node.last().live;
-    assert_eq!(live.labels.len(), 1);
-    assert_eq!(live.labels.capacity(), crate::memory::reserved_len(1));
-    assert_eq!(live.props.len(), 1);
-    assert_eq!(
-        live.props.key_capacity(),
-        crate::memory::reserved_len(live.props.len())
-    );
-    assert_eq!(
-        live.props.val_capacity(),
-        crate::memory::reserved_len(live.props.len())
-    );
-
-    let ring = g.out_adj.get(&ring_a).unwrap();
-    assert_eq!(ring.chunks.len(), 1);
-    assert_eq!(ring.chunks.capacity(), crate::memory::reserved_len(1));
-    assert_eq!(ring.chunks[0].1.len(), 1);
-    assert_eq!(ring.chunks[0].1.capacity(), crate::memory::reserved_len(1));
-
-    let dense = g.out_adj.get(&hub).unwrap();
-    assert_eq!(dense.chunks.len(), 1);
-    assert_eq!(dense.chunks.capacity(), crate::memory::reserved_len(1));
-    assert_eq!(dense.chunks[0].1.len(), 20);
-    assert_eq!(
-        dense.chunks[0].1.capacity(),
-        crate::memory::reserved_len(20)
-    );
-}
-
-// ---------------------------------------------------------------------
-// ADR-0388 review (LABS-386): persisted graph-type bytes that never ran
-// the body validator
-// ---------------------------------------------------------------------
-
-/// The hand-crafted persisted bytes of a poisoned graph type: a
-/// `Constructor` default whose name the CIP-262 table never admitted --
-/// the bytes an enabled follower of the gated trio could store, and this
-/// engine then deserializes at WAL replay or checkpoint verification.
-const POISONED_SPEC_BYTES: &str = r#"{
-    "node_types": [{
-        "alias": null,
-        "identifying_label": "L",
-        "implied_labels": [],
-        "properties": [{
-            "name": "p",
-            "value_type": {"Predefined": {"kind": "String", "not_null": false}},
-            "default_value": {"Constructor": {"name": "toString", "args": []}},
-            "inline_constraint": null
-        }]
-    }]
-}"#;
-
-/// The poisoned spec decoded once for the family's five siblings.
-fn poisoned_spec() -> crate::graph_type::GraphTypeSpec {
-    serde_json::from_str(POISONED_SPEC_BYTES).expect("hand-crafted bytes decode")
-}
-
-/// The one assertion every poisoned-spec sibling makes: the driven path
-/// fails with the typed storage-corruption error, never a panic.
-fn assert_poisoned_storage_error<T: std::fmt::Debug, E: std::fmt::Display>(
-    result: std::result::Result<T, E>,
-) {
-    let error = result.expect_err("a poisoned persisted default fails typed, not panic");
-    assert!(
-        error
-            .to_string()
-            .contains("persisted graph type carries an invalid default value"),
-        "expected the typed storage-corruption error, got: {error}"
-    );
-}
-
-#[test]
-fn replay_of_a_poisoned_persisted_default_fails_typed_not_panic() {
-    // ADR-0388 review (LABS-386): a gated construct stored by an enabled
-    // follower, deserialized from persisted bytes, never ran
-    // `validate_graph_type_body`. Committed replay -- WAL redo preflight
-    // then apply, the `Database::open` catch-up path -- must surface it
-    // as the typed storage-corruption error, never a panic.
-    let graph = Graph::default();
-    assert_poisoned_storage_error(graph.apply_redo(
-        vec![crate::redo::RedoOp::SetCurrentGraphType {
-            body: poisoned_spec(),
-        }],
-        1,
-    ));
-}
-
-#[test]
-fn visualize_of_a_poisoned_persisted_default_fails_typed_not_panic() {
-    // The AS GRAPH sibling of the poisoned-spec family (the rust
-    // review's High): the same hand-crafted bytes driving the SHOW and
-    // checkpoint paths, through the SHOW ... AS GRAPH renderer -- typed
-    // storage error, never the visualization panic it used to be.
-    let spec: crate::graph_type::GraphTypeSpec =
-        serde_json::from_str(POISONED_SPEC_BYTES).expect("hand-crafted persisted bytes decode");
-    let body = spec.to_body();
-    assert_poisoned_storage_error(crate::graph_type_visualize::render_graph_type_as_graph(
-        &body,
-        &[],
-        relate_parser::AnyNodeMode::Single,
-    ));
-}
-
-#[test]
-fn json_restore_of_a_poisoned_persisted_default_fails_typed_not_panic() {
-    // The JSON-snapshot restore sibling (the round-7 finding): the third
-    // persisted-spec entry point runs the graph-type validator with the
-    // store's preview set before install -- typed family error, never a
-    // silently-installed poisoned body.
-    let graph = Graph::default();
-    // The restore entry takes the body-text form ({ <body> }), the same
-    // poisoned default as the serde bytes' `toString` constructor.
-    assert_poisoned_storage_error(graph.restore_graph_type_spec(Some(
-        "{ (:L => {p :: STRING DEFAULT ON COMMIT toString()})}",
-    )));
-}
-
-#[test]
-fn checkpoint_verify_of_a_poisoned_persisted_default_fails_typed_not_panic() {
-    // The checkpoint-verification sibling of the replay test: the same
-    // hand-crafted persisted bytes as a checkpoint theater image, restored
-    // through the same verify path `Database::open` runs -- typed error,
-    // never a panic.
-    let image: super::theater::CheckpointTheater = serde_json::from_str(&format!(
-        r#"{{"databases": {{}}, "index_details": {{}}, "index_options": {{}}, "graph_types": {{}}, "current_graph_type": {POISONED_SPEC_BYTES}, "derived_constraints": {{}}}}"#
-    ))
-    .expect("hand-crafted checkpoint bytes decode");
-    let graph = Graph::default();
-    assert_poisoned_storage_error(graph.restore_checkpoint_theater(image));
-}
-
-#[test]
-fn checkpoint_writer_of_a_poisoned_persisted_default_fails_typed_not_panic() {
-    // The checkpoint-writer sibling of the replay test: the snapshot
-    // codec's spec string over a poisoned theater model (the bytes an
-    // enabled follower could commit before this engine's replay-time
-    // reject) is the same typed storage-corruption error, never a
-    // panic.
-    let graph = Graph::default();
-    graph.theater.lock().unwrap().current_graph_type = poisoned_spec();
-    assert_poisoned_storage_error(graph.graph_type_spec());
-}
-
-#[test]
-fn show_graph_type_of_a_poisoned_persisted_default_fails_typed_not_panic() {
-    // The SHOW GRAPH TYPE sibling: the stored-spec render path maps the
-    // same poisoned bytes to the same typed error, never a panic.
-    let graph = Graph::default();
-    graph
-        .theater
-        .lock()
-        .unwrap()
-        .graph_types
-        .insert("gt".to_string(), poisoned_spec());
-    let view = crate::overlay::ExecGraph::read(&graph);
-    let clause = relate_parser::ShowGraphTypeClause {
-        name: SmallName::from_name("gt"),
-        yields: Default::default(),
-    };
-    assert_poisoned_storage_error(crate::exec::catalog_show::show_graph_type_rows(
-        &view, &clause,
-    ));
-}
-
-#[test]
-fn show_current_graph_type_of_a_poisoned_persisted_default_fails_typed_not_panic() {
-    // The SHOW CURRENT GRAPH TYPE sibling: the stored-spec render path
-    // maps the same poisoned bytes to the same typed error, never a
-    // panic.
-    let graph = Graph::default();
-    graph.theater.lock().unwrap().current_graph_type = poisoned_spec();
-    let view = crate::overlay::ExecGraph::read(&graph);
-    let clause = relate_parser::ShowCurrentGraphTypeClause {
-        yields: Default::default(),
-        stages: Vec::new(),
-        where_expr: None,
-        as_graph: None,
-    };
-    assert_poisoned_storage_error(crate::exec::catalog_show::show_current_graph_type_rows(
-        &view, &clause,
-    ));
 }

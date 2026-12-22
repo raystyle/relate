@@ -32,7 +32,7 @@ impl Kind {
     /// measures rows.
     fn checkpoint_bytes(
         self,
-        graph: &dyn relate_engine_api::GraphImport,
+        graph: &dyn relate_engine_api::GraphExport,
         id: i64,
         ts: u64,
     ) -> Result<Option<u64>> {
@@ -54,7 +54,7 @@ impl Kind {
 /// make rows, not bytes, the binding bound), and the ADR-0086 row and
 /// decoded envelopes.
 pub(crate) struct DecodedBudget<'g> {
-    graph: &'g dyn relate_engine_api::GraphImport,
+    graph: &'g dyn relate_engine_api::GraphExport,
     ts: u64,
     kind: Kind,
     /// The most rows one file of this kind holds within ADR-0086's
@@ -76,16 +76,17 @@ fn add(bytes: u64, row: u64) -> Result<u64> {
 
 impl<'g> DecodedBudget<'g> {
     pub(crate) fn new(
-        graph: &'g dyn relate_engine_api::GraphImport,
+        graph: &'g dyn relate_engine_api::GraphExport,
         ts: u64,
         kind: Kind,
         target: u64,
+        columns: usize,
     ) -> Self {
         Self {
             graph,
             ts,
             kind,
-            row_limit: kind.page_envelope_rows(),
+            row_limit: kind.page_envelope_rows(columns),
             limit: target.min(envelope().decoded),
             rows: 0,
             bytes: 0,
@@ -123,7 +124,7 @@ impl<'g> DecodedBudget<'g> {
             let Some(row) = self.measure(id)? else {
                 continue;
             };
-            check_row(row)
+            check_row(row, envelope())
                 .map_err(|e| storage_context(e, format_args!("{} {id}", self.kind.noun())))?;
             let next = add(self.bytes, row)?;
             if !self.admits(self.rows + 1, next) && !self.is_empty() {
@@ -176,12 +177,18 @@ impl<'g> DecodedBudget<'g> {
 /// row cap, no more live rows than one file of `kind` holds.
 #[cfg(test)]
 pub(crate) fn decoded_preflight(
-    graph: &dyn relate_engine_api::GraphImport,
+    graph: &dyn relate_engine_api::GraphExport,
     ts: u64,
     ids: &[i64],
     kind: Kind,
 ) -> Result<u64> {
-    let mut budget = DecodedBudget::new(graph, ts, kind, u64::MAX);
+    let mut budget = DecodedBudget::new(
+        graph,
+        ts,
+        kind,
+        u64::MAX,
+        crate::codec::parquet::MIN_COLUMN_CAP,
+    );
     if !budget.cut(ids)?.is_empty() {
         // Both of the budget's bounds are named: the caller hands the
         // whole set, so a cut means either its live rows passed one
@@ -198,6 +205,7 @@ pub(crate) fn decoded_preflight(
 #[cfg(test)]
 mod tests {
     use super::super::fixtures::commit_ops;
+    use super::super::MIN_COLUMN_CAP;
     use super::super::{with_test_envelope, MAX_DECODED};
     use super::*;
     use relate_core::Value;
@@ -220,7 +228,7 @@ mod tests {
     #[test]
     fn cut_returns_the_id_each_later_file_starts_at() {
         let (graph, ts, row) = graph();
-        let mut budget = DecodedBudget::new(&graph, ts, Kind::Node, 2 * row);
+        let mut budget = DecodedBudget::new(&graph, ts, Kind::Node, 2 * row, MIN_COLUMN_CAP);
         // Id 100 is not visible, so it costs nothing and starts no file.
         assert_eq!(budget.cut(&[0, 1, 2, 3, 4, 100, 5]).unwrap(), [2, 4]);
         assert_eq!((budget.rows, budget.bytes), (2, 2 * row));
@@ -231,13 +239,13 @@ mod tests {
         let (graph, ts, row) = graph();
         with_test_envelope(1 << 20, row - 1, MAX_DECODED, || {
             for (kind, named) in [(Kind::Node, "node 0: "), (Kind::Rel, "relationship 0: ")] {
-                let err = DecodedBudget::new(&graph, ts, kind, u64::MAX)
+                let err = DecodedBudget::new(&graph, ts, kind, u64::MAX, MIN_COLUMN_CAP)
                     .cut(&[0])
                     .unwrap_err();
                 let expected = format!("{named}invalid or out-of-bounds 384 MiB decoded row");
                 assert!(err.to_string().contains(&expected), "{err}");
             }
-            let mut budget = DecodedBudget::new(&graph, ts, Kind::Node, u64::MAX);
+            let mut budget = DecodedBudget::new(&graph, ts, Kind::Node, u64::MAX, MIN_COLUMN_CAP);
             assert!(!budget.fill_all(&[0]).unwrap());
             assert!(budget.is_empty());
         });
@@ -246,7 +254,7 @@ mod tests {
     #[test]
     fn fill_all_admits_every_row_or_none_and_counts_them() {
         let (graph, ts, row) = graph();
-        let mut budget = DecodedBudget::new(&graph, ts, Kind::Node, 3 * row);
+        let mut budget = DecodedBudget::new(&graph, ts, Kind::Node, 3 * row, MIN_COLUMN_CAP);
         assert!(budget.is_empty());
         // Ids that are not visible admit no row.
         assert!(budget.fill_all(&[100, 101]).unwrap());

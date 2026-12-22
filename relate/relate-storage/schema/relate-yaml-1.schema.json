@@ -1,0 +1,105 @@
+{
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "$id": "https://raw.githubusercontent.com/relatedb/relate/main/relate/relate-storage/schema/relate-yaml-1.schema.json",
+    "title": "Relate store config (relate.yaml, format version 1)",
+    "description": "The store's client-facing contract (ADR-0719, ADR-0931): the dialect surface the store asks its clients to admit, and the folder stores' keys — the folder codec the store opens with, the committed ontology's locator (ADR-0837) and the walk's exclusions (ADR-0804, ADR-0877). Committed beside the store's data (or carried in-band inside a .rl bundle); the engine reads the file and never writes it; every refusal names the file. Additive with the RELATE_PREVIEW environment variable and the typed OpenOptions.preview opt-in, resolved once at open. This schema pins the file's shape — its keys, their value types, the closed vocabulary at every level. Preview feature names and the locator's path bound are the engine's alone: the registry moves with engine versions, unknown preview names warn and are ignored naming the known features, and structural refusals name the file.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["version"],
+    "properties": {
+        "version": {
+            "type": "integer",
+            "const": 1,
+            "description": "The config FILE format's own version — never an engine-release pin. This engine reads 1; an unknown version fails the open naming the file.",
+            "examples": [1]
+        },
+        "preview": {
+            "type": "array",
+            "description": "The store's declared dialect surface: registered preview feature names, the same vocabulary as RELATE_PREVIEW. Unioned once at open with the variable and the typed opt-in — additive, none removes. Each item is one name; an unknown name warns naming the known features and is ignored (ADR-0931).",
+            "items": {
+                "type": "string",
+                "description": "One registered preview feature name, kebab-case."
+            },
+            "examples": [["ontology"]]
+        },
+        "folder": {
+            "type": "object",
+            "description": "The folder stores' namespace (ADR-0837, ADR-0877): the keys only the codecs whose durable form is the files themselves read — the markdown vault and every folder codec — inert on every other codec. The section's shape validates on every store: a typo'd key refuses on any codec. The markdown namespace's ontology and exclude keys are its aliases (codec has none); both spellings declaring different values fails the open naming both.",
+            "additionalProperties": false,
+            "properties": {
+                "ontology": {
+                    "type": "string",
+                    "description": "A store-root-relative path to the committed ontology document (ADR-0837), replacing the fixed root spellings (ontology.yaml / ontology.json) for this store. Not absolute, no `..` segments, no backslashes; `./` and doubled slashes canonicalize. A declared locator whose target does not exist fails the open naming it — the declaration replaces the spellings, nothing falls back. markdown.ontology is its alias: both naming different files fails the open naming both.",
+                    "examples": ["schema/ontology.yaml"]
+                },
+                "exclude": {
+                    "type": "array",
+                    "description": "Store-root-relative glob patterns for paths a folder store's walk never admits (ADR-0804, ADR-0877): excluded files are never parsed, guarded, journaled, rendered into, pruned or counted — so a store can hold untrusted raw drops (clipped articles, templates, exports) beside its graph without their contents refusing the open. `*` matches within one path segment, `?` one character, a whole `**` segment matches zero or more segments; a pattern matching a path or any of its ancestor directories excludes it, so naming a directory keeps its whole subtree out. Case-sensitive. Patterns canonicalize like the locator (`./` and doubled slashes collapse; not absolute, no `..` segments, no backslashes); an invalid pattern fails the open naming the file. The checkpoint refuses a plan that would write a file into an excluded path. A list item is one pattern; an empty list excludes nothing. markdown.exclude is its alias: both declaring different lists fails the open.",
+                    "items": {
+                        "type": "string",
+                        "description": "One store-root-relative glob pattern."
+                    },
+                    "examples": [["inbox/**", "drafts/*.md"]]
+                },
+                "codec": {
+                    "description": "The folder codec the store opens with: its name, or a map of the name and a pin. An open that supplies no codec resolves the name, and a requested snapshot format other than the one the name opens as refuses the open — markdown is the built-in codec; any other name resolves through the host's codec provider (the codec extensions installed on the machine), never through anything the store carries. A codec the open supplies must carry the declared name, and a sidecar recording another codec refuses the open; so does a resolved codec outside the pin. A surface without a provider (WASM) refuses a codec that is not built in, naming the codec and the surface. markdown.codec is no alias.",
+                    "oneOf": [
+                        {
+                            "type": "string",
+                            "description": "The codec's name: markdown, or an installed codec's format name.",
+                            "examples": ["lines"]
+                        },
+                        {
+                            "type": "object",
+                            "description": "The codec's name and its pin; an absent member pins nothing.",
+                            "additionalProperties": false,
+                            "required": ["name"],
+                            "properties": {
+                                "name": {
+                                    "type": "string",
+                                    "description": "The codec's name: markdown, or an installed codec's format name. The built-in markdown codec takes no pin.",
+                                    "examples": ["lines"]
+                                },
+                                "version": {
+                                    "type": "string",
+                                    "description": "A semver requirement the resolved codec's version must meet (^1.2, >=1, <2).",
+                                    "examples": ["^1.2"]
+                                },
+                                "sha256": {
+                                    "type": "string",
+                                    "description": "The SHA-256 of the installed codec's executable, 64 hexadecimal digits; the provider checks it before the codec starts.",
+                                    "examples": ["9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"]
+                                }
+                            },
+                            "examples": [{ "name": "lines", "version": "^1.2" }]
+                        }
+                    ],
+                    "examples": ["lines", { "name": "lines", "version": "^1.2", "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08" }]
+                }
+            },
+            "examples": [{ "ontology": "schema/ontology.yaml" }, { "exclude": ["inbox/**"] }, { "codec": "lines" }]
+        },
+        "markdown": {
+            "type": "object",
+            "description": "The markdown codec's own namespace. The section's shape validates on every store: a typo'd key refuses on any codec.",
+            "additionalProperties": false,
+            "properties": {
+                "ontology": {
+                    "type": "string",
+                    "description": "The accepted alias of folder.ontology (ADR-0837): the same locator, the same bounds. Both naming different files fails the open naming both.",
+                    "examples": ["schema/ontology.yaml"]
+                },
+                "exclude": {
+                    "type": "array",
+                    "description": "The accepted alias of folder.exclude (ADR-0804, ADR-0877): the same patterns, the same bounds. Both declaring different lists fails the open.",
+                    "items": {
+                        "type": "string",
+                        "description": "One vault-root-relative glob pattern."
+                    },
+                    "examples": [["inbox/**", "drafts/*.md"]]
+                }
+            },
+            "examples": [{ "ontology": "schema/ontology.yaml" }, { "exclude": ["inbox/**"] }]
+        }
+    }
+}

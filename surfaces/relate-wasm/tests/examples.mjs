@@ -14,6 +14,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const pkg = resolve(process.argv[2] ?? join(repo, 'surfaces/relate-wasm/pkg'));
 const examples = join(repo, 'docs/api/wasm/examples');
+const fixtures = join(repo, 'testdata/bundles');
+// The exact bundle fixtures the documented WASM examples fetch
+// (`docs/api/wasm/examples/open_bundle.js`, documented in `docs/api/wasm/spec.md`).
+const EXAMPLE_FIXTURES = ['tracked.rl', 'tracked-parquet.rl'];
 
 // `init()` fetches relate_bg.wasm by URL; Node's fetch has no file:
 // scheme, so serve file URLs from disk.
@@ -36,6 +40,12 @@ try {
     const to = join(scratch, f);
     if (statSync(from).isDirectory()) cpSync(from, to, { recursive: true });
     else copyFileSync(from, to);
+  }
+  for (const f of EXAMPLE_FIXTURES) {
+    // Committed example fixtures live outside docs/ so the repository's
+    // docs/ ADR markdown vault stays free of nested .rl bundles, and
+    // land beside the example copies here.
+    copyFileSync(join(fixtures, f), join(scratch, f));
   }
   for (const name of readdirSync(examples).filter((f) => f.endsWith('.js')).sort()) {
     copyFileSync(join(examples, name), join(scratch, name));

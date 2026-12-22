@@ -1,6 +1,7 @@
-//! The statement-scoped byte array (ADR-0327): a `Value::Bytes` parameter
-//! comes back unchanged inside lists and maps and stamps the `BINARY`
-//! column type, but cannot be stored as a property.
+//! The byte array (ADR-0327, ADR-0915): a `Value::Bytes` parameter comes
+//! back unchanged inside lists and maps, stamps the `BINARY` column type,
+//! stores as a node property and reads back as the same bytes; only a list
+//! holding one is refused.
 //!
 //! Run with `cargo run -p relate --example bytes_value`.
 
@@ -20,11 +21,16 @@ fn main() -> Result<()> {
     assert_eq!(result.header.column_types[0], "BINARY");
     println!("round trip ok: {}", result.rows[0][0]);
 
-    match conn.query_with_params("CREATE (:Blob {b: $b})", params) {
-        Err(Error::TypeError(detail)) => println!("property rejected: {detail}"),
-        other => panic!("storing a byte array must be a TypeError, got {other:?}"),
+    conn.query_with_params("CREATE (:Blob {b: $b})", params.clone())?;
+    let stored = conn.query("MATCH (n:Blob) RETURN n.b AS b")?;
+    assert_eq!(stored.rows[0][0], blob);
+    println!("stored and read back: {}", stored.rows[0][0]);
+
+    match conn.query_with_params("CREATE (:Blob {bs: [$b]})", params) {
+        Err(Error::TypeError(detail)) => println!("list rejected: {detail}"),
+        other => panic!("a list holding a byte array must be a TypeError, got {other:?}"),
     }
     let count = conn.query("MATCH (n:Blob) RETURN count(n) AS c")?;
-    assert_eq!(count.rows[0][0], Value::Int(0));
+    assert_eq!(count.rows[0][0], Value::Int(1));
     Ok(())
 }

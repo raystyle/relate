@@ -4,23 +4,35 @@
 //! later writes. A seek with no matching index returns `None` so the
 //! caller scans the label and evaluates the predicate.
 
-use std::collections::{BTreeMap, HashSet};
-use std::ops::ControlFlow;
+use std::collections::HashSet;
 
 use relate_core::{NodeId, Value};
 
 use crate::redo::{IndexDetailSpec, IndexKindSpec};
 
+use super::index_postings::PairVersion;
+use super::index_reads::{carry_reads, pair_stats, restore_reads, CountedIndex, IndexReadStats};
 use super::*;
+use relate_names::PropKeyId;
 
+mod aggregate;
+mod joint;
 mod order;
+mod ordered_walk;
 mod point;
+mod seek;
 mod text;
 
 pub(super) use order::RangeIndex;
-pub(crate) use order::{RangeSeek, SpatialSeek};
+pub use order::StringIndex;
+pub(in crate::graph) use order::{order_key, OrderKey};
+pub(crate) use order::{Extremum, SpatialSeek, StringSeek};
+#[cfg(test)]
+pub(crate) use ordered_walk::WalkOutcome;
+pub(crate) use ordered_walk::{OrderedPostedWalk, OrderedWalkStart};
 pub(crate) use point::spatial_holds;
 pub(super) use point::PointIndex;
+pub(crate) use point::NEAREST_MAX_K;
 /// Profile-only: the bench harness drives the point backend directly
 /// (the R-tree vs. grid comparison of record lives there).
 #[cfg(test)]
@@ -28,16 +40,106 @@ pub(super) use point::{point_insert, spatial_ids};
 pub(crate) use text::trigram_count;
 pub(super) use text::GramIndex;
 
+/// The read counters of every declared index, by kind, held across a rebuild
+/// ([`Graph::carry_declared_reads`]).
+pub(super) struct CarriedReads {
+    gram: Vec<((LabelId, PropKeyId), IndexReadStats)>,
+    range: Vec<((LabelId, PropKeyId), IndexReadStats)>,
+    point: Vec<((LabelId, PropKeyId), IndexReadStats)>,
+}
+
+/// The executor-side store one covered pair's index kind keeps: the one
+/// mapping from a kind to what its create materializes and its drop retires,
+/// so the two per-kind switches cannot drift apart.
+#[derive(Clone, Copy)]
+enum PairBacking {
+    Gram,
+    Range,
+    Point,
+    /// The binary companion (ADR-0424).
+    Vector,
+}
+
+impl PairBacking {
+    /// The backing a covered pair's kind keeps — the one home of the kind
+    /// vocabulary's create/retire pairing. `None` for the kinds that cover no
+    /// pair; `covered_pairs` never yields those.
+    fn of(kind: IndexKindSpec) -> Option<Self> {
+        match kind {
+            IndexKindSpec::Text => Some(PairBacking::Gram),
+            IndexKindSpec::Range => Some(PairBacking::Range),
+            IndexKindSpec::Point => Some(PairBacking::Point),
+            IndexKindSpec::Vector => Some(PairBacking::Vector),
+            IndexKindSpec::Fulltext | IndexKindSpec::Lookup => None,
+        }
+    }
+
+    /// The read counter of the index this kind keeps over `pair` (ADR-0957);
+    /// `None` for a vector index, whose cache answers by scan and has no
+    /// per-lookup read, and for a pair not built.
+    fn read_stats(
+        self,
+        graph: &Graph,
+        pair: &(relate_names::LabelId, relate_names::PropKeyId),
+    ) -> Option<IndexReadStats> {
+        match self {
+            PairBacking::Gram => pair_stats(&graph.indexes.gram_pairs, pair),
+            PairBacking::Range => pair_stats(&graph.indexes.range_pairs, pair),
+            PairBacking::Point => pair_stats(&graph.indexes.point_pairs, pair),
+            PairBacking::Vector => None,
+        }
+    }
+
+    /// Build the pair's store now (a `CREATE` or a reopen rebuild). The
+    /// vector caches build lazily on the first SEARCH over the pair, so
+    /// their create has nothing to post.
+    fn materialize(self, graph: &Graph, label: &str, property: &str) {
+        match self {
+            PairBacking::Gram => graph.materialize_text_index(label, property),
+            PairBacking::Range => graph.materialize_range_index(label, property),
+            PairBacking::Point => graph.materialize_point_index(label, property),
+            PairBacking::Vector => {}
+        }
+    }
+
+    /// Retire the pair's store with its last covering index. The companion
+    /// is keyed on the pair directly, not on the catalog: leaving it would
+    /// keep dirty-marking a pair no index reads and hand a re-created index
+    /// a slot of the old dimension, which the serve gate declines forever.
+    fn retire(self, graph: &Graph, pair: (LabelId, PropKeyId)) {
+        match self {
+            PairBacking::Gram => {
+                graph.indexes.gram_pairs.remove(&pair);
+            }
+            PairBacking::Range => {
+                graph.indexes.range_pairs.remove(&pair);
+            }
+            PairBacking::Point => {
+                graph.indexes.point_pairs.remove(&pair);
+            }
+            PairBacking::Vector => {
+                graph.indexes.caches.vector_companions.remove(&pair);
+            }
+        }
+    }
+}
+
 /// One declared index's postings for a `(label, property)` pair. The
 /// graph wiring below is written once against this trait.
 pub(super) trait DrainState: Default {
-    fn dirty(&self) -> &HashSet<NodeId>;
     fn dirty_mut(&mut self) -> &mut HashSet<NodeId>;
     /// Post one version's value for `id`. A value of another type posts
     /// nothing.
     fn insert(&mut self, id: NodeId, value: &Value);
     /// Drop every posting of `id`.
     fn remove_node(&mut self, id: NodeId);
+    /// Reconcile per-node trust state after a re-post — [`Self::insert`]
+    /// sees every version, so a set that must reflect the current
+    /// committed value corrects here from the LIVE value: `Some` when
+    /// the live version carries the pair's value, `None` when it does
+    /// not (the node contributes nothing at the latest state). The
+    /// default is nothing to do.
+    fn reconcile_live(&mut self, _id: NodeId, _live: Option<&Value>) {}
     /// Finalize a full local build (create, reopen rebuild) before the
     /// pair is published: a seek never observes an unsealed pair. The
     /// default is nothing to do.
@@ -45,13 +147,48 @@ pub(super) trait DrainState: Default {
 }
 
 impl Graph {
-    pub(super) fn declared_dirty(&self, lid: u32, kid: u32, id: NodeId) {
+    /// The read counter of the declared index over one node `(label,
+    /// property)` pair, by kind (ADR-0957), or of the fulltext index `name`
+    /// (a fulltext index may cover several labels or types, so it is keyed
+    /// by name and the other arguments do not apply). `None` when no such
+    /// counter is published (a lookup or vector index, a relationship or
+    /// composite index, or a pair not built yet): the caller renders the
+    /// index as never read.
+    pub(crate) fn index_read_stats(
+        &self,
+        name: &str,
+        kind: IndexKindSpec,
+        relationship: bool,
+        labels: &[String],
+        properties: &[String],
+    ) -> Option<IndexReadStats> {
+        if kind == IndexKindSpec::Fulltext {
+            return self.fulltext_read_stats(name);
+        }
+        // The pair maps are node pairs: a relationship index has no counter
+        // here, and must never read a same-named node index's.
+        let ([label], [property], false) = (labels, properties, relationship) else {
+            return None;
+        };
+        let pair = (
+            self.interner.label_id(label)?,
+            self.interner.key_id(property)?,
+        );
+        PairBacking::of(kind)?.read_stats(self, &pair)
+    }
+
+    pub(super) fn declared_dirty(&self, lid: LabelId, kid: PropKeyId, id: NodeId) {
         Self::mark_dirty(&self.indexes.gram_pairs, lid, kid, id);
         Self::mark_dirty(&self.indexes.range_pairs, lid, kid, id);
         Self::mark_dirty(&self.indexes.point_pairs, lid, kid, id);
     }
 
-    fn mark_dirty<St: DrainState>(pairs: &CoreMap<(u32, u32), St>, lid: u32, kid: u32, id: NodeId) {
+    fn mark_dirty<St: DrainState, K: Eq + std::hash::Hash + Copy>(
+        pairs: &CoreMap<(K, PropKeyId), St>,
+        lid: K,
+        kid: PropKeyId,
+        id: NodeId,
+    ) {
         if let Some(mut st) = pairs.get_mut(&(lid, kid)) {
             st.dirty_mut().insert(id);
         }
@@ -64,17 +201,14 @@ impl Graph {
         self.indexes
             .gram_pairs
             .get(&pk)
-            .map(|st| (st.grams.len(), st.dirty.len()))
+            .map(|st| (st.gram_count(), st.dirty_len()))
     }
 
     pub(super) fn materialize_detail(&self, detail: &IndexDetailSpec) {
         for (label, property, kind) in detail.covered_pairs() {
-            match kind {
-                IndexKindSpec::Text => self.materialize_text_index(label, property),
-                IndexKindSpec::Range => self.materialize_range_index(label, property),
-                IndexKindSpec::Point => self.materialize_point_index(label, property),
-                _ => {}
-            }
+            PairBacking::of(kind)
+                .expect("covered_pairs yields only kinds with a backing store")
+                .materialize(self, label, property);
         }
     }
 
@@ -87,104 +221,158 @@ impl Graph {
             .values()
             .cloned()
             .collect();
+        // The pairs the catalog still covers, computed once: a pair another
+        // index (of the same kind) still covers keeps its postings.
+        let surviving: HashSet<(&str, &str, IndexKindSpec)> = remaining
+            .iter()
+            .flat_map(IndexDetailSpec::covered_pairs)
+            .collect();
         for (label, property, kind) in detail.covered_pairs() {
-            let still = remaining.iter().any(|other| {
-                other
-                    .covered_pairs()
-                    .iter()
-                    .any(|(l, p, k)| *l == label && *p == property && *k == kind)
-            });
-            if still {
+            if surviving.contains(&(label, property, kind)) {
                 continue;
             }
             let Some(pk) = self.string_pair_id(label, property) else {
                 continue;
             };
-            match kind {
-                IndexKindSpec::Text => {
-                    self.indexes.gram_pairs.remove(&pk);
-                }
-                IndexKindSpec::Range => {
-                    self.indexes.range_pairs.remove(&pk);
-                }
-                IndexKindSpec::Point => {
-                    self.indexes.point_pairs.remove(&pk);
-                }
-                _ => {}
-            }
+            PairBacking::of(kind)
+                .expect("covered_pairs yields only kinds with a backing store")
+                .retire(self, pk);
         }
+    }
+
+    /// Every declared index's counter, taken before a whole-graph index
+    /// rebuild clears the pair maps (ADR-0957): the postings are rebuilt, the
+    /// history of reads is not, so an aborted write does not zero what an
+    /// index has served.
+    pub(super) fn carry_declared_reads(&self) -> CarriedReads {
+        CarriedReads {
+            gram: carry_reads(&self.indexes.gram_pairs),
+            range: carry_reads(&self.indexes.range_pairs),
+            point: carry_reads(&self.indexes.point_pairs),
+        }
+    }
+
+    /// Put [`Self::carry_declared_reads`]'s counters back on the rebuilt
+    /// pairs; an index the rebuild no longer holds is not restored.
+    pub(super) fn restore_declared_reads(&self, carried: CarriedReads) {
+        restore_reads(&self.indexes.gram_pairs, carried.gram);
+        restore_reads(&self.indexes.range_pairs, carried.range);
+        restore_reads(&self.indexes.point_pairs, carried.point);
     }
 
     pub(super) fn rebuild_declared_indexes(&self) {
         self.indexes.gram_pairs.clear();
         self.indexes.range_pairs.clear();
         self.indexes.point_pairs.clear();
-        let details: Vec<IndexDetailSpec> = self
+        // One read of the catalog: the postings materialize from it and the
+        // fulltext counters reconcile against it.
+        let catalog: Vec<(String, IndexDetailSpec)> = self
             .theater
             .lock()
             .unwrap()
             .index_details
-            .values()
-            .cloned()
+            .iter()
+            .map(|(name, detail)| (name.clone(), detail.clone()))
             .collect();
-        for detail in details {
-            self.materialize_detail(&detail);
+        for (_, detail) in &catalog {
+            self.materialize_detail(detail);
         }
+        self.reconcile_fulltext_reads(&catalog);
     }
 
-    /// The node `(label, property)` pairs the store's RANGE indexes serve an
-    /// equality seek on, read from the typed catalog details
-    /// ([`IndexDetailSpec::range_seek_pairs`]) rather than re-parsed from the
-    /// rendered `:Label(property)` text: every component of a composite range
-    /// index is covered, a relationship index contributes no node pair, and a
-    /// comma-bearing property name stays one name.
-    pub fn range_indexed_node_properties(&self) -> Vec<(String, String)> {
+    /// Every node RANGE index as `(label, ordered properties)`, read through
+    /// the typed catalog details ([`IndexDetailSpec::range_seek_group`]) and
+    /// never a re-parse of the rendered `:Label(property)` text: the fact the
+    /// plan's `MissingIndex` notification and its seek line test against. A
+    /// composite index is one entry; a relationship index has none.
+    pub fn range_indexed_node_groups(&self) -> Vec<RangeIndexGroup> {
         self.theater
             .lock()
             .unwrap()
             .index_details
             .values()
-            .flat_map(IndexDetailSpec::range_seek_pairs)
-            .map(|(label, property)| (label.to_string(), property.to_string()))
+            .filter_map(IndexDetailSpec::range_seek_group)
+            .map(|(label, props)| RangeIndexGroup::new(label, props))
             .collect()
     }
 
-    fn intern_pair(&self, label: &str, key: &str) -> (u32, u32) {
-        (self.interner.intern(label), self.interner.intern(key))
+    fn intern_pair(&self, label: &str, key: &str) -> (LabelId, PropKeyId) {
+        (
+            self.interner.intern_label(label),
+            self.interner.intern_key(key),
+        )
     }
 
-    /// Labels among `labels` whose pair for `key` exists in `pairs`.
-    /// `None` when none do (the seek must scan). An empty pattern label
-    /// list cannot be served: an index on one label would miss the others.
+    /// `key`'s interned id and the labels among `labels` whose pair for it
+    /// exists in `pairs`. `None` when none do (the seek must scan). An empty
+    /// pattern label list cannot be served: an index on one label would miss
+    /// the others.
     fn indexed_labels<St>(
         &self,
         labels: &[String],
         key: &str,
-        pairs: &CoreMap<(u32, u32), St>,
-    ) -> Option<Vec<u32>> {
+        pairs: &CoreMap<(LabelId, PropKeyId), St>,
+    ) -> Option<(PropKeyId, Vec<LabelId>)> {
         if labels.is_empty() {
             return None;
         }
-        let kid = self.interner.get_id(key)?;
-        let ids: Vec<u32> = labels
+        let kid = self.interner.key_id(key)?;
+        let ids: Vec<LabelId> = labels
             .iter()
-            .filter_map(|l| self.interner.get_id(l))
+            .filter_map(|l| self.interner.label_id(l))
             .filter(|lid| pairs.contains_key(&(*lid, kid)))
             .collect();
-        (!ids.is_empty()).then_some(ids)
+        (!ids.is_empty()).then_some((kid, ids))
+    }
+
+    /// Feed one node to a pair's [`DrainState`]: drop its earlier
+    /// postings (a no-op on a freshly built pair), post every version's
+    /// value (the superset contract, ADR-0018), and reconcile the
+    /// per-node trust state from the LIVE value the same pass visits —
+    /// or from its absence, when no live version carries the pair's
+    /// value. The ordered protocol every build and drain path keeps, in
+    /// its one home, so a new path cannot post without the reconcile
+    /// that keeps the range index's trust marks honest.
+    pub(super) fn post_pair_node<St: DrainState>(
+        &self,
+        st: &mut St,
+        id: NodeId,
+        lid: LabelId,
+        kid: PropKeyId,
+    ) {
+        st.remove_node(id);
+        // The reconcile runs inside the walk (the value reference cannot
+        // leave it — the walk's closure is higher-ranked over the value
+        // borrow), tracked by a seen flag rather than a held `Option`.
+        // Exactly one version is THE live one (the walk's newest-
+        // open-ended rule), so exactly one reconcile call decides the
+        // marks.
+        let mut live_seen = false;
+        self.for_each_node_pair_value(id, lid, kid, |value, version| {
+            st.insert(id, value);
+            if version == PairVersion::Live {
+                live_seen = true;
+                st.reconcile_live(id, Some(value));
+            }
+        });
+        if !live_seen {
+            st.reconcile_live(id, None);
+        }
     }
 
     /// Build one pair from every version of every node in the label index
     /// (a superset; the seek re-checks the snapshot, ADR-0018).
     fn materialize_pair<St: DrainState>(
         &self,
-        pairs: &CoreMap<(u32, u32), St>,
+        pairs: &CoreMap<(LabelId, PropKeyId), St>,
         label: &str,
         property: &str,
     ) {
         let (lid, kid) = self.intern_pair(label, property);
         let mut st = St::default();
-        self.for_each_pair_value(lid, kid, |id, value| st.insert(id, value));
+        for id in self.pair_candidate_ids(lid) {
+            self.post_pair_node(&mut st, id, lid, kid);
+        }
         // Sealed before publish: a concurrent seek either sees the fully
         // built pair or none of it.
         st.seal();
@@ -206,359 +394,23 @@ impl Graph {
     /// Repost every dirty node of one pair. The write guard is held across
     /// the whole drain, so a concurrent `declared_dirty` lands either before
     /// the take (reposted here) or after it (kept for the next drain).
-    fn drain_pair<St: DrainState>(&self, pairs: &CoreMap<(u32, u32), St>, lid: u32, kid: u32) {
+    /// Drains the pair's dirty postings and reports whether the pair
+    /// exists — the one presence spelling, so a caller asking "is this
+    /// pair declared, and current?" never restates the guard beside it.
+    fn drain_pair<St: DrainState>(
+        &self,
+        pairs: &CoreMap<(LabelId, PropKeyId), St>,
+        lid: LabelId,
+        kid: PropKeyId,
+    ) -> bool {
         let Some(mut st) = pairs.get_mut(&(lid, kid)) else {
-            return;
+            return false;
         };
-        if st.dirty().is_empty() {
-            return;
-        }
         let ids = std::mem::take(st.dirty_mut());
         for id in ids {
-            st.remove_node(id);
-            self.for_each_node_pair_value(id, lid, kid, |value| st.insert(id, value));
+            self.post_pair_node(&mut *st, id, lid, kid);
         }
-    }
-
-    /// The shared seek: drain each indexed label's pair, scan it, intersect
-    /// across labels, and re-check the snapshot. `scan` returns `None` to
-    /// decline (the caller scans), as does a pair that vanished between
-    /// `indexed_labels` and here — a concurrent `DROP INDEX` must not be
-    /// reported as zero rows.
-    fn lookup_indexed<St: DrainState>(
-        &self,
-        pairs: &CoreMap<(u32, u32), St>,
-        labels: &[String],
-        key: &str,
-        ts: u64,
-        scan: impl Fn(&St) -> Option<HashSet<NodeId>>,
-        pred: impl Fn(&Value) -> bool,
-    ) -> Option<Vec<NodeId>> {
-        let lids = self.indexed_labels(labels, key, pairs)?;
-        let kid = self.interner.get_id(key)?;
-        let mut acc: Option<HashSet<NodeId>> = None;
-        for lid in lids {
-            self.drain_pair(pairs, lid, kid);
-            let st = pairs.get(&(lid, kid))?;
-            let next = scan(&st)?;
-            drop(st);
-            intersect_acc(&mut acc, next);
-        }
-        Some(self.finish_ids(acc.into_iter().flatten(), labels, key, ts, pred))
-    }
-
-    pub(super) fn lookup_text_contains(
-        &self,
-        labels: &[String],
-        key: &str,
-        needle: &str,
-        ts: u64,
-    ) -> Option<Vec<NodeId>> {
-        let grams = text::query_grams(needle)?;
-        let pairs = &self.indexes.gram_pairs;
-        let lids = self.indexed_labels(labels, key, pairs)?;
-        let kid = self.interner.get_id(key)?;
-        let mut acc: Option<HashSet<NodeId>> = None;
-        for lid in lids {
-            self.drain_pair(pairs, lid, kid);
-            let st = pairs.get(&(lid, kid))?;
-            let next = text::intersect_grams(&st, &grams);
-            drop(st);
-            intersect_acc(&mut acc, next);
-        }
-        Some(
-            self.finish_ids(acc.into_iter().flatten(), labels, key, ts, |v| {
-                v.as_string().is_some_and(|s| s.contains(needle))
-            }),
-        )
-    }
-
-    pub(super) fn lookup_text_prefix(
-        &self,
-        labels: &[String],
-        key: &str,
-        prefix: &str,
-        ts: u64,
-    ) -> Option<Vec<NodeId>> {
-        self.lookup_indexed(
-            &self.indexes.range_pairs,
-            labels,
-            key,
-            ts,
-            |st| Some(order::prefix_ids(&st.order, prefix)),
-            |v| v.as_string().is_some_and(|s| s.starts_with(prefix)),
-        )
-    }
-
-    pub(crate) fn lookup_range_seek(
-        &self,
-        labels: &[String],
-        key: &str,
-        seek: &RangeSeek,
-        ts: u64,
-    ) -> Option<Vec<NodeId>> {
-        match seek {
-            RangeSeek::Eq(v) => self.lookup_range_values(labels, key, std::slice::from_ref(v), ts),
-            RangeSeek::In(vs) => self.lookup_range_values(labels, key, vs, ts),
-            RangeSeek::Cmp { op, bound } => {
-                order::order_key(bound)?;
-                let op = *op;
-                self.lookup_indexed(
-                    &self.indexes.range_pairs,
-                    labels,
-                    key,
-                    ts,
-                    // A stored temporal outside the order-key window is not
-                    // posted; the index cannot answer a comparison then.
-                    |st| {
-                        st.unbounded
-                            .is_empty()
-                            .then(|| order::range_ids(&st.order, op, bound))
-                    },
-                    |v| order::cmp_holds(v, op, bound),
-                )
-            }
-        }
-    }
-
-    /// Upper bound on the ids [`Self::lookup_range_seek`] would collect from
-    /// the index, counted from posting lengths. `None` when the index cannot
-    /// serve the predicate. A comparison with unbounded temporal postings
-    /// declines, matching the id seek. The bound is not snapshot-filtered.
-    pub(crate) fn range_seek_cardinality(
-        &self,
-        labels: &[String],
-        key: &str,
-        seek: &RangeSeek,
-    ) -> Option<usize> {
-        match seek {
-            RangeSeek::Eq(v) => self.range_values_cardinality(labels, key, std::slice::from_ref(v)),
-            RangeSeek::In(vs) => self.range_values_cardinality(labels, key, vs),
-            RangeSeek::Cmp { op, bound } => {
-                order::order_key(bound)?;
-                let op = *op;
-                self.range_pair_cost(labels, key, |st| {
-                    st.unbounded
-                        .is_empty()
-                        .then(|| order::range_count(&st.order, op, bound))
-                })
-            }
-        }
-    }
-
-    /// Work upper bound for one range seek across the indexed labels. `Some(0)`
-    /// when any label posts nothing, because the label intersection is empty.
-    fn range_pair_cost(
-        &self,
-        labels: &[String],
-        key: &str,
-        count: impl Fn(&order::RangeIndex) -> Option<usize>,
-    ) -> Option<usize> {
-        let lids = self.indexed_labels(labels, key, &self.indexes.range_pairs)?;
-        let kid = self.interner.get_id(key)?;
-        let mut cost = 0usize;
-        for lid in lids {
-            self.drain_pair(&self.indexes.range_pairs, lid, kid);
-            let st = self.indexes.range_pairs.get(&(lid, kid))?;
-            let n = count(&st)?;
-            if n == 0 {
-                return Some(0);
-            }
-            cost = cost.saturating_add(n);
-        }
-        Some(cost)
-    }
-
-    fn range_values_cardinality(
-        &self,
-        labels: &[String],
-        key: &str,
-        values: &[Value],
-    ) -> Option<usize> {
-        let mut total = 0usize;
-        let mut served = false;
-        for value in values {
-            if GroupKey::for_property_index(value).is_none() {
-                continue;
-            }
-            let n =
-                self.range_pair_cost(labels, key, |st| Some(order::equality_count(st, value)))?;
-            served = true;
-            total = total.saturating_add(n);
-        }
-        served.then_some(total)
-    }
-
-    fn lookup_range_values(
-        &self,
-        labels: &[String],
-        key: &str,
-        values: &[Value],
-        ts: u64,
-    ) -> Option<Vec<NodeId>> {
-        let lids = self.indexed_labels(labels, key, &self.indexes.range_pairs)?;
-        let kid = self.interner.get_id(key)?;
-        let mut matched = HashSet::new();
-        for v in values {
-            if GroupKey::for_property_index(v).is_none() {
-                continue;
-            }
-            let mut acc: Option<HashSet<NodeId>> = None;
-            for lid in &lids {
-                let ids = self.range_equality_ids(*lid, kid, v)?;
-                intersect_acc(&mut acc, ids);
-            }
-            if let Some(ids) = acc {
-                matched.extend(ids);
-            }
-        }
-        Some(self.finish_ids(matched, labels, key, ts, |v| {
-            values.iter().any(|b| v.eq_non_null(b))
-        }))
-    }
-
-    /// The capped form of the declared equality seek: the matches of
-    /// `labels` and `props` among the postings of the shortest-posting
-    /// `(label, property)` pair, stopping at `cap + 1` matches. No id set
-    /// is built and no posting is read past the stop; each posting read
-    /// is one node read, counted as examined. Every candidate is checked
-    /// against the snapshot at `ts` with [`Graph::node_matches`], the
-    /// predicate the unbounded seek's re-check applies. `None` when a pair
-    /// vanished (a concurrent `DROP INDEX`): the caller scans instead.
-    pub(super) fn range_equality_upto(
-        &self,
-        labels: &[String],
-        props: &BTreeMap<String, Value>,
-        ts: u64,
-        cap: usize,
-    ) -> Option<Vec<NodeId>> {
-        let mut best: Option<(usize, u32, u32, &Value)> = None;
-        for (key, value) in props {
-            if GroupKey::for_property_index(value).is_none() {
-                return Some(Vec::new());
-            }
-            let Some(kid) = self.interner.get_id(key) else {
-                return Some(Vec::new());
-            };
-            for label in labels {
-                let Some(lid) = self.interner.get_id(label) else {
-                    continue;
-                };
-                if !self.indexes.range_pairs.contains_key(&(lid, kid)) {
-                    continue;
-                }
-                self.drain_pair(&self.indexes.range_pairs, lid, kid);
-                let st = self.indexes.range_pairs.get(&(lid, kid))?;
-                let count = order::equality_count(&st, value);
-                if best.is_none_or(|(least, ..)| count < least) {
-                    best = Some((count, lid, kid, value));
-                }
-            }
-        }
-        let (_, lid, kid, value) = best?;
-        let st = self.indexes.range_pairs.get(&(lid, kid))?;
-        let (mut matched, mut examined) = (Vec::new(), 0u64);
-        order::equality_each(&st, value, |id| {
-            examined += 1;
-            let hit = self
-                .node_at(id, ts)
-                .is_some_and(|n| Self::node_matches(&n, labels, props));
-            if hit {
-                matched.push(id);
-            }
-            if matched.len() > cap {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            }
-        });
-        crate::ctx::count_node_reads(examined);
-        matched.sort_unstable();
-        Some(matched)
-    }
-
-    /// Drain the range pair and read its equality postings. `None` when the
-    /// pair vanished (a concurrent `DROP INDEX`), so the caller scans
-    /// instead of reporting zero rows.
-    pub(super) fn range_equality_ids(
-        &self,
-        lid: u32,
-        kid: u32,
-        value: &Value,
-    ) -> Option<HashSet<NodeId>> {
-        self.drain_pair(&self.indexes.range_pairs, lid, kid);
-        let st = self.indexes.range_pairs.get(&(lid, kid))?;
-        Some(order::equality_ids(&st, value))
-    }
-
-    pub(crate) fn lookup_spatial_seek(
-        &self,
-        labels: &[String],
-        key: &str,
-        seek: &SpatialSeek,
-        ts: u64,
-    ) -> Option<Vec<NodeId>> {
-        self.lookup_indexed(
-            &self.indexes.point_pairs,
-            labels,
-            key,
-            ts,
-            |st| Some(point::spatial_ids(st, seek)),
-            |v| point::spatial_holds(v, seek),
-        )
-    }
-
-    /// Re-check each posted candidate against the snapshot at `ts`: the
-    /// visible version must carry every pattern label and a `key` value
-    /// that satisfies `pred`. Reads the raw version — interned label ids
-    /// and the one-slot `CompactProps::get` — never `node_at`, which
-    /// materializes the full property map per candidate (the profile-hot
-    /// `to_map` path, ADR-0033; LABS-853).
-    fn finish_ids(
-        &self,
-        acc: impl IntoIterator<Item = NodeId>,
-        labels: &[String],
-        key: &str,
-        ts: u64,
-        pred: impl Fn(&Value) -> bool,
-    ) -> Vec<NodeId> {
-        // Every stored label and key was interned before its version
-        // committed, so a pattern label or key the interner never saw is
-        // carried by no node: nothing survives the re-check.
-        let lids: Option<Vec<u32>> = labels.iter().map(|l| self.interner.get_id(l)).collect();
-        let (Some(lids), Some(kid)) = (lids, self.interner.get_id(key)) else {
-            return Vec::new();
-        };
-        let mut ids: Vec<_> = acc
-            .into_iter()
-            .filter(|id| {
-                self.nodes.get(id).is_some_and(|vers| {
-                    visible_version(&vers, ts).is_some_and(|ver| {
-                        ver.live.has_labels(&lids) && ver.live.props.get(kid).is_some_and(&pred)
-                    })
-                })
-            })
-            .collect();
-        ids.sort();
-        ids.dedup();
-        ids
-    }
-
-    /// True when every property has a range index on at least one pattern label.
-    pub(super) fn range_serves_equality(
-        &self,
-        labels: &[String],
-        props: &BTreeMap<String, Value>,
-    ) -> bool {
-        if labels.is_empty() || props.is_empty() {
-            return false;
-        }
-        props.keys().all(|k| {
-            labels.iter().any(|l| {
-                self.string_pair_id(l, k)
-                    .is_some_and(|pk| self.indexes.range_pairs.contains_key(&pk))
-            })
-        })
+        true
     }
 }
 
@@ -600,7 +452,7 @@ impl Graph {
     pub(super) fn declared_index_census(&self) -> DeclaredCensus {
         use std::mem::size_of;
 
-        use crate::memory::{hashset_i64_bytes, vec_heap, OVERHEAD_MAP_ENTRY};
+        use crate::memory::{hashset_i64_bytes, vec_heap, OVERHEAD_MAP_ENTRY, OVERHEAD_POSTING};
 
         let mut c = DeclaredCensus::default();
         for pair in self.indexes.range_pairs.iter() {
@@ -626,15 +478,17 @@ impl Graph {
                     c.range_bytes += vec_heap(keys.len(), size_of::<order::OrderKey>() as u64);
                 }
             }
-            // Both sets are charged by element count: they are transient
-            // and small next to the postings above.
-            c.range_bytes += hashset_i64_bytes(st.dirty.len() + st.unbounded.len());
+            // The per-id sets are charged by element count: the transient
+            // dirty queue, and the retained `unbounded` temporals and
+            // `unposted` NaN values — small next to the postings above.
+            c.range_bytes +=
+                hashset_i64_bytes(st.dirty.len() + st.unbounded.len() + st.unposted.len());
         }
         for pair in self.indexes.gram_pairs.iter() {
             c.text_pairs += 1;
-            let grams = pair.value().grams.len() as u64;
+            let grams = pair.value().gram_count() as u64;
             c.text_grams += grams;
-            c.text_bytes += grams * 8;
+            c.text_bytes += grams * OVERHEAD_POSTING;
         }
         for pair in self.indexes.point_pairs.iter() {
             c.point_pairs += 1;
@@ -688,8 +542,8 @@ mod tests {
         text::gram_insert(&mut st, &Arc::from("abc"), 10);
         text::gram_insert(&mut st, &Arc::from("zzz"), 11);
         text::gram_remove_node(&mut st, 10);
-        assert!(st.grams.values().all(|ids| !ids.holds(10)));
-        assert!(st.grams.values().any(|ids| ids.holds(11)));
+        assert!(!st.any_gram_holds(10));
+        assert!(st.any_gram_holds(11));
     }
 
     /// `finish_ids` re-checks posted candidates on the raw version (LABS-853):
@@ -717,26 +571,23 @@ mod tests {
         let before = g.commit_ts();
         g.begin_write().unwrap();
         g.delete_node(dead, true).unwrap();
-        g.set_property_node(failing, "x", Value::Int(0));
+        g.set_property_node(failing, "x", Value::Int(0)).unwrap();
         g.commit_write();
         let after = g.commit_ts();
 
-        let op = relate_ir::BinaryOp::Gt;
+        let op = crate::eval::ordering_operator(relate_ir::BinaryOp::Gt).unwrap();
         let bound = Value::Int(1);
-        let seek = RangeSeek::Cmp {
-            op,
-            bound: bound.clone(),
-        };
+        let seek = RangeSeek::from_ordering(op, bound.clone());
         let labels = vec!["N".to_string(), "M".to_string()];
         let eager = |ts: u64| {
             let mut ids: Vec<_> = [kept, dead, unlabeled, failing]
                 .into_iter()
                 .filter(|id| {
                     g.node_at(*id, ts).is_some_and(|n| {
-                        Graph::node_matches(&n, &labels, &BTreeMap::new())
-                            && n.properties
+                        Graph::node_carries_labels(&n, &labels)
+                            && n.properties()
                                 .get("x")
-                                .is_some_and(|v| order::cmp_holds(v, op, &bound))
+                                .is_some_and(|v| super::range_seek::cmp_holds(v, op, &bound))
                     })
                 })
                 .collect();
@@ -752,5 +603,28 @@ mod tests {
         // A pattern label the interner never saw is carried by no node.
         let ghost = vec!["N".to_string(), "Ghost".to_string()];
         assert_eq!(g.lookup_range_seek(&ghost, "x", &seek, after), Some(vec![]));
+    }
+}
+
+/// One node RANGE index: its label and ordered properties. A composite index
+/// is one group of several properties, not several single-property indexes —
+/// the store-catalog fact the plan's seek line and `MissingIndex`
+/// notification read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RangeIndexGroup {
+    pub label: String,
+    pub properties: Vec<String>,
+}
+
+impl RangeIndexGroup {
+    /// The one construction: `label` and `properties` in index order.
+    pub fn new<S: AsRef<str>>(label: &str, properties: impl IntoIterator<Item = S>) -> Self {
+        Self {
+            label: label.to_string(),
+            properties: properties
+                .into_iter()
+                .map(|p| p.as_ref().to_string())
+                .collect(),
+        }
     }
 }

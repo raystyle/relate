@@ -1,3 +1,4 @@
+use super::fixtures::{package_artifact, package_artifact_with_extra};
 use super::*;
 
 // --- the signed channel's post-gate steps (ADR-0431 §4 steps 2-4) ---
@@ -33,6 +34,66 @@ const GREET_TARBALL: &[u8] = include_bytes!(concat!(
     "/tests/fixtures/extension/greet-1.2.3-darwin-arm64.tar.gz"
 ));
 
+/// Verify the fixture signer's SSHSIG over [`CHANNEL_EXTENSIONS_JSON`] —
+/// the first-party signature gate in miniature (SSHSIG over the exact index
+/// bytes, namespace `relate-release`, against a pinned fixture key).
+fn assert_fixture_index_signature_verifies() {
+    crate::release_channel::signing::verify_with_key(
+        CHANNEL_EXTENSIONS_JSON.as_bytes(),
+        CHANNEL_TEST_KEY_SIG.as_bytes(),
+        CHANNEL_TEST_SIGNER_PUB,
+    )
+    .expect("the fixture signature verifies against the fixture signer");
+}
+
+/// One completed `install_from_index` attempt against a loopback-served
+/// artifact and fresh staging dir: the outcome, the captured HTTP request
+/// headers, and the staging dir so callers can inspect landed files or
+/// assert staging stayed empty.
+struct ChannelRun {
+    outcome: Result<(String, Manifest), InstallError>,
+    heads: Vec<String>,
+    _world: World,
+    staged: PathBuf,
+}
+
+/// Serve `served_bytes` on loopback, stage a fresh world, and drive
+/// `install_from_index` for `name` against `index`.
+fn run_channel_install(
+    index: &crate::extensions::channel::ChannelDocument,
+    name: &str,
+    served_bytes: Vec<u8>,
+) -> ChannelRun {
+    let (fixture, port) = relate_test_support::loopback::spawn_single_response_bytes_capturing(
+        "200 OK",
+        served_bytes,
+    );
+    let base = format!("http://127.0.0.1:{port}");
+    let world = World::new();
+    let staged = staging_dir(&world);
+    let outcome = install_from_index(index, name, None, &base, &staged);
+    let heads = fixture.join();
+    ChannelRun {
+        outcome,
+        heads,
+        _world: world,
+        staged,
+    }
+}
+
+/// Build the channel index row for `manifest` with `sha256`, decode it,
+/// serve `served_bytes` on loopback, and run `install_from_index`.
+fn run_package_channel_install(
+    manifest: &Manifest,
+    sha256: &str,
+    served_bytes: Vec<u8>,
+) -> ChannelRun {
+    let index =
+        crate::extensions::channel::decode_index(package_index(manifest, sha256).as_bytes())
+            .expect("the package index row decodes");
+    run_channel_install(&index, manifest.name(), served_bytes)
+}
+
 #[test]
 fn a_first_party_style_signed_index_installs_the_package_behind_the_gate() {
     // The signature gate is the one step this driver cannot cross for
@@ -44,42 +105,23 @@ fn a_first_party_style_signed_index_installs_the_package_behind_the_gate() {
     // install runs the real steps behind the gate: resolve the host
     // platform's row, download through the route machinery, verify the
     // SHA256 against the signed row, unpack into staging.
-    use crate::release_channel::signing::verify_with_key;
-
-    verify_with_key(
-        CHANNEL_EXTENSIONS_JSON.as_bytes(),
-        CHANNEL_TEST_KEY_SIG.as_bytes(),
-        CHANNEL_TEST_SIGNER_PUB,
-    )
-    .expect("the fixture signature verifies against the fixture signer");
-
-    let (fixture, port) = relate_test_support::loopback::spawn_single_response_bytes_capturing(
-        "200 OK",
-        GREET_TARBALL.to_vec(),
-    );
-    let base = format!("http://127.0.0.1:{port}");
-    let world = World::new();
-    let staged = staging_dir(&world);
+    assert_fixture_index_signature_verifies();
 
     let index = crate::extensions::channel::with_this_host(
         crate::extensions::channel::decode_index(CHANNEL_EXTENSIONS_JSON.as_bytes())
             .expect("the fixture index decodes"),
     );
-    let (provenance, manifest) =
-        install_from_index(&index, "greet", None, &base, &staged).expect("the install lands");
-
-    // The provenance records the first-party tier and the channel tag
-    // (§7's source reference; the loud line renders it, pinned above).
-    assert_eq!(provenance.tier, Tier::FirstParty);
-    assert_eq!(provenance.source, "relate-extensions-greet-1.2.3");
+    let run = run_channel_install(&index, "greet", GREET_TARBALL.to_vec());
+    let (source, manifest) = run.outcome.expect("the install lands");
+    assert_eq!(source, "relate-extensions-greet-1.2.3");
     // The staged package holds exactly the accounted set, the executable
     // with its exec bit from the member mode (§2).
-    assert!(staged.join("extension.json").is_file());
-    assert!(staged.join("greet.sh").is_file());
+    assert!(run.staged.join("extension.json").is_file());
+    assert!(run.staged.join("greet.sh").is_file());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(staged.join("greet.sh"))
+        let mode = std::fs::metadata(run.staged.join("greet.sh"))
             .unwrap()
             .permissions()
             .mode();
@@ -89,22 +131,20 @@ fn a_first_party_style_signed_index_installs_the_package_behind_the_gate() {
         );
     }
     // The manifest's own version — the loud line reads it back.
-    let Manifest::Command(command) = &manifest;
-    assert_eq!(command.version, "1.2.3");
+    assert_eq!(manifest.version(), "1.2.3");
 
     // One request: the direct-route download of the host platform's
     // tarball, at the tag/asset path the route builds (§4 step 3 riding
     // ADR-0358's probe machinery).
-    let heads = fixture.join();
-    assert_eq!(heads.len(), 1, "{heads:?}");
+    assert_eq!(run.heads.len(), 1, "{:?}", run.heads);
     assert!(
-        heads[0].starts_with(&format!(
+        run.heads[0].starts_with(&format!(
             "GET /relate-extensions-greet-1.2.3/greet-1.2.3-{}-{}.tar.gz HTTP/1.1\r\n",
             host().os,
             host().arch
         )),
         "unexpected request: {:?}",
-        heads[0]
+        run.heads[0]
     );
 }
 
@@ -115,19 +155,13 @@ fn a_tampered_tarball_refuses_at_the_signed_row_checksum() {
     // anything unpacks, and nothing lands. (The member-contract refusals
     // of the same unpacker are the `--url` e2e's tampered-tarball test;
     // this is the channel's own gate, in front of the unpack.)
-    let (fixture, port) = relate_test_support::loopback::spawn_single_response_bytes_capturing(
-        "200 OK",
-        b"tampered bytes".to_vec(),
-    );
-    let base = format!("http://127.0.0.1:{port}");
-    let world = World::new();
-    let staged = staging_dir(&world);
-
     let index = crate::extensions::channel::with_this_host(
         crate::extensions::channel::decode_index(CHANNEL_EXTENSIONS_JSON.as_bytes())
             .expect("the fixture index decodes"),
     );
-    let err = install_from_index(&index, "greet", None, &base, &staged)
+    let run = run_channel_install(&index, "greet", b"tampered bytes".to_vec());
+    let err = run
+        .outcome
         .expect_err("a tampered tarball refuses at the signed row's checksum");
     assert_eq!(err.exit_code(), 1, "{}", err.stderr_message());
     assert_eq!(
@@ -142,9 +176,8 @@ fn a_tampered_tarball_refuses_at_the_signed_row_checksum() {
         )
     );
     // Nothing unpacked into staging: the checksum fires before the unpack.
-    assert!(std::fs::read_dir(&staged).unwrap().next().is_none());
-    let heads = fixture.join();
-    assert_eq!(heads.len(), 1, "{heads:?}");
+    assert!(std::fs::read_dir(&run.staged).unwrap().next().is_none());
+    assert_eq!(run.heads.len(), 1, "{:?}", run.heads);
 }
 
 // --- the walkthrough's own package through the signed channel (LABS-552) ---
@@ -158,41 +191,77 @@ const GIT_TO_GRAPH_MANIFEST: &str = include_str!(concat!(
     "/../../extensions/relate-git-to-graph/package/extension.json"
 ));
 
-/// The pack stage's tarball for git-to-graph (ADR-0431 §2, the release
-/// workflow's pack step in miniature): the manifest's own bytes plus the
-/// executable member its `executable` names, the exec bit the contract
-/// lands. The executable member is a stand-in — the install checks
-/// member accounting and manifest shape and never spawns it; the
-/// walkthrough's run leg (`tests/e2e_walkthrough.rs`) drives the real
-/// child through the offline variant.
-fn git_to_graph_artifact(manifest: &Manifest, executable_payload: &[u8]) -> Vec<u8> {
-    let Manifest::Command(command) = manifest;
-    let executable = command
-        .executable
-        .to_str()
-        .expect("the manifest's executable is UTF-8");
-    crate::extensions::testtar::tarball(&[
-        ("extension.json", 0o644, GIT_TO_GRAPH_MANIFEST.as_bytes()),
-        (executable, 0o755, executable_payload),
-    ])
+/// The storage-codec-structured crate's committed package manifest — the
+/// first-party folder codec (`kind: codec`, `protocol: relate-codec/1`),
+/// included from its live bytes so the driver tracks the crate, never a
+/// frozen fixture copy.
+const STORAGE_CODEC_STRUCTURED_MANIFEST: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../extensions/relate-storage-codec-structured/package/extension.json"
+));
+
+/// The channel index row the release pipeline derives from a crate's
+/// manifest: delegates to [`crate::extensions::testkit::channel_index_json`]
+/// for the host platform's row with the given artifact's SHA256.
+fn package_index(manifest: &Manifest, sha256: &str) -> String {
+    crate::extensions::testkit::channel_index_json(
+        manifest.name(),
+        &[(manifest.version(), manifest.payload().protocol(), sha256)],
+    )
 }
 
-/// The channel index row the release pipeline derives from the crate's
-/// manifest: the tag `relate-extensions-<name>-<X.Y.Z>` and the asset
-/// `<name>-<X.Y.Z>-<os>-<arch>.tar.gz`, the host platform's row, with the
-/// given artifact's SHA256 as the signed checksum the install verifies
-/// against.
-fn git_to_graph_index(manifest: &Manifest, sha256: &str) -> String {
-    let Manifest::Command(command) = manifest;
+/// Drive one first-party package through the post-signature channel install
+/// steps (ADR-0431 §4 steps 2–4), assert provenance, staged manifest bytes,
+/// exec bit and request path, and return the landed [`Manifest`] for
+/// kind-specific assertions.
+fn assert_first_party_channel_install(manifest_text: &str) -> Manifest {
+    let (manifest, artifact) = package_artifact(manifest_text, b"#!/bin/sh\n");
+    let name = manifest.name();
+    let sha256 = crate::release_channel::sha256_hex(&artifact);
+    let run = run_package_channel_install(&manifest, &sha256, artifact);
+    let (source, landed) = run.outcome.expect("the channel install lands");
+
+    assert_eq!(
+        source,
+        format!("relate-extensions-{name}-{}", manifest.version())
+    );
+    // The staged package is the crate's own manifest plus the executable
+    // member its `executable` names, the exec bit preserved (§2).
+    assert_eq!(
+        std::fs::read(run.staged.join("extension.json")).unwrap(),
+        manifest_text.as_bytes(),
+        "the crate's committed manifest must land byte for byte"
+    );
+    assert_eq!(landed.name(), name);
+    assert_eq!(landed.version(), manifest.version());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(run.staged.join(landed.executable()))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert!(
+            mode & 0o111 != 0,
+            "the executable keeps its exec bit: {mode:o}"
+        );
+    }
+
+    // One request: the direct-route download of the host platform's
+    // tarball, at the tag/asset path the route builds.
+    assert_eq!(run.heads.len(), 1, "{:?}", run.heads);
     let host = host();
-    format!(
-        r#"{{"packages":[{{"name":"git-to-graph","versions":[{{"version":"{v}","protocol":"{p}","assets":[{{"os":"{os}","arch":"{arch}","tag":"relate-extensions-git-to-graph-{v}","asset":"git-to-graph-{v}-{os}-{arch}.tar.gz","sha256":"{sha256}"}}]}}]}}]}}"#,
-        v = command.version,
-        p = command.protocol,
-        os = host.os,
-        arch = host.arch,
-        sha256 = sha256
-    )
+    assert!(
+        run.heads[0].starts_with(&format!(
+            "GET /relate-extensions-{name}-{v}/{name}-{v}-{os}-{arch}.tar.gz HTTP/1.1\r\n",
+            v = manifest.version(),
+            os = host.os,
+            arch = host.arch
+        )),
+        "unexpected request: {:?}",
+        run.heads[0]
+    );
+    landed
 }
 
 /// The walkthrough's channel variant behind the signature gate: the
@@ -205,118 +274,22 @@ fn git_to_graph_index(manifest: &Manifest, sha256: &str) -> String {
 /// this pins the product flowing through it.
 #[test]
 fn the_walkthroughs_package_installs_from_the_first_party_channel_index() {
-    // The verification shape, the fixture signer's chain (the TEST_SIGNER
-    // pattern, the same shape the committed fixture carries above): an
-    // SSHSIG over the exact index bytes in the release namespace, by a
-    // key the verifier pins — the step the pinned-key entry point runs
-    // over the real channel's index.
-    use crate::release_channel::signing::verify_with_key;
-    verify_with_key(
-        CHANNEL_EXTENSIONS_JSON.as_bytes(),
-        CHANNEL_TEST_KEY_SIG.as_bytes(),
-        CHANNEL_TEST_SIGNER_PUB,
-    )
-    .expect("the fixture signature verifies against the fixture signer");
+    assert_fixture_index_signature_verifies();
 
-    let manifest: Manifest = serde_json::from_str(GIT_TO_GRAPH_MANIFEST)
-        .expect("the crate's committed manifest decodes");
-    let Manifest::Command(command) = &manifest;
-    let artifact = git_to_graph_artifact(&manifest, b"#!/bin/sh\n");
-    let index = crate::extensions::channel::decode_index(
-        git_to_graph_index(&manifest, &crate::release_channel::sha256_hex(&artifact)).as_bytes(),
-    )
-    .expect("the walkthrough's index row decodes");
-
-    let (fixture, port) =
-        relate_test_support::loopback::spawn_single_response_bytes_capturing("200 OK", artifact);
-    let base = format!("http://127.0.0.1:{port}");
-    let world = World::new();
-    let staged = staging_dir(&world);
-
-    let (provenance, landed) = install_from_index(&index, "git-to-graph", None, &base, &staged)
-        .expect("the walkthrough's channel install lands");
-
-    // First-party tier, the channel tag as the source reference (§7).
-    assert_eq!(provenance.tier, Tier::FirstParty);
-    assert_eq!(
-        provenance.source,
-        format!("relate-extensions-git-to-graph-{}", command.version)
-    );
-    // The staged package is the crate's own manifest plus the executable
-    // member its `executable` names, the exec bit preserved (§2).
-    assert_eq!(
-        std::fs::read(staged.join("extension.json")).unwrap(),
-        GIT_TO_GRAPH_MANIFEST.as_bytes(),
-        "the crate's committed manifest must land byte for byte"
-    );
-    let Manifest::Command(landed_command) = &landed;
-    assert_eq!(landed_command.name, "git-to-graph");
-    assert_eq!(landed_command.version, command.version);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(staged.join(&landed_command.executable))
-            .unwrap()
-            .permissions()
-            .mode();
-        assert!(
-            mode & 0o111 != 0,
-            "the executable keeps its exec bit: {mode:o}"
-        );
-    }
-
-    // One request: the direct-route download of the host platform's
-    // tarball, at the tag/asset path the route builds.
-    let heads = fixture.join();
-    assert_eq!(heads.len(), 1, "{heads:?}");
-    let host = host();
-    assert!(
-        heads[0].starts_with(&format!(
-            "GET /relate-extensions-git-to-graph-{v}/\
-             git-to-graph-{v}-{os}-{arch}.tar.gz HTTP/1.1\r\n",
-            v = command.version,
-            os = host.os,
-            arch = host.arch
-        )),
-        "unexpected request: {:?}",
-        heads[0]
-    );
+    let landed = assert_first_party_channel_install(GIT_TO_GRAPH_MANIFEST);
+    assert_eq!(landed.name(), "git-to-graph");
 }
 
-/// The channel's two tamper gates over the walkthrough's own artifact
-/// (§4 step 3's checksum, then the member accounting the unpack feeds):
-/// bytes swapped after the index was signed, and a smuggled member
-/// inside a tarball whose checksum the signed row carries. Each refuses
-/// with its pinned text before any package lands (the staged-dir
-/// cleanup on the error path is the flow's own contract, pinned by
-/// `a_failed_install_leaves_no_residue_and_no_target` above).
+/// Bytes swapped after the index was signed refuse at the signed row's
+/// checksum (§4 step 3) before anything unpacks into staging.
 #[test]
-fn the_walkthroughs_tampered_channel_artifacts_refuse() {
-    let manifest: Manifest = serde_json::from_str(GIT_TO_GRAPH_MANIFEST)
-        .expect("the crate's committed manifest decodes");
-    let Manifest::Command(command) = &manifest;
-    let executable = command
-        .executable
-        .to_str()
-        .expect("the manifest's executable is UTF-8");
+fn the_walkthroughs_tampered_bytes_refuse_at_the_signed_row_checksum() {
     let host = host();
-
-    // Bytes that do not match the signed row: the artifact tampered
-    // after the index was signed.
-    let good = git_to_graph_artifact(&manifest, b"#!/bin/sh\n");
+    let (manifest, good) = package_artifact(GIT_TO_GRAPH_MANIFEST, b"#!/bin/sh\n");
     let good_sha = crate::release_channel::sha256_hex(&good);
-    let index = crate::extensions::channel::decode_index(
-        git_to_graph_index(&manifest, &good_sha).as_bytes(),
-    )
-    .unwrap();
-    let (fixture, port) = relate_test_support::loopback::spawn_single_response_bytes_capturing(
-        "200 OK",
-        b"tampered bytes".to_vec(),
-    );
-    let base = format!("http://127.0.0.1:{port}");
-    let world = World::new();
-    let staged = staging_dir(&world);
-    let err = install_from_index(&index, "git-to-graph", None, &base, &staged)
+    let run = run_package_channel_install(&manifest, &good_sha, b"tampered bytes".to_vec());
+    let err = run
+        .outcome
         .expect_err("swapped bytes refuse at the signed row's checksum");
     assert_eq!(err.exit_code(), 1, "{}", err.stderr_message());
     assert_eq!(
@@ -324,34 +297,34 @@ fn the_walkthroughs_tampered_channel_artifacts_refuse() {
         format!(
             "Error: extension install: checksum verification failed for git-to-graph-{v}-{os}-{arch}.tar.gz \
              (expected {good_sha}, got {got}); not installing",
-            v = command.version,
+            v = manifest.version(),
             os = host.os,
             arch = host.arch,
             got = crate::release_channel::sha256_hex(b"tampered bytes")
         )
     );
     // The checksum fires before the unpack: staging stays empty.
-    assert!(std::fs::read_dir(&staged).unwrap().next().is_none());
-    assert_eq!(fixture.join().len(), 1);
+    assert!(std::fs::read_dir(&run.staged).unwrap().next().is_none());
+    assert_eq!(run.heads.len(), 1);
+}
 
-    // A checksum-matching smuggled member: the signed row authenticates
-    // bytes, not member shapes — the member accounting (§2) refuses what
-    // the manifest does not account for, naming the smuggled member.
-    let smuggled = crate::extensions::testtar::tarball(&[
-        ("extension.json", 0o644, GIT_TO_GRAPH_MANIFEST.as_bytes()),
-        (executable, 0o755, b"#!/bin/sh\n".as_slice()),
-        ("smuggled.txt", 0o644, b"stolen".as_slice()),
-    ]);
-    let index = crate::extensions::channel::decode_index(
-        git_to_graph_index(&manifest, &crate::release_channel::sha256_hex(&smuggled)).as_bytes(),
-    )
-    .unwrap();
-    let (_fixture, port) =
-        relate_test_support::loopback::spawn_single_response_bytes_capturing("200 OK", smuggled);
-    let base = format!("http://127.0.0.1:{port}");
-    let world = World::new();
-    let staged = staging_dir(&world);
-    let err = install_from_index(&index, "git-to-graph", None, &base, &staged)
+/// A checksum-matching smuggled member refuses at member accounting (§2),
+/// naming the smuggled member.
+#[test]
+fn the_walkthroughs_smuggled_member_refuses_at_the_accounting() {
+    let (manifest, smuggled) = package_artifact_with_extra(
+        GIT_TO_GRAPH_MANIFEST,
+        b"#!/bin/sh\n",
+        &[("smuggled.txt", 0o644, b"stolen".as_slice())],
+    );
+    let executable = manifest
+        .executable()
+        .to_str()
+        .expect("the manifest's executable is UTF-8");
+    let smuggled_sha = crate::release_channel::sha256_hex(&smuggled);
+    let run = run_package_channel_install(&manifest, &smuggled_sha, smuggled);
+    let err = run
+        .outcome
         .expect_err("a smuggled member refuses at the accounting");
     assert_eq!(err.exit_code(), 1, "{}", err.stderr_message());
     assert_eq!(
@@ -362,4 +335,61 @@ fn the_walkthroughs_tampered_channel_artifacts_refuse() {
              {executable})"
         )
     );
+    assert_eq!(run.heads.len(), 1);
+}
+
+/// First-party folder codecs (`kind: codec`, `protocol: relate-codec/1`)
+/// ride the same signed channel as command packages: `resolve_row` admits
+/// `relate-codec/1` pre-download, and post-unpack `check_manifest` confirms
+/// the decoded `CodecManifest` speaks `relate-codec/1`.
+#[test]
+fn a_first_party_codec_package_installs_from_the_channel_index() {
+    let landed = assert_first_party_channel_install(STORAGE_CODEC_STRUCTURED_MANIFEST);
+    assert_eq!(landed.name(), "storage-codec-structured");
+    assert_eq!(
+        landed.payload().protocol(),
+        relate_wire::codec::CODEC_PROTOCOL
+    );
+    assert_eq!(landed.codec_format(), Some("structured"));
+}
+
+/// Because the channel index carries `protocol` without `kind`, a package
+/// whose manifest declares the other kind's protocol passes pre-download
+/// row resolution — and must still be refused post-unpack by
+/// `check_manifest` (exit 2, naming the protocol its kind actually serves).
+#[test]
+fn a_channel_package_declaring_the_other_kinds_protocol_refuses_after_unpack() {
+    for source_manifest in [STORAGE_CODEC_STRUCTURED_MANIFEST, GIT_TO_GRAPH_MANIFEST] {
+        let source: Manifest =
+            serde_json::from_str(source_manifest).expect("the crate's committed manifest decodes");
+        let name = source.name();
+        let from_protocol = source.payload().served_protocol();
+        let other_protocols: Vec<&str> = Manifest::SERVED_PROTOCOLS
+            .iter()
+            .copied()
+            .filter(|&protocol| protocol != from_protocol)
+            .collect();
+        assert!(!other_protocols.is_empty(), "{name}");
+
+        for to_protocol in other_protocols {
+            let mismatched_text = source_manifest.replacen(from_protocol, to_protocol, 1);
+            assert_ne!(mismatched_text, source_manifest, "{name}");
+            let (manifest, artifact) = package_artifact(&mismatched_text, b"#!/bin/sh\n");
+            let sha256 = crate::release_channel::sha256_hex(&artifact);
+            let run = run_package_channel_install(&manifest, &sha256, artifact);
+            let err = run
+                .outcome
+                .expect_err("a kind/protocol mismatch must refuse after unpack");
+            assert_eq!(err.exit_code(), 2, "{name}: {}", err.stderr_message());
+            assert_eq!(
+                err.stderr_message(),
+                format!(
+                    "Error: extension install: package '{name}' {} speaks protocol '{to_protocol}', \
+                     but this host speaks '{from_protocol}'",
+                    manifest.version(),
+                )
+            );
+            assert_eq!(run.heads.len(), 1, "{name}");
+        }
+    }
 }

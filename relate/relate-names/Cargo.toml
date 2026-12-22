@@ -13,6 +13,9 @@ description = "SmallName, the Relate query front-end's interned name representat
 # (SmallName::from_name, ADR-0509 §1). rustc-hash is dev-only (the bench's
 # table strategies and their test); R2-legal, never shipped.
 
+[lints]
+workspace = true
+
 [dependencies]
 
 [dev-dependencies]

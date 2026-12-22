@@ -1,0 +1,59 @@
+name: Mixpanel write probe
+
+# One real `/track` write to the compiled-in Mixpanel project, over the real
+# network: `surfaces/relate-feedback/tests/live_mixpanel.rs`, the one
+# `#[ignore]`d test that runs here. It turns this workflow red when the
+# endpoint is down, answers with a refusal, or changes its `/track`
+# contract, the failures the CLI's fire-and-forget telemetry and feedback
+# senders would otherwise swallow silently.
+#
+# It is deliberately not in ci.yml: a network dependency in the required
+# matrix would make every PR flaky. It runs on the PRs that touch the
+# senders or this file, daily on main (an API change needs no PR to
+# arrive), and on demand.
+#
+# What it cannot prove: Mixpanel's `/track` records an event under any
+# well-formed token, so a green run shows the write path works, not that
+# the token belongs to the intended project.
+#
+# Unlike every other workflow, this one does NOT set DO_NOT_TRACK: the
+# probe is the one place telemetry is meant to be on. The test never reads
+# the process environment (it resolves the opt-out layers against its own
+# injected environment), so a DO_NOT_TRACK in a runner image could not
+# switch it off either.
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'surfaces/relate-feedback/**'
+      - 'surfaces/relate-cli/src/telemetry/**'
+      - '.github/workflows/mixpanel-probe.yml'
+  schedule:
+    # 04:30 UTC daily.
+    - cron: '30 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mixpanel-probe-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  probe:
+    name: Mixpanel write probe
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
+        with:
+          toolchain: '1.99.1'
+      - name: Write one probe event to Mixpanel
+        run: cargo test --locked -p relate-feedback --test live_mixpanel -- --ignored --nocapture

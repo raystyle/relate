@@ -44,7 +44,7 @@ Expected output, one response per request (the notification gets none):
 {"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"{\"Person\":{\"type\":\"node\",\"count\":1,…}}"}],"isError":false}}
 ```
 
-The write's `notifications` is the classification `EXPLAIN`'s list, and a
+The write's `notifications` is the classification's list (ADR-0773), and a
 write's own target names are not read-side evidence (ADR-0363 decision
 13): `CREATE (:Person {name: 'Ada'})` brings `Person` and `name` into
 existence, so the fresh store raises no 01N50/01N52 for them and the array
@@ -57,3 +57,23 @@ error:
 ```json
 {"jsonrpc":"2.0","id":5,"result":{"content":[{"type":"text","text":"Only MATCH queries are allowed for read-query"}],"isError":true}}
 ```
+
+## Capping a result
+
+The server caps every result at 100 rows or 64 KiB (ADR-0880). Lower it with
+`--max-rows`; the cut is marked in the envelope, while an aggregate over the
+same rows is unaffected:
+
+```sh
+{
+  echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"demo","version":"0"}}}'
+  echo '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+  echo '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"write_cypher","arguments":{"statement":"UNWIND range(1,5) AS i CREATE (:N {i: i})"}}}'
+  echo '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_cypher","arguments":{"statement":"MATCH (n:N) RETURN n.i AS i ORDER BY i"}}}'
+  echo '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"read_cypher","arguments":{"statement":"MATCH (n:N) RETURN count(n) AS c","max_rows":1}}}'
+} | cargo run -p relate-cli -- serve --mcp stdio --max-rows 3 --database :memory: 2>/dev/null
+```
+
+Response 3's envelope text ends `…"rows":[{"i":1},{"i":2},{"i":3}],…,"truncated":true,"rowCap":{"kept":3,"total":5}`;
+response 4 returns `"rows":[{"c":5}]` with no marker — the one row fits the
+per-call bound, and the count was computed over all five nodes.

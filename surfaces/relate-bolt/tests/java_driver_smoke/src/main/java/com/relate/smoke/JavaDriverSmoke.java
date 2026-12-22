@@ -13,6 +13,8 @@ import org.neo4j.driver.Values;
 import org.neo4j.driver.exceptions.Neo4jException;
 import org.neo4j.driver.exceptions.TransientException;
 import org.neo4j.driver.exceptions.UntrustedServerException;
+import org.neo4j.driver.summary.GqlStatusObject;
+import org.neo4j.driver.summary.ResultSummary;
 
 /**
  * The official Java driver smoke test against {@code relate serve}'s
@@ -152,9 +154,39 @@ public final class JavaDriverSmoke {
             parameterSmoke(driver);
             explicitTransactionSmoke(driver);
             conflictSmoke(driver);
+            notificationSmoke(driver);
         }
         System.out.println("plaintext smoke: RETURN 1, verbatim identity, "
-                + "params, explicit transactions, conflict mapping all ran");
+                + "params, explicit transactions, conflict mapping, "
+                + "notifications all ran");
+    }
+
+    /** The ending summary's notifications (ADR-0363) with the {@code
+     * statuses} list beside them (ADR-0941): this driver reads only the
+     * legacy list at Bolt 5.4 and derives its GQL status objects from it,
+     * so the pin is that the extra key breaks nothing — the legacy entry
+     * is intact, every status object is well formed, and a statement
+     * without notifications has no notification objects. */
+    private static void notificationSmoke(Driver driver) {
+        try (Session session = driver.session()) {
+            // The cartesian trigger needs both labels known to the catalog,
+            // or the unknown-label warnings join the list.
+            session.run("MERGE (:Person) MERGE (:City)").consume();
+            ResultSummary summary = session.run(
+                    "EXPLAIN MATCH (a:Person), (b:City) RETURN a, b").consume();
+            check(summary.notifications().size() == 1
+                            && "Neo.ClientNotification.Statement.CartesianProduct"
+                                    .equals(summary.notifications().get(0).code()),
+                    "expected the one cartesian notification, got %s", summary.notifications());
+            check(!summary.gqlStatusObjects().isEmpty(),
+                    "the summary must carry GQL status objects");
+            for (GqlStatusObject status : summary.gqlStatusObjects()) {
+                check(!status.gqlStatus().isEmpty() && !status.statusDescription().isEmpty(),
+                        "malformed GQL status object %s", status);
+            }
+            ResultSummary plain = session.run("RETURN 1 AS n").consume();
+            check(plain.notifications().isEmpty(), "RETURN 1 raises no notification");
+        }
     }
 
     /** Parameterized writes and reads through the simple query API — the

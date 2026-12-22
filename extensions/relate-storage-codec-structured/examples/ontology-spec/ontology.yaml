@@ -1,0 +1,154 @@
+schema: https://neo4j.com/docs/ontology-graph-spec/2.0.0/schema.json
+version: "1"
+id: ontology-spec
+nodes:
+  model:
+    labels: {identifier: Model}
+    properties:
+      file: {type: STRING}
+      id: {type: STRING}
+      version: {type: STRING}
+  node_type:
+    labels: {identifier: NodeType}
+    properties:
+      file: {type: STRING}
+      id: {type: STRING}
+      label: {type: STRING}
+  property:
+    labels: {identifier: Property}
+    properties:
+      file: {type: STRING}
+      node: {type: STRING}
+      name: {type: STRING}
+      type: {type: STRING}
+  rel_type:
+    labels: {identifier: RelType}
+    properties:
+      file: {type: STRING}
+      id: {type: STRING}
+      type: {type: STRING}
+relationships:
+  defines:
+    type: DEFINES
+    from: {node: model}
+    to: {node: node_type}
+  has_property:
+    type: HAS_PROPERTY
+    from: {node: node_type}
+    to: {node: property}
+  from:
+    type: FROM
+    from: {node: rel_type}
+    to: {node: node_type}
+  to:
+    type: TO
+    from: {node: rel_type}
+    to: {node: node_type}
+extensions:
+  data_source_tables:
+    models:
+      source: local
+      columns:
+        - {name: file, custom: {relate: {path: $file}}}
+        - {name: id}
+        - {name: version}
+      custom:
+        relate: {files: "models/*.yaml"}
+    node_types:
+      source: local
+      columns:
+        - {name: file, custom: {relate: {path: $file}}}
+        - {name: id, custom: {relate: {path: $key(0)}}}
+        - {name: label, custom: {relate: {path: "@.labels.identifier"}}}
+      custom:
+        relate: {files: "models/*.yaml", rows: "$.nodes.*"}
+    properties:
+      source: local
+      columns:
+        - {name: file, custom: {relate: {path: $file}}}
+        - {name: node, custom: {relate: {path: $key(0)}}}
+        - {name: name, custom: {relate: {path: $key(1)}}}
+        - {name: type}
+      custom:
+        relate: {files: "models/*.yaml", rows: "$.nodes.*.properties.*"}
+    rel_types:
+      source: local
+      columns:
+        - {name: file, custom: {relate: {path: $file}}}
+        - {name: id, custom: {relate: {path: $key(0)}}}
+        - {name: type}
+        - {name: from, custom: {relate: {path: "@.from.node"}}}
+        - {name: to, custom: {relate: {path: "@.to.node"}}}
+      custom:
+        relate: {files: "models/*.yaml", rows: "$.relationships.*"}
+  data_source_mappings:
+    spec:
+      - type: NODE
+        node: model
+        table: models
+        identifying_properties: [file]
+        properties:
+          file: {column: file}
+          id: {column: id}
+          version: {column: version}
+      - type: NODE
+        node: node_type
+        table: node_types
+        identifying_properties: [file, id]
+        properties:
+          file: {column: file}
+          id: {column: id}
+          label: {column: label}
+      - type: NODE
+        node: property
+        table: properties
+        identifying_properties: [file, node, name]
+        properties:
+          file: {column: file}
+          node: {column: node}
+          name: {column: name}
+          type: {column: type}
+      - type: NODE
+        node: rel_type
+        table: rel_types
+        identifying_properties: [file, id]
+        properties:
+          file: {column: file}
+          id: {column: id}
+          type: {column: type}
+      - type: RELATIONSHIP
+        relationship: defines
+        table: node_types
+        from_node_identifier:
+          - {node_property: file, relationship_column: file}
+        to_node_identifier:
+          - {node_property: file, relationship_column: file}
+          - {node_property: id, relationship_column: id}
+      - type: RELATIONSHIP
+        relationship: has_property
+        table: properties
+        from_node_identifier:
+          - {node_property: file, relationship_column: file}
+          - {node_property: id, relationship_column: node}
+        to_node_identifier:
+          - {node_property: file, relationship_column: file}
+          - {node_property: node, relationship_column: node}
+          - {node_property: name, relationship_column: name}
+      - type: RELATIONSHIP
+        relationship: from
+        table: rel_types
+        from_node_identifier:
+          - {node_property: file, relationship_column: file}
+          - {node_property: id, relationship_column: id}
+        to_node_identifier:
+          - {node_property: file, relationship_column: file}
+          - {node_property: id, relationship_column: from}
+      - type: RELATIONSHIP
+        relationship: to
+        table: rel_types
+        from_node_identifier:
+          - {node_property: file, relationship_column: file}
+          - {node_property: id, relationship_column: id}
+        to_node_identifier:
+          - {node_property: file, relationship_column: file}
+          - {node_property: id, relationship_column: to}

@@ -3,11 +3,15 @@
 //! Formats query results as table, CSV, JSON, JSONL, Markdown, TOON,
 //! Cypher, or a speedscope evented profile. The renderers live in
 //! per-family modules: [`table`] (table + markdown) and [`plan_table`]
-//! (the EXPLAIN/PROFILE plan table), both laying out through the shared
-//! grid engine in [`layout`], plus [`csv`], [`json`] (json/jsonl/envelope
-//! and the shared row projection), [`cypher`] (`.mode cypher` and the
-//! canonical literal rendering), [`toon`], and `speedscope` (a PROFILE
-//! plan tree as a speedscope evented-profile document).
+//! (the EXPLAIN/PROFILE plan table layout), both laying out through the
+//! shared grid engine in [`layout`], plus [`csv`], [`json`] (json/jsonl/
+//! envelope and the shared row projection), [`cypher`] (`.mode cypher` and
+//! the canonical literal rendering), [`toon`], and `speedscope` (a PROFILE
+//! plan tree as a speedscope evented-profile document). The boundary's
+//! plan-wire composition — the one crossing and render every
+//! plan-carrying surface reads — lives in `plan_wire`.
+
+#![forbid(unsafe_code)]
 
 mod csv;
 mod cypher;
@@ -16,6 +20,7 @@ mod json;
 mod layout;
 mod notifications;
 mod plan_table;
+mod plan_wire;
 pub mod recording;
 mod speedscope;
 mod table;
@@ -23,13 +28,16 @@ mod toon;
 
 pub use cypher::{cypher_identifier, cypher_literal, is_cypher_scalar};
 pub(crate) use cypher::{is_bare_identifier, quoted_literal};
-pub use escape::{is_unsafe_output_char, sanitize_error_text, strip_unsafe_output_chars};
-pub use plan_table::{plan_header_lines, plan_presentation, plan_text_lines};
+pub use escape::{sanitize_error_text, strip_unsafe_output_chars};
+pub use layout::{text_grid_lines, ColumnAlign};
+pub use plan_table::{plan_header_lines, plan_text_lines};
+pub use plan_wire::{plan_presentation, plan_text_of, plan_wire_forms, PlanWireForms};
 
 use std::io::Write;
 
 use indexmap::IndexMap;
 use relate_model::wire::Notification;
+pub use relate_model::wire::RowCapBy;
 use relate_model::CypherValue;
 
 /// One row of the mode vocabulary table ([`Mode::ALL`]): the variant,
@@ -129,6 +137,13 @@ impl Mode {
         },
     ];
 
+    /// Every mode in table order — the typed enumeration consumers
+    /// iterate directly instead of round-tripping through
+    /// [`Mode::names_in_order`] and [`Mode::parse`].
+    pub fn all() -> impl Iterator<Item = Self> {
+        Self::ALL.iter().map(|row| row.mode.clone())
+    }
+
     /// The canonical mode names in table order — the enumeration
     /// consumers iterate (tests included) and [`Mode::names`] joins:
     /// derived from the one table, so there is no second literal to
@@ -183,6 +198,15 @@ pub struct Formatter {
     /// Pretty-print the `json` mode (ADR-0240). Only `Mode::Json` consults
     /// it; `jsonl` and `envelope` are always compact.
     pub pretty: bool,
+    /// The jsonl terminal timing line's opt-in (ADR-0581). Only
+    /// `Mode::Jsonl` consults it: the `json`/`envelope` riders and the
+    /// `toon` terminal entries always render when a stamp is passed.
+    /// Defaults on — the library's render-when-passed behavior — while the
+    /// CLI sets it once per run from its `--timings` flag, off by default,
+    /// so its jsonl stream is pure rows. Named distinctly from
+    /// [`StatementMeta::timings`], the per-statement stamp this gate
+    /// reads: availability and rendering are two facts.
+    pub render_timings: bool,
     /// The total display width the grid must fit (LABS-399) — the terminal
     /// width, when the caller knows it. `None` keeps the natural width: the
     /// stable choice for piped output. `table` and `plan_table` wrap cells
@@ -190,211 +214,256 @@ pub struct Formatter {
     pub width: Option<usize>,
 }
 
-/// The row-cap cut (ADR-0196/0403): the one count a renderer cannot
-/// derive — the rows the statement returned in full. The kept count is
-/// the rendered `rows` themselves (`rows.len()` at every emit site),
-/// never a second carrier here, and every machine mode renders the
-/// record in-band so a capped result never reads as complete.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RowCap {
-    /// The rows the statement returned.
-    pub total: usize,
+/// The row-cap cut (ADR-0196/0403): re-exported directly from `relate-model`
+/// so every machine mode and MCP envelope shares one wire type (`total` +
+/// `by`, with `kept` supplied by the rendered rows at emit time).
+pub use relate_model::wire::RowCapRecord as RowCap;
+
+/// The plan-derived query type's wire key (ADR-0162/ADR-0332, REL8-2806):
+/// the `json`/`jsonl` plan object's, the `envelope` key, toon's entry
+/// header — one spelling consulted at every emit site, the
+/// [`relate_model::wire::ROW_CAP_KEY`] pattern, so a rename can never diverge between
+/// modes.
+pub(crate) const QUERY_TYPE_KEY: &str = "queryType";
+
+/// The structured plan tree's wire key (ADR-0345): [`QUERY_TYPE_KEY`]'s
+/// sibling — the one spelling every machine mode's plan emit site
+/// consults (the json family's plan object, toon's entry header).
+pub(crate) const PLAN_KEY: &str = "plan";
+
+/// The timing rider's two keys (LABS-1120, ADR-0581): one spelling each,
+/// consulted by the json family's [`timing_members`] helper and toon's
+/// terminal entries, so the rider can never diverge between modes.
+/// (The e2e suites' literal pins are the golden contract, by design.)
+pub(crate) const TIMINGS_KEY: &str = "timings";
+/// [`TIMINGS_KEY`]'s sibling: the plan-cache outcome's key.
+pub(crate) const PLAN_CACHE_KEY: &str = "planCache";
+
+/// Per-statement execution kind carried by [`StatementMeta`].
+///
+/// Separates plain runs, `EXPLAIN` (no data rows, no row cap), and `PROFILE`
+/// (plan presentation alongside optional row cap) so impossible combinations
+/// such as a capped `EXPLAIN` or a plan paired with plain-run notifications
+/// are unrepresentable at compile time.
+#[derive(Debug)]
+pub enum StatementKind<'a> {
+    /// A plain statement with no plan tree.
+    Plain {
+        /// The row-cap cut (ADR-0196/0403) when the caller capped `rows`.
+        row_cap: Option<RowCap>,
+        /// Plain-run schema notifications (ADR-0876).
+        notifications: &'a [Notification],
+    },
+    /// An `EXPLAIN` statement (ADR-0359): carries only its plan presentation
+    /// (which owns its notification list).
+    Explain(Box<PlanPresentation<'a>>),
+    /// A `PROFILE` statement (LABS-373): carries its plan presentation and
+    /// optional row-cap cut.
+    Profile {
+        plan: Box<PlanPresentation<'a>>,
+        row_cap: Option<RowCap>,
+    },
 }
 
-impl RowCap {
-    /// The record's wire key (ADR-0403) — the `envelope` key, the `jsonl`
-    /// terminal line's, the `json` wrapper's, toon's entry header: one
-    /// spelling beside the value it names, consulted at every emit site.
-    pub(crate) const WIRE_KEY: &str = "rowCap";
+impl Default for StatementKind<'_> {
+    fn default() -> Self {
+        Self::Plain {
+            row_cap: None,
+            notifications: &[],
+        }
+    }
+}
 
-    /// The record's one wire shape (ADR-0403): `{"kept": N, "total": M}`,
-    /// built from the cut's own total and the caller's kept count (its
-    /// rendered rows) — one spelling for the `envelope` mode's
-    /// `"rowCap"` value and the `jsonl` terminal line's payload. The
-    /// total rides the receiver, so a call site cannot transpose the two
-    /// counts it renders.
-    pub(crate) fn to_wire_json(self, kept: usize) -> serde_json::Value {
-        serde_json::json!({ "kept": kept, "total": self.total })
+impl<'a> StatementKind<'a> {
+    /// Classify a `QueryResult` into `Plain`, `Explain`, or `Profile` in one
+    /// step (ADR-0359, ADR-0628).
+    ///
+    /// # Errors
+    ///
+    /// Fails with a typed capacity refusal when the plan nests past
+    /// [`relate::MAX_PLAN_WIRE_DEPTH`] container levels (ADR-0628).
+    pub fn of(result: &'a relate::QueryResult) -> relate::Result<Self> {
+        let Some(tree) = result.plan_root() else {
+            return Ok(Self::Plain {
+                row_cap: None,
+                notifications: result.notifications(),
+            });
+        };
+        let forms = plan_wire_forms(tree)?;
+        let plan = Box::new(PlanPresentation {
+            wire: forms.wire,
+            tree: forms.tree,
+            header: plan_header_lines(tree.statement_echo()),
+            notifications: result.notifications(),
+        });
+        Ok(if tree.is_profiled() {
+            Self::Profile {
+                plan,
+                row_cap: None,
+            }
+        } else {
+            Self::Explain(plan)
+        })
+    }
+
+    pub(crate) fn plan(&self) -> Option<&PlanPresentation<'a>> {
+        match self {
+            Self::Plain { .. } => None,
+            Self::Explain(plan) | Self::Profile { plan, .. } => Some(plan),
+        }
+    }
+
+    /// Whether this statement carries a plan presentation (`Explain` or `Profile`).
+    pub fn has_plan(&self) -> bool {
+        self.plan().is_some()
+    }
+
+    pub(crate) fn notifications(&self) -> &'a [Notification] {
+        match self {
+            Self::Plain { notifications, .. } => notifications,
+            Self::Explain(plan) | Self::Profile { plan, .. } => plan.notifications,
+        }
+    }
+
+    pub(crate) fn row_cap(&self) -> Option<RowCap> {
+        match self {
+            Self::Plain { row_cap, .. } | Self::Profile { row_cap, .. } => *row_cap,
+            Self::Explain(_) => None,
+        }
+    }
+
+    pub(crate) fn carries_rows(&self) -> bool {
+        match self {
+            Self::Explain(_) => false,
+            Self::Plain { .. } | Self::Profile { .. } => true,
+        }
     }
 }
 
 /// The per-statement metadata [`Formatter::format`] carries beside columns
 /// and rows: one bundle, so new engine-stamped metadata extends the struct
-/// instead of widening the shared signature. Which mode consumes which
-/// field is documented on each field.
-#[derive(Debug, Clone, Copy, Default)]
+/// instead of widening the shared signature.
+#[derive(Debug)]
+#[cfg_attr(test, derive(Default))]
 pub struct StatementMeta<'a> {
     /// The engine-stamped per-column type names (ADR-0224) — same length
-    /// and order as `columns`; the `envelope` mode reports it as
-    /// `"columnTypes"` beside `"columns"`.
+    /// and order as `columns`; `envelope` reports it as `"columnTypes"`
+    /// beside `"columns"`.
     pub column_types: &'a [String],
-    /// The row-cap cut (ADR-0196/0403): `Some` with the statement's total
-    /// row count when the caller capped `rows` below it — the kept count
-    /// is the rendered `rows` themselves, read at the emit sites. Every
-    /// machine mode renders the record **in-band** (ADR-0403) — the
-    /// `envelope` mode as `"truncated"` plus `"rowCap"`, `jsonl` as a
-    /// keyed terminal line, `json` as a `{"data", "rowCap"}` wrapper,
-    /// `toon` as a `rowCap:` entry — so a capped result never reads as
-    /// complete (the strict formats `csv`/`cypher` and the human `table`
-    /// mode keep the CLI's stderr warning; `markdown` adds a footer line).
-    pub row_cap: Option<RowCap>,
-    /// The bundled plan-presentation facts of an `EXPLAIN`/`PROFILE`
-    /// statement (ADR-0344/0345, ADR-0357) — a borrowed
-    /// [`PlanPresentation`] view, `None` on plain runs; the bundle's
-    /// inventory and invariants are spelled once on its own doc. The
-    /// serializing modes (`json`,
-    /// `jsonl`, `envelope`, `toon`) emit `PlanView::wire` — one
-    /// `{"plan": ...}` object (json family) or one `plan:` entry with the
-    /// tree beneath it (toon's nested-value rule) — while the typed
-    /// table/speedscope walk reads `PlanView::tree`, the undecorated
-    /// engine form (speedscope renders one document from it). The `table`
-    /// mode's plan presentation reads `PlanView::header` — the header
-    /// only, never the whole rendered text; its rows come from the wire
-    /// tree's walk, never the result's data rows. `csv` and `cypher`
-    /// render only the rows (the plan reaches them only for `EXPLAIN`,
-    /// whose rows are the rendered lines); `markdown` renders the rows
-    /// plus the complete notification list, never the plan table. In
-    /// `table` mode its presence is the explicit marker that selects the
-    /// plan presentation — never the result's data shape. The view owns
-    /// the engine-derived notification list (ADR-0363), so a non-empty
-    /// list without its plan view is unrepresentable.
-    pub plan: Option<PlanView<'a>>,
-    /// The statement's timing stamp (LABS-1120): the ADR-0221 total, its
-    /// PARSE / PLAN / EXECUTE split, the fine sub-split, and the
-    /// plan-cache outcome — the one projection (`relate::timing_stamp_ms`)
-    /// every envelope-building surface calls. `Some` renders one keyed
-    /// `timings` object (plus the `planCache` outcome beside it) in the
-    /// serializing modes (`envelope`, `json`, `jsonl`, `toon`); `None`
-    /// omits both keys — the presence policy of `plan`, so a caller that
-    /// renders without a result behind it changes nothing. The strict row
-    /// formats (`csv`, `cypher`) and the human `table`/`markdown` modes
-    /// never render it.
+    /// Statement execution kind (`Plain`, `Explain`, or `Profile`) and its
+    /// phase-specific metadata (row-cap cut, plan presentation, and
+    /// notifications).
+    pub kind: StatementKind<'a>,
+    /// The statement's timing stamp (LABS-1120): rendered as `timings` plus
+    /// `planCache` in serializing modes (`envelope`, `json`, `toon`, and
+    /// `jsonl` while [`Formatter::render_timings`] is on); `None` omits both
+    /// keys.
     pub timings: Option<relate_model::wire::TimingStampMs>,
+    /// The executed result's own facts, rendered by `envelope` as `queryType`,
+    /// `counters` and `effect` so a client holding only the envelope can tell
+    /// whether the statement wrote. The one holder of the result's query type
+    /// for every plan and envelope emit site.
+    pub outcome: StatementOutcome,
+}
+
+/// The facts of one executed result an `envelope` reports beyond its rows:
+/// the plan-derived query type, the 11 mutation counters and the engine's
+/// effect record (ADR-0402). Every one is read from the result as it
+/// stands; none is derived by the formatter.
+#[derive(Debug, Clone)]
+pub struct StatementOutcome {
+    pub query_type: relate::QueryType,
+    pub stats: relate::QueryStats,
+    pub effect: relate::StatementEffect,
+}
+
+/// Test fixtures render results that never ran: the read-only, nothing-changed
+/// outcome stands in for the facts of an executed result. Production code
+/// builds the outcome from its result and has no such default.
+#[cfg(test)]
+impl Default for StatementOutcome {
+    fn default() -> Self {
+        Self {
+            query_type: relate::QueryType::Read,
+            stats: relate::QueryStats::default(),
+            effect: relate::StatementEffect::None,
+        }
+    }
 }
 
 impl<'a> StatementMeta<'a> {
-    /// The statement's notification list (ADR-0363): the plan view's list,
-    /// or the empty slice on a plain run. The list lives inside
-    /// [`PlanView`] because the engine derives it with the plan tree, so
-    /// the one place a list can come from is the view that owns it — no
-    /// mode can be handed a list without the plan it belongs to, and the
-    /// empty-on-a-plain-run rule is derived here, never re-spelled per
-    /// renderer. Crate-internal: the renderers read it, a surface reads
-    /// `PlanView::notifications` (or the statement's own result list).
+    pub(crate) fn plan(&self) -> Option<&PlanPresentation<'a>> {
+        self.kind.plan()
+    }
+
     pub(crate) fn notifications(&self) -> &'a [Notification] {
-        self.plan.map_or(&[], |view| view.notifications)
+        self.kind.notifications()
+    }
+
+    pub(crate) fn row_cap(&self) -> Option<RowCap> {
+        self.kind.row_cap()
     }
 }
 
-/// The bundled plan-presentation facts on [`StatementMeta`] — the
-/// renderer-facing **borrowed view** of every [`PlanPresentation`]
-/// fact, mirrored by [`PlanPresentation::as_view`]. What the bundle
-/// holds and the invariants that hold it together are spelled once, on
-/// the bundle's own doc (the sealed field list is the inventory); this
-/// view carries them, it never re-spells them.
-#[derive(Debug, Clone, Copy)]
-pub struct PlanView<'a> {
-    /// The Neo4j-facing plan value (ADR-0357), already in wire form
-    /// (`PlanNode::to_neo4j_value` converted once at the caller): the root
-    /// decorated with the Neo4j-facing args. The serializing modes
-    /// (`json`, `jsonl`, `envelope`, `toon`) emit this one.
-    pub wire: &'a CypherValue,
-    /// The engine's own wire form (`PlanNode::to_value`), converted once at
-    /// the caller: the typed table/speedscope walk reads this one, whose
-    /// `EstimatedRows` stays an integer — the decorated `wire` form's float
-    /// mirror never reaches the engine-form accessors.
-    pub tree: &'a CypherValue,
-    /// The table presentation's header lines (`Query:` echo + `Plan:`
-    /// marker) — this crate's one header rendering
-    /// ([`plan_header_lines`], ADR-0359: the engine emits the tree only).
-    pub header: &'a [String],
-    /// The engine-derived query notifications (ADR-0363), one flat list
-    /// derived with this plan tree; empty when the statement raised none.
-    /// The `envelope` mode emits the complete list under `"notifications"`
-    /// (native keys, always present, empty array included); `json`/`jsonl`
-    /// carry it inside the plan object; `toon` renders a `notifications:`
-    /// section beside `plan:`; `table` renders one `Notifications:` text
-    /// block after the plan table, filtered to the kinds the plan table
-    /// does not already render (ADR-0363 decision 8), and `markdown` —
-    /// which never renders the plan table — renders the complete list.
-    /// `csv` and `cypher` render only the rows. The list derives with the
-    /// plan tree, so it is one fact with this view.
-    pub notifications: &'a [Notification],
-    /// The typed classification ([`relate::PlanNode::is_profiled`], ADR-0344):
-    /// `true` for a `PROFILE` statement, `false` for `EXPLAIN` — stamped
-    /// once at the boundary where the typed tree lives, never re-derived
-    /// here from the result's shape. The serializing modes' plan-only arm
-    /// and the row-cap invariant both consult it.
-    pub profiled: bool,
+pub(crate) enum PlanMember<'a> {
+    Plan(&'a CypherValue),
+    Notifications(&'a [Notification]),
+    QueryType(&'a str),
 }
 
-/// The plan presentation of one result (ADR-0345, ADR-0357, ADR-0359): the
-/// Neo4j-facing value the serializing modes emit, the engine's own wire form
-/// the typed table/speedscope walk reads (its `EstimatedRows` stays an Int),
-/// the table header lines, the engine-derived notification list, and the
-/// typed EXPLAIN/PROFILE classification — one owned bundle so the five
-/// cannot desync, constructed once at the boundary that holds the typed
-/// `PlanNode`. The header and the plan text the Neo4j-facing
-/// `string-representation` carries are this crate's one rendering
-/// (ADR-0359: the engine emits the tree only).
-/// The fields are sealed (`pub(crate)`): [`PlanPresentation::of`] and
-/// [`PlanPresentation::as_view`] are the only paths, so the
-/// cannot-desync claim in the doc above holds by compiler enforcement,
-/// never by review.
+/// The sealed plan payload carried by `StatementKind::Explain` and
+/// `StatementKind::Profile` (ADR-0345, ADR-0357, ADR-0359), constructed once
+/// inside [`StatementKind::of`]. The fields are `pub(crate)` so the bundle's
+/// facts cannot desync; per-field renderer routing lives here.
+#[derive(Debug)]
 pub struct PlanPresentation<'a> {
-    /// The Neo4j-facing wire value, converted once from the typed tree.
+    /// The Neo4j-facing wire value from [`plan_wire_forms`]: emitted by the
+    /// serializing modes (`json`, `jsonl`, `envelope`, `toon`).
     pub(crate) wire: CypherValue,
-    /// The engine's own wire form, converted once.
+    /// The engine's own wire form from [`plan_wire_forms`] (`EstimatedRows`
+    /// stays an integer): read by the typed `plan_table` and `speedscope`
+    /// walks.
     pub(crate) tree: CypherValue,
-    /// The table presentation's header lines.
+    /// The `table` plan presentation's prebuilt `Query:` / `Plan:` header
+    /// lines.
     pub(crate) header: Vec<String>,
-    /// The engine-derived notification list, borrowed from the result.
+    /// The engine-derived notification list borrowed from the result:
+    /// complete in `envelope`/`json`/`jsonl`/`toon`/`markdown`, filtered in
+    /// `table`, omitted in `csv`/`cypher`.
     pub(crate) notifications: &'a [Notification],
-    /// The typed classification ([`PlanView::profiled`]'s source), stamped
-    /// from the typed tree — never re-derived from the result's shape.
-    pub(crate) profiled: bool,
 }
 
 impl<'a> PlanPresentation<'a> {
-    /// Build the presentation for a result's plan and its notification list,
-    /// `None` on a plain run. A PROFILE result's rows are the wrapped
-    /// statement's own data rows, so the header comes from the tree, not the
-    /// rows. The notification list is the engine's (derived with the same
-    /// tree), stored on the bundle so the view never takes facts beside it.
-    pub fn of(tree: &relate::PlanNode, notifications: &'a [Notification]) -> PlanPresentation<'a> {
-        PlanPresentation {
-            wire: relate::value_to_cypher(&plan_presentation(tree)),
-            tree: relate::value_to_cypher(&tree.to_value()),
-            header: plan_header_lines(tree.statement_echo()),
-            notifications,
-            profiled: tree.is_profiled(),
-        }
-    }
-
-    /// The formatter's view of this bundle: every presentation fact comes
-    /// from `self`, so the table renderer's diagnostic (stderr) path prints
-    /// the header built here rather than re-deriving one from an echo.
-    pub fn as_view(&self) -> PlanView<'_> {
-        PlanView {
-            wire: &self.wire,
-            tree: &self.tree,
-            header: self.header.as_slice(),
-            notifications: self.notifications,
-            profiled: self.profiled,
-        }
+    /// The plan's machine-mode members; `query_type` is the result's
+    /// plan-derived class (ADR-0162/ADR-0332), held once by
+    /// [`StatementOutcome`].
+    pub(crate) fn members(
+        &self,
+        query_type: relate::QueryType,
+    ) -> [(&'static str, PlanMember<'_>); 3] {
+        [
+            (PLAN_KEY, PlanMember::Plan(&self.wire)),
+            (
+                relate_model::wire::notification_keys::NOTIFICATIONS,
+                PlanMember::Notifications(self.notifications),
+            ),
+            (QUERY_TYPE_KEY, PlanMember::QueryType(query_type.as_str())),
+        ]
     }
 }
 
 impl Formatter {
     /// Create a new formatter with the given mode. Pretty-printing defaults
     /// on, the historical library behavior; the CLI overrides it from the
-    /// terminal detection (ADR-0240).
+    /// terminal detection (ADR-0240). The jsonl timing line likewise
+    /// defaults on (ADR-0581); the CLI overrides it from `--timings`.
     pub fn new(mode: Mode) -> Self {
         Formatter {
             width: None,
             mode,
             headers: true,
             pretty: true,
+            render_timings: true,
         }
     }
 
@@ -441,18 +510,6 @@ impl Formatter {
         rows: &[IndexMap<String, CypherValue>],
         meta: StatementMeta<'_>,
     ) -> std::io::Result<()> {
-        // The cap cuts rows only, so an EXPLAIN result (no data rows,
-        // ADR-0359) can never carry one — the invariant every mode rests
-        // on, kept loud in the one place they share, read off the view's
-        // typed classification (never re-derived from the shape). The
-        // kept count needs no contract: it is `rows.len()` at every emit
-        // site, never a second carrier (ADR-0403).
-        if meta.plan.is_some_and(|view| !view.profiled) {
-            debug_assert!(
-                meta.row_cap.is_none(),
-                "ADR-0359/0403: an EXPLAIN result carries no rows to cap"
-            );
-        }
         match self.mode {
             Mode::Table => self.format_table(w, diagnostics, columns, rows, meta),
             Mode::Csv => self.format_csv(w, columns, rows),
@@ -475,8 +532,8 @@ pub(crate) fn cell<'a>(row: &'a IndexMap<String, CypherValue>, col: &str) -> &'a
     row.get(col).unwrap_or(&NULL)
 }
 
-/// True for the CypherValue variants with no scalar rendering (graph and
-/// vector values): the one enumeration of the set, shared by
+/// True for the CypherValue variants with no scalar rendering (graph,
+/// vector and byte-array values): the one enumeration of the set, shared by
 /// [`cypher::is_cypher_scalar`] and `json`'s display-string fallback, so
 /// the renderers cannot disagree about it — a new non-scalar variant is a
 /// compile error here (the match is exhaustive), not a silent `_` fallthrough
@@ -487,12 +544,15 @@ pub(crate) fn is_graph_value(val: &CypherValue) -> bool {
         | CypherValue::Relationship { .. }
         | CypherValue::Path { .. }
         | CypherValue::Geometry(_)
-        | CypherValue::Vector { .. } => true,
+        | CypherValue::Vector { .. }
+        // No Cypher literal for a byte array (ADR-0915).
+        | CypherValue::Bytes(_) => true,
         CypherValue::Null
         | CypherValue::Bool(_)
         | CypherValue::Int(_)
         | CypherValue::Float(_)
         | CypherValue::Str(_)
+        | CypherValue::Uuid(_)
         | CypherValue::List(_)
         | CypherValue::Map(_)
         | CypherValue::Date(_)

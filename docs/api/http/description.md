@@ -8,10 +8,15 @@ Query API clients — and the reverse direction of `relate-load`
 (ADR-0080), which reads this shape from Neo4j/Aura — work against Relate
 unchanged.
 
+Typed requests accept `application/vnd.neo4j.query`, the legacy v1.0
+alias used by hosted Neo4j Browser and Console, as well as versioned
+Query API media types. Plain `application/json` requests keep plain
+parameter semantics.
+
 The surface is deliberately the charter's minimal subset: no managed
 transactions, no routing or discovery endpoints, no batching. Each request is
 an independent auto-commit statement against one of the fixed namespaces
-(`neo4j`, `system`, `system_ontologies`, ADR-0116).
+(`neo4j`, `system`, ADR-0116).
 
 Authentication is the same generated-token basic-auth story as Bolt
 (ADR-0126, ADR-0232 §1): one credential — from `--auth`,
@@ -50,3 +55,5 @@ so the HTTP/1.1-only chunked framing never reaches a 1.0 peer (ADR-0386 §8).
 See [spec.md](spec.md) for the exact route, envelope, and error-code
 contract, and [examples/query.md](examples/query.md) for a runnable
 walkthrough.
+
+A seek-started `MATCH` in a `queryPlan`/`profiledQueryPlan` tree nests display-only fused children — the seek step and one `Expand` per hop — marked by `FusedInto` in `arguments` (ADR-0622). They carry no per-step rows, time or memory; the parent's totals stand.

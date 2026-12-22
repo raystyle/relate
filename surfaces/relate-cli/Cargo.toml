@@ -5,6 +5,9 @@ edition = "2021"
 publish = false
 license.workspace = true
 
+[lints]
+workspace = true
+
 [[bin]]
 name = "relate"
 path = "src/main.rs"
@@ -24,6 +27,7 @@ required-features = ["extensions"]
 [dependencies]
 relate-formatter = { workspace = true }
 relate-splitter = { workspace = true }
+relate-core = { workspace = true }
 relate-storage = { workspace = true }
 relate-model = { workspace = true }
 indexmap = { workspace = true }
@@ -35,6 +39,19 @@ relate = { workspace = true }
 # the MCP wire facts (the handshake revision, the JSON-RPC vocabulary,
 # the caps) the host's extension mount states from.
 relate-wire = { workspace = true, optional = true }
+# The Mixpanel `/track` client and the telemetry consent model (ADR-0588):
+# telemetry's POST path, opt-out resolution, and state files live there, and
+# the `feedback` verbs — in every build — ride the same crate.
+relate-feedback = { workspace = true }
+# The config-directory rule every build reads (telemetry, feedback, the
+# extension registry) and, with `extensions`, the installed folder codecs:
+# the codec bridge, the codec-only registry walk and the process's codec
+# provider (ADR-0834).
+relate-codec-host = { workspace = true }
+# The feedback verbs stamp one absolute `now` into the consent record and the
+# submit pipeline (ADR-0588 §3); the workspace's one clock.
+chrono = { workspace = true }
+relate-import = { workspace = true, optional = true }
 relate-load = { workspace = true, optional = true }
 relate-auth = { workspace = true, optional = true }
 # relate-serve for the one shutdown-signal wait (ADR-0238); the same
@@ -46,6 +63,11 @@ relate-mcp = { workspace = true, optional = true }
 # Non-optional: the ungated `.info` store block renders the manifest catalog
 # types through the shared store-info projection (ADR-0165).
 relate-catalog = { workspace = true }
+# Non-optional beside it: the store-info projection decodes the manifest
+# index rows' legacy `{property}#{KIND}#{name}` property encoding through
+# the redo family's one canonical decoder (already linked transitively by
+# relate-storage's manifest types, so no build grows a crate).
+relate-engine-api = { workspace = true }
 ureq = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 ssh-key = { workspace = true, optional = true }
@@ -53,7 +75,6 @@ ssh-key = { workspace = true, optional = true }
 # pure-Rust miniz_oxide backend, already a workspace dependency (ADR-0385).
 flate2 = { workspace = true, optional = true }
 rustyline = { workspace = true, optional = true }
-rand = { workspace = true, optional = true }
 # Hidden REPL dot commands and Archie (ADR-0543), linked only by `eggs`.
 relate-eggs = { workspace = true, optional = true }
 
@@ -61,11 +82,17 @@ relate-eggs = { workspace = true, optional = true }
 # `full` bundle is the default and matches the release binary.
 [features]
 default = ["full"]
-full = ["repl", "pull", "push", "skill", "upgrade", "telemetry", "fetch-params", "remote-database", "parquet", "info", "http", "mcp", "bolt", "agent-context", "extensions", "extension-install", "eggs"]
-agent = ["skill", "pull", "push", "fetch-params", "remote-database", "info", "agent-context", "extensions", "extension-install"]
+full = ["repl", "pull", "push", "import", "skill", "upgrade", "telemetry", "fetch-params", "load-csv-remote", "remote-database", "parquet", "info", "http", "mcp", "bolt", "agent-context", "extensions", "extension-install", "eggs"]
+agent = ["skill", "pull", "push", "import", "fetch-params", "load-csv-remote", "remote-database", "info", "agent-context", "extensions", "extension-install"]
 minimal = []
+# EXPERIMENTAL, default off (ADR-0703): the `--vortex-store` flag and the
+# open wiring it sets — forwards to the engine's vortex-store feature. A
+# flag whose feature is off is an unknown flag.
+vortex-store = ["relate/vortex-store"]
 repl = ["dep:rustyline"]
 pull = ["dep:relate-load"]
+# `relate import` (ADR-0724): the bulk CSV/Parquet importer crate.
+import = ["dep:relate-import"]
 # `relate push` (ADR-0401): pull's mirror over the same Query API v2
 # client, so the same optional `relate-load` dependency.
 push = ["dep:relate-load"]
@@ -75,7 +102,8 @@ skill = []
 # stated once here, so the two features cannot drift apart.
 release-verify = ["dep:ureq", "dep:sha2", "dep:ssh-key"]
 upgrade = ["release-verify", "staging"]
-telemetry = ["dep:ureq", "dep:rand", "staging"]
+# `dep:relate-wire` carries `read_capped`, the spool's bounded read.
+telemetry = ["staging", "dep:relate-wire"]
 # The staged-file marker (LABS-872): the `atomic_file` kit — the shared
 # non-predictable staging-name recipe, the exclusive create step, and the
 # atomic writers — compiled exactly when a feature that stages a file is on
@@ -90,6 +118,11 @@ staging = []
 # `ureq` for the GET, the wire kit for the bounded read.
 http-fetch = ["dep:ureq", "dep:relate-wire"]
 fetch-params = ["http-fetch"]
+# The remote `LOAD CSV` source (ADR-0723): `--load-csv-remote` hands the
+# engine this crate's capped, redirect-aware fetch (`url_fetch`, the
+# ADR-0267 posture). `full` + `agent`. The flag parses in every build; the
+# fetch fails closed without the feature (ADR-0270).
+load-csv-remote = ["http-fetch"]
 # The remote `--load` source (LABS-872, ADR-0496): fetch a remote `.rl`
 # bundle over http(s) — a CLI-process fetch like `--fetch-params` (ADR-0267
 # posture), staged as scratch and released by the load (LABS-903, ADR-0500).
@@ -155,6 +188,9 @@ libc = { workspace = true }
 
 [dev-dependencies]
 base64 = { workspace = true }
+# The remote LOAD CSV e2e serves a gzip body that expands past the byte cap.
+flate2 = { workspace = true }
+kla = { workspace = true }
 relate-test-support = { workspace = true, features = ["durability", "loopback"] }
 tempfile = { workspace = true }
 # The first-party importer children (ADR-0431 §11), as dev dependencies so
@@ -163,6 +199,10 @@ tempfile = { workspace = true }
 # are spawned as installed packages through the wire.
 relate-fs-to-graph = { workspace = true }
 relate-git-to-graph = { workspace = true }
+# The ontology e2e composes its expected `ontology.supported_version`
+# row from the pin the engine reads, so the assertion moves with a
+# spec bump instead of failing on a stale literal.
+relate-ontology = { workspace = true }
 
 # The serve e2e sends SIGINT to the spawned server (Unix only).
 [target.'cfg(unix)'.dev-dependencies]

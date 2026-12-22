@@ -3,28 +3,15 @@
 //! arithmetic across promotion, both hasher policies, the clone charge
 //! contract, and the module's layering guard.
 
-use std::sync::Arc;
+use relate_core::tokens::LedgerGuard;
 
-use relate_core::tokens::{LedgerGuard, TokenLedger};
-
-use crate::test_support::PeakPoolDouble;
+use crate::test_support::{assert_never_imports_exec_tree, refusing_ledger, roomy_ledger};
 use crate::tiered_set::{TieredWordSet, WordHash};
-use crate::workspace::{word_insert_delta, word_set_bytes};
-
-/// A ledger with room for everything: accounting on, nothing refused.
-fn roomy_ledger() -> TokenLedger {
-    let pool = Arc::new(PeakPoolDouble::new(u64::MAX / 2));
-    TokenLedger::new(u64::MAX / 2, 0, pool)
-}
-
-/// A ledger whose pool refuses any growth: the next positive delta fails.
-fn refusing_ledger() -> TokenLedger {
-    let pool = Arc::new(PeakPoolDouble::new(0));
-    TokenLedger::new(0, 0, pool)
-}
+use crate::workspace::{word_insert_delta, word_set_bytes, DISTINCT_PEAK_FAMILY};
 
 fn insert(set: &mut TieredWordSet, word: u64) -> bool {
-    set.insert(word).expect("no budget installed refuses")
+    set.insert(word, DISTINCT_PEAK_FAMILY)
+        .expect("no budget installed refuses")
 }
 
 #[test]
@@ -113,7 +100,10 @@ fn refused_charge_leaves_every_tier_state_unchanged() {
     {
         let mut ledger = refusing_ledger();
         let _guard = LedgerGuard::install(&mut ledger);
-        assert!(set.insert(0).is_err(), "the budget refuses");
+        assert!(
+            set.insert(0, DISTINCT_PEAK_FAMILY).is_err(),
+            "the budget refuses"
+        );
     }
     assert_eq!(set.len(), 0);
     assert_eq!(set.bytes(), 0);
@@ -130,7 +120,7 @@ fn refused_charge_leaves_every_tier_state_unchanged() {
     {
         let mut ledger = refusing_ledger();
         let _guard = LedgerGuard::install(&mut ledger);
-        assert!(set.insert(99).is_err());
+        assert!(set.insert(99, DISTINCT_PEAK_FAMILY).is_err());
     }
     assert_eq!(set.len(), len);
     assert_eq!(set.bytes(), bytes);
@@ -147,7 +137,7 @@ fn refused_charge_leaves_every_tier_state_unchanged() {
     {
         let mut ledger = refusing_ledger();
         let _guard = LedgerGuard::install(&mut ledger);
-        assert!(set.insert(16).is_err());
+        assert!(set.insert(16, DISTINCT_PEAK_FAMILY).is_err());
     }
     assert!(set.promoted(), "rollback does not undo promotion");
     assert_eq!(set.len(), len);
@@ -169,7 +159,7 @@ fn refused_charge_leaves_every_tier_state_unchanged() {
     {
         let mut ledger = refusing_ledger();
         let _guard = LedgerGuard::install(&mut ledger);
-        assert!(set.insert(32).is_err());
+        assert!(set.insert(32, DISTINCT_PEAK_FAMILY).is_err());
     }
     assert_eq!(set.len(), len);
     assert_eq!(set.bytes(), bytes);
@@ -216,7 +206,10 @@ fn clone_charge_semantics() {
     let guard = LedgerGuard::install(&mut ledger);
     let empty = TieredWordSet::new(WordHash::Value);
     assert_eq!(
-        empty.try_clone().unwrap().charged(),
+        empty
+            .try_clone()
+            .expect("an empty set reserves nothing")
+            .charged(),
         0,
         "an empty clone reserves nothing"
     );
@@ -224,7 +217,7 @@ fn clone_charge_semantics() {
     for word in 0..20 {
         insert(&mut set, word);
     }
-    let copy = set.try_clone().unwrap();
+    let copy = set.try_clone().expect("the roomy ledger admits the copy");
     assert_eq!(
         copy.charged(),
         set.bytes(),
@@ -244,11 +237,5 @@ fn clone_charge_semantics() {
 
 #[test]
 fn the_module_never_imports_the_exec_tree_or_the_walker() {
-    let source = include_str!("tiered_set.rs");
-    for forbidden in ["crate::exec", "crate::pattern_walk"] {
-        assert!(
-            !source.contains(forbidden),
-            "tiered_set.rs must not reference `{forbidden}` (the utility stays importable by the path engine)"
-        );
-    }
+    assert_never_imports_exec_tree("tiered_set.rs", include_str!("tiered_set.rs"));
 }

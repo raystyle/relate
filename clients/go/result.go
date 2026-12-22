@@ -1,7 +1,7 @@
 package relate
 
 /*
-#cgo CFLAGS: -I${SRCDIR}/../../surfaces/relate-ffi/include
+#cgo CFLAGS: -I${SRCDIR}/include
 #cgo LDFLAGS: -L${SRCDIR}/../../target/debug -L${SRCDIR}/../../target/release -lrelate_ffi
 #include <stdlib.h>
 #include "relate.h"
@@ -42,8 +42,8 @@ func decodeQueryType(raw string) (QueryType, error) {
 	return decodeClosed(queryTypeVocabulary, raw)
 }
 
-// Namespace is a statement's resolved session namespace (ADR-0117): one
-// of the three fixed databases. Input names (ConnectNamespace,
+// Namespace is a statement's resolved session namespace (ADR-0117):
+// NamespaceNeo4j or NamespaceSystem. Input names (ConnectNamespace,
 // SetNamespace, USE) match case-insensitively; the resolved value is
 // always the canonical spelling of one of these constants.
 type Namespace string
@@ -53,16 +53,14 @@ const (
 	NamespaceNeo4j Namespace = "neo4j"
 	// NamespaceSystem is the administration database.
 	NamespaceSystem Namespace = "system"
-	// NamespaceSystemOntologies is the stored-ontology database.
-	NamespaceSystemOntologies Namespace = "system_ontologies"
 )
 
 // namespaceVocabulary is Namespace's closed vocabulary.
 var namespaceVocabulary = vocabulary[Namespace]{"namespace",
-	[]Namespace{NamespaceNeo4j, NamespaceSystem, NamespaceSystemOntologies}}
+	[]Namespace{NamespaceNeo4j, NamespaceSystem}}
 
 // decodeNamespace types the C ABI's namespace accessor (ADR-0117). The
-// contract is the three fixed namespaces; any other value is an ABI
+// contract is the listed namespaces (ADR-0830); any other value is an ABI
 // contract violation and an error, so every closed-vocabulary accessor in
 // readResult fails loudly on a wire break.
 func decodeNamespace(raw string) (Namespace, error) {
@@ -80,10 +78,15 @@ type Result struct {
 	// or QueryTypeSchema, the split per ADR-0332. EXPLAIN and PROFILE
 	// report the wrapped statement's type.
 	QueryType QueryType
+	// WriteRouted reports whether the statement routes through the write
+	// engine (ADR-0937), including constant-false dead writes and read-only
+	// LOAD CSV whose QueryType is QueryTypeRead. Check alongside QueryType
+	// when enforcing read-only gates.
+	WriteRouted bool
 	// Namespace is the statement's resolved namespace (ADR-0117) as a
-	// typed Namespace: NamespaceNeo4j, NamespaceSystem or
-	// NamespaceSystemOntologies. It is the USE target when the statement
-	// carries a USE clause, otherwise the session namespace.
+	// typed Namespace: NamespaceNeo4j or NamespaceSystem. It is the USE
+	// target when the statement carries a USE clause, otherwise the
+	// session namespace.
 	Namespace Namespace
 	// Bookmark is the auto-commit bookmark, "relate:<n>" (ADR-0310), or
 	// "" when the statement committed nothing: a read, an EXPLAIN, or any
@@ -108,33 +111,40 @@ type Result struct {
 // PlanDocument is a statement's structured plan (LABS-418, ADR-0381): the
 // relate.plan/v1 document.
 type PlanDocument struct {
-	Schema    string   `json:"schema"`
-	Profiled  bool     `json:"profiled"`
-	Statement *string  `json:"statement"`
-	Root      PlanNode `json:"root"`
+	Schema                       string   `json:"schema"`
+	Profiled                     bool     `json:"profiled"`
+	Statement                    *string  `json:"statement"`
+	StatementPeakWorkingSetBytes *int64   `json:"statement_peak_working_set_bytes,omitempty"`
+	Root                         PlanNode `json:"root"`
 }
 
 // PlanNode is one operator of a plan document.
 type PlanNode struct {
-	Operator      string         `json:"operator"`
-	Details       string         `json:"details"`
-	Identifiers   []string       `json:"identifiers"`
-	EstimatedRows *int64         `json:"estimated_rows"`
-	Actual        *PlanActual    `json:"actual"`
-	Children      []PlanNode     `json:"children"`
-	Warnings      []Notification `json:"warnings"`
+	Operator      string   `json:"operator"`
+	Details       string   `json:"details"`
+	Identifiers   []string `json:"identifiers"`
+	EstimatedRows *int64   `json:"estimated_rows"`
+	// EstimateProvenance is the planner ladder level behind EstimatedRows
+	// ("measured", "sampled", "statistic", "defaulted"); nil exactly when EstimatedRows is.
+	EstimateProvenance *string        `json:"estimate_provenance"`
+	Actual             *PlanActual    `json:"actual"`
+	Children           []PlanNode     `json:"children"`
+	Warnings           []Notification `json:"warnings"`
 }
 
 // PlanActual is one operator's PROFILE metrics; nil on an EXPLAIN tree.
 type PlanActual struct {
-	Rows          int64      `json:"rows"`
-	TimeMs        float64    `json:"time_ms"`
-	DbHits        int64      `json:"db_hits"`
-	MemoryBytes   int64      `json:"memory_bytes"`
-	Hops          int64      `json:"hops"`
-	NeighborWalks int64      `json:"neighbor_walks"`
-	NodeReads     int64      `json:"node_reads"`
-	Start         *PlanStart `json:"start"`
+	// Rows is nil when the engine did not count the operator's rows (a fold
+	// with no tally, ADR-0866): never a fabricated number.
+	Rows                *int64     `json:"rows"`
+	TimeMs              float64    `json:"time_ms"`
+	DbHits              int64      `json:"db_hits"`
+	MemoryBytes         int64      `json:"memory_bytes"`
+	PeakWorkingSetBytes *int64     `json:"peak_working_set_bytes,omitempty"`
+	Hops                int64      `json:"hops"`
+	NeighborWalks       int64      `json:"neighbor_walks"`
+	NodeReads           int64      `json:"node_reads"`
+	Start               *PlanStart `json:"start"`
 }
 
 // PlanStart is the walk's chosen start element (LABS-369, ADR-0375).
@@ -281,6 +291,7 @@ func readResult(res C.relate_query_result) (*Result, error) {
 	}
 	out := &Result{Columns: make([]string, cols), Rows: make([][]any, rowsN)}
 	out.QueryType = queryType
+	out.WriteRouted = C.relate_result_is_write_routed(res) != 0
 	out.Namespace = namespace
 	out.Bookmark = C.GoString(C.relate_result_bookmark(res))
 	// The stats JSON is result-owned too (NULL only on an error result,

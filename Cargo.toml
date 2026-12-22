@@ -5,8 +5,14 @@ members = ["daemon", "relate/*", "surfaces/*", "testing/*", "extensions/*"]
 # testing/jepsen is the standalone Clojure Jepsen harness (LABS-650, deps.edn,
 # never a cargo package) — the testing/* glob would otherwise try to read
 # each as a workspace member and every cargo invocation would fail on the
-# missing Cargo.toml.
-exclude = ["testing/expand-workload", "testing/jepsen"]
+# missing Cargo.toml. testing/relate-vortex-lab carries the vortex git dep
+# and every line of vortex-typed code (ADR-0677): excluded so no published
+# manifest, `cargo metadata`, `cargo package` or the root lock ever names
+# the fork. It builds standalone in its own report-only CI lane
+# (.github/workflows/vortex-lab.yml), keeps its own Cargo.lock, and the repo
+# pin (1.99.1) already clears the fork's 1.95 floor.
+# testing/bug-corpus is plain reviewed files (ADR-0995), never a crate.
+exclude = ["testing/bug-corpus", "testing/expand-workload", "testing/jepsen", "testing/relate-vortex-lab"]
 # Deliberately outside the default set (plain `cargo build` / `cargo test`
 # skips them): surfaces/relate-python is a pyo3 cdylib linked through
 # maturin, testing/xtask backs the `cargo xtask` maintenance command, and
@@ -22,7 +28,10 @@ default-members = [
     "relate/relate-names",
     "surfaces/relate-arrow",
     "surfaces/relate-eggs",
+    "surfaces/relate-feedback",
+    "surfaces/relate-codec-host",
     "surfaces/relate-cli",
+    "surfaces/relate-import",
     "surfaces/relate-load",
     "surfaces/relate-ffi",
     "relate/relate-core",
@@ -34,6 +43,7 @@ default-members = [
     "relate/relate-executor",
     "relate/relate-ontology",
     "relate/relate-markdown",
+    "relate/relate-codec-markdown",
     "relate/relate-storage",
     "relate/relate-write-local",
     "relate/relate",
@@ -44,72 +54,125 @@ default-members = [
     "surfaces/relate-serve",
     "testing/relate-datasets",
     "testing/relate-test-support",
+    "testing/relate-codec-fixture",
     "testing/relate-query-latency",
     "surfaces/relate-wasm",
     "extensions/relate-wire",
     "extensions/relate-fs-to-graph",
     "extensions/relate-git-to-graph",
+    "extensions/relate-codec-yaml",
     "extensions/relate-dungeon",
     "extensions/relate-ideas",
+    "extensions/relate-storage-codec-structured",
 ]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.7.1"
 edition = "2021"
 repository = "https://github.com/relatedb/relate"
-rust-version = "1.88"
+rust-version = "1.99"
 license = "Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+# The internal-invariant switch and its acknowledgement (ADR-0983): rustc
+# `--cfg`s only, never Cargo features, so the check-cfg list declares them.
+unexpected_cfgs = { level = "warn", check-cfg = [
+  "cfg(relate_unchecked_invariants)",
+  "cfg(relate_unchecked_invariants_acknowledged)",
+] }
+
+# Clippy lint policy (ADR-0963): restriction/pedantic lints with a
+# measured baseline. A waiver is `#[expect(lint, reason = "...")]`; the
+# count gate that holds waivers to a shrink-only baseline lands as its own
+# change (`cargo xtask lint-baseline`). Nursery lints stay out. A lint
+# marked "no sites" has none that is not already an `#[allow]`; converting
+# `#[allow]` to `#[expect]` is a later phase.
+[workspace.lints.clippy]
+# Phase 0: no sites at adoption.
+ptr_arg = "deny"
+todo = "deny"
+unimplemented = "deny"
+missing_safety_doc = "deny"
+transmute_ptr_to_ptr = "deny"
+needless_range_loop = "deny"
+explicit_counter_loop = "deny"
+needless_return = "deny"
+single_match = "deny"
+manual_unwrap_or_default = "deny"
+unwrap_or_default = "deny"
+inefficient_to_string = "deny"
+wildcard_in_or_patterns = "deny"
+too_many_arguments = "deny"
+# Phase 1: small baselines, excused in place.
+clone_on_ref_ptr = "deny"
+implicit_clone = "deny"
+struct_excessive_bools = "deny"
+fn_params_excessive_bools = "deny"
+redundant_type_annotations = "deny"
+large_stack_arrays = "deny"
+match_wildcard_for_single_variants = "deny"
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
 
 [workspace.dependencies]
 # Relate crates
-relate-model = { path = "relate/relate-model", version = "1.0.0" }
-relate-names = { path = "relate/relate-names", version = "1.0.0" }
-relate-markdown = { path = "relate/relate-markdown", version = "1.0.0" }
-relate-parser = { path = "relate/relate-parser", version = "1.0.0" }
-relate-error = { path = "relate/relate-error", version = "1.0.0" }
-relate-formatter = { path = "surfaces/relate-formatter", version = "1.0.0" }
-relate-splitter = { path = "relate/relate-splitter", version = "1.0.0" }
-relate-arrow = { path = "surfaces/relate-arrow", version = "1.0.0" }
-relate-eggs = { path = "surfaces/relate-eggs", version = "1.0.0" }
+relate-model = { path = "relate/relate-model", version = "1.7.1" }
+relate-names = { path = "relate/relate-names", version = "1.7.1" }
+relate-markdown = { path = "relate/relate-markdown", version = "1.7.1" }
+relate-codec-markdown = { path = "relate/relate-codec-markdown", version = "1.7.1" }
+relate-parser = { path = "relate/relate-parser", version = "1.7.1" }
+relate-error = { path = "relate/relate-error", version = "1.7.1" }
+relate-formatter = { path = "surfaces/relate-formatter", version = "1.7.1" }
+relate-splitter = { path = "relate/relate-splitter", version = "1.7.1" }
+relate-arrow = { path = "surfaces/relate-arrow", version = "1.7.1" }
+relate-eggs = { path = "surfaces/relate-eggs", version = "1.7.1" }
+relate-feedback = { path = "surfaces/relate-feedback", version = "1.7.1" }
+relate-codec-host = { path = "surfaces/relate-codec-host", version = "1.7.1" }
 
 # Runtime crates
-relate-core = { path = "relate/relate-core", version = "1.0.0" }
-relate-catalog = { path = "relate/relate-catalog", version = "1.0.0" }
-relate-ir = { path = "relate/relate-ir", version = "1.0.0" }
-relate-front = { path = "relate/relate-front", version = "1.0.0" }
-relate-planner = { path = "relate/relate-planner", version = "1.0.0" }
-relate-engine-api = { path = "relate/relate-engine-api", version = "1.0.0" }
-relate-executor = { path = "relate/relate-executor", version = "1.0.0" }
-relate-ontology = { path = "relate/relate-ontology", version = "1.0.0" }
-relate-storage = { path = "relate/relate-storage", default-features = false, version = "1.0.0" }
-relate-write-local = { path = "relate/relate-write-local", version = "1.0.0" }
-relate = { path = "relate/relate", default-features = false, version = "1.0.0" }
-relate-load = { path = "surfaces/relate-load", version = "1.0.0" }
-relate-auth = { path = "surfaces/relate-auth", version = "1.0.0" }
-relate-bolt = { path = "surfaces/relate-bolt", version = "1.0.0" }
-relate-http = { path = "surfaces/relate-http", version = "1.0.0" }
-relate-mcp = { path = "surfaces/relate-mcp", version = "1.0.0" }
-relate-serve = { path = "surfaces/relate-serve", version = "1.0.0" }
-relate-datasets = { path = "testing/relate-datasets", version = "1.0.0" }
+relate-core = { path = "relate/relate-core", version = "1.7.1" }
+relate-catalog = { path = "relate/relate-catalog", version = "1.7.1" }
+relate-ir = { path = "relate/relate-ir", version = "1.7.1" }
+relate-front = { path = "relate/relate-front", version = "1.7.1" }
+relate-planner = { path = "relate/relate-planner", version = "1.7.1" }
+relate-engine-api = { path = "relate/relate-engine-api", version = "1.7.1" }
+relate-executor = { path = "relate/relate-executor", version = "1.7.1" }
+relate-ontology = { path = "relate/relate-ontology", version = "1.7.1" }
+relate-storage = { path = "relate/relate-storage", default-features = false, version = "1.7.1" }
+relate-write-local = { path = "relate/relate-write-local", version = "1.7.1" }
+relate = { path = "relate/relate", default-features = false, version = "1.7.1" }
+relate-import = { path = "surfaces/relate-import", version = "1.7.1" }
+relate-load = { path = "surfaces/relate-load", version = "1.7.1" }
+relate-auth = { path = "surfaces/relate-auth", version = "1.7.1" }
+relate-bolt = { path = "surfaces/relate-bolt", version = "1.7.1" }
+relate-http = { path = "surfaces/relate-http", version = "1.7.1" }
+relate-mcp = { path = "surfaces/relate-mcp", version = "1.7.1" }
+relate-serve = { path = "surfaces/relate-serve", version = "1.7.1" }
+relate-datasets = { path = "testing/relate-datasets", version = "1.7.1" }
 # Path-only on purpose: it is a dev-dependency of publishable crates, and a
 # version pin would survive packaging and make crates.io reject the publish
 # (the crate itself is never published).
 relate-test-support = { path = "testing/relate-test-support" }
-relate-query-latency = { path = "testing/relate-query-latency", version = "1.0.0" }
+relate-query-latency = { path = "testing/relate-query-latency", version = "1.7.1" }
 # First-party extension children (ADR-0431 §11, ADR-0430 §6): the wire
 # kit both sides of a mount share (the CLI host consumes it; the
 # children link it), the importer children, and the game child — none
 # of them links a `Database`; their only power is the MCP calls they
 # make.
-relate-wire = { path = "extensions/relate-wire", version = "1.0.0" }
-relate-fs-to-graph = { path = "extensions/relate-fs-to-graph", version = "1.0.0" }
-relate-dungeon = { path = "extensions/relate-dungeon", version = "1.0.0" }
-relate-ideas = { path = "extensions/relate-ideas", version = "1.0.0" }
-relate-git-to-graph = { path = "extensions/relate-git-to-graph", version = "1.0.0" }
+relate-wire = { path = "extensions/relate-wire", version = "1.7.1" }
+relate-fs-to-graph = { path = "extensions/relate-fs-to-graph", version = "1.7.1" }
+relate-dungeon = { path = "extensions/relate-dungeon", version = "1.7.1" }
+relate-ideas = { path = "extensions/relate-ideas", version = "1.7.1" }
+relate-git-to-graph = { path = "extensions/relate-git-to-graph", version = "1.7.1" }
+relate-codec-yaml = { path = "extensions/relate-codec-yaml", version = "1.7.1" }
 
 # Property-testing harness (ADR-0268): dev-only, never compiled into the
 # library or the released artifact; one version workspace-wide.
 proptest = "1.11"
+# Pure-Rust TLA+ model checker for exhaustive FSM verification: dev-only,
+# never compiled into the library or any released artifact.
+kla = "0.4"
 
 # Data types
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde", "wasmbind"] }
@@ -117,7 +180,15 @@ chrono-tz = "0.10"
 indexmap = { version = "2", features = ["serde"] }
 unicode-normalization = "0.1"
 regex = "1"
+# The Java-dialect lookaround/backreference engine behind `=~` (ADR-0763):
+# a bounded backtracking VM over the same regex-automata machinery the
+# `regex` crate uses. The tree already carried fancy-regex 0.14 (a dev
+# closure's dependency) with bit-set; this adds the 0.21 copy the
+# engine links, for its variable-length lookbehind and capture APIs.
+fancy-regex = "0.21"
 thiserror = "2"
+# Semver requirements a store pins its folder codec to.
+semver = "1"
 
 # Spatial
 geo = "0.29"
@@ -126,31 +197,41 @@ geojson = { version = "0.24", features = ["geo-types"] }
 
 # Serialization
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 quick-xml = "0.37"
 # YAML 1.2 for the ontology document format (ADR-0227 §5, the R6 record).
 # Pure safe Rust, no build script, small tree; `encoding` (non-UTF-8 input
 # decoding) is unused — documents arrive as UTF-8 text.
-saphyr = { version = "0.2", default-features = false }
+saphyr = { version = "0.4", default-features = false }
 # The event-stream parser saphyr builds on (same crate release): used
 # directly for the ontology depth screen.
-saphyr-parser = { version = "0.2", default-features = false }
+saphyr-parser = { version = "0.4", default-features = false }
+# The published Ontology Graph Spec document engine (ADR-0744 §4, the
+# R6 record): the decode/validate/encode semantics the database's own
+# ontology procedures run. Pure safe Rust on serde/indexmap; the
+# `schema-validation` feature adds jsonschema with default features off
+# (no HTTP resolver) for the structural gate against the crate's own
+# embedded published schema.
+ontology-graph-spec = { version = "2.0.0", features = ["schema-validation"] }
 
 # REPL
-rustyline = "14"
-crossterm = "0.28"
+rustyline = "19"
+crossterm = "0.29"
 
 # Python bindings
-pyo3 = { version = "0.23", features = ["extension-module"] }
+pyo3 = { version = "0.30", features = ["extension-module"] }
 
-# Arrow (Relate). Arrow 54, matching the chrono clients implementing
+# Arrow (Relate). Arrow 60, matching the chrono clients implementing
 # embedded Relate already use.
-arrow = { version = "54", features = ["json"] }
-arrow-array = "54"
-arrow-schema = "54"
-arrow-ipc = "54"
+# No arrow features and no defaults: nothing in the workspace uses
+# arrow-json or arrow-csv (the former json feature was dead config),
+# and dropping the default set keeps unused modes out of every bump.
+arrow = { version = "60", default-features = false }
+arrow-array = "60"
+arrow-schema = "60"
+arrow-ipc = "60"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
-base64 = "0.22"
+base64 = "0.23"
 # HTTP/1.1 request-head parsing for the HTTP surfaces (ADR-0234). Pure
 # byte-slice parser, zero transitive deps.
 httparse = "1.10"
@@ -159,13 +240,16 @@ httparse = "1.10"
 # compiles: no C toolchain, no libz-sys, no new lockfile package.
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 ureq = "3.4"
-sha2 = "0.10"
+sha2 = "0.11"
 # SSHSIG verification for release `SHA256SUMS` (ADR-0115). Pure Rust, no
 # native build; `alloc` is needed for `PublicKey::verify`/`SshSig`.
-ssh-key = { version = "0.6", default-features = false, features = ["alloc", "ed25519"] }
+ssh-key = { version = "0.7", default-features = false, features = ["alloc", "ed25519"] }
 
 # Relate storage / Bolt / CLI
-parquet = { version = "54", default-features = false, features = ["arrow", "snap"] }
+# The codecs `relate import` reads from the Parquet files people have: snappy
+# (pyarrow, DuckDB, pandas), zstd (polars), gzip and lz4 (ADR-0868). gzip and lz4
+# are pure Rust (miniz_oxide, lz4_flex); zstd builds one C library.
+parquet = { version = "60", default-features = false, features = ["arrow", "snap", "zstd", "lz4", "flate2", "flate2-rust_backend"] }
 clap = { version = "4", features = ["derive", "env"] }
 # Bolt TLS (ADR-0109/ADR-0226): sync rustls over the peeked TcpStream. Keep
 # rustls on the pure-Rust `ring` provider: the tree already resolves
@@ -177,8 +261,11 @@ rustls-pemfile = "2"
 # ("handshake" is the RFC 6455 handshake machinery); TLS is already
 # terminated by rustls (ADR-0109), so no tungstenite TLS feature.
 tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
-# SIGINT/SIGTERM handling without a runtime (ADR-0264/ADR-0226).
-signal-hook = "0.3"
+# SIGINT/SIGTERM handling without a runtime (ADR-0264/ADR-0226). On 0.4
+# while crossterm's chain still carries 0.3 (signal-hook-mio): the two
+# majors' `Signals`/`SigId` types are distinct, so no helper may be
+# generic over signal-hook — one major throughout when crossterm moves.
+signal-hook = "0.4"
 libc = "0.2"
 bytes = "1"
 url = "2"
@@ -187,12 +274,15 @@ rand = "0.9"
 crc32fast = "1"
 dashmap = "6"
 rustc-hash = "2"
+# XXH3-128 for the expression memo's wide-value keys (LABS-1478): one pure-Rust
+# module, no dependencies, BSL-1.0; only the `xxh3` feature is enabled.
+xxhash-rust = { version = "0.8", default-features = false, features = ["xxh3"] }
 # R*-tree POINT index backend (ADR-0549): pure Rust, three new transitive
 # packages (heapless, hash32, stable_deref_trait), MSRV 1.63.
-rstar = "0.12"
+rstar = "0.13"
 # Advisory file locks: relate-storage's bundle locks and the
 # query-latency per-dataset ensure lock (single pin for both consumers).
-fs4 = "=0.8.4"
+fs4 = "=1.1.1"
 # Native uses std::time::Instant; wasm32 has no monotonic clock in std. `web-time`
 # is a drop-in that maps to `performance.now()` on wasm32 (ADR-0085).
 web-time = "1"
@@ -200,6 +290,9 @@ web-time = "1"
 # Testing
 criterion = { version = "0.5", features = ["html_reports"] }
 tempfile = "3"
+# The default-allocator peak-RSS gate (relate/relate/tests/open_peak_rss_churn.rs):
+# test-only, so no shipped crate links it.
+mimalloc = "0.1"
 
 # Every released native artifact (the CLI binary, the FFI cdylib behind the
 # Java/JS jars, the bolt/http/mcp servers) inherits this. Thin LTO + one
@@ -213,10 +306,11 @@ tempfile = "3"
 # `"symbols"` stays off: rustc's `-C strip=symbols` runs llvm-objcopy,
 # which leaves the Mach-O __LINKEDIT string table 4-byte aligned; macOS 26+
 # dyld demands 8 and refuses to load the dylibs (rust-lang/rust#157750,
-# fixed in LLVM 23 — the 1.88 pin predates it). Debuginfo-only stripping
-# never shrinks the symbol table, so dylibs stay loadable (verified on the
-# 1.88 pin: stroff mod 8 = 0, dlopen OK — and every pre-recipe release
-# shipped this way via the implicit default). ELF symbol tables and the
+# fixed in LLVM 23, which the 1.99 pin carries). Debuginfo-only stripping
+# never shrinks the symbol table, so dylibs stay loadable — a pre-fix
+# observation on the 1.88 pin (stroff mod 8 = 0, dlopen OK; every
+# pre-recipe release shipped this way via the implicit default), not a
+# verification of the current pin. ELF symbol tables and the
 # staticlib members' embedded thin-LTO bitcode are dropped at packaging
 # time in release.yml instead.
 [profile.release]

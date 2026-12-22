@@ -24,7 +24,7 @@ use relate_core::Temporal;
 #[test]
 fn an_unbounded_temporal_posting_keeps_the_scan_path() {
     let local_datetime = |year: i32| {
-        Value::Temporal(Temporal::LocalDateTime(
+        Value::temporal(Temporal::LocalDateTime(
             NaiveDate::from_ymd_opt(year, 1, 1)
                 .unwrap()
                 .and_hms_opt(0, 0, 0)

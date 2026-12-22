@@ -1,0 +1,336 @@
+# Golden store set produced by the released relate v1.7.0.
+# Written by scripts/golden_stores.py; never regenerated in place.
+
+[set]
+version = "v1.7.0"
+generation = "G2"
+producer_asset = "relate-darwin-arm64"
+producer_sha256 = "6b2b679be2b312a7fa4dfc46235c16465b40defa73092891baffd0e6e921f378"
+
+[queries.core]
+persons = "MATCH (n:Person) RETURN n.name AS name, n.email AS email, n.age AS age, toString(n.score) AS score, n.active AS active, n.tags AS tags, toString(n.born) AS born, toString(n.meeting) AS meeting, toString(n.tenure) AS tenure, toString(n.alarm) AS alarm, toString(n.home) AS home, toString(n.embedding) AS embedding ORDER BY name"
+knows = "MATCH (a)-[r:KNOWS]->(b) RETURN a.name AS a, b.name AS b, r.since AS since, toString(r.weight) AS weight"
+labels = "MATCH (n) UNWIND labels(n) AS label RETURN label, count(*) AS c ORDER BY label"
+tail = "MATCH (t:Tail) RETURN t.x AS x, t.z AS z ORDER BY x"
+indexes = "SHOW INDEXES YIELD name, type WHERE name STARTS WITH 'person_' RETURN name, type ORDER BY name"
+constraints = "SHOW CONSTRAINTS YIELD name, type RETURN name, type ORDER BY name"
+email_lookup = "MATCH (n:Person {email: 'ada@example.com'}) RETURN n.name AS name"
+fulltext = "CALL db.index.fulltext.queryNodes('person_bio', 'programmer') YIELD node RETURN node.name AS name"
+
+[queries.light]
+tail = "MATCH (t:Tail) RETURN t.x AS x, t.z AS z ORDER BY x"
+labels = "MATCH (n) UNWIND labels(n) AS label RETURN label, count(*) AS c ORDER BY label"
+
+[queries.ontology]
+people = "MATCH (p:Person) RETURN p.id AS id, p.tags AS tags ORDER BY id"
+document = "CALL db.ontology.get() YIELD ontology RETURN ontology CONTAINS 'id: golden' AS has_id"
+
+[stores.parquet]
+path = "parquet"
+kind = "directory"
+format = "parquet"
+durability = "full"
+wal_tail = false
+queries = "core"
+preview = ""
+contains = "Parquet directory; schema, graph and the full tail, published by the close checkpoint"
+info = "{\"layout\":\"native_dir\",\"superblock_version\":null,\"codec\":\"parquet\",\"format_version\":9,\"checkpoint_lsn\":22,\"commit_ts\":22,\"total_bytes\":9580,\"wal_segments\":1,\"node_count\":3,\"rel_count\":1,\"indexes\":[{\"name\":\"person_bio\",\"label\":\"Person\",\"property\":\"bio\",\"type\":\"FULLTEXT\"},{\"name\":\"person_email_unique\",\"label\":\"Person\",\"property\":\"email\",\"type\":\"RANGE\"},{\"name\":\"person_embedding\",\"label\":\"Person\",\"property\":\"embedding\",\"type\":\"VECTOR\"},{\"name\":\"person_name\",\"label\":\"Person\",\"property\":\"name\",\"type\":\"RANGE\"}],\"constraints\":[{\"name\":\"person_email_unique\",\"kind\":\"unique\",\"label\":\"Person\",\"relationship\":false,\"properties\":[\"email\"],\"property_type\":null,\"enforced_label\":null},{\"name\":\"person_name_exists\",\"kind\":\"exists\",\"label\":\"Person\",\"relationship\":false,\"properties\":[\"name\"],\"property_type\":null,\"enforced_label\":null}]}"
+
+[stores.parquet.files]
+".relate/schema/schema.cypher" = "17f08adf4e468959b18ec59bc7ce1a140546e96060275042fbb1218bbb53b8de"
+".relate.lock" = "167cc5ba1bc3047da09af0f2bb3ea27ed95bc577baf098e17d3390dc621b9b44"
+".relate.writer" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+"manifest.json" = "1e9b412f4d3878a31aa98e30be832ab0859ff15183300bd1275c573c472fe5ad"
+"nodes/0-262144-2595d6178797704eeba5172427244099.parquet" = "740a8cb39d2a2423763e4bcbd3c6829ce5371c4024cce722773adcb5135ceec6"
+"relationships/0-262144-9d6242cde0372599cc5769bca53d5c31.parquet" = "2cce429069941707a41859012f97ccaa2e80853fec27578790684aed67d4554b"
+"wal/.relate.lock" = "6f7155048af421128af9b3f26f2a5de1f72901e7a15303d08f2eb7ca2de5f74a"
+"wal/.relate.writer" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+"wal/00000002.log" = "c854f504150b40845749217d8e0c925805fe3a68cf0801f917dc3f59cca6c05f"
+
+[stores.parquet.answers]
+persons = "{\"name\":\"Ada\",\"email\":\"ada@example.com\",\"age\":36,\"score\":\"9.5\",\"active\":true,\"tags\":[\"math\",\"computing\"],\"born\":\"1815-12-10\",\"meeting\":\"1815-12-10T08:00:00+01:00\",\"tenure\":\"P1Y2M\",\"alarm\":\"07:30:00\",\"home\":\"point({x: 1.5, y: -2.25, crs: 'cartesian'})\",\"embedding\":\"vector([0.5, 0.25, 1.0], 3, FLOAT32)\"}\n{\"name\":\"Charles\",\"email\":\"charles@example.com\",\"age\":45,\"score\":\"8.25\",\"active\":false,\"tags\":[\"engines\"],\"born\":\"1791-12-26\",\"meeting\":null,\"tenure\":null,\"alarm\":null,\"home\":null,\"embedding\":\"vector([0.10000000149011612, 0.8999999761581421, 0.0], 3, FLOAT32)\"}"
+knows = "{\"a\":\"Ada\",\"b\":\"Charles\",\"since\":1833,\"weight\":\"0.75\"}"
+labels = "{\"label\":\"Person\",\"c\":2}\n{\"label\":\"Scientist\",\"c\":1}\n{\"label\":\"Tail\",\"c\":1}"
+tail = "{\"x\":10,\"z\":30}"
+indexes = "{\"name\":\"person_bio\",\"type\":\"FULLTEXT\"}\n{\"name\":\"person_email_unique\",\"type\":\"RANGE\"}\n{\"name\":\"person_embedding\",\"type\":\"VECTOR\"}\n{\"name\":\"person_name\",\"type\":\"RANGE\"}"
+constraints = "{\"name\":\"person_email_unique\",\"type\":\"NODE_PROPERTY_UNIQUENESS\"}\n{\"name\":\"person_name_exists\",\"type\":\"NODE_PROPERTY_EXISTENCE\"}"
+email_lookup = "{\"name\":\"Ada\"}"
+fulltext = "{\"name\":\"Ada\"}"
+
+[stores.json]
+path = "json"
+kind = "directory"
+format = "json"
+durability = "full"
+wal_tail = false
+queries = "core"
+preview = ""
+contains = "JSON directory; the same content as `parquet`"
+info = "{\"layout\":\"native_dir\",\"superblock_version\":null,\"codec\":\"json\",\"format_version\":null,\"checkpoint_lsn\":22,\"commit_ts\":22,\"total_bytes\":4252,\"wal_segments\":1,\"node_count\":null,\"rel_count\":null,\"indexes\":null,\"constraints\":null}"
+
+[stores.json.files]
+".relate/schema/schema.cypher" = "17f08adf4e468959b18ec59bc7ce1a140546e96060275042fbb1218bbb53b8de"
+".relate.lock" = "167cc5ba1bc3047da09af0f2bb3ea27ed95bc577baf098e17d3390dc621b9b44"
+".relate.writer" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+"graph.json" = "fe278cdc75cb14695a3e83f2700f26393a7572e3d1baf2ed8558819aca35fa4f"
+"manifest.json" = "89246747b9f8cdc3673c30e7f0267ede4763e70d05c499b61be3649325606126"
+"wal/.relate.lock" = "6f7155048af421128af9b3f26f2a5de1f72901e7a15303d08f2eb7ca2de5f74a"
+"wal/.relate.writer" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+"wal/00000002.log" = "c854f504150b40845749217d8e0c925805fe3a68cf0801f917dc3f59cca6c05f"
+
+[stores.json.answers]
+persons = "{\"name\":\"Ada\",\"email\":\"ada@example.com\",\"age\":36,\"score\":\"9.5\",\"active\":true,\"tags\":[\"math\",\"computing\"],\"born\":\"1815-12-10\",\"meeting\":\"1815-12-10T08:00:00+01:00\",\"tenure\":\"P1Y2M\",\"alarm\":\"07:30:00\",\"home\":\"point({x: 1.5, y: -2.25, crs: 'cartesian'})\",\"embedding\":\"vector([0.5, 0.25, 1.0], 3, FLOAT32)\"}\n{\"name\":\"Charles\",\"email\":\"charles@example.com\",\"age\":45,\"score\":\"8.25\",\"active\":false,\"tags\":[\"engines\"],\"born\":\"1791-12-26\",\"meeting\":null,\"tenure\":null,\"alarm\":null,\"home\":null,\"embedding\":\"vector([0.10000000149011612, 0.8999999761581421, 0.0], 3, FLOAT32)\"}"
+knows = "{\"a\":\"Ada\",\"b\":\"Charles\",\"since\":1833,\"weight\":\"0.75\"}"
+labels = "{\"label\":\"Person\",\"c\":2}\n{\"label\":\"Scientist\",\"c\":1}\n{\"label\":\"Tail\",\"c\":1}"
+tail = "{\"x\":10,\"z\":30}"
+indexes = "{\"name\":\"person_bio\",\"type\":\"FULLTEXT\"}\n{\"name\":\"person_email_unique\",\"type\":\"RANGE\"}\n{\"name\":\"person_embedding\",\"type\":\"VECTOR\"}\n{\"name\":\"person_name\",\"type\":\"RANGE\"}"
+constraints = "{\"name\":\"person_email_unique\",\"type\":\"NODE_PROPERTY_UNIQUENESS\"}\n{\"name\":\"person_name_exists\",\"type\":\"NODE_PROPERTY_EXISTENCE\"}"
+email_lookup = "{\"name\":\"Ada\"}"
+fulltext = "{\"name\":\"Ada\"}"
+
+[stores.bundle]
+path = "bundle.rl"
+kind = "bundle"
+format = "parquet"
+durability = "full"
+wal_tail = false
+queries = "core"
+preview = ""
+contains = "Single-file .rl bundle; the same content as `parquet`"
+info = "{\"layout\":\"bundle\",\"superblock_version\":1,\"codec\":\"parquet\",\"format_version\":9,\"checkpoint_lsn\":22,\"commit_ts\":22,\"total_bytes\":45056,\"wal_segments\":1,\"node_count\":3,\"rel_count\":1,\"indexes\":[{\"name\":\"person_bio\",\"label\":\"Person\",\"property\":\"bio\",\"type\":\"FULLTEXT\"},{\"name\":\"person_email_unique\",\"label\":\"Person\",\"property\":\"email\",\"type\":\"RANGE\"},{\"name\":\"person_embedding\",\"label\":\"Person\",\"property\":\"embedding\",\"type\":\"VECTOR\"},{\"name\":\"person_name\",\"label\":\"Person\",\"property\":\"name\",\"type\":\"RANGE\"}],\"constraints\":[{\"name\":\"person_email_unique\",\"kind\":\"unique\",\"label\":\"Person\",\"relationship\":false,\"properties\":[\"email\"],\"property_type\":null,\"enforced_label\":null},{\"name\":\"person_name_exists\",\"kind\":\"exists\",\"label\":\"Person\",\"relationship\":false,\"properties\":[\"name\"],\"property_type\":null,\"enforced_label\":null}]}"
+
+[stores.bundle.files]
+"bundle.rl" = "cf003bcac07b1c6fe097d055fcaa016733161910fdee2029c5905e0962cc6a70"
+
+[stores.bundle.answers]
+persons = "{\"name\":\"Ada\",\"email\":\"ada@example.com\",\"age\":36,\"score\":\"9.5\",\"active\":true,\"tags\":[\"math\",\"computing\"],\"born\":\"1815-12-10\",\"meeting\":\"1815-12-10T08:00:00+01:00\",\"tenure\":\"P1Y2M\",\"alarm\":\"07:30:00\",\"home\":\"point({x: 1.5, y: -2.25, crs: 'cartesian'})\",\"embedding\":\"vector([0.5, 0.25, 1.0], 3, FLOAT32)\"}\n{\"name\":\"Charles\",\"email\":\"charles@example.com\",\"age\":45,\"score\":\"8.25\",\"active\":false,\"tags\":[\"engines\"],\"born\":\"1791-12-26\",\"meeting\":null,\"tenure\":null,\"alarm\":null,\"home\":null,\"embedding\":\"vector([0.10000000149011612, 0.8999999761581421, 0.0], 3, FLOAT32)\"}"
+knows = "{\"a\":\"Ada\",\"b\":\"Charles\",\"since\":1833,\"weight\":\"0.75\"}"
+labels = "{\"label\":\"Person\",\"c\":2}\n{\"label\":\"Scientist\",\"c\":1}\n{\"label\":\"Tail\",\"c\":1}"
+tail = "{\"x\":10,\"z\":30}"
+indexes = "{\"name\":\"person_bio\",\"type\":\"FULLTEXT\"}\n{\"name\":\"person_email_unique\",\"type\":\"RANGE\"}\n{\"name\":\"person_embedding\",\"type\":\"VECTOR\"}\n{\"name\":\"person_name\",\"type\":\"RANGE\"}"
+constraints = "{\"name\":\"person_email_unique\",\"type\":\"NODE_PROPERTY_UNIQUENESS\"}\n{\"name\":\"person_name_exists\",\"type\":\"NODE_PROPERTY_EXISTENCE\"}"
+email_lookup = "{\"name\":\"Ada\"}"
+fulltext = "{\"name\":\"Ada\"}"
+
+[stores.markdown]
+path = "markdown"
+kind = "directory"
+format = "markdown"
+durability = "full"
+wal_tail = false
+queries = "light"
+preview = ""
+contains = "Markdown vault with a small Tail graph (no schema statements)"
+info = "{\"layout\":\"native_dir\",\"superblock_version\":null,\"codec\":\"markdown\",\"format_version\":null,\"checkpoint_lsn\":2,\"commit_ts\":2,\"total_bytes\":1389,\"wal_segments\":0,\"node_count\":null,\"rel_count\":null,\"indexes\":null,\"constraints\":null}"
+
+[stores.markdown.files]
+".relate/manifest.json" = "7ed63b14b44d7f4f3527ef414706c502e7f87ad21ce71bfb9e3d4fd5568f1baf"
+".relate/schema/schema.cypher" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+".relate/wal/.relate.lock" = "6f7155048af421128af9b3f26f2a5de1f72901e7a15303d08f2eb7ca2de5f74a"
+".relate/wal/.relate.writer" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+".relate/wal/00000002.log" = "c854f504150b40845749217d8e0c925805fe3a68cf0801f917dc3f59cca6c05f"
+".relate.lock" = "167cc5ba1bc3047da09af0f2bb3ea27ed95bc577baf098e17d3390dc621b9b44"
+".relate.writer" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+"Tail/index.md" = "4c38d5bede67d7bf3327f317d41422af6252d99d0a22175247b11928882b6bdb"
+"Tail/one.md" = "7cd9b683df3bfc6c681583de0c8fb99211957df7e0925252d654252a3c5f49e2"
+"Tail/two.md" = "8b764d5bc2cbb10009c9d085f5a7ab4060ec3da621aebaa0f42ab9d6be43788d"
+"index.md" = "0f0fc885074ec128d98daa5725488690823ce12836896d2281c90f1d0102564e"
+"log.md" = "4a05c58c306f0771afaa068bb93ec359dc031d0b343d646db2ab8205267529ea"
+
+[stores.markdown.answers]
+tail = "{\"x\":1,\"z\":3}\n{\"x\":2,\"z\":4}"
+labels = "{\"label\":\"Tail\",\"c\":2}"
+
+[stores.tail-full]
+path = "tail-full"
+kind = "directory"
+format = "parquet"
+durability = "full"
+wal_tail = true
+queries = "core"
+preview = ""
+contains = "Parquet directory; base checkpointed, full tail left in the WAL (SIGKILL), durability full"
+info = "{\"layout\":\"native_dir\",\"superblock_version\":null,\"codec\":\"parquet\",\"format_version\":9,\"checkpoint_lsn\":8,\"commit_ts\":8,\"total_bytes\":11147,\"wal_segments\":1,\"node_count\":2,\"rel_count\":1,\"indexes\":[{\"name\":\"person_bio\",\"label\":\"Person\",\"property\":\"bio\",\"type\":\"FULLTEXT\"},{\"name\":\"person_email_unique\",\"label\":\"Person\",\"property\":\"email\",\"type\":\"RANGE\"},{\"name\":\"person_embedding\",\"label\":\"Person\",\"property\":\"embedding\",\"type\":\"VECTOR\"},{\"name\":\"person_name\",\"label\":\"Person\",\"property\":\"name\",\"type\":\"RANGE\"}],\"constraints\":[{\"name\":\"person_email_unique\",\"kind\":\"unique\",\"label\":\"Person\",\"relationship\":false,\"properties\":[\"email\"],\"property_type\":null,\"enforced_label\":null},{\"name\":\"person_name_exists\",\"kind\":\"exists\",\"label\":\"Person\",\"relationship\":false,\"properties\":[\"name\"],\"property_type\":null,\"enforced_label\":null}]}"
+
+[stores.tail-full.files]
+".relate/schema/schema.cypher" = "17f08adf4e468959b18ec59bc7ce1a140546e96060275042fbb1218bbb53b8de"
+".relate.lock" = "167cc5ba1bc3047da09af0f2bb3ea27ed95bc577baf098e17d3390dc621b9b44"
+".relate.writer" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+"manifest.json" = "807ff82615af635c4a0fc83477fbc1e78c8ed23c2c50b7c5e17d39b6f19fcbaa"
+"nodes/0-262144-2d5f5078076ac309b7e9d252a31afe04.parquet" = "410492d689900c71a1b62f6a432a4020119f78e2d7337eec3268e34e4eb3d9b7"
+"relationships/0-262144-f3259b8d59f83e4451efe47312f04af3.parquet" = "2cce429069941707a41859012f97ccaa2e80853fec27578790684aed67d4554b"
+"wal/.relate.lock" = "6f7155048af421128af9b3f26f2a5de1f72901e7a15303d08f2eb7ca2de5f74a"
+"wal/.relate.writer" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+"wal/00000002.log" = "90f917d62615965cbc01ad9421f2b85830449ff7f50cc9988c7c768d31999c16"
+
+[stores.tail-full.answers]
+persons = "{\"name\":\"Ada\",\"email\":\"ada@example.com\",\"age\":36,\"score\":\"9.5\",\"active\":true,\"tags\":[\"math\",\"computing\"],\"born\":\"1815-12-10\",\"meeting\":\"1815-12-10T08:00:00+01:00\",\"tenure\":\"P1Y2M\",\"alarm\":\"07:30:00\",\"home\":\"point({x: 1.5, y: -2.25, crs: 'cartesian'})\",\"embedding\":\"vector([0.5, 0.25, 1.0], 3, FLOAT32)\"}\n{\"name\":\"Charles\",\"email\":\"charles@example.com\",\"age\":45,\"score\":\"8.25\",\"active\":false,\"tags\":[\"engines\"],\"born\":\"1791-12-26\",\"meeting\":null,\"tenure\":null,\"alarm\":null,\"home\":null,\"embedding\":\"vector([0.10000000149011612, 0.8999999761581421, 0.0], 3, FLOAT32)\"}"
+knows = "{\"a\":\"Ada\",\"b\":\"Charles\",\"since\":1833,\"weight\":\"0.75\"}"
+labels = "{\"label\":\"Person\",\"c\":2}\n{\"label\":\"Scientist\",\"c\":1}\n{\"label\":\"Tail\",\"c\":1}"
+tail = "{\"x\":10,\"z\":30}"
+indexes = "{\"name\":\"person_bio\",\"type\":\"FULLTEXT\"}\n{\"name\":\"person_email_unique\",\"type\":\"RANGE\"}\n{\"name\":\"person_embedding\",\"type\":\"VECTOR\"}\n{\"name\":\"person_name\",\"type\":\"RANGE\"}"
+constraints = "{\"name\":\"person_email_unique\",\"type\":\"NODE_PROPERTY_UNIQUENESS\"}\n{\"name\":\"person_name_exists\",\"type\":\"NODE_PROPERTY_EXISTENCE\"}"
+email_lookup = "{\"name\":\"Ada\"}"
+fulltext = "{\"name\":\"Ada\"}"
+
+[stores.tail-json]
+path = "tail-json"
+kind = "directory"
+format = "json"
+durability = "full"
+wal_tail = true
+queries = "core"
+preview = ""
+contains = "JSON directory with the full tail left in the WAL (SIGKILL)"
+info = "{\"layout\":\"native_dir\",\"superblock_version\":null,\"codec\":\"json\",\"format_version\":null,\"checkpoint_lsn\":8,\"commit_ts\":8,\"total_bytes\":5822,\"wal_segments\":1,\"node_count\":null,\"rel_count\":null,\"indexes\":null,\"constraints\":null}"
+
+[stores.tail-json.files]
+".relate/schema/schema.cypher" = "17f08adf4e468959b18ec59bc7ce1a140546e96060275042fbb1218bbb53b8de"
+".relate.lock" = "167cc5ba1bc3047da09af0f2bb3ea27ed95bc577baf098e17d3390dc621b9b44"
+".relate.writer" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+"graph.json" = "5036ecec88bbb22db984381ccbce36af50998896da9b18c144e22c1b36d408b2"
+"manifest.json" = "cfccf1bff709aa4d64f59c93409eb2fb33d08b1e2979dfca17332cbb358ded91"
+"wal/.relate.lock" = "6f7155048af421128af9b3f26f2a5de1f72901e7a15303d08f2eb7ca2de5f74a"
+"wal/.relate.writer" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+"wal/00000002.log" = "90f917d62615965cbc01ad9421f2b85830449ff7f50cc9988c7c768d31999c16"
+
+[stores.tail-json.answers]
+persons = "{\"name\":\"Ada\",\"email\":\"ada@example.com\",\"age\":36,\"score\":\"9.5\",\"active\":true,\"tags\":[\"math\",\"computing\"],\"born\":\"1815-12-10\",\"meeting\":\"1815-12-10T08:00:00+01:00\",\"tenure\":\"P1Y2M\",\"alarm\":\"07:30:00\",\"home\":\"point({x: 1.5, y: -2.25, crs: 'cartesian'})\",\"embedding\":\"vector([0.5, 0.25, 1.0], 3, FLOAT32)\"}\n{\"name\":\"Charles\",\"email\":\"charles@example.com\",\"age\":45,\"score\":\"8.25\",\"active\":false,\"tags\":[\"engines\"],\"born\":\"1791-12-26\",\"meeting\":null,\"tenure\":null,\"alarm\":null,\"home\":null,\"embedding\":\"vector([0.10000000149011612, 0.8999999761581421, 0.0], 3, FLOAT32)\"}"
+knows = "{\"a\":\"Ada\",\"b\":\"Charles\",\"since\":1833,\"weight\":\"0.75\"}"
+labels = "{\"label\":\"Person\",\"c\":2}\n{\"label\":\"Scientist\",\"c\":1}\n{\"label\":\"Tail\",\"c\":1}"
+tail = "{\"x\":10,\"z\":30}"
+indexes = "{\"name\":\"person_bio\",\"type\":\"FULLTEXT\"}\n{\"name\":\"person_email_unique\",\"type\":\"RANGE\"}\n{\"name\":\"person_embedding\",\"type\":\"VECTOR\"}\n{\"name\":\"person_name\",\"type\":\"RANGE\"}"
+constraints = "{\"name\":\"person_email_unique\",\"type\":\"NODE_PROPERTY_UNIQUENESS\"}\n{\"name\":\"person_name_exists\",\"type\":\"NODE_PROPERTY_EXISTENCE\"}"
+email_lookup = "{\"name\":\"Ada\"}"
+fulltext = "{\"name\":\"Ada\"}"
+
+[stores.tail-bundle]
+path = "tail-bundle.rl"
+kind = "bundle"
+format = "parquet"
+durability = "full"
+wal_tail = true
+queries = "core"
+preview = ""
+contains = ".rl bundle with the full tail left in the WAL (SIGKILL)"
+info = "{\"layout\":\"bundle\",\"superblock_version\":1,\"codec\":\"parquet\",\"format_version\":9,\"checkpoint_lsn\":8,\"commit_ts\":8,\"total_bytes\":40960,\"wal_segments\":1,\"node_count\":2,\"rel_count\":1,\"indexes\":[{\"name\":\"person_bio\",\"label\":\"Person\",\"property\":\"bio\",\"type\":\"FULLTEXT\"},{\"name\":\"person_email_unique\",\"label\":\"Person\",\"property\":\"email\",\"type\":\"RANGE\"},{\"name\":\"person_embedding\",\"label\":\"Person\",\"property\":\"embedding\",\"type\":\"VECTOR\"},{\"name\":\"person_name\",\"label\":\"Person\",\"property\":\"name\",\"type\":\"RANGE\"}],\"constraints\":[{\"name\":\"person_email_unique\",\"kind\":\"unique\",\"label\":\"Person\",\"relationship\":false,\"properties\":[\"email\"],\"property_type\":null,\"enforced_label\":null},{\"name\":\"person_name_exists\",\"kind\":\"exists\",\"label\":\"Person\",\"relationship\":false,\"properties\":[\"name\"],\"property_type\":null,\"enforced_label\":null}]}"
+
+[stores.tail-bundle.files]
+"tail-bundle.rl" = "8f749354052390fc2ea3a50eea2261816fbad5d4137df24209feb289c8fd7402"
+
+[stores.tail-bundle.answers]
+persons = "{\"name\":\"Ada\",\"email\":\"ada@example.com\",\"age\":36,\"score\":\"9.5\",\"active\":true,\"tags\":[\"math\",\"computing\"],\"born\":\"1815-12-10\",\"meeting\":\"1815-12-10T08:00:00+01:00\",\"tenure\":\"P1Y2M\",\"alarm\":\"07:30:00\",\"home\":\"point({x: 1.5, y: -2.25, crs: 'cartesian'})\",\"embedding\":\"vector([0.5, 0.25, 1.0], 3, FLOAT32)\"}\n{\"name\":\"Charles\",\"email\":\"charles@example.com\",\"age\":45,\"score\":\"8.25\",\"active\":false,\"tags\":[\"engines\"],\"born\":\"1791-12-26\",\"meeting\":null,\"tenure\":null,\"alarm\":null,\"home\":null,\"embedding\":\"vector([0.10000000149011612, 0.8999999761581421, 0.0], 3, FLOAT32)\"}"
+knows = "{\"a\":\"Ada\",\"b\":\"Charles\",\"since\":1833,\"weight\":\"0.75\"}"
+labels = "{\"label\":\"Person\",\"c\":2}\n{\"label\":\"Scientist\",\"c\":1}\n{\"label\":\"Tail\",\"c\":1}"
+tail = "{\"x\":10,\"z\":30}"
+indexes = "{\"name\":\"person_bio\",\"type\":\"FULLTEXT\"}\n{\"name\":\"person_email_unique\",\"type\":\"RANGE\"}\n{\"name\":\"person_embedding\",\"type\":\"VECTOR\"}\n{\"name\":\"person_name\",\"type\":\"RANGE\"}"
+constraints = "{\"name\":\"person_email_unique\",\"type\":\"NODE_PROPERTY_UNIQUENESS\"}\n{\"name\":\"person_name_exists\",\"type\":\"NODE_PROPERTY_EXISTENCE\"}"
+email_lookup = "{\"name\":\"Ada\"}"
+fulltext = "{\"name\":\"Ada\"}"
+
+[stores.tail-everysecond]
+path = "tail-everysecond"
+kind = "directory"
+format = "parquet"
+durability = "everysecond"
+wal_tail = true
+queries = "light"
+preview = ""
+contains = "Parquet directory, durability everysecond, light tail left in the WAL (SIGKILL)"
+info = "{\"layout\":\"native_dir\",\"superblock_version\":null,\"codec\":\"parquet\",\"format_version\":9,\"checkpoint_lsn\":8,\"commit_ts\":8,\"total_bytes\":9807,\"wal_segments\":1,\"node_count\":2,\"rel_count\":1,\"indexes\":[{\"name\":\"person_bio\",\"label\":\"Person\",\"property\":\"bio\",\"type\":\"FULLTEXT\"},{\"name\":\"person_email_unique\",\"label\":\"Person\",\"property\":\"email\",\"type\":\"RANGE\"},{\"name\":\"person_embedding\",\"label\":\"Person\",\"property\":\"embedding\",\"type\":\"VECTOR\"},{\"name\":\"person_name\",\"label\":\"Person\",\"property\":\"name\",\"type\":\"RANGE\"}],\"constraints\":[{\"name\":\"person_email_unique\",\"kind\":\"unique\",\"label\":\"Person\",\"relationship\":false,\"properties\":[\"email\"],\"property_type\":null,\"enforced_label\":null},{\"name\":\"person_name_exists\",\"kind\":\"exists\",\"label\":\"Person\",\"relationship\":false,\"properties\":[\"name\"],\"property_type\":null,\"enforced_label\":null}]}"
+
+[stores.tail-everysecond.files]
+".relate/schema/schema.cypher" = "17f08adf4e468959b18ec59bc7ce1a140546e96060275042fbb1218bbb53b8de"
+".relate.lock" = "167cc5ba1bc3047da09af0f2bb3ea27ed95bc577baf098e17d3390dc621b9b44"
+".relate.writer" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+"manifest.json" = "b627b05a6c31f3a3ec86983acbf08531e12c703e1994b18d2e2a0d0ed135c49d"
+"nodes/0-262144-f130df3097c68025647e36d20e0d5787.parquet" = "410492d689900c71a1b62f6a432a4020119f78e2d7337eec3268e34e4eb3d9b7"
+"relationships/0-262144-551f9f13654cdf36ddd65327938d11a3.parquet" = "2cce429069941707a41859012f97ccaa2e80853fec27578790684aed67d4554b"
+"wal/.relate.lock" = "6f7155048af421128af9b3f26f2a5de1f72901e7a15303d08f2eb7ca2de5f74a"
+"wal/.relate.writer" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+"wal/00000002.log" = "1f035cb36a772ce351c7d650967bcc5734ca6498e6f5052cbcfb6901d9044ad4"
+
+[stores.tail-everysecond.answers]
+tail = "{\"x\":1,\"z\":3}\n{\"x\":2,\"z\":4}"
+labels = "{\"label\":\"Person\",\"c\":2}\n{\"label\":\"Scientist\",\"c\":1}\n{\"label\":\"Tail\",\"c\":2}"
+
+[stores.tail-snapshot]
+path = "tail-snapshot"
+kind = "directory"
+format = "parquet"
+durability = "snapshot"
+wal_tail = true
+queries = "light"
+preview = ""
+contains = "Parquet directory, durability snapshot, light tail left in the WAL (SIGKILL)"
+info = "{\"layout\":\"native_dir\",\"superblock_version\":null,\"codec\":\"parquet\",\"format_version\":9,\"checkpoint_lsn\":8,\"commit_ts\":8,\"total_bytes\":9807,\"wal_segments\":1,\"node_count\":2,\"rel_count\":1,\"indexes\":[{\"name\":\"person_bio\",\"label\":\"Person\",\"property\":\"bio\",\"type\":\"FULLTEXT\"},{\"name\":\"person_email_unique\",\"label\":\"Person\",\"property\":\"email\",\"type\":\"RANGE\"},{\"name\":\"person_embedding\",\"label\":\"Person\",\"property\":\"embedding\",\"type\":\"VECTOR\"},{\"name\":\"person_name\",\"label\":\"Person\",\"property\":\"name\",\"type\":\"RANGE\"}],\"constraints\":[{\"name\":\"person_email_unique\",\"kind\":\"unique\",\"label\":\"Person\",\"relationship\":false,\"properties\":[\"email\"],\"property_type\":null,\"enforced_label\":null},{\"name\":\"person_name_exists\",\"kind\":\"exists\",\"label\":\"Person\",\"relationship\":false,\"properties\":[\"name\"],\"property_type\":null,\"enforced_label\":null}]}"
+
+[stores.tail-snapshot.files]
+".relate/schema/schema.cypher" = "17f08adf4e468959b18ec59bc7ce1a140546e96060275042fbb1218bbb53b8de"
+".relate.lock" = "167cc5ba1bc3047da09af0f2bb3ea27ed95bc577baf098e17d3390dc621b9b44"
+".relate.writer" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+"manifest.json" = "8e7b0a9331d600b76f5828178450731c13fde4eac9d33c38343a59538fed22ff"
+"nodes/0-262144-dfdd47948724bb2a1705e9619545ca06.parquet" = "410492d689900c71a1b62f6a432a4020119f78e2d7337eec3268e34e4eb3d9b7"
+"relationships/0-262144-b9c2165a64b40f428b013f0c88e59dcc.parquet" = "2cce429069941707a41859012f97ccaa2e80853fec27578790684aed67d4554b"
+"wal/.relate.lock" = "6f7155048af421128af9b3f26f2a5de1f72901e7a15303d08f2eb7ca2de5f74a"
+"wal/.relate.writer" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+"wal/00000002.log" = "1f035cb36a772ce351c7d650967bcc5734ca6498e6f5052cbcfb6901d9044ad4"
+
+[stores.tail-snapshot.answers]
+tail = "{\"x\":1,\"z\":3}\n{\"x\":2,\"z\":4}"
+labels = "{\"label\":\"Person\",\"c\":2}\n{\"label\":\"Scientist\",\"c\":1}\n{\"label\":\"Tail\",\"c\":2}"
+
+[stores.ontology]
+path = "ontology"
+kind = "directory"
+format = "parquet"
+durability = "full"
+wal_tail = false
+queries = "ontology"
+preview = "ontology"
+contains = "Parquet directory with a stored ontology document, published by the close checkpoint"
+info = "{\"layout\":\"native_dir\",\"superblock_version\":null,\"codec\":\"parquet\",\"format_version\":10,\"checkpoint_lsn\":3,\"commit_ts\":3,\"total_bytes\":3117,\"wal_segments\":1,\"node_count\":2,\"rel_count\":0,\"indexes\":[],\"constraints\":[]}"
+
+[stores.ontology.files]
+".relate/schema/ontology.json" = "b11bcff67647a60f3c002a43e275c9ed5c1e708cfb80a697afb0d3ead1c5cebc"
+".relate/schema/schema.cypher" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+".relate.lock" = "167cc5ba1bc3047da09af0f2bb3ea27ed95bc577baf098e17d3390dc621b9b44"
+".relate.writer" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+"manifest.json" = "00550cdaa86d12ffb6f2f690f9ddf27ce74f8e8fae03de2bb3a03e821b3c4e11"
+"nodes/0-262144-2f59eb7f86e6bec5bec9bee6f9983eec.parquet" = "607c34d31921d73a83a2f790d2814b821b33180d0fb9cb1903b4e81942c7e3af"
+"ontology/bbd26baac0dce0d83daf07f9a79b38f8.json" = "b11bcff67647a60f3c002a43e275c9ed5c1e708cfb80a697afb0d3ead1c5cebc"
+"wal/.relate.lock" = "6f7155048af421128af9b3f26f2a5de1f72901e7a15303d08f2eb7ca2de5f74a"
+"wal/.relate.writer" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+"wal/00000004.log" = "4bc05defeba8ed2a7d63cd2c226f8f8cf5b072f950ca563e0c46e0c86d061061"
+
+[stores.ontology.answers]
+people = "{\"id\":\"p1\",\"tags\":[\"a\"]}\n{\"id\":\"p2\",\"tags\":[\"b\",\"c\"]}"
+document = "{\"has_id\":true}"
+
+[stores.ontology-tail]
+path = "ontology-tail"
+kind = "directory"
+format = "parquet"
+durability = "full"
+wal_tail = true
+queries = "ontology"
+preview = "ontology"
+contains = "Parquet directory; the ontology set and a node left in the WAL (SIGKILL)"
+info = "{\"layout\":\"native_dir\",\"superblock_version\":null,\"codec\":\"parquet\",\"format_version\":9,\"checkpoint_lsn\":1,\"commit_ts\":1,\"total_bytes\":3394,\"wal_segments\":3,\"node_count\":1,\"rel_count\":0,\"indexes\":[],\"constraints\":[]}"
+
+[stores.ontology-tail.files]
+".relate/schema/schema.cypher" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+".relate.lock" = "167cc5ba1bc3047da09af0f2bb3ea27ed95bc577baf098e17d3390dc621b9b44"
+".relate.writer" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+"manifest.json" = "79ac70599344c6d248c536ad3610e4e4677493d2b418a1675db1def71cf56c4a"
+"nodes/0-262144-fbf0169af898d885c034abd6e4c6e489.parquet" = "a209d27dee9df65f3b5fb171aeb7ef71902ee25c4833755764c03459fe752211"
+"ontology/46824eb86879bc7451d016844b23bf8f.json" = "b11bcff67647a60f3c002a43e275c9ed5c1e708cfb80a697afb0d3ead1c5cebc"
+"wal/.relate.lock" = "6f7155048af421128af9b3f26f2a5de1f72901e7a15303d08f2eb7ca2de5f74a"
+"wal/.relate.writer" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+"wal/00000002.log" = "c854f504150b40845749217d8e0c925805fe3a68cf0801f917dc3f59cca6c05f"
+"wal/00000003.log" = "87aa155583b18e1de9d4ba0e0efd538c13dfad3fab4ad29bb61514524593a474"
+"wal/00000004.log" = "d1443aa44366ea9c9689d9c9159451e9bfa0a6b22ad8b9934da86defbfd564a1"
+
+[stores.ontology-tail.answers]
+people = "{\"id\":\"p1\",\"tags\":[\"a\"]}\n{\"id\":\"p2\",\"tags\":[\"b\",\"c\"]}"
+document = "{\"has_id\":true}"

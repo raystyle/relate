@@ -4,11 +4,36 @@
 //! The value conversions themselves live in [`crate::convert`]; this module
 //! only arranges its output on the result object.
 
-use super::convert::{cypher_value_to_py, json_to_py, notifications_to_py};
+use super::convert::{engine_value_to_py, json_to_py, notifications_to_py};
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
-use relate::{query_stats_to_wire, value_to_cypher};
-use std::collections::HashMap;
+use pyo3::types::{PyDict, PyList, PyString};
+use relate::query_stats_to_wire;
+
+/// Assemble engine rows into a `PyList` of plain `PyDict`s.
+///
+/// Engine rows are rectangular — one value per column, in column order — so
+/// zip the columns with each row's values: every cell is present by
+/// construction (no map lookup, no missing-key fallback).
+fn build_rows(
+    py: Python<'_>,
+    columns: &[String],
+    rows: &[Vec<relate::Value>],
+    ns: relate::Namespace,
+) -> PyResult<Py<PyList>> {
+    if rows.is_empty() {
+        return Ok(PyList::empty(py).unbind());
+    }
+    let py_cols: Vec<Bound<'_, PyString>> = columns.iter().map(|c| PyString::new(py, c)).collect();
+    let mut out: Vec<Py<PyDict>> = Vec::with_capacity(rows.len());
+    for row in rows {
+        let dict = PyDict::new(py);
+        for (col, val) in py_cols.iter().zip(row) {
+            dict.set_item(col, engine_value_to_py(py, val, ns)?)?;
+        }
+        out.push(dict.unbind());
+    }
+    Ok(PyList::new(py, &out)?.unbind())
+}
 
 /// A Relate query result.
 ///
@@ -19,19 +44,30 @@ use std::collections::HashMap;
 /// its Neo4j Query API v2 wire code: `"r"` (read), `"w"` (a write with no
 /// returned columns), `"rw"` (a write with returned columns) or `"s"`
 /// (schema), the split per ADR-0332.
-#[pyclass(unsendable)]
+#[pyclass]
 #[derive(Debug)]
 pub(super) struct QueryResult {
     #[pyo3(get)]
     pub(super) columns: Vec<String>,
+    /// Result rows as a Python list of plain `dict`s.
     #[pyo3(get)]
-    pub(super) data: Vec<Py<PyDict>>,
+    pub(super) data: Py<PyList>,
+    stats: relate::QueryStats,
     #[pyo3(get)]
-    pub(super) stats: HashMap<String, i64>,
+    pub(super) namespace: &'static str,
     #[pyo3(get)]
-    pub(super) namespace: String,
+    pub(super) query_type: &'static str,
+    /// Conservative write-routing signal (ADR-0937): `True` whenever the
+    /// statement routes through the write engine, including constant-false
+    /// dead writes and read-only `LOAD CSV` whose `query_type` is `"r"`.
     #[pyo3(get)]
-    pub(super) query_type: String,
+    pub(super) write_routed: bool,
+    /// The statement's plan-cache outcome (LABS-1120): which ADR-0503 stage
+    /// served the plan — `"hit-template"`, `"hit-raw-fastpath"`,
+    /// `"replan"`, `"miss"`, or `"bypassed"`. Zero-allocation static string
+    /// explaining a hit's near-zero `parse_ms`.
+    #[pyo3(get)]
+    pub(super) plan_cache: &'static str,
     /// The statement's bookmark (ADR-0502 §7): an auto-commit write's
     /// commit sequence spelled `relate:<n>` (ADR-0310), monotonic per
     /// store; `None` when the statement committed nothing — a read, or any
@@ -85,18 +121,12 @@ impl QueryResult {
         // Element ids are spelled in the statement's resolved namespace —
         // the namespace `elementId()` reads (ADR-0116 §7).
         let ns = result.header.namespace;
-        let mut data: Vec<Py<PyDict>> = Vec::with_capacity(result.rows.len());
-        for row in &result.rows {
-            let dict = PyDict::new(py);
-            for (col, val) in result.header.columns.iter().zip(row) {
-                dict.set_item(col, cypher_value_to_py(py, &value_to_cypher(val), ns)?)?;
-            }
-            data.push(dict.unbind());
-        }
+        let data = build_rows(py, &result.header.columns, &result.rows, ns)?;
 
-        let stats = stats_to_map(&result.stats);
-        let namespace = result.header.namespace.as_str().to_string();
-        let query_type = result.header.query_type.as_str().to_string();
+        let namespace = result.header.namespace.as_str();
+        let query_type = result.header.query_type.as_str();
+        let write_routed = result.is_write_routed();
+        let plan_cache = result.plan_cache().as_str();
         let elapsed_ms = result.elapsed_ms();
         // The ADR-0491 phase split, read from the same engine result before
         // its header fields are moved out below.
@@ -108,18 +138,24 @@ impl QueryResult {
         // projection over the engine's plan root, with the result's
         // notifications joined in per operator — `None` when the statement
         // carried no plan (a plain run). Built before `header` is moved
-        // out below.
+        // out below. A plan past the plan-wire budget (ADR-0628) raises
+        // the typed refusal — its text states the scope: the statement
+        // itself executed; only its plan document is refused.
         let plan = match relate::plan_wire_json(&result) {
-            Some(document) => Some(json_to_py(py, &document)?.bind(py).extract()?),
-            None => None,
+            Ok(Some(document)) => Some(json_to_py(py, &document)?.bind(py).extract()?),
+            Ok(None) => None,
+            Err(e) => return Err(crate::relate_err_to_py(py, &e)),
         };
         let column_types = result.header.column_types;
+        let stats = result.stats;
         Ok(QueryResult {
             columns: result.header.columns,
             data,
             stats,
             namespace,
             query_type,
+            write_routed,
+            plan_cache,
             bookmark: result.bookmark,
             elapsed_ms,
             parse_ms,
@@ -134,41 +170,34 @@ impl QueryResult {
 
 #[pymethods]
 impl QueryResult {
-    fn __repr__(&self) -> String {
+    #[getter]
+    pub(super) fn has_columns(&self) -> bool {
+        !self.columns.is_empty()
+    }
+
+    #[getter]
+    pub(super) fn stats(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        let stats = query_stats_to_wire(&self.stats);
+        let dict = PyDict::new(py);
+        dict.set_item("nodes_created", stats.nodes_created as i64)?;
+        dict.set_item("nodes_deleted", stats.nodes_deleted as i64)?;
+        dict.set_item("relationships_created", stats.relationships_created as i64)?;
+        dict.set_item("relationships_deleted", stats.relationships_deleted as i64)?;
+        dict.set_item("properties_set", stats.properties_set as i64)?;
+        dict.set_item("labels_added", stats.labels_added as i64)?;
+        dict.set_item("labels_removed", stats.labels_removed as i64)?;
+        dict.set_item("indexes_added", stats.indexes_added as i64)?;
+        dict.set_item("indexes_removed", stats.indexes_removed as i64)?;
+        dict.set_item("constraints_added", stats.constraints_added as i64)?;
+        dict.set_item("constraints_removed", stats.constraints_removed as i64)?;
+        Ok(dict.unbind())
+    }
+
+    pub(super) fn __repr__(&self, py: Python<'_>) -> String {
         format!(
             "QueryResult(columns={:?}, rows={})",
             self.columns,
-            self.data.len()
+            self.data.bind(py).len()
         )
     }
-}
-
-/// All 11 mutation counters as an `i64` map (zeros included).
-pub(super) fn stats_to_map(stats: &relate::QueryStats) -> HashMap<String, i64> {
-    let stats = query_stats_to_wire(stats);
-    let mut out = HashMap::with_capacity(11);
-    out.insert("nodes_created".to_string(), stats.nodes_created as i64);
-    out.insert("nodes_deleted".to_string(), stats.nodes_deleted as i64);
-    out.insert(
-        "relationships_created".to_string(),
-        stats.relationships_created as i64,
-    );
-    out.insert(
-        "relationships_deleted".to_string(),
-        stats.relationships_deleted as i64,
-    );
-    out.insert("properties_set".to_string(), stats.properties_set as i64);
-    out.insert("labels_added".to_string(), stats.labels_added as i64);
-    out.insert("labels_removed".to_string(), stats.labels_removed as i64);
-    out.insert("indexes_added".to_string(), stats.indexes_added as i64);
-    out.insert("indexes_removed".to_string(), stats.indexes_removed as i64);
-    out.insert(
-        "constraints_added".to_string(),
-        stats.constraints_added as i64,
-    );
-    out.insert(
-        "constraints_removed".to_string(),
-        stats.constraints_removed as i64,
-    );
-    out
 }

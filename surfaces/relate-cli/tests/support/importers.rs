@@ -14,8 +14,8 @@
 //! `run <name>` invocations against that root.
 //!
 //! The subject suites' fixture trees and join assertions live here too
-//! (`fixture`, `graph_counts`, the joined-import kit, `wide_fixture`,
-//! `mktree`), so the per-subject suites (`e2e_fs_to_graph.rs`,
+//! (`fixture`, `fs_counts`, `graph_counts`, the joined-import kit,
+//! `wide_fixture`, `mktree`), so the per-subject suites (`e2e_fs_to_graph.rs`,
 //! `e2e_git_to_graph.rs`) carry their tests and nothing else: one kit,
 //! every fixture fact spelled once.
 
@@ -24,12 +24,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::OnceLock;
 
-use serde_json::Value;
-
 use relate_test_support::git::{history_fixture, Repo, JAN_4};
 use relate_test_support::write_file;
 
-use super::extensions::{child_file_name, install_child_file, install_package, xdg_root};
+use super::build::cargo_bin;
+use super::extensions::{extensions_dir, package_from_built, xdg_root};
 use super::{query_count, query_rows, run_cli, CliRunOptions};
 
 /// The committed manifests of the first-party importer packages — the
@@ -82,108 +81,13 @@ pub fn importer_bin(action: &str) -> PathBuf {
     let bins = BINS.get_or_init(|| {
         let mut built = BTreeMap::new();
         for importer in IMPORTERS {
-            built.insert(importer.action, build_bin(&importer));
+            built.insert(importer.action, cargo_bin(importer.package, importer.bin));
         }
         built
     });
     bins.get(action)
         .unwrap_or_else(|| panic!("no first-party importer '{action}'"))
         .clone()
-}
-
-/// Build one importer crate's bin: `cargo build -p <package> --bin <bin>`
-/// with JSON messages, the executable read back from the build's
-/// messages by [`artifact_from_messages`].
-fn build_bin(importer: &Importer) -> PathBuf {
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-    let output = std::process::Command::new(cargo)
-        .arg("build")
-        .arg("--package")
-        .arg(importer.package)
-        .arg("--bin")
-        .arg(importer.bin)
-        .arg("--message-format=json")
-        .output()
-        .unwrap_or_else(|e| panic!("failed to run cargo for {}: {e}", importer.package));
-    assert!(
-        output.status.success(),
-        "cargo build -p {} failed:\n{}",
-        importer.package,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    artifact_from_messages(
-        importer.package,
-        importer.bin,
-        &String::from_utf8_lossy(&output.stdout),
-    )
-}
-
-/// The executable path from one `cargo build`'s JSON message lines: the
-/// `compiler-artifact` record for the bin (the exact artifact, whatever
-/// the target dir's override). A line that does not decode as JSON
-/// panics naming itself — `--message-format=json` puts only JSON
-/// records on stdout, so a malformed line is a broken build, and a
-/// silent skip could miss the artifact record and report "no
-/// executable" without the cause.
-fn artifact_from_messages(package: &str, bin: &str, stdout: &str) -> PathBuf {
-    for line in stdout.lines() {
-        let message: Value = serde_json::from_str(line).unwrap_or_else(|error| {
-            panic!("cargo build -p {package} printed a malformed JSON line {line:?}: {error}")
-        });
-        if message["reason"] == "compiler-artifact"
-            && message["target"]["name"] == bin
-            && message["executable"].is_string()
-        {
-            return PathBuf::from(message["executable"].as_str().expect("the exec path"));
-        }
-    }
-    panic!("cargo build -p {package} printed no executable artifact for {bin}");
-}
-
-/// [`artifact_from_messages`]'s contract, self-tested beside the kit that
-/// owns it (the `support` module's guard-test pattern): the artifact
-/// record resolves to the executable path, a malformed line panics
-/// naming itself instead of being silently skipped, and a record-less
-/// build names the package and bin it scanned for.
-#[test]
-fn the_cargo_message_scan_resolves_the_artifact_and_refuses_malformed_lines() {
-    let messages = concat!(
-        "{\"reason\":\"compiler-message\",\"message\":\"note\"}\n",
-        "{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"other\"},\"executable\":\"/tmp/other\"}\n",
-        "{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"fixture\"},\"executable\":\"/tmp/fixture\"}\n",
-    );
-    assert_eq!(
-        artifact_from_messages("fixture-pkg", "fixture", messages),
-        PathBuf::from("/tmp/fixture"),
-        "the bin's own artifact record resolves, other records skipped"
-    );
-
-    // A non-JSON line is a broken build, not a skipped one: the panic
-    // names the line.
-    let caught = std::panic::catch_unwind(|| {
-        artifact_from_messages("fixture-pkg", "fixture", "note: not json\n")
-    });
-    let payload = caught.expect_err("a malformed line must panic");
-    let panic_text = payload
-        .downcast_ref::<String>()
-        .expect("the panic payload is a formatted string");
-    assert!(
-        panic_text.contains("malformed JSON line") && panic_text.contains("note: not json"),
-        "the panic must name the offending line: {panic_text}"
-    );
-
-    let caught =
-        std::panic::catch_unwind(|| artifact_from_messages("fixture-pkg", "fixture", "{}\n"));
-    let payload = caught.expect_err("a record-less build must panic");
-    let panic_text = payload
-        .downcast_ref::<String>()
-        .expect("the panic payload is a formatted string");
-    assert!(
-        panic_text.contains("no executable artifact")
-            && panic_text.contains("fixture-pkg")
-            && panic_text.contains("fixture"),
-        "the panic must name the package and bin: {panic_text}"
-    );
 }
 
 /// The shared install root: both first-party importer packages under one
@@ -214,16 +118,12 @@ pub fn installed_root() -> (&'static Path, &'static str) {
 /// is written once, final — and the built child copied beside it, exec
 /// bit forced.
 fn install_importer(xdg: &Path, importer: &Importer) {
-    let mut manifest: Value =
-        serde_json::from_str(importer.manifest).expect("the committed manifest decodes");
     let bin = importer_bin(importer.action);
-    manifest["executable"] = Value::String(child_file_name(&bin));
-    let package = install_package(
-        xdg,
-        importer.action,
-        &serde_json::to_string(&manifest).unwrap(),
+    package_from_built(
+        &extensions_dir(xdg).join(importer.action),
+        importer.manifest,
+        &bin,
     );
-    install_child_file(&package, &bin);
 }
 
 /// Run `run <action> DIR <db_flag> DB [extra...]` through the real binary
@@ -289,6 +189,21 @@ pub fn fixture() -> tempfile::TempDir {
     write_file(&root.path().join("binary.dat"), &[0u8, 1, 2, 3, 0, 255]);
     write_file(&root.path().join(".hidden.txt"), b"secret wombat");
     root
+}
+
+/// The three graph totals the fs subject pins: folders, files, `CONTAINS`
+/// edges.
+pub fn fs_counts(home: &Path, db: &Path) -> [u64; 3] {
+    [
+        query_count(home, db, &[], "MATCH (f:Folder) RETURN count(f) AS n"),
+        query_count(home, db, &[], "MATCH (f:File) RETURN count(f) AS n"),
+        query_count(
+            home,
+            db,
+            &[],
+            "MATCH ()-[r:CONTAINS]->() RETURN count(r) AS n",
+        ),
+    ]
 }
 
 /// The five graph totals the git subject pins: commits, people, files,

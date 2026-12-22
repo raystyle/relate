@@ -34,8 +34,7 @@ fn render_timings(mode: Mode) -> String {
         Formatter::new(mode),
         &["a".to_string()],
         &[vec![CypherValue::Int(1)]],
-        None,
-        None,
+        StatementKind::default(),
         Some(fixture_stamp()),
     )
 }
@@ -100,6 +99,26 @@ fn jsonl_closes_with_the_timings_terminal_line() {
     // The row line before it is a data row, not the timing block.
     let row: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
     assert_eq!(row["a"], serde_json::json!(1));
+}
+
+/// ADR-0581: `Formatter::render_timings`, off, suppresses the jsonl
+/// terminal line while the stamp still rides every other mode's rider —
+/// the setting the CLI's `--timings` flag writes once per run. The
+/// library default stays on (render-when-passed), which the test above
+/// pins.
+#[test]
+fn jsonl_timings_off_suppresses_the_terminal_line() {
+    let mut formatter = Formatter::new(Mode::Jsonl);
+    formatter.render_timings = false;
+    let rendered = render_with_meta(
+        formatter,
+        &["a".to_string()],
+        &[vec![CypherValue::Int(1)]],
+        StatementKind::default(),
+        Some(fixture_stamp()),
+    );
+    // Pure rows: the row line is the whole stream.
+    assert_eq!(rendered, "{\"a\":1}\n", "no terminal line: {rendered}");
 }
 
 /// The `toon` mode renders terminal `timings:` / `planCache:` entries —

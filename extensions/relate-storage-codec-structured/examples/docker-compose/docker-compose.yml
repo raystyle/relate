@@ -1,0 +1,20 @@
+# The local stack
+services:
+  web:
+    image: "nginx:1.27" # pinned for now
+    ports:
+      - "8080:80"
+      - "8443:443"
+    depends_on: [api]
+  api:
+    image: ghcr.io/acme/api:1.4.0
+    ports:
+      - "9000:9000"
+    depends_on:
+      - db
+  db:
+    image: postgres:16
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_PASSWORD: example

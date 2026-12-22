@@ -1,0 +1,30 @@
+rules:
+  - id: relate-format-into-query
+    languages: [rust]
+    severity: WARNING
+    message: >-
+      A Cypher statement is assembled with format! from a runtime value. Pass
+      the value as a query parameter ($name) instead; interpolating it lets a
+      value change the statement's shape.
+    patterns:
+      - pattern-either:
+          - pattern: $CONN.$M(&format!($FMT, ...), ...)
+          - pattern: $CONN.$M(format!($FMT, ...), ...)
+      - metavariable-regex:
+          metavariable: $M
+          regex: '^(query|execute|run|try_exec_cypher)$'
+      - metavariable-regex:
+          metavariable: $FMT
+          regex: '(?s)^"[^"]*\b(MATCH|CREATE|MERGE|DETACH DELETE|UNWIND|CALL|SET|REMOVE|RETURN)\b[^"]*(?<!\{)\{(?!\{)[^}]*\}[^"]*"$'
+    paths: &not_tests
+      exclude: ["**/tests/**", "**/tests.rs", "**/*_tests.rs", "**/benches/**", "**/examples/**", "testing/**"]
+
+  - id: relate-log-secret
+    languages: [rust]
+    severity: WARNING
+    message: >-
+      A logging or formatting macro names a secret-typed value (token,
+      password, secret, credential, api key). Log that it was present, never
+      the value.
+    pattern-regex: '(?i)\b(?:error|warn|info|debug|trace|println|eprintln)!\s*\([^;\n]*?\b\w*(?:auth_?token|access_?token|bearer|passw(?:or)?d|secret|credential|api_?key)\w*\b'
+    paths: *not_tests

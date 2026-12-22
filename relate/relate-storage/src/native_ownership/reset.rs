@@ -8,8 +8,8 @@
 use super::identity::direct_wal;
 use super::identity::{
     check_locked_role, is_same_dir, lstat_exists, overlap, preflight_role, resolve_identity_path,
-    scan_nested_databases, validate_reset_overlap, write_locked_role, DirectoryRole, Overlap,
-    RoleCheck, WalExemption,
+    scan_nested_databases, validate_reset_overlap, write_locked_role, DirectoryRole, NestedScanOp,
+    Overlap, RoleCheck, WalExemption,
 };
 use super::identity::{reject_reset_alias, reset_request_path, verify_reset_identity};
 use super::LOCK_MARKER;
@@ -64,30 +64,33 @@ pub(super) fn reset_native_with_barrier(
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ResetMoves {
-    None,
-    Root,
-    Wal,
-    WalThenRoot,
+enum ResetDirLease {
+    Held(std::fs::File),
+    #[cfg(any(windows, test))]
+    Released,
+}
+
+impl Drop for ResetDirLease {
+    fn drop(&mut self) {
+        match self {
+            Self::Held(lease) => {
+                let _ = fs4::FileExt::unlock(lease);
+            }
+            #[cfg(any(windows, test))]
+            Self::Released => {}
+        }
+    }
 }
 
 struct LockedResetDir {
     path: PathBuf,
-    /// The locked dir's parent, derived once here: a `lock_directory` path
-    /// is canonical, so it always has one.
     parent: PathBuf,
-    // `None` only after `release_lease` on Windows (see below); Unix keeps
-    // the lease held across the rename as the atomic contention guard.
-    lease: Option<std::fs::File>,
+    lease: ResetDirLease,
     identity: FileIdentity,
 }
 
 impl LockedResetDir {
     fn from_target(target: LockedTarget) -> Result<Self> {
-        // The same typed parentless policy the tombstone builder
-        // applies: only a filesystem root has no parent, and it is
-        // never a resettable target.
         let parent = target
             .path
             .parent()
@@ -97,34 +100,26 @@ impl LockedResetDir {
             identity: file_identity::of_path(&target.path)?,
             path: target.path,
             parent,
-            lease: Some(target.file),
+            lease: ResetDirLease::Held(target.file),
         })
     }
 
-    /// Release the OS lock and close the handle before renaming the tree.
-    ///
-    /// Windows refuses to rename a directory while any handle inside its
-    /// tree is open (ERROR_ACCESS_DENIED), so the lease cannot outlive the
-    /// final identity check there. The rename itself remains the fail-closed
-    /// handoff: a concurrent opener holding a handle inside the tree makes
-    /// the rename fail instead of moving a live database.
-    #[cfg(windows)]
-    fn release_lease(&mut self) {
-        if let Some(lease) = self.lease.take() {
-            let _ = fs4::FileExt::unlock(&lease);
+    fn held_lease(&self) -> Result<&std::fs::File> {
+        match &self.lease {
+            ResetDirLease::Held(file) => Ok(file),
+            #[cfg(any(windows, test))]
+            ResetDirLease::Released => Err(Error::storage("reset lease already released")),
         }
     }
-}
 
-impl Drop for LockedResetDir {
-    fn drop(&mut self) {
-        // Finish the ownership handoff explicitly: on macOS, closing the
-        // descriptor alone can delay an immediate reopen reacquiring the
-        // lease, which a reset followed by an immediate reopen would surface
-        // as a spurious `Locked`. Mirrors NativeLease/PreflightLease.
-        if let Some(lease) = &self.lease {
-            let _ = fs4::FileExt::unlock(lease);
-        }
+    #[cfg(any(windows, test))]
+    fn release_lease(&mut self) {
+        self.lease = ResetDirLease::Released;
+    }
+
+    fn release_before_containing_rename(&mut self) {
+        #[cfg(windows)]
+        self.release_lease();
     }
 }
 
@@ -208,6 +203,7 @@ fn preflight_target_roles(targets: &ResetTargets) -> Result<()> {
         scan_nested_databases(
             &targets.root_identity,
             WalExemption::VerifyByPreflight(&targets.wal_identity),
+            NestedScanOp::Reset,
         )?;
     }
     // A WAL the root does not contain is also recursively deleted. Check
@@ -217,96 +213,79 @@ fn preflight_target_roles(targets: &ResetTargets) -> Result<()> {
     if targets.wal_exists
         && overlap(&targets.root_identity, &targets.wal_identity)? != Overlap::RootContainsWal
     {
-        scan_nested_databases(&targets.wal_identity, WalExemption::Unset)?;
+        scan_nested_databases(
+            &targets.wal_identity,
+            WalExemption::Unset,
+            NestedScanOp::Reset,
+        )?;
     }
     reject_reset_alias(&targets.requested)
 }
 
+enum ResetPlanKind {
+    None {
+        _held_wal: Option<LockedResetDir>,
+    },
+    Root {
+        root: LockedResetDir,
+        contained_wal: Option<LockedResetDir>,
+    },
+    Wal {
+        wal: LockedResetDir,
+        contained_root: Option<LockedResetDir>,
+    },
+    WalThenRoot {
+        wal: LockedResetDir,
+        root: LockedResetDir,
+    },
+}
+
+impl ResetPlanKind {
+    fn requested_root_dir(&self) -> Option<&LockedResetDir> {
+        match self {
+            Self::Root { root, .. }
+            | Self::WalThenRoot { root, .. }
+            | Self::Wal {
+                contained_root: Some(root),
+                ..
+            } => Some(root),
+            Self::None { .. }
+            | Self::Wal {
+                contained_root: None,
+                ..
+            } => None,
+        }
+    }
+}
+
+fn verify_requested_root(root: Option<&LockedResetDir>, requested: &Path) -> Result<()> {
+    match root {
+        Some(root) => transaction::verify_locked_reset_dir(root, requested),
+        None => verify_reset_absent_root(requested),
+    }
+}
+
 struct ResetPlan {
     requested_root: PathBuf,
-    root: Option<LockedResetDir>,
-    wal: Option<LockedResetDir>,
-    moves: ResetMoves,
+    kind: ResetPlanKind,
 }
 
 impl ResetPlan {
-    // No marker, role, or tombstone may be written before both identities and
-    // every recursively deleted tree have passed the ownership checks.
     fn preflight(path: &Path, wal_override: Option<&Path>) -> Result<Self> {
         let targets = ResetTargets::resolve(path, wal_override)?;
+        super::adopt_legacy_markers(&targets.root_identity)?;
+        super::adopt_legacy_markers(&targets.wal_identity)?;
         preflight_target_roles(&targets)?;
         let locked = lock_reset_targets(&targets)?;
-        let moves = plan_reset_moves(
-            locked.root.as_ref().map(|dir| dir.path.as_path()),
-            locked.wal.as_ref().map(|dir| dir.path.as_path()),
-            wal_override,
-        )?;
+        let kind = plan_reset_kind(locked, wal_override)?;
         Ok(Self {
             requested_root: targets.requested,
-            root: locked.root,
-            wal: locked.wal,
-            moves,
+            kind,
         })
     }
 
-    /// Re-verify the requested root against the locked plan — the
-    /// double-in-time check both lifecycle entry points run: a locked root
-    /// must still be the requested tree, an unlocked plan must still find
-    /// its root absent.
     fn recheck_requested_root(&self) -> Result<()> {
-        if let Some(root) = &self.root {
-            transaction::verify_locked_reset_dir(root, &self.requested_root)
-        } else {
-            verify_reset_absent_root(&self.requested_root)
-        }
-    }
-
-    /// The locked directory a move of `kind` stages, if the plan's
-    /// sequence includes that move — the one derivation of the correlation
-    /// `plan_reset_moves` established between moves and locked dirs: a WAL
-    /// move plan always locked a WAL, a root move plan always locked a root.
-    fn move_target(&mut self, kind: MoveKind) -> Option<&mut LockedResetDir> {
-        match (kind, self.moves) {
-            (MoveKind::Wal, ResetMoves::Wal | ResetMoves::WalThenRoot) => {
-                Some(self.wal.as_mut().expect("a WAL move plan locked its WAL"))
-            }
-            (MoveKind::Root, ResetMoves::Root | ResetMoves::WalThenRoot) => Some(
-                self.root
-                    .as_mut()
-                    .expect("a root move plan locked its root"),
-            ),
-            _ => None,
-        }
-    }
-
-    /// The locked root of the two-move plan — the only plan the
-    /// reset-incomplete marker exists for. Guard and lookup are fused
-    /// into this one accessor: `plan_reset_moves` derives `WalThenRoot`
-    /// only for a plan that locked both directories, so this is the one
-    /// place that correlation lives, with its invariant stated once
-    /// instead of re-proved by expect at every use site.
-    fn two_move_root(&mut self) -> Option<&mut LockedResetDir> {
-        match self.moves {
-            ResetMoves::WalThenRoot => Some(
-                self.root
-                    .as_mut()
-                    .expect("a WalThenRoot plan locked its root"),
-            ),
-            _ => None,
-        }
-    }
-
-    /// Windows only: release the lease of a WAL tree contained in a root
-    /// this plan still holds — that tree moves with the root rename, and an
-    /// open handle inside it would pin the rename (ERROR_ACCESS_DENIED).
-    #[cfg(windows)]
-    fn release_contained_wal_lease(&mut self) -> Result<()> {
-        if let (Some(root), Some(wal)) = (&self.root, &mut self.wal) {
-            if overlap(&root.path, &wal.path)? == Overlap::RootContainsWal {
-                wal.release_lease();
-            }
-        }
-        Ok(())
+        verify_requested_root(self.kind.requested_root_dir(), &self.requested_root)
     }
 }
 
@@ -346,6 +325,7 @@ fn lock_and_check_root(targets: &ResetTargets) -> Result<Option<LockedTarget>> {
     scan_nested_databases(
         &path,
         WalExemption::VerifyByPreflight(&targets.wal_identity),
+        NestedScanOp::Reset,
     )?;
     let new_role = check_locked_role(&path, &file, RoleCheck::reset_ordinary_root())?;
     Ok(Some(LockedTarget {
@@ -408,11 +388,11 @@ fn rescan_under_leases(
             Some(wal) => WalExemption::Owned(wal),
             None => WalExemption::VerifyByPreflight(&targets.wal_identity),
         };
-        scan_nested_databases(root, exemption)?;
+        scan_nested_databases(root, exemption, NestedScanOp::Reset)?;
     }
     if let Some(wal) = wal_path {
         if layout != Overlap::RootContainsWal {
-            scan_nested_databases(wal, WalExemption::Unset)?;
+            scan_nested_databases(wal, WalExemption::Unset, NestedScanOp::Reset)?;
         }
     }
     Ok(())
@@ -458,21 +438,30 @@ fn write_new_roles(root: Option<&LockedTarget>, wal: Option<&LockedTarget>) -> R
     Ok(())
 }
 
-/// Which namespace moves the staged transaction will perform.
-fn plan_reset_moves(
-    root: Option<&Path>,
-    wal: Option<&Path>,
-    wal_override: Option<&Path>,
-) -> Result<ResetMoves> {
-    Ok(match (root, wal) {
-        (Some(root), Some(wal)) => match overlap(root, wal)? {
-            Overlap::WalContainsRoot => ResetMoves::Wal,
-            Overlap::RootContainsWal => ResetMoves::Root,
-            Overlap::Disjoint => ResetMoves::WalThenRoot,
+fn plan_reset_kind(locked: LockedTargets, wal_override: Option<&Path>) -> Result<ResetPlanKind> {
+    Ok(match (locked.root, locked.wal) {
+        (Some(root), Some(wal)) => match overlap(&root.path, &wal.path)? {
+            Overlap::WalContainsRoot => ResetPlanKind::Wal {
+                wal,
+                contained_root: Some(root),
+            },
+            Overlap::RootContainsWal => ResetPlanKind::Root {
+                root,
+                contained_wal: Some(wal),
+            },
+            Overlap::Disjoint => ResetPlanKind::WalThenRoot { wal, root },
         },
-        (Some(_), None) => ResetMoves::Root,
-        (None, Some(_)) if wal_override.is_some() => ResetMoves::Wal,
-        _ => ResetMoves::None,
+        (Some(root), None) => ResetPlanKind::Root {
+            root,
+            contained_wal: None,
+        },
+        (None, Some(wal)) if wal_override.is_some() => ResetPlanKind::Wal {
+            wal,
+            contained_root: None,
+        },
+        (None, held_wal) => ResetPlanKind::None {
+            _held_wal: held_wal,
+        },
     })
 }
 

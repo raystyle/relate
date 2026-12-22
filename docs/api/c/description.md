@@ -32,8 +32,28 @@ The v2 shape (ADR-0502):
   ADR-0310): `relate_result_bookmark` after an auto-commit write,
   `relate_conn_commit`'s `bookmark_out` for an explicit transaction.
 
-Every store has the fixed namespaces `neo4j`, `system` and
-`system_ontologies` (ADR-0116). A connection's session namespace — `neo4j`
+A `.rl` bundle's bytes reach the ABI with no host file (ADR-0835):
+`relate_database_open_bytes(ptr, len, &db, &err)` opens the store the
+bytes carry as a read-only view — a downloaded artifact, an attachment,
+an in-process buffer — with no lock and no filesystem touch on the
+source side, and `relate_database_clone_from_bytes(ptr, len, dest, &err)`
+publishes the same bytes into a new writable store at `dest`. The two
+are the bytes grammars of the path open and the clone: the buffer
+follows the params builder's trusted-length contract, a refused source
+never creates a destination, and a writable store comes only from the
+clone. See the [compiled bundle-bytes example](examples/bundle_bytes.c).
+
+The open's create mode (ADR-0890) is `relate_database_open_with_create`:
+`RELATE_CREATE_MUST_EXIST` never creates — a missing store fails with
+`kind "StoreNotFound"`, a zero-length `.rl` file with the
+invalid-store-file refusal — and `RELATE_CREATE_MUST_NOT_EXIST` creates
+only, so of N concurrent opens exactly one wins and the rest see
+`kind "StoreAlreadyExists"`. `relate_database_open` stays the
+adopt-or-create spelling. An unknown enum value is a refused call. See
+the [compiled create-mode example](examples/create_mode.c).
+
+Every store has the fixed namespaces `neo4j` and `system` (ADR-0116,
+ADR-0830). A connection's session namespace — `neo4j`
 by default — is where statements without a `USE` clause run.
 `relate_connect_namespace` opens a connection in a named namespace and
 `relate_conn_set_namespace` switches it between transactions
@@ -44,9 +64,21 @@ by default — is where statements without a `USE` clause run.
 Every good result carries metadata (ADR-0285), readable while the result
 lives (result-owned; freed by `relate_destroy_result`):
 `relate_result_query_type` is the statement's plan-time classification —
-`"r"`, `"w"`, `"rw"` or `"s"` (ADR-0162) — so a client can tell reads from
-writes without parsing Cypher, and can classify a statement without
-executing it via EXPLAIN. `relate_result_namespace` is the statement's
+`"r"`, `"w"`, `"rw"` or `"s"` (ADR-0162) — and `relate_result_is_write_routed`
+reports the conservative write-routing flag (ADR-0937, `1` for writes, schema
+statements, constant-false dead writes and read-only `LOAD CSV`), so a client
+can tell reads from writes without parsing Cypher and enforce read-only gates
+safely. `relate_result_plan_cache` reports which
+plan-cache stage (ADR-0503, ADR-0687, ADR-0700) served the plan —
+`"hit-template"`, `"hit-raw-fastpath"`, `"replan"`, `"miss"` or `"bypassed"`.
+`relate_classify_params` (ADR-0773) goes
+further: it plans the statement **as sent** — parameters bound, nothing
+executed, a caller-typed `PROFILE` included — and answers the EXPLAIN
+run's result shape (query type, structured plan, plan-time notifications,
+no rows), so an access gate classifies without wrapping `EXPLAIN` around
+the caller's text (a syntax error echoes the caller's own statement,
+caret included, byte-identical to the plain run's report). See the
+[compiled classify example](examples/classify.c). `relate_result_namespace` is the statement's
 *resolved* namespace: the `USE` target when the statement carries one,
 otherwise the session namespace. `relate_result_elapsed_ms` reports the
 engine-stamped statement elapsed in milliseconds (ADR-0221), and the phase
@@ -61,6 +93,6 @@ carries `[]` — `relate_result_notifications` returns it. See the
 
 Compiled, runnable samples for every part of the contract — the two error
 channels, a complete recursive walker, the params builder, bookmarks,
-transactions, namespaces, metadata, notifications, plans — live in
-[`examples/`](examples/); CI compiles and runs each one. The precise
-contract is [`spec.md`](spec.md).
+transactions, namespaces, metadata, notifications, plans, the
+bundle-bytes grammars — live in [`examples/`](examples/); CI compiles and
+runs each one. The precise contract is [`spec.md`](spec.md).

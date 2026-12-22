@@ -1,13 +1,15 @@
 //! Markdown codec tests (ADR-0406 §7): the JSON roundtrip suite's
-//! mirror on Native and Memory VFS, plus the guard/checkpoint/id
-//! contracts — reserved-view refusals, fail-closed rules, the
-//! stat-first guard's content-based verdict, and stable ids. The
-//! pipeline-specific suites live beside their modules:
-//! `load/tests.rs` (bootstrap, folds, edit pickup) and
-//! `journal/tests.rs` (crash recovery). The shared graph builders and
-//! oracles live here.
+//! mirror on Native and Memory VFS, plus the checkpoint/id contracts
+//! and stable ids. The refusals live in `tests/refusals.rs`, the
+//! pipeline-specific suites beside their modules: `load/tests.rs`
+//! (bootstrap, folds, edit pickup) and `tests/journal.rs` (the markdown
+//! view class's crash recovery); the sidecar layer's own tests (probe,
+//! walk order, the stat-first guard) in `sidecar/tests.rs`. The shared
+//! graph builders and oracles live here.
 
 use super::*;
+use crate::codec::folder::FolderFiles;
+use crate::codec::sidecar::{SidecarManifest, VaultWalk, ENGINE_DIR, JOURNAL_DIR, MANIFEST};
 use crate::codec::SnapshotCodecKind;
 use crate::vfs::read_to_vec;
 use crate::CodecOpenConfig;
@@ -16,6 +18,44 @@ use relate_core::{PropertyMap, Relationship, Temporal, Value};
 use relate_executor::Graph;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+
+/// The vault's sidecar, `None` before the first publication — the
+/// host's record, the markdown codec's state inside it
+/// ([`record`] reads it, [`edit_record`] edits it).
+pub(super) fn read_manifest(target: &StoreTarget) -> Result<Option<SidecarManifest>> {
+    crate::codec::sidecar::read_manifest_core(target)
+}
+
+/// The markdown codec's record the sidecar's state holds.
+pub(super) fn record(manifest: &SidecarManifest) -> MarkdownRecord {
+    MarkdownRecord::of(&manifest.state).unwrap()
+}
+
+/// Edit the markdown codec's record inside the sidecar's state — the
+/// one copy of it the sidecar holds.
+pub(super) fn edit_record(manifest: &mut SidecarManifest, edit: impl FnOnce(&mut MarkdownRecord)) {
+    let mut record = record(manifest);
+    edit(&mut record);
+    manifest.state = record.into_state();
+}
+
+/// Publish `manifest` as the vault's sidecar — a hand edit of the
+/// engine's state.
+pub(super) fn write_manifest(target: &StoreTarget, manifest: &SidecarManifest) {
+    let bytes = serde_json::to_vec_pretty(manifest).unwrap();
+    crate::atomic_write(&*target.vfs(), MANIFEST, &bytes).unwrap();
+}
+
+/// Every node file of the vault at `target`, by path, with its bytes.
+pub(super) fn node_files(target: &StoreTarget) -> BTreeMap<String, Vec<u8>> {
+    let vfs = target.vfs();
+    VaultWalk::new(&*vfs, &FolderFiles::of_store(target))
+        .vault()
+        .unwrap()
+        .into_iter()
+        .map(|f| (f.walked.path, f.bytes))
+        .collect()
+}
 
 pub(super) fn string(value: &str) -> Value {
     Value::String(Arc::from(value))
@@ -42,19 +82,92 @@ fn no_props() -> Arc<PropertyMap> {
     PropertyMap::share(BTreeMap::new())
 }
 
+pub(super) fn graph_of(nodes: &[(i64, Vec<String>, Arc<PropertyMap>)]) -> Graph {
+    let graph = Graph::default();
+    for (id, labels, properties) in nodes {
+        graph
+            .load_checkpoint_node(Node::new(
+                *id,
+                Arc::new(labels.clone()),
+                Arc::clone(properties),
+            ))
+            .unwrap();
+    }
+    graph.set_next_node_id(nodes.iter().map(|(id, _, _)| *id).max().unwrap_or(0) + 1);
+    graph.set_next_rel_id(1);
+    graph.set_commit_ts(7);
+    graph
+}
+
+pub(super) fn single_node_graph(labels: Vec<String>, properties: Arc<PropertyMap>) -> Graph {
+    graph_of(&[(1, labels, properties)])
+}
+
+fn vault_is_untouched(store: &StoreTarget) {
+    let files = node_files(store);
+    assert!(
+        files.is_empty(),
+        "the plan-time refusal left files behind: {:?}",
+        files.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        !store.vfs().exists(MANIFEST).unwrap(),
+        "the plan-time refusal left a published sidecar behind"
+    );
+    assert!(
+        !store.vfs().exists(JOURNAL_DIR).unwrap(),
+        "the plan-time refusal left a staged journal behind"
+    );
+}
+
+fn refused_at_the_plan(store: &StoreTarget, graph: &Graph, needle: &str) -> String {
+    let text = crate::checkpoint(store, graph, None)
+        .unwrap_err()
+        .to_string();
+    assert!(text.contains(needle), "expected {needle:?}, got: {text}");
+    vault_is_untouched(store);
+    text
+}
+
+pub(super) fn refused_key_choice_at_the_plan(
+    store: &StoreTarget,
+    graph: &Graph,
+    label: &str,
+    needle: &str,
+) {
+    let text = refused_at_the_plan(store, graph, needle);
+    assert!(
+        text.ends_with(&relate_codec_markdown::key_property_remedy(label)),
+        "missing key-choice remedy for :{label}: {text}"
+    );
+}
+
+pub(super) fn committed_at_the_plan(store: &StoreTarget, graph: &Graph, path: &str) {
+    crate::checkpoint(store, graph, None).unwrap();
+    assert!(store.vfs().exists(path).unwrap(), "missing {path}");
+}
+
+pub(super) fn refused_at_the_open(store: &StoreTarget, needle: &str) {
+    let text = crate::open_store::<relate_executor::Graph>(store)
+        .map(|_| ())
+        .unwrap_err()
+        .to_string();
+    assert!(text.contains(needle), "expected {needle:?}, got: {text}");
+}
+
 pub(super) fn person_graph() -> Graph {
     let graph = Graph::default();
     graph
-        .load_checkpoint_node(Node {
-            id: 1,
-            labels: Arc::new(vec!["Person".into()]),
-            properties: props(&[
+        .load_checkpoint_node(Node::new(
+            1,
+            Arc::new(vec!["Person".into()]),
+            props(&[
                 ("name", string("Ada")),
                 ("age", int(36)),
                 ("tags", list(vec![string("pioneer"), string("math")])),
                 (
                     "born",
-                    Value::Temporal(Temporal::Duration {
+                    Value::temporal(Temporal::Duration {
                         months: 0,
                         days: 1,
                         nanos: 0,
@@ -62,39 +175,33 @@ pub(super) fn person_graph() -> Graph {
                 ),
                 ("body", string("Analytical engine pioneer.")),
             ]),
-        })
+        ))
         .unwrap();
     graph
-        .load_checkpoint_node(Node {
-            id: 2,
-            labels: Arc::new(vec!["Person".into()]),
-            properties: props(&[("name", string("Grace"))]),
-        })
+        .load_checkpoint_node(Node::new(
+            2,
+            Arc::new(vec!["Person".into()]),
+            props(&[("name", string("Grace"))]),
+        ))
         .unwrap();
     graph
-        .load_checkpoint_node(Node {
-            id: 3,
-            labels: Arc::new(vec!["Company".into(), "Org".into()]),
-            properties: props(&[("name", string("X")), ("founded", int(1911))]),
-        })
+        .load_checkpoint_node(Node::new(
+            3,
+            Arc::new(vec!["Company".into(), "Org".into()]),
+            props(&[("name", string("X")), ("founded", int(1911))]),
+        ))
         .unwrap();
     graph
-        .load_checkpoint_rel(Relationship {
-            id: 1,
-            start: 1,
-            end: 2,
-            rel_type: "KNOWS".into(),
-            properties: props(&[("since", int(1833))]),
-        })
+        .load_checkpoint_rel(Relationship::new(
+            1,
+            1,
+            2,
+            "KNOWS".into(),
+            props(&[("since", int(1833))]),
+        ))
         .unwrap();
     graph
-        .load_checkpoint_rel(Relationship {
-            id: 2,
-            start: 1,
-            end: 3,
-            rel_type: "PARTNERS".into(),
-            properties: no_props(),
-        })
+        .load_checkpoint_rel(Relationship::new(2, 1, 3, "PARTNERS".into(), no_props()))
         .unwrap();
     graph.set_next_node_id(4);
     graph.set_next_rel_id(3);
@@ -118,12 +225,12 @@ pub(super) fn signature(graph: &Graph) -> GraphSignature {
         // oracle's honest fallback, not a fabricated default over an
         // invariant-bound value.
         let name = node
-            .properties
+            .properties()
             .get("name")
             .and_then(Value::as_string)
             .unwrap_or_default()
             .to_string();
-        let mut labels: Vec<String> = node.labels.as_ref().clone();
+        let mut labels: Vec<String> = node.labels().to_vec();
         labels.sort();
         let key = format!("{}/{}", labels[0], name);
         key_by_id.insert(id, key.clone());
@@ -138,10 +245,32 @@ pub(super) fn signature(graph: &Graph) -> GraphSignature {
                 .expect("every relationship endpoint is a walked node")
                 .clone()
         };
-        rels.push((endpoint(rel.start), rel.rel_type.clone(), endpoint(rel.end)));
+        rels.push((
+            endpoint(rel.start),
+            rel.rel_type().to_string(),
+            endpoint(rel.end),
+        ));
     }
     rels.sort();
     (nodes, rels)
+}
+
+/// Open the markdown store at `dir` — the shared harness of the
+/// codec's vault test files: the target (the caller needs it for
+/// checkpoints) beside the graph, the open's own error carried for the
+/// refusal suites. The WAL handle drops here; the writer lease rides
+/// the target the caller drops when it reopens.
+pub(super) fn open_markdown(
+    dir: &std::path::Path,
+) -> relate_core::Result<(crate::StoreTarget, relate_executor::Graph)> {
+    let store = crate::parse_uri_with_options(
+        dir.to_str().unwrap(),
+        None,
+        Some(crate::codec::SnapshotCodecKind::Markdown),
+    )
+    .unwrap();
+    let (graph, _wal) = crate::open_store::<relate_executor::Graph>(&store)?;
+    Ok((store, graph))
 }
 
 /// The suite's one find-node-by-name scan.
@@ -151,7 +280,7 @@ pub(super) fn node_by_name(graph: &Graph, name: &str) -> Node {
         .into_iter()
         .map(|id| graph.node_at(id, u64::MAX).unwrap())
         .find(|node| {
-            node.properties
+            node.properties()
                 .get("name")
                 .and_then(Value::as_string)
                 .is_some_and(|key| key == name)
@@ -183,19 +312,21 @@ fn assert_markdown_roundtrip(store: &StoreTarget) {
     // (looked up by name: load assigns ids in path order, Company first).
     let ada = node_by_name(&loaded, "Ada");
     let original = node_by_name(&graph, "Ada");
-    assert_eq!(ada.properties.get("tags"), original.properties.get("tags"));
-    assert_eq!(ada.properties.get("born"), original.properties.get("born"));
+    assert_eq!(
+        ada.properties().get("tags"),
+        original.properties().get("tags")
+    );
+    assert_eq!(
+        ada.properties().get("born"),
+        original.properties().get("born")
+    );
 
     // Idempotence: a second checkpoint of the reloaded graph changes no
     // guarded vault byte (formatting is stable, not churning). log.md is
     // the changelog — the first checkpoint logs the initial adds, so the
     // byte comparison runs from the second checkpoint onward.
     crate::checkpoint(store, &loaded, None).unwrap();
-    let before: BTreeMap<String, Vec<u8>> = walk_vault(&*vfs)
-        .unwrap()
-        .into_iter()
-        .map(|f| (f.walked.path, f.bytes))
-        .collect();
+    let before = node_files(store);
     let before_views = (
         read_to_vec(&*vfs, "index.md").unwrap(),
         read_to_vec(&*vfs, "log.md").unwrap(),
@@ -204,11 +335,7 @@ fn assert_markdown_roundtrip(store: &StoreTarget) {
         .unwrap()
         .0;
     crate::checkpoint(store, &second, None).unwrap();
-    let after: BTreeMap<String, Vec<u8>> = walk_vault(&*vfs)
-        .unwrap()
-        .into_iter()
-        .map(|f| (f.walked.path, f.bytes))
-        .collect();
+    let after = node_files(store);
     let after_views = (
         read_to_vec(&*vfs, "index.md").unwrap(),
         read_to_vec(&*vfs, "log.md").unwrap(),
@@ -224,39 +351,6 @@ fn markdown_snapshot_roundtrip_native_vfs() {
     let store =
         crate::parse_uri_with_options(uri, None, Some(SnapshotCodecKind::Markdown)).unwrap();
     assert_markdown_roundtrip(&store);
-}
-
-#[test]
-fn an_explicit_markdown_open_over_an_envelope_only_store_is_refused_before_the_lease() {
-    // The envelope-only classic state (its graph objects removed, the
-    // root manifest.json envelope remaining) is evidence too: the
-    // refusal must precede any engine-state creation, and a markdown
-    // vault's own unrelated manifest.json (which does not parse as an
-    // envelope) must never trip it.
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        dir.path().join("manifest.json"),
-        r#"{"codec":"parquet","checkpoint_lsn":4}"#,
-    )
-    .unwrap();
-    let err = match crate::parse_uri_with_options(
-        dir.path().to_str().unwrap(),
-        None,
-        Some(SnapshotCodecKind::Markdown),
-    ) {
-        Err(err) => err,
-        Ok(_) => panic!("expected refusal, the explicit markdown open succeeded"),
-    };
-    assert!(err.to_string().contains("mixed snapshot codecs"), "{err}");
-    assert!(
-        !dir.path().join(".cypherlite").exists(),
-        "the refusal must precede any engine-state creation"
-    );
-    // (A root manifest.json is engine-reserved namespace in any codec:
-    // `read_envelope` treats any parseable one as a classic envelope
-    // and the resolver refuses the mismatch — this guard only fires
-    // earlier, on the explicit-classic subset, never on a directory
-    // the resolver would have accepted.)
 }
 
 #[test]
@@ -283,13 +377,11 @@ fn a_case_only_key_rename_survives_checkpoint() {
     .unwrap();
     let (graph, _wal) = crate::open_store::<relate_executor::Graph>(&store).unwrap();
     let node = node_by_name(&graph, "ada");
+    graph.begin_write().unwrap();
     graph
-        .load_checkpoint_node(Node {
-            id: node.id,
-            labels: node.labels.clone(),
-            properties: props(&[("name", string("Ada")), ("body", string("body"))]),
-        })
+        .set_property_node(node.id, "name", string("Ada"))
         .unwrap();
+    graph.commit_write();
     crate::checkpoint(&store, &graph, None).unwrap();
     // The renamed node's file holds the new spelling's content, and the
     // node survives a reopen.
@@ -298,137 +390,13 @@ fn a_case_only_key_rename_survives_checkpoint() {
     assert!(text.contains("name: Ada"), "{text}");
     let (reloaded, _wal) = crate::open_store::<relate_executor::Graph>(&store).unwrap();
     let ada = node_by_name(&reloaded, "Ada");
-    assert_eq!(ada.properties.get("name"), Some(&string("Ada")));
-}
-
-#[test]
-fn an_explicit_markdown_open_over_a_classic_store_is_refused_before_the_lease() {
-    // The directory already carries a classic codec's root evidence
-    // (`graph.json`): an explicit markdown request must fail closed
-    // before the default-WAL lease materializes `.cypherlite/wal` and
-    // its role marker inside that store.
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("graph.json"), "{}").unwrap();
-    let err = match crate::parse_uri_with_options(
-        dir.path().to_str().unwrap(),
-        None,
-        Some(SnapshotCodecKind::Markdown),
-    ) {
-        Err(err) => err,
-        Ok(_) => panic!("expected refusal, the explicit markdown open succeeded"),
-    };
-    assert!(err.to_string().contains("mixed snapshot codecs"), "{err}");
-    assert!(
-        !dir.path().join(".cypherlite").exists(),
-        "the refusal must precede any engine-state creation"
-    );
+    assert_eq!(ada.properties().get("name"), Some(&string("Ada")));
 }
 
 #[test]
 fn markdown_snapshot_roundtrip_memory_vfs() {
     let store = crate::memory_store_with_codec(SnapshotCodecKind::Markdown).unwrap();
     assert_markdown_roundtrip(&store);
-}
-
-#[test]
-fn a_reserved_view_name_is_refused_at_checkpoint_not_silently_overwritten() {
-    // A node whose file would land on `Person/index.md` is refused at
-    // checkpoint: the regenerated view would otherwise overwrite it and
-    // the node would silently disappear at the next open.
-    let store = crate::memory_store_with_codec(SnapshotCodecKind::Markdown).unwrap();
-    let graph = Graph::default();
-    graph
-        .load_checkpoint_node(Node {
-            id: 1,
-            labels: Arc::new(vec!["Person".into()]),
-            properties: props(&[("name", string("index"))]),
-        })
-        .unwrap();
-    graph.set_commit_ts(1);
-    let err = crate::checkpoint(&store, &graph, None).unwrap_err();
-    assert!(err.to_string().contains("reserved view"), "{err}");
-}
-
-#[test]
-fn a_nested_reserved_view_name_is_refused_at_checkpoint() {
-    // A nested key (`sub/index`) lands on `Person/sub/index.md` — the
-    // reserved name hides in the path's final segment, and the walk
-    // skips it at every level, so the refusal judges the planned path,
-    // never the whole filename string.
-    let store = crate::memory_store_with_codec(SnapshotCodecKind::Markdown).unwrap();
-    let graph = Graph::default();
-    graph
-        .load_checkpoint_node(Node {
-            id: 1,
-            labels: Arc::new(vec!["Person".into()]),
-            properties: props(&[("name", string("sub/index"))]),
-        })
-        .unwrap();
-    graph.set_commit_ts(1);
-    let err = crate::checkpoint(&store, &graph, None).unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("reserved view file 'Person/sub/index.md'"),
-        "{err}"
-    );
-}
-
-#[test]
-fn a_case_only_duplicate_key_is_refused_at_checkpoint() {
-    // `Ada` and `ada` of one label fold to one vault identity at load
-    // (the loser drops at canonicalization), so the write side refuses
-    // the same collision — a committed graph must round-trip to the
-    // same node count, never silently N−1.
-    let store = crate::memory_store_with_codec(SnapshotCodecKind::Markdown).unwrap();
-    let graph = Graph::default();
-    for (id, name) in [(1, "Ada"), (2, "ada")] {
-        graph
-            .load_checkpoint_node(Node {
-                id,
-                labels: Arc::new(vec!["Person".into()]),
-                properties: props(&[("name", string(name))]),
-            })
-            .unwrap();
-    }
-    graph.set_commit_ts(1);
-    let err = crate::checkpoint(&store, &graph, None).unwrap_err();
-    assert!(err.to_string().contains("share the key value"), "{err}");
-}
-
-#[test]
-fn a_byte_identical_rewrite_with_a_fresh_mtime_is_not_a_change() {
-    // The stat-first guard's mtime is advisory, never a verdict: a
-    // rewritten-but-byte-identical file carries a fresh mtime with
-    // unchanged content, and "changed" keeps the one content-based
-    // definition (length + crc) the re-baseline trigger uses.
-    let dir = tempfile::tempdir().unwrap();
-    let store = crate::parse_uri_with_options(
-        dir.path().to_str().unwrap(),
-        None,
-        Some(SnapshotCodecKind::Markdown),
-    )
-    .unwrap();
-    crate::checkpoint(&store, &person_graph(), None).unwrap();
-    // Rewrite Ada with identical bytes, then force a distinct mtime —
-    // a plain rewrite can land inside the filesystem's timestamp
-    // granularity.
-    let ada = dir.path().join("Person/Ada.md");
-    let bytes = std::fs::read(&ada).unwrap();
-    std::fs::write(&ada, &bytes).unwrap();
-    let file = std::fs::File::options().write(true).open(&ada).unwrap();
-    file.set_times(
-        std::fs::FileTimes::new().set_modified(
-            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(9_999),
-        ),
-    )
-    .unwrap();
-    assert!(
-        !vault_changed_since_checkpoint(&store).unwrap(),
-        "a fresh mtime over identical bytes is not a change"
-    );
-    // A real content change still is.
-    std::fs::write(&ada, b"changed").unwrap();
-    assert!(vault_changed_since_checkpoint(&store).unwrap());
 }
 
 #[test]
@@ -440,14 +408,15 @@ fn an_open_engine_write_survives_its_own_checkpoint_and_reopen() {
     crate::checkpoint(&store, &person_graph(), None).unwrap();
     let (graph, _wal) = crate::open_store::<relate_executor::Graph>(&store).unwrap();
     // A node added in-session (id above the loaded range).
-    graph
-        .load_checkpoint_node(Node {
-            id: 9,
-            labels: Arc::new(vec!["Person".into()]),
-            properties: props(&[("name", string("Mary"))]),
-        })
+    graph.begin_write().unwrap();
+    let mary = graph
+        .create_node(
+            vec!["Person".into()],
+            BTreeMap::from([("name".to_string(), string("Mary"))]),
+        )
         .unwrap();
-    graph.set_next_node_id(10);
+    graph.commit_write();
+    assert!(mary > 3, "the added node lands above the loaded range");
     crate::checkpoint_with_lsn(&store, &graph, 1, None).unwrap();
     assert!(store.vfs().exists("Person/Mary.md").unwrap());
     let (reloaded, _wal) = crate::open_store::<relate_executor::Graph>(&store).unwrap();
@@ -456,70 +425,18 @@ fn an_open_engine_write_survives_its_own_checkpoint_and_reopen() {
 }
 
 #[test]
-fn fail_closed_rules() {
-    // Label-less node.
-    let graph = Graph::default();
-    graph
-        .load_checkpoint_node(Node {
-            id: 1,
-            labels: Arc::new(vec![]),
-            properties: props(&[("name", string("Ada"))]),
-        })
-        .unwrap();
-    graph.set_next_node_id(2);
-    graph.set_commit_ts(1);
-    let store = crate::memory_store_with_codec(SnapshotCodecKind::Markdown).unwrap();
-    let err = crate::checkpoint(&store, &graph, None).unwrap_err();
-    assert!(err.to_string().contains("no label"), "{err}");
-
-    // Missing key property.
-    let graph = Graph::default();
-    graph
-        .load_checkpoint_node(Node {
-            id: 1,
-            labels: Arc::new(vec!["Person".into()]),
-            properties: no_props(),
-        })
-        .unwrap();
-    graph.set_next_node_id(2);
-    graph.set_commit_ts(1);
-    let err = crate::checkpoint(&store, &graph, None).unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("requires a non-null unique 'name'"),
-        "{err}"
-    );
-
-    // Duplicate key values within a label.
-    let graph = Graph::default();
-    for id in 1..=2 {
-        graph
-            .load_checkpoint_node(Node {
-                id,
-                labels: Arc::new(vec!["Person".into()]),
-                properties: props(&[("name", string("Ada"))]),
-            })
-            .unwrap();
-    }
-    graph.set_next_node_id(3);
-    graph.set_commit_ts(1);
-    let err = crate::checkpoint(&store, &graph, None).unwrap_err();
-    assert!(err.to_string().contains("share the key value"), "{err}");
-}
-
-#[test]
 fn type_and_labels_properties_round_trip_through_demotion() {
     let graph = Graph::default();
     graph
-        .load_checkpoint_node(Node {
-            id: 1,
-            labels: Arc::new(vec!["Book".into(), "Read".into()]),
-            properties: props(&[
+        .load_checkpoint_node(Node::new(
+            1,
+            Arc::new(vec!["Book".into(), "Read".into()]),
+            props(&[
                 ("name", string("Dune")),
                 ("type", string("novel")),
                 ("labels", string("meta")),
             ]),
-        })
+        ))
         .unwrap();
     graph.set_next_node_id(2);
     graph.set_commit_ts(1);
@@ -536,15 +453,15 @@ fn type_and_labels_properties_round_trip_through_demotion() {
     let (loaded, _wal) = crate::open_store::<relate_executor::Graph>(&store).unwrap();
     let node = loaded.node_at(1, u64::MAX).unwrap();
     assert_eq!(
-        node.properties.get("type").and_then(Value::as_string),
+        node.properties().get("type").and_then(Value::as_string),
         Some("novel")
     );
     assert_eq!(
-        node.properties.get("labels").and_then(Value::as_string),
+        node.properties().get("labels").and_then(Value::as_string),
         Some("meta")
     );
     assert_eq!(
-        node.labels.as_ref().clone(),
+        node.labels().to_vec(),
         vec!["Book".to_string(), "Read".to_string()]
     );
 }
@@ -570,18 +487,18 @@ fn an_in_session_vault_node_never_writes_to_the_vault_root() {
     .unwrap();
     let graph = Graph::default();
     graph
-        .load_checkpoint_node(Node {
-            id: 1,
-            labels: Arc::new(vec![VAULT_LABEL.to_string()]),
-            properties: props(&[("name", string("readme"))]),
-        })
+        .load_checkpoint_node(Node::new(
+            1,
+            Arc::new(vec![VAULT_LABEL.to_string()]),
+            props(&[("name", string("readme"))]),
+        ))
         .unwrap();
     graph
-        .load_checkpoint_node(Node {
-            id: 2,
-            labels: Arc::new(vec![VAULT_LABEL.to_string()]),
-            properties: props(&[("name", string("Fresh"))]),
-        })
+        .load_checkpoint_node(Node::new(
+            2,
+            Arc::new(vec![VAULT_LABEL.to_string()]),
+            props(&[("name", string("Fresh"))]),
+        ))
         .unwrap();
     graph.set_commit_ts(1);
     let err = crate::checkpoint(&store, &graph, None).unwrap_err();
@@ -616,3 +533,26 @@ fn node_and_relationship_ids_are_stable_across_checkpoints() {
 /// The ADR-0460 body-properties suite, split from this file's shared
 /// builders (the no-1k-line rule).
 mod bodies;
+mod journal;
+
+mod label_keys;
+
+/// The ADR-0804 exclusion suite, split the same way: the frozen-set
+/// override the Follow reload threads, beside the matcher's own unit
+/// tests in the implementation module.
+mod exclude;
+
+mod bytes_durability;
+mod legacy_adoption;
+/// The load-path suite.
+mod load;
+mod name_cap;
+mod normalization;
+mod ontology_file;
+/// The refusal suite: explicit opens over foreign stores, checkpoint
+/// refusals, fail-closed walk rules and the codec's answer mapping.
+mod refusals;
+mod sidecar_bound;
+mod unbootstrapped_readonly;
+mod uuid_durability;
+mod vault_read;

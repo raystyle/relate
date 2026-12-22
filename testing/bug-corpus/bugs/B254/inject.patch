@@ -1,0 +1,15 @@
+diff --git a/relate/relate-executor/src/graph/entity_mutation.rs b/relate/relate-executor/src/graph/entity_mutation.rs
+index c5646d5ec..cda313be5 100644
+--- a/relate/relate-executor/src/graph/entity_mutation.rs
++++ b/relate/relate-executor/src/graph/entity_mutation.rs
+@@ -89,7 +89,9 @@ impl Graph {
+         // hops is born carrying its labels with chunks already in place:
+         // its labels enter those degree histograms here, the pairing
+         // `unbucket_removed_labels` releases against.
+-        if let Some(label_ids) = retained_labels {
++        if let Some(label_ids) = retained_labels
++            .filter(|_| !(relate_core::corpus_trigger!("B254", true) && relate_core::corpus_on!("B254")))
++        {
+             self.rebucket_added_labels(id, &label_ids);
+         }
+         self.index_add(id);

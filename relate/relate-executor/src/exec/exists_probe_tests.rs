@@ -222,3 +222,88 @@ fn null_distinct_value_does_not_satisfy_boolean_count() {
     );
     assert_eq!(folded.rows, vec![vec![Value::Bool(false)]]);
 }
+
+/// Regression test for GitHub Issue #1102: bounded directed variable-length
+/// `EXISTS` with both endpoints prebound on a 300-node braided river
+/// (`d_out = 1` on 90% of nodes, `d_out = 2` on every 10th node -> `2^(span/10)`
+/// paths). The frontier cost gate must price directed hops with the full
+/// size-biased degree `sum(d^2)/sum(d)` (without subtracting 1 for an incoming
+/// arrival edge) so `frontier_exists` engages on both `EXISTS { (a)-...-(b) }`
+/// and `EXISTS { MATCH (a)-...-(b) }` spellings, including `min = 0` self,
+/// deep reachable spans, unreachable pairs, and spans beyond `max_hops`.
+#[test]
+fn issue_1102_braided_river_exists_varlen() {
+    let g = Graph::default();
+    g.begin_write().unwrap();
+    let mut segs = Vec::with_capacity(300);
+    for k in 1..=300i64 {
+        let id = g
+            .create_node(
+                vec!["Seg".into()],
+                BTreeMap::from([("id".into(), Value::Int(k))]),
+            )
+            .unwrap();
+        segs.push(id);
+    }
+    for i in 0..299usize {
+        g.create_rel(segs[i], segs[i + 1], "FLOWS_TO".into(), BTreeMap::new())
+            .unwrap();
+        if (i + 1) % 10 == 0 && i + 2 < 300 {
+            g.create_rel(segs[i], segs[i + 2], "FLOWS_TO".into(), BTreeMap::new())
+                .unwrap();
+        }
+    }
+    g.commit_write();
+
+    let cases: &[(i64, i64, i64)] = &[
+        (1, 1, 1),   // 0-hop self
+        (1, 21, 1),  // short reachable
+        (1, 41, 1),  // medium reachable
+        (1, 61, 1),  // deeper reachable
+        (1, 150, 1), // deep braided reachable (2^14 paths)
+        (150, 1, 0), // unreachable (reverse direction)
+        (1, 250, 0), // unreachable within 200 hops (> max_hops)
+    ];
+    let spellings = [
+        (
+            "qpp-pattern",
+            "MATCH (a:Seg {id: $a}), (b:Seg {id: $b}) \
+             WHERE EXISTS { (a)-[:FLOWS_TO]->{0,200}(b) } \
+             RETURN count(*) AS n",
+        ),
+        (
+            "qpp-match",
+            "MATCH (a:Seg {id: $a}), (b:Seg {id: $b}) \
+             WHERE EXISTS { MATCH (a)-[:FLOWS_TO]->{0,200}(b) } \
+             RETURN count(*) AS n",
+        ),
+        (
+            "varlen-pattern",
+            "MATCH (a:Seg {id: $a}), (b:Seg {id: $b}) \
+             WHERE EXISTS { (a)-[:FLOWS_TO*0..200]->(b) } \
+             RETURN count(*) AS n",
+        ),
+    ];
+    let total_start = std::time::Instant::now();
+    for (label, cypher) in spellings {
+        for &(a, b, want) in cases {
+            let params = BTreeMap::from([
+                ("a".to_string(), Value::Int(a)),
+                ("b".to_string(), Value::Int(b)),
+            ]);
+            let _ = super::kernels::take_kernel_engagements();
+            let res = super::test_support::try_exec_cypher_params(&g, cypher, &params).unwrap();
+            let engaged = super::kernels::take_kernel_engagements();
+            assert_eq!(res.rows, vec![vec![Value::Int(want)]], "{label} ({a}, {b})");
+            assert!(
+                engaged > 0,
+                "{label} ({a}, {b}) did not engage frontier_exists (engaged={engaged})"
+            );
+        }
+    }
+    assert!(
+        total_start.elapsed() < std::time::Duration::from_secs(2),
+        "braided river EXISTS queries should complete in milliseconds, took {:?}",
+        total_start.elapsed()
+    );
+}

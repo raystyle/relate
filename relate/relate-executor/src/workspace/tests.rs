@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use relate_core::Value;
@@ -20,14 +21,14 @@ fn shared_string_adds_no_deep_heap_and_a_unique_string_does() {
 
 #[test]
 fn shared_node_wrapper_adds_no_payload() {
-    let node = Value::from_node(Node {
-        id: 1,
-        labels: Arc::new(vec!["Person".into()]),
-        properties: relate_core::PropertyMap::share(BTreeMap::from([(
+    let node = Value::from_node(Node::new(
+        1,
+        Arc::new(vec!["Person".into()]),
+        relate_core::PropertyMap::share(BTreeMap::from([(
             "name".into(),
             Value::String(Arc::from("ada")),
         )])),
-    });
+    ));
     let cloned = node.clone();
     assert_eq!(owned_heap(&node), 0);
     assert_eq!(owned_heap(&cloned), 0);
@@ -116,7 +117,11 @@ fn retain_matches_the_row_walk_and_shrinks() {
         pool.as_ref(),
         quantum
     ));
-    let mut ledger = relate_core::tokens::TokenLedger::new(100 * quantum, quantum, pool.clone());
+    let mut ledger = relate_core::tokens::TokenLedger::new(
+        100 * quantum,
+        quantum,
+        std::sync::Arc::<relate_test_support::peak_pool::FixedPool>::clone(&pool),
+    );
     let _guard = relate_core::tokens::LedgerGuard::install(&mut ledger);
     let mut charge = relate_core::tokens::WorkspaceCharge::retain(walked).unwrap();
     let (current, peak, held) = relate_core::tokens::workspace_meter().unwrap();
@@ -174,9 +179,8 @@ fn incremental_meters_match_full_walks() {
     }
 
     let mut groups: IndexMap<Vec<GroupKey>, Vec<Row>> = IndexMap::new();
-    let mut group_meter = GroupMapMeter::default();
-    // LABS-781: the entry-landing charge the expression-budget running
-    // total consumes (`group_entry_insert_delta`) is the meter's own
+    // LABS-781: the entry-landing charge the streaming folds' running
+    // total consumes (`group_entry_insert_delta`) is the map oracle's own
     // slot-and-key model of the same insert — accumulated here and
     // asserted below so the two formulations cannot drift.
     let mut entry_delta_total = 0;
@@ -184,23 +188,14 @@ fn incremental_meters_match_full_walks() {
         let row = Row::from_names(&names, vec![Value::Int(i)]);
         let key = vec![GroupKey::new(&Value::Int(i % 3))];
         if let Some(index) = groups.get_index_of(&key) {
-            group_meter.add_row(index, &row);
             groups.get_index_mut(index).expect("group").1.push(row);
         } else {
-            group_meter.add_group(&key, &row);
             entry_delta_total += group_entry_insert_delta(groups.len(), &key);
             groups.insert(key, vec![row]);
         }
-        assert_eq!(group_meter.bytes, group_map_bytes(&groups));
     }
     let rows_bytes: u64 = groups.values().map(|rows| row_buffer_bytes(rows)).sum();
     assert_eq!(entry_delta_total, group_map_bytes(&groups) - rows_bytes);
-
-    let mut empty_groups: IndexMap<Vec<GroupKey>, Vec<Row>> = IndexMap::new();
-    let mut empty_meter = GroupMapMeter::default();
-    empty_groups.insert(Vec::new(), Vec::new());
-    empty_meter.add_empty_group();
-    assert_eq!(empty_meter.bytes, group_map_bytes(&empty_groups));
 
     let mut distinct = HashSet::new();
     let mut distinct_total = 0;
@@ -241,14 +236,11 @@ fn scratch_deltas_match_the_created_walk() {
     let mut in_adj: HashMap<NodeId, Vec<RelId>> = HashMap::new();
     let mut total = 0;
     for i in 0..12 {
-        let node = Node {
-            id: i,
-            labels: Arc::new(vec!["N".into()]),
-            properties: relate_core::PropertyMap::share(BTreeMap::from([(
-                "i".into(),
-                Value::Int(i),
-            )])),
-        };
+        let node = Node::new(
+            i,
+            Arc::new(vec!["N".into()]),
+            relate_core::PropertyMap::share(BTreeMap::from([("i".into(), Value::Int(i))])),
+        );
         total += created_node_insert_delta(created_nodes.len(), &node);
         nodes.insert(i, node);
         created_nodes.insert(i);
@@ -261,21 +253,20 @@ fn scratch_deltas_match_the_created_walk() {
                 &created_rels,
                 &out_adj,
                 &in_adj,
-                0,
             )
         );
     }
     for i in 0..8 {
-        let rel = Relationship {
-            id: i,
-            start: i,
-            end: i + 1,
-            rel_type: "R".into(),
-            properties: relate_core::PropertyMap::share(BTreeMap::from([(
+        let rel = Relationship::new(
+            i,
+            i,
+            i + 1,
+            "R".into(),
+            relate_core::PropertyMap::share(BTreeMap::from([(
                 "name".into(),
                 Value::String(Arc::from("edge")),
             )])),
-        };
+        );
         total += created_rel_insert_delta(
             created_rels.len(),
             &rel,
@@ -297,17 +288,16 @@ fn scratch_deltas_match_the_created_walk() {
                 &created_rels,
                 &out_adj,
                 &in_adj,
-                0,
             )
         );
     }
-    let loop_rel = Relationship {
-        id: 100,
-        start: 0,
-        end: 0,
-        rel_type: "L".into(),
-        properties: relate_core::PropertyMap::share(BTreeMap::new()),
-    };
+    let loop_rel = Relationship::new(
+        100,
+        0,
+        0,
+        "L".into(),
+        relate_core::PropertyMap::share(BTreeMap::new()),
+    );
     total += created_rel_insert_delta(
         created_rels.len(),
         &loop_rel,
@@ -327,14 +317,13 @@ fn scratch_deltas_match_the_created_walk() {
             &created_rels,
             &out_adj,
             &in_adj,
-            0,
         )
     );
 
-    let before_props = created_property_delta(&nodes[&0].properties);
-    std::sync::Arc::make_mut(&mut nodes.get_mut(&0).unwrap().properties)
+    let before_props = created_property_delta(nodes[&0].properties());
+    std::sync::Arc::make_mut(nodes.get_mut(&0).unwrap().properties_arc_mut())
         .insert("extra".into(), Value::String(Arc::from("created-here")));
-    let after_props = created_property_delta(&nodes[&0].properties);
+    let after_props = created_property_delta(nodes[&0].properties());
     total = total - before_props + after_props;
     assert_eq!(
         total,
@@ -345,13 +334,12 @@ fn scratch_deltas_match_the_created_walk() {
             &created_rels,
             &out_adj,
             &in_adj,
-            0,
         )
     );
 
-    let before_labels = created_label_bytes(&nodes[&1].labels);
-    std::sync::Arc::make_mut(&mut nodes.get_mut(&1).unwrap().labels).push("M".into());
-    let after_labels = created_label_bytes(&nodes[&1].labels);
+    let before_labels = created_label_bytes(nodes[&1].labels());
+    std::sync::Arc::make_mut(nodes.get_mut(&1).unwrap().labels_arc_mut()).push("M".into());
+    let after_labels = created_label_bytes(nodes[&1].labels());
     total = total - before_labels + after_labels;
     assert_eq!(
         total,
@@ -362,7 +350,6 @@ fn scratch_deltas_match_the_created_walk() {
             &created_rels,
             &out_adj,
             &in_adj,
-            0,
         )
     );
 
@@ -379,7 +366,6 @@ fn scratch_deltas_match_the_created_walk() {
             &created_rels,
             &out_adj,
             &in_adj,
-            0,
         )
     );
 
@@ -396,7 +382,6 @@ fn scratch_deltas_match_the_created_walk() {
             &created_rels,
             &out_adj,
             &in_adj,
-            0,
         )
     );
 }
@@ -405,4 +390,62 @@ fn scratch_deltas_match_the_created_walk() {
 fn map_entries_bytes_charges_one_entry_overhead_per_entry() {
     assert_eq!(map_entries_bytes(0), 0);
     assert_eq!(map_entries_bytes(3), 3 * crate::memory::OVERHEAD_MAP_ENTRY);
+}
+
+/// The row-ownership walk keeps its allocation tables on the id policy
+/// (address-keyed, `hash_seed::IdMap`): its figure is the exact sum of
+/// the row-owned allocations — an aliased value and a list holding one
+/// payload twice charge once — and no part of it depends on the order
+/// the values land in the row or on how the tables iterate. Pinned
+/// across several landing orders so a hasher swap can never turn an
+/// unspecified iteration order into a different charge.
+#[test]
+fn row_retained_heap_is_exact_whatever_order_the_values_land_in() {
+    let text = |i: usize| format!("payload-{i:03}-{}", "x".repeat(i));
+    // Value slot 0..40: a distinct string each; 40: one string held
+    // twice by the row (an alias); 41: a list holding one string twice.
+    let value = |slot: usize| match slot {
+        0..=39 => vec![Value::String(Arc::from(text(slot).as_str()))],
+        40 => {
+            let string = Value::String(Arc::from("aliased-payload"));
+            vec![string.clone(), string]
+        }
+        _ => {
+            let inner = Value::String(Arc::from("inside-the-list"));
+            vec![Value::List(Arc::new(vec![inner.clone(), inner]))]
+        }
+    };
+    let row = |order: &[usize]| -> Vec<Value> { order.iter().flat_map(|&s| value(s)).collect() };
+    let expected = (0..40).map(|i| str_logical_bytes(&text(i))).sum::<u64>()
+        + str_logical_bytes("aliased-payload")
+        + str_logical_bytes("inside-the-list")
+        + buffer_bytes(2, size_of::<Value>() as u64);
+    let forward: Vec<usize> = (0..42).collect();
+    let mut reversed = forward.clone();
+    reversed.reverse();
+    let mut rotated = forward.clone();
+    rotated.rotate_left(17);
+    let interleaved: Vec<usize> = (0..21).flat_map(|i| [i, 41 - i]).collect();
+    for order in [forward, reversed, rotated, interleaved] {
+        assert_eq!(row_retained_heap(&row(&order)), expected, "order {order:?}");
+    }
+}
+
+/// An allocation the row references twice — from two row slots, or twice
+/// from inside one of its own containers — is one allocation: its figure
+/// is counted once, however many references the walk counts.
+#[test]
+fn a_value_referenced_twice_is_counted_once() {
+    let text = "payload-text";
+    let shared = Value::String(Arc::from(text));
+    assert_eq!(
+        row_retained_heap(&[shared.clone(), shared]),
+        str_logical_bytes(text)
+    );
+    let twice = Value::String(Arc::from(text));
+    let list = Value::List(Arc::new(vec![twice.clone(), twice]));
+    assert_eq!(
+        row_retained_heap(&[list]),
+        buffer_bytes(2, size_of::<Value>() as u64) + str_logical_bytes(text)
+    );
 }

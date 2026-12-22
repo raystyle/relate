@@ -1,0 +1,3 @@
+### Changed
+
+- wasm (breaking, lowers a public limit again; ADR-0990): the host-stack budget is now calibrated per construct on the shipped bundle so every nesting construct runs without overflowing a 440 KB host stack. Function calls, `IN` and pattern comprehensions could still overflow the host call stack, and so poison the module, below the earlier limits. Pure nests are now accepted to about 188 expression levels (was 236), 157 `IN`/string-predicate operands, 117 pattern comprehensions, 72 body levels (was 85-86) and 52 `EXISTS`/`COUNT`/`COLLECT` levels (was 63). Deeper statements return the `maximum nesting depth exceeded` error envelope and the handle stays usable. Native, Python, C, Bolt and HTTP keep 500.

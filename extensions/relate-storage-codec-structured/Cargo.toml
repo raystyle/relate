@@ -1,0 +1,33 @@
+[package]
+name = "relate-storage-codec-structured"
+version.workspace = true
+edition.workspace = true
+publish = false
+license.workspace = true
+
+# The `structured` folder codec child (ADR-0837, ADR-0863): CSV, line, JSON
+# and YAML files mapped to a graph through the store ontology's
+# `extensions.data_source_tables` and `extensions.data_source_mappings`,
+# written back as minimal edits. Runnable folders: `examples/`.
+
+[lints]
+workspace = true
+
+[dependencies]
+indexmap = { workspace = true }
+ontology-graph-spec = { workspace = true }
+relate-codec-yaml = { workspace = true }
+# The engine leaf crate (R7) whose temporal parser reads a declared
+# temporal property's ISO text, and whose rendering writes it back.
+relate-core = { workspace = true }
+relate-model = { workspace = true }
+relate-wire = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+chrono = { workspace = true }
+
+[[bin]]
+name = "storage-codec-structured"
+path = "src/main.rs"

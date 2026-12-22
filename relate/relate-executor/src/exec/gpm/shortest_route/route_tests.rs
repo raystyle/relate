@@ -3,11 +3,13 @@
 
 use relate_core::Value::{self, Bool, Int, Null};
 
-use crate::exec::test_support::{build, fan_in, Builder};
+use crate::exec::test_support::{build, exec_autocommit, fan_in, Builder};
 use crate::graph::Graph;
 use crate::test_support::ints;
 
-use super::fixtures::{gpm, on_route, plain, run, shortcut, sorted, Counts};
+use super::fixtures::{
+    gpm, on_route, parity, plain, run, self_loops, shortcut, sorted, Counts, SELECTORS,
+};
 use super::with_forced_gpm;
 
 fn expect(rows: &[&[Value]]) -> Vec<Vec<Value>> {
@@ -175,10 +177,71 @@ fn relationship_variable_binds_path_relationships_in_order() {
 fn unreachable_pair_gives_no_row_and_optional_gives_null() {
     let g = plain(3, &[(0, 1), (2, 1)]);
     let q = "MATCH (a {id: 0}), (b {id: 2}) MATCH p = shortestPath((a)-[*]->(b)) RETURN p";
-    assert!(on_route(&g, q).is_empty());
+    let (rows, counts) = run(&g, q);
+    assert!(counts.route_runs > 0, "expected the BFS route for {q}");
+    // Degree-weighted bidir picks `b` (0 incoming edges) first and proves
+    // unreachability without expanding `a`'s outgoing edges.
+    assert_eq!(counts.expands, 0);
+    assert!(rows.is_empty());
     let q = "MATCH (a {id: 0}), (b {id: 2}) \
              OPTIONAL MATCH p = shortestPath((a)-[*]->(b)) RETURN p";
-    assert_eq!(on_route(&g, q), vec![vec![Null]]);
+    let (rows, counts) = run(&g, q);
+    assert!(counts.route_runs > 0, "expected the BFS route for {q}");
+    assert_eq!(rows, vec![vec![Null]]);
+}
+
+#[test]
+fn degree_weighted_bidir_expands_leaf_instead_of_hub() {
+    // Hub node 0 has 100 outgoing edges (none reaching 101); leaf node 101 has
+    // 1 incoming edge from 102 (unreachable from 0). Degree-weighted bidir
+    // expands from 101's tiny incoming frontier (1 edge) instead of 0's 100.
+    let mut edges: Vec<(usize, usize)> = (1..=100).map(|i| (0, i)).collect();
+    edges.push((102, 101));
+    let g = plain(103, &edges);
+    let q = "MATCH (a {id: 0}), (b {id: 101}) MATCH p = shortestPath((a)-[*1..5]->(b)) RETURN p";
+    let (rows, counts) = run(&g, q);
+    assert!(counts.route_runs > 0);
+    assert!(rows.is_empty());
+    assert!(
+        counts.expands < 10,
+        "expected leaf-side expansion (<10 edges), got {}",
+        counts.expands
+    );
+}
+
+#[test]
+fn one_hop_qpp_with_inner_predicates_routes_and_matches_gpm() {
+    let g = Graph::default();
+    exec_autocommit(
+        &g,
+        "CREATE (a:User {id: 1, age: 30}),
+                (b:User {id: 2, age: 15}),
+                (c:User {id: 3, age: 25}),
+                (d:User {id: 4, age: 40}),
+                (e:User {id: 5, age: 10}),
+                (a)-[:FOLLOWS]->(b)-[:FOLLOWS]->(d),
+                (a)-[:FOLLOWS]->(c)-[:FOLLOWS]->(d),
+                (a)-[:FOLLOWS]->(e)-[:FOLLOWS]->(c)",
+    )
+    .unwrap();
+    // Shortest path 1->2->4 is blocked because node 2 has age=15 (fails u.age > 20
+    // on the second hop's head); shortest valid path is 1->3->4.
+    let queries = [
+        "MATCH p = SHORTEST 1 (a:User {id: 1}) ((u:User WHERE u.age > 20)-[:FOLLOWS]->(v:User)){1,5} (b:User {id: 4}) \
+         RETURN [n IN nodes(p) | n.id], [n IN u | n.id], [n IN v | n.id]",
+        "MATCH p = ALL SHORTEST (a:User {id: 1}) ((u:User WHERE u.age > 20)-[:FOLLOWS]->(v:User)){1,5} (b:User {id: 4}) \
+         RETURN [n IN nodes(p) | n.id], [n IN u | n.id], [n IN v | n.id]",
+        // Zero-length lower bound with same start/end: 0 iterations does not check inner head/tail.
+        "MATCH p = SHORTEST 1 (a:User {id: 2}) ((u:User WHERE u.age > 20)-[:FOLLOWS]->(v:User)){0,3} (b:User {id: 2}) \
+         RETURN length(p), [n IN u | n.id], [n IN v | n.id]",
+        // Start node fails inner head predicate when min=1 -> no match.
+        "MATCH p = SHORTEST 1 (a:User {id: 2}) ((u:User WHERE u.age > 20)-[:FOLLOWS]->(v:User)){1,3} (b:User {id: 4}) \
+         RETURN p",
+    ];
+    for q in queries {
+        let counts = parity(&g, q);
+        assert!(counts.route_runs > 0, "expected shortest_route for {q}");
+    }
 }
 
 /// 0→1→3 and 0→2→3.
@@ -410,6 +473,47 @@ fn where_predicate_with_subquery_local_variable_still_filters() {
              WHERE EXISTS { MATCH (z:A) WHERE length(p) = 3 } \
              RETURN [n IN nodes(p) | n.id]";
     assert_eq!(on_route(&g, q), expect(&[&[ints(&[0, 1, 2, 3])]]));
+}
+
+/// The end node's inline `WHERE` over the relationship list rides the
+/// route's path filter, where GPM checks it at every arrival: the
+/// self-loop shape answers `len = 1` for every selector, and exactly what
+/// the forced GPM enumeration answers (an all-shortest selector keeps
+/// every one-hop self-loop).
+#[test]
+fn end_node_where_over_the_relationship_list_matches_gpm() {
+    for s in SELECTORS {
+        let loops = 3;
+        let g = self_loops(loops);
+        let q = format!(
+            "MATCH p = {}(m:M)-[bs:B]->*(m WHERE size(bs) = 1){} \
+             RETURN size(bs) AS len",
+            s.open, s.close
+        );
+        let want = |rows: usize| {
+            let one: &[Value] = &[Int(1)];
+            expect(&vec![one; rows])
+        };
+        assert_eq!(on_route(&g, &q), want(if s.all { loops } else { 1 }), "{q}");
+        assert_eq!(gpm(&g, &q), want(if s.all { loops } else { 1 }), "{q}");
+    }
+}
+
+/// The end node's inline `WHERE` can demand a trail longer than the BFS
+/// shortest: the predicate-filtered walk answers at the first length that
+/// satisfies it (`size(bs) = loops` over self-loops: every shorter trail
+/// fails), never the closed-trail length a plain search would return.
+#[test]
+fn end_node_where_for_a_longer_trail_walks_ascending_lengths() {
+    for loops in [2, 3] {
+        let g = self_loops(loops);
+        let q = format!(
+            "MATCH p = SHORTEST 1 (m:M)-[bs:B]->*(m WHERE size(bs) = {loops}) \
+             RETURN size(bs) AS len"
+        );
+        assert_eq!(on_route(&g, &q), expect(&[&[Int(loops as i64)]]), "{q}");
+        assert_eq!(gpm(&g, &q), expect(&[&[Int(loops as i64)]]), "{q}");
+    }
 }
 
 /// `ALL SHORTEST` stops at the shortest SATISFYING length: when a longer
@@ -682,5 +786,51 @@ fn a_full_cap_stops_the_route_search_mid_row() {
         "a full cap must stop the search: {} expands vs eager {}",
         counts.expands,
         full_counts.expands
+    );
+}
+
+#[test]
+fn multi_row_unwind_reuses_and_promotes_hoisted_bfs_scratch() {
+    // 10-node graph with multiple directed paths of varying lengths (including
+    // shortcuts and dead-end branches) so every UNWIND row exercises `bidir`.
+    let rels: Vec<(usize, usize, &str)> = vec![
+        (0, 1, "R"),
+        (1, 2, "R"),
+        (2, 3, "R"),
+        (3, 4, "R"),
+        (4, 5, "R"),
+        (5, 6, "R"),
+        (6, 7, "R"),
+        (7, 8, "R"),
+        (8, 9, "R"),
+        (0, 3, "R"),
+        (2, 6, "R"),
+        (4, 8, "R"),
+        (1, 5, "R"),
+        (3, 7, "R"),
+    ];
+    let g = build(&[&[][..]; 10], &rels).graph;
+    let q = "UNWIND [[0, 6], [1, 7], [2, 8], [0, 9], [3, 9], [1, 8]] AS pair \
+             MATCH (a {id: pair[0]}), (b {id: pair[1]}) \
+             MATCH p = SHORTEST 1 (a)-[:R*]->(b) \
+             RETURN pair[0], pair[1], length(p)";
+
+    let _ = crate::shortest::take_bfs_scratch_stats();
+    let got = on_route(&g, q);
+    let (reuses, dense_promotions, dense_resets) = crate::shortest::take_bfs_scratch_stats();
+
+    assert_eq!(got, gpm(&g, q), "route must match GPM walker on every row");
+    assert_eq!(got.len(), 6);
+    assert!(
+        reuses > 0,
+        "expected hoisted BfsScratch reuse across rows, got {reuses}"
+    );
+    assert_eq!(
+        dense_promotions, 1,
+        "expected exactly one dense promotion for the clause"
+    );
+    assert!(
+        dense_resets > 0,
+        "expected O(1) dense generation resets across rows, got {dense_resets}"
     );
 }

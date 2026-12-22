@@ -60,16 +60,12 @@ factor (the data set has one size — the report records neither).
 
 ## Timeout policy
 
-r02 is minutes-scale: **213.8 s** first execution in the lane (release,
-2026-11-02 landing run; a 4 m 33 s earlier probe figure included the
-probe's process start and store open), Neo4j's blog states ~100 ms for
-the equivalent shape. The lane therefore defaults to its OWN per-entry
-timeout — the lane's own `Lane::default_timeout` resolves 600 s for
-ukrailway, ~2.8x the measured r02 — never the scale-factor-scaled
-default: the workload has no scale factor to scale it with,
-and the 10 s graph-benchmark-ldbc default would fail the ratchet on day one. A timeout is
-still a ratchet failure for an `ok` entry: the bound is generous, not
-absent. r03 is milliseconds-scale in-lane (~4 ms first, ~3 ms median —
+r02 ran minutes-scale when the lane landed (**213.8 s** first execution, release, 2026-11-02; a 4 m 33 s
+earlier probe figure included the probe's process start and store open); since the GPM walk refactor it runs in
+about 0.65 s (Neo4j's blog states ~100 ms for the equivalent shape). The lane defaults to its OWN flat per-entry
+timeout, `Lane::default_timeout` = 30 s, never the scale-factor-scaled default: the workload has no scale factor
+to scale it with, and the 10 s graph-benchmark-ldbc default leaves a slow runner no headroom. A timeout is
+still a ratchet failure for an `ok` entry: the bound is generous, not absent. r03 is milliseconds-scale in-lane (~4 ms first, ~3 ms median —
 the ANY SHORTEST walk anchors on the name index); the landing run's
 peak RSS was 1.80 GB.
 
@@ -87,7 +83,7 @@ answer.
 ## How to run
 
 ```bash
-cargo run --release -p relate-query-latency -- corpus --workload ukrailway
+cargo run --release -p relate-query-latency -- corpus ukrailway
 # the gated test (fetches the data set on first use, then imports it):
 RELATE_QUERY_LATENCY=1 cargo test --profile corpus -p relate-query-latency --test corpus ukrailway
 ```

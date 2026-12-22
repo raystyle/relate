@@ -31,6 +31,7 @@ func main() {
 		fmt.Println("gql_status:", e.GQLStatus)
 		fmt.Println("stage:", e.Stage)
 		fmt.Println("retryable:", e.Retryable)
+		fmt.Println("kind:", e.Kind)
 	}
 
 	// A call that fails reports the same typed error through its own out-param.

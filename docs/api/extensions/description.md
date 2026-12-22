@@ -52,8 +52,9 @@ tag's commit and the asset's SHA256 in a per-user trust store, and a
 moved tag refuses without an explicit re-approval.
 
 The host ships with zero installed extensions: every unknown name fails
-closed with the pinned discovery error naming the first-party install
-path, and nothing is ever fetched (ADR-0429 §7). The first real content has
+closed with the pinned discovery error naming the two discovery verbs —
+the channel listing and the install act — and claiming no availability
+(ADR-0429 §7, ADR-0840). The first real content has
 landed with the importer extraction (ADR-0431 §11): `fs-to-graph` and
 `git-to-graph` are first-party extension crates — the directory-tree
 walker and the checkout-history reader as MCP stdio children, their sources

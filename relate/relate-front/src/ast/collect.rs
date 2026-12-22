@@ -1,33 +1,30 @@
 //! The generic AST collectors every pass builds on: the variable and
-//! pattern collectors, the output-column naming rule, the SEARCH
-//! score-variable and distance-metric lookups, the shared expression-scope
-//! check pair (`check_expr_vars_defined`/`check_name_defined`), the
-//! scope-aware expression walker (`walk_expr_scoped`) and the UNION-chain
+//! pattern collectors, the SEARCH score-variable and distance-metric
+//! lookups, the shared expression-scope check pair
+//! (`check_expr_vars_defined`/`check_name_defined`), the scope-aware
+//! expression walker (`walk_expr_scoped`) and the UNION-chain
 //! enumeration. They live below `validate`, `call_scope`,
 //! `local_callables` and `lower` (all of which consume them downward) so
-//! none of them owns another's helper. Aggregation-specific vocabulary
-//! (`contains_aggregation`, the alias table) lives in [`crate::agg`]
-//! instead, beside the names it tests.
+//! none of them owns another's helper. The projection-item naming rule
+//! the collectors feed lives in [`super::naming`]; aggregation-specific
+//! vocabulary (`contains_aggregation`, the alias table) lives in
+//! [`crate::agg`] instead, beside the names it tests.
 
+use relate_model::{HasSpan, Span, Spanned};
 use relate_names::SmallName;
 
-use crate::ident_hash::{IdentBuildHasher, IdentHashSet};
+use crate::ident_hash::IdentHashSet;
 
 use relate_error::EngineError;
-use relate_parser::{
-    Clause, Expr, InterpPart, LiteralValue, MatchClause, PatternElement, PatternPath, ReturnItem,
-    Statement, UnionPart,
-};
+use relate_parser::{Clause, Expr, ExprKind, InterpPart, MatchClause, PatternElement, PatternPath};
 
-use super::tree::{nesting_depth_error, walk_expr_with};
-use super::MAX_NESTING_DEPTH;
-use crate::show_columns::{catalog_output_names, is_catalog_clause};
+use super::tree::{walk_expr, walk_expr_with, SubqueryDescent};
 
 /// The pattern list a clause carries: `MATCH` and `CREATE` own a list,
 /// `MERGE` a single pattern. The one clause→pattern-list mapping — the shape
 /// rules and the traversal-bound scan read it instead of re-spelling the
 /// match.
-pub(crate) fn clause_patterns(clause: &Clause) -> Option<&[PatternPath]> {
+pub(crate) fn clause_patterns(clause: &Clause) -> Option<&[Spanned<PatternPath>]> {
     match clause {
         Clause::Match(mc) => Some(&mc.pattern),
         Clause::Create(cc) => Some(&cc.pattern),
@@ -40,11 +37,11 @@ pub(crate) fn clause_patterns(clause: &Clause) -> Option<&[PatternPath]> {
 /// `allShortestPaths()` expression, a pattern predicate, or a pattern
 /// comprehension. The one expression→pattern mapping the shape rules and
 /// the traversal-bound scan read instead of re-spelling the match.
-pub(crate) fn pattern_of_expr(expr: &Expr) -> Option<&PatternPath> {
-    match expr {
-        Expr::ShortestPath(shortest) => Some(&shortest.pattern),
-        Expr::PatternPredicate(predicate) => Some(&predicate.pattern),
-        Expr::PatternComprehension(comprehension) => Some(&comprehension.pattern),
+pub(crate) fn pattern_of_expr(expr: &Expr) -> Option<&Spanned<PatternPath>> {
+    match &expr.kind {
+        ExprKind::ShortestPath(shortest) => Some(&shortest.pattern),
+        ExprKind::PatternPredicate(predicate) => Some(&predicate.pattern),
+        ExprKind::PatternComprehension(comprehension) => Some(&comprehension.pattern),
         _ => None,
     }
 }
@@ -68,53 +65,18 @@ pub(crate) fn is_updating_clause(clause: &Clause) -> bool {
     )
 }
 
-pub(crate) fn effective_name(item: &ReturnItem) -> Option<SmallName> {
-    // The name arms hand the AST's already-classified `SmallName` straight
-    // to the scope sets (ADR-0509 §1's wired shape). The `source_text` arm
-    // is the one classification point here: an unaliased expression's
-    // column name is its verbatim source text, which the parser carries as
-    // text, not as a name — classified once, where it becomes a column.
-    if let Some(alias) = &item.alias {
-        Some(alias.clone())
-    } else if let Expr::Variable(v) = &item.expr {
-        Some(v.clone())
-    } else if let Expr::MapProjection(mp) = &item.expr {
-        // A map projection on a variable is a view of that variable and
-        // carries the variable's name (matching the executor's
-        // `Projection::output_name`), which is what a CALL subquery
-        // exports for the `RETURN n {.prop}` shape.
-        match &mp.expr {
-            Expr::Variable(v) => Some(v.clone()),
-            _ => source_text_name(item),
-        }
-    } else {
-        source_text_name(item)
-    }
-}
-
-/// An unaliased non-variable item's column name: its verbatim source text,
-/// classified (see [`effective_name`]).
-fn source_text_name(item: &ReturnItem) -> Option<SmallName> {
-    item.source_text.as_deref().map(SmallName::from_name)
-}
-
-/// CIP-224: the `SCORE AS <var>` variable a `<search clause>` optionally
-/// introduces, on top of its `<binding variable reference>` (already one of
-/// the MATCH clause's own pattern element variables, so already covered by
-/// `collect_pattern_element_vars`). Every "which variables does this MATCH
-/// clause bind" scope tracker in this module and in `call_scope` folds this
-/// in too, so a later WHERE/WITH/RETURN/ORDER BY can reference the score
-/// variable regardless of which side of SEARCH the WHERE was written on
-/// (Rule 6).
-pub(crate) fn search_score_var(mc: &MatchClause) -> Option<&SmallName> {
-    mc.search.as_ref()?.score_var.as_ref()
+/// The SEARCH score bindings a MATCH introduces in addition to its pattern names.
+pub(crate) fn search_score_vars(mc: &MatchClause) -> impl Iterator<Item = &SmallName> {
+    mc.search
+        .iter()
+        .flat_map(relate_parser::SearchClause::score_vars)
 }
 
 /// Collects every pattern variable name a single `PatternElement` brings
 /// into scope: a node's or relationship's own `variable`, or -- for a
 /// CIP-28 `Quantified` element -- every named element inside its operand
 /// (which become "group variables" in the enclosing scope) plus its own
-/// subpath variable, if any (CIP-28 Section 3.3). Used by every "which
+/// subpath variable, if any. Used by every "which
 /// variables does this MATCH/CREATE/MERGE pattern bind" scope-tracking
 /// check in this module so a group variable is visible to the rest of the
 /// query exactly like any other pattern variable.
@@ -122,7 +84,7 @@ pub(crate) fn collect_pattern_element_vars(
     elem: &PatternElement,
     out: &mut IdentHashSet<SmallName>,
 ) {
-    for_each_element_var(elem, &mut |name| {
+    for_each_element_var(elem, &mut |name, _| {
         out.insert(name.clone());
     });
 }
@@ -131,16 +93,19 @@ pub(crate) fn collect_pattern_element_vars(
 /// or relationship's own variable, or a quantified operand's variables plus
 /// its subpath variable). Both [`collect_pattern_element_vars`]'s set fold
 /// and [`pattern_vars`]'s ordered list consume it.
-fn for_each_element_var<'a>(elem: &'a PatternElement, visit: &mut impl FnMut(&'a SmallName)) {
+fn for_each_element_var<'a>(
+    elem: &'a PatternElement,
+    visit: &mut impl FnMut(&'a SmallName, Option<Span>),
+) {
     match elem {
         PatternElement::Node(np) => {
             if let Some(v) = &np.variable {
-                visit(v);
+                visit(v, np.variable_span.0);
             }
         }
         PatternElement::Relationship(rp) => {
             if let Some(v) = &rp.variable {
-                visit(v);
+                visit(v, rp.variable_span.0);
             }
         }
         PatternElement::Quantified(qpp) => {
@@ -148,7 +113,7 @@ fn for_each_element_var<'a>(elem: &'a PatternElement, visit: &mut impl FnMut(&'a
                 for_each_element_var(inner, visit);
             }
             if let Some(v) = &qpp.subpath_variable {
-                visit(v);
+                visit(v, qpp.body_span.0);
             }
         }
     }
@@ -185,54 +150,68 @@ pub(crate) fn distance_metric_arg_index(name: &str) -> Option<usize> {
 /// in the enclosing scope. Subquery bodies (`EXISTS`/`COUNT`/`COLLECT
 /// { … }`) are opaque leaves to the walker, as they were to the hand-rolled
 /// recursion.
+/// The reach-independent lexical-identity exclusions, one predicate: a
+/// dynamic property key (`n[<expr>]`) and the bare distance-metric
+/// keyword argument of `vector_distance`/`vector_norm` (see
+/// [`distance_metric_arg_index`]) both parse as variable references
+/// without *being* reads — every reach (the scope reach and the
+/// whole-tree mention reach) excludes them.
+pub(crate) fn lexical_identity_excluded(parent: &Expr, child: &Expr) -> bool {
+    match &parent.kind {
+        ExprKind::Property(p) => !std::ptr::eq(child, &p.expr),
+        ExprKind::FunctionCall(fc) => fc
+            .name
+            .with_str(distance_metric_arg_index)
+            .and_then(|metric| fc.args.get(metric))
+            .is_some_and(|a| std::ptr::eq(child, a)),
+        _ => false,
+    }
+}
+
 /// The edge filter of the scope-reach expression walk: whether a scope check
 /// descends from `parent` into `child` ([`collect_expr_variables`] and the
 /// post-projection subclause visibility rule both read the same reach, so a
 /// construct that binds its own variables cannot leak them as outer
 /// references).
 pub(crate) fn expr_child_reaches_scope(parent: &Expr, child: &Expr) -> bool {
-    match parent {
-        // A dynamic property key (`n[<expr>]`) is not descended into; the
-        // static value side always is.
-        Expr::Property(p) => std::ptr::eq(child, &p.expr),
-        // Skip the bare distance-metric keyword argument of
-        // `vector_distance`/`vector_norm` (see `distance_metric_arg_index`).
-        Expr::FunctionCall(fc) => match fc.name.with_str(distance_metric_arg_index) {
-            Some(metric) => fc.args.get(metric).is_none_or(|a| !std::ptr::eq(child, a)),
-            None => true,
-        },
-        Expr::Binary(_)
-        | Expr::Comparison(_)
-        | Expr::Unary(_)
-        | Expr::List(_)
-        | Expr::Paren(_)
-        | Expr::Subscript(_)
-        | Expr::In(_)
-        | Expr::IsNull(_)
-        | Expr::IsType(_)
-        | Expr::IsNormalized(_)
-        | Expr::ChronologicalCompare(_)
-        | Expr::StringMatch(_)
-        | Expr::Case(_)
-        | Expr::HasLabel(_)
-        | Expr::Map(_) => true,
+    if lexical_identity_excluded(parent, child) {
+        return false;
+    }
+    match &parent.kind {
+        // The property's value side and a call's non-metric arguments —
+        // the children the lexical-identity predicate did not exclude.
+        ExprKind::Property(_)
+        | ExprKind::FunctionCall(_)
+        | ExprKind::Binary(_)
+        | ExprKind::Comparison(_)
+        | ExprKind::Unary(_)
+        | ExprKind::List(_)
+        | ExprKind::PathConstruct(_)
+        | ExprKind::Paren(_)
+        | ExprKind::Subscript(_)
+        | ExprKind::In(_)
+        | ExprKind::IsNull(_)
+        | ExprKind::IsType(_)
+        | ExprKind::IsNormalized(_)
+        | ExprKind::ChronologicalCompare(_)
+        | ExprKind::StringMatch(_)
+        | ExprKind::Case(_)
+        | ExprKind::HasLabel(_)
+        | ExprKind::Map(_) => true,
         // CIP-261: embeds are full expressions and must be walked.
-        Expr::StringInterp(parts) => parts
+        ExprKind::StringInterp(parts) => parts
             .iter()
             .any(|part| matches!(part, InterpPart::Interp(e) if std::ptr::eq(child, e.as_ref()))),
-        // CIP-272: a map comprehension's source, key, and value expressions.
-        Expr::MapComprehension(mc) => {
-            std::ptr::eq(child, &mc.source_expr)
-                || std::ptr::eq(child, &mc.key_expr)
-                || std::ptr::eq(child, &mc.value_expr)
-        }
+        // CIP-272: only a map comprehension's source is in the enclosing
+        // scope; its key, value and WHERE sit under its own binders.
+        ExprKind::MapComprehension(mc) => std::ptr::eq(child, &mc.source_expr),
         _ => false,
     }
 }
 
 pub(crate) fn collect_expr_variables(expr: &Expr, vars: &mut IdentHashSet<SmallName>) {
     let mut visit = |node: &Expr| {
-        if let Expr::Variable(v) = node {
+        if let ExprKind::Variable(v) = &node.kind {
             vars.insert(v.clone());
         }
         Ok(())
@@ -241,59 +220,88 @@ pub(crate) fn collect_expr_variables(expr: &Expr, vars: &mut IdentHashSet<SmallN
     // Infallible here: the visitor never fails, and every caller runs after
     // the whole-tree depth cap, so the walker's own cap cannot fire on
     // these trees (the hand-rolled recursion would have overflowed instead).
-    let result = walk_expr_with(expr, &mut visit, enter_child);
+    let result = walk_expr_with(expr, &mut visit, enter_child, SubqueryDescent::Opaque);
     debug_assert!(
         result.is_ok(),
         "collect_expr_variables walked a tree that already passed the depth cap"
     );
 }
 
+/// Where `expr` first reads the variable `name` (ADR-0867): the span of the
+/// reference a scope rejection is about, over the same reach as
+/// [`collect_expr_variables`]. `None` when it never reads it, or the node is
+/// unspanned.
+pub(crate) fn variable_reference_span(expr: &Expr, name: &SmallName) -> Option<relate_model::Span> {
+    let mut found = None;
+    let mut visit = |node: &Expr| {
+        if found.is_none() {
+            if let ExprKind::Variable(v) = &node.kind {
+                if v == name {
+                    found = node.span;
+                }
+            }
+        }
+        Ok(())
+    };
+    let result = walk_expr_with(
+        expr,
+        &mut visit,
+        expr_child_reaches_scope,
+        SubqueryDescent::Opaque,
+    );
+    debug_assert!(
+        result.is_ok(),
+        "variable_reference_span walked a tree that already passed the depth cap"
+    );
+    found
+}
+
+/// Whether an expression reads the outer variable `name` — the
+/// whole-tree reach over the one find-in-expression scaffolding
+/// ([`crate::ast::tree::expr_contains`] with `SubqueryDescent::Enter`,
+/// the lexical-identity exclusions kept, everything else entered):
+/// subquery bodies (`EXISTS`/`COUNT`/`COLLECT { … }`) and comprehension
+/// and quantifier bodies are walked, because a body can *read* an
+/// enclosing variable (a correlated reference) — the score-half
+/// classification of a searching MATCH's outer WHERE needs exactly that
+/// question answered (ADR-0678's split: a score read inside a
+/// correlated body still makes the conjunct a post-filter, or the
+/// pattern-side probe evaluates it with no score binding at all).
+///
+/// A body where a binder of the same name is local is *not* a read: the
+/// scope table ([`scoped::shadows_in_child`], the one binder table every
+/// scoped pass shares) skips the edges inside the binder's scope, while
+/// the source list and a `reduce` initializer — evaluated outside it —
+/// are still visited. A bare map-projection selector (`n{s}`) reads the
+/// name without an expression edge (it is `s: s`), unlike the property
+/// selector `n{.s}` and the value of an explicit `n{s: …}` entry.
+pub(crate) fn expr_mentions_variable(expr: &Expr, name: &SmallName) -> bool {
+    crate::ast::tree::expr_contains(
+        expr,
+        |parent, child| {
+            !lexical_identity_excluded(parent, child)
+                && !scoped::shadows_in_child(parent, child, name)
+        },
+        |node| match &node.kind {
+            ExprKind::Variable(v) => v == name,
+            ExprKind::MapProjection(p) => p.items.iter().any(
+                |item| matches!(item, relate_parser::MapProjectionItem::Variable(v) if v == name),
+            ),
+            _ => false,
+        },
+        crate::ast::tree::SubqueryDescent::Enter,
+    )
+}
+
 /// Bind every variable a pattern introduces into `bound`: each path's own
 /// variable, then its elements' node/relationship variables. Shared by the
 /// MATCH/CREATE/MERGE arms of the scope walkers in [`crate::validate`].
-pub(crate) fn bind_pattern_vars(patterns: &[PatternPath], bound: &mut IdentHashSet<SmallName>) {
+pub(crate) fn bind_pattern_vars(
+    patterns: &[Spanned<PatternPath>],
+    bound: &mut IdentHashSet<SmallName>,
+) {
     for name in pattern_vars(patterns) {
         bound.insert(name.clone());
-    }
-}
-
-/// The one node-variable walker: `visit` runs on every node element's
-/// variable name — node element variables only, not relationship or path
-/// variables (the executor's `create_or_bind_node` reuses only
-/// `Value::Node` bindings, so a relationship or path variable does not
-/// prove a name is an existing node: `MATCH ()-[r:X]->() CREATE (r)-[:Y]->()`
-/// creates a new label-less node) — borrowed from the pattern, descending
-/// into quantified operands. Both node-scope folds — the set the default
-/// validation walk threads and safe mode's scope walker — ride it, so the
-/// node-name enumeration exists once.
-fn for_each_node_var<'a>(element: &'a PatternElement, visit: &mut impl FnMut(&'a SmallName)) {
-    match element {
-        PatternElement::Node(node) => {
-            if let Some(name) = &node.variable {
-                visit(name);
-            }
-        }
-        PatternElement::Relationship(_) => {}
-        PatternElement::Quantified(quantified) => {
-            for inner in &quantified.elements {
-                for_each_node_var(inner, visit);
-            }
-        }
-    }
-}
-
-/// The node-variable fold of a pattern list: every node element variable,
-/// borrowed from the pattern, handed to `visit` — the spelling a
-/// scope-carrying walk uses when it threads node-ness clause by clause, so
-/// no per-pattern table lands in the lowering path.
-fn bind_pattern_node_name_refs<'a>(
-    patterns: &'a [PatternPath],
-    visit: &mut impl FnMut(&'a SmallName),
-) {
-    for path in patterns {
-        for elem in &path.elements {
-            for_each_node_var(elem, visit);
-        }
     }
 }
 
@@ -301,70 +309,219 @@ fn bind_pattern_node_name_refs<'a>(
 /// own variable first, then its elements' variables (quantified operands
 /// and subpath variables included). The one enumeration both
 /// [`bind_pattern_vars`] and call_scope's checked binder consume.
-pub(crate) fn pattern_vars(patterns: &[PatternPath]) -> Vec<&SmallName> {
+pub(crate) fn pattern_vars(patterns: &[Spanned<PatternPath>]) -> Vec<&SmallName> {
+    pattern_var_decls(patterns)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// [`pattern_vars`] with where each name was written (ADR-0867): the
+/// enumeration a located scope rejection reads. A path's own name carries
+/// the path's start; an unspanned (synthesized) declaration carries `None`.
+pub(crate) fn pattern_var_decls(
+    patterns: &[Spanned<PatternPath>],
+) -> Vec<(&SmallName, Option<relate_model::Span>)> {
     let mut out = Vec::new();
     for path in patterns {
-        out.extend(path.path_names());
+        out.extend(path.path_names().map(|name| (name, path.span())));
         for elem in &path.elements {
-            for_each_element_var(elem, &mut |name| out.push(name));
+            for_each_element_var(elem, &mut |name, at| out.push((name, at)));
         }
     }
     out
+}
+
+/// Every predicate `WHERE` a pattern carries, borrowed from the pattern
+/// and handed to `visit` — a path's trailing `WHERE`, each node and
+/// relationship element's own, and each quantified group's (descending
+/// into its nested elements) — stopping at the first refusal. The one
+/// enumeration the boolean-position rules read (the front battery's and
+/// the scope-ordered pass's), so the element-predicate positions cannot
+/// drift between the two.
+pub(crate) fn for_each_pattern_where(
+    patterns: &[Spanned<PatternPath>],
+    visit: &mut impl FnMut(&Expr) -> Result<(), EngineError>,
+) -> Result<(), EngineError> {
+    fn element_wheres(
+        element: &PatternElement,
+        visit: &mut impl FnMut(&Expr) -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        let where_expr = match element {
+            PatternElement::Node(node) => node.where_expr.as_ref(),
+            PatternElement::Relationship(rel) => rel.where_expr.as_ref(),
+            PatternElement::Quantified(quantified) => {
+                if let Some(where_expr) = quantified.where_expr.as_ref() {
+                    visit(where_expr)?;
+                }
+                for inner in &quantified.elements {
+                    element_wheres(inner, visit)?;
+                }
+                return Ok(());
+            }
+        };
+        if let Some(where_expr) = where_expr {
+            visit(where_expr)?;
+        }
+        Ok(())
+    }
+    for path in patterns {
+        if let Some(where_expr) = path.where_expr.as_ref() {
+            visit(where_expr)?;
+        }
+        for elem in &path.elements {
+            element_wheres(elem, visit)?;
+        }
+    }
+    Ok(())
+}
+
+/// The expression-local binder names of one root, derived from the one
+/// per-node binder table ([`scoped::binder_names_of`]) — a quantifier's,
+/// a list or map comprehension's, `reduce`/`allReduce`'s and a pattern
+/// comprehension's names, whatever the table knows. A reference to one
+/// inside the binder's body reads the bound element, not any
+/// clause-scope binding of the same name, so a scoped pass treats it as
+/// undecided — the shadowing rule that keeps the quantifier gap (the
+/// scoped passes' deliberate under-approximation) from becoming an
+/// over-rejection. The set is collected per root (a name a sibling
+/// position still references outside the binder's body loses its
+/// rejection there too — the same under-approximation, the safe
+/// direction); both scoped passes collect it — the typed builtin
+/// arguments' ([`crate::validate::static_args`]) and the boolean
+/// positions' ([`crate::validate::boolean_scope`]) — so the shadowing
+/// cannot drift between them.
+pub(crate) fn binder_names(expr: &Expr) -> Result<IdentHashSet<SmallName>, EngineError> {
+    let mut names = IdentHashSet::default();
+    walk_expr(expr, &mut |expr| {
+        if let Some(binders) = scoped::binder_names_of(expr) {
+            names.extend(binders.into_iter().cloned());
+        }
+        Ok(())
+    })?;
+    Ok(names)
+}
+
+/// The name-set view the canonical scope checks read: a plain set of
+/// in-scope names, or a scope carrier whose entry presence IS its name
+/// set (the constraints walk's `ExprScope`) — one spelling of every
+/// definedness check over either shape.
+pub(crate) trait NameSet {
+    fn contains_name(&self, name: &SmallName) -> bool;
+}
+
+impl NameSet for IdentHashSet<SmallName> {
+    fn contains_name(&self, name: &SmallName) -> bool {
+        self.contains(name)
+    }
+}
+
+/// The mutable half of [`NameSet`]: a fresh-declaration binding surface.
+/// A plain set inserts; a carrier inserts the entry while preserving any
+/// classification the name already carries (undecided for a fresh one),
+/// so the shared binding-shape helpers walk either shape. A clause that
+/// *rebinds* a potentially shadowed name to an unconstrained value (such
+/// as procedure `YIELD` outputs) uses the carrier's explicit rebind method
+/// (e.g. `ExprScope::rebind_untyped`) instead of `bind_name`.
+pub(crate) trait NameBinding: NameSet {
+    fn bind_name(&mut self, name: SmallName);
+
+    fn bind_names(&mut self, names: impl IntoIterator<Item = SmallName>) {
+        for name in names {
+            self.bind_name(name);
+        }
+    }
+}
+
+impl NameBinding for IdentHashSet<SmallName> {
+    fn bind_name(&mut self, name: SmallName) {
+        self.insert(name);
+    }
 }
 
 /// Check that every variable `expr` references is in `scope`; the first
 /// offender raises the canonical `UndefinedVariable` error. The one
 /// expression-scope check: [`crate::validate::expressions`] uses it at every
 /// expression position and [`crate::call_scope`] uses it for its strict
-/// Rule 4/5 clause checks.
+/// undefined-variable clause checks. The check rides the scope-aware
+/// walker ([`walk_expr_scoped`]), so a comprehension's, quantifier's or
+/// `reduce`'s binders shadow their own bodies (`{k : v IN m | k : v}`,
+/// `[x IN n.list | x + q]`) exactly as the planner resolves them, while
+/// every other read — the sources included — must be in scope. Every
+/// operand of a boolean connective is resolved — including the operand
+/// the lowering's constant fold later discards (`x OR true`,
+/// `x AND false`): the reference engine (2026.11) reports the unbound
+/// name at compile time instead of skipping the dead side.
 pub(crate) fn check_expr_vars_defined(
     expr: &Expr,
-    scope: &IdentHashSet<SmallName>,
+    scope: &impl NameSet,
 ) -> Result<(), EngineError> {
-    let mut vars = IdentHashSet::default();
-    walk_expr_with(
-        expr,
-        &mut |node: &Expr| {
-            if let Expr::Variable(v) = node {
-                vars.insert(v.clone());
-            }
-            Ok(())
-        },
-        |parent, child| {
-            expr_child_reaches_scope(parent, child) && !is_dead_boolean_operand(parent, child)
-        },
-    )?;
-    check_names_allowed(&vars, |v| scope.contains(v))
+    let mut visitor = DefinedNamesVisitor {
+        binders: BinderStack::default(),
+        vars: IdentHashSet::default(),
+        first_read: Default::default(),
+    };
+    walk_expr_scoped(expr, &mut visitor)?;
+    check_names_allowed_at(&visitor.vars, &visitor.first_read, |v| {
+        scope.contains_name(v)
+    })
 }
 
-/// Whether `child` is the unreachable operand of `parent` under the
-/// reference engine's `x OR true` / `x AND false` rewrite. That rewriter
-/// runs before variable resolution, so the dead side's variables are never
-/// resolved (`MiscAcceptance` "IN predicate with undefined variable is
-/// accepted when it can be rewritten away").
-fn is_dead_boolean_operand(parent: &Expr, child: &Expr) -> bool {
-    let Expr::Binary(binary) = parent else {
-        return false;
-    };
-    let constant = match binary.op {
-        "OR" => true,
-        "AND" => false,
-        _ => return false,
-    };
-    let is_constant =
-        |e: &Expr| matches!(e, Expr::Literal(LiteralValue::Bool(v)) if *v == constant);
-    if is_constant(&binary.right) {
-        std::ptr::eq(child, &binary.left)
-    } else if is_constant(&binary.left) {
-        std::ptr::eq(child, &binary.right)
-    } else {
-        false
+/// The scope check's [`ScopedExprVisitor`]: an `enter_expr` variable is
+/// an outer reference unless a binder opened where it sits shadows it
+/// (the walker's one binder table), and everything else is no policy of
+/// this check — pattern-edge names keep their own validators, and a
+/// subquery body is the caller's scope model, never this expression's.
+/// A map projection's bare-variable selector is a read of the
+/// surrounding scope, so it is collected here with the same shadowing —
+/// never through the walker's `read_name` event, which also fires for
+/// pattern-comprehension pattern variables before their binders open.
+struct DefinedNamesVisitor {
+    binders: BinderStack,
+    vars: IdentHashSet<SmallName>,
+    /// Where each variable was first read (ADR-0867), for the rejection.
+    first_read: crate::ident_hash::IdentHashMap<SmallName, Span>,
+}
+
+impl ScopedExprVisitor for DefinedNamesVisitor {
+    fn enter_expr(&mut self, expr: &Expr) -> Result<(), EngineError> {
+        match &expr.kind {
+            ExprKind::Variable(v) => {
+                if !self.binders.shadows(v) {
+                    self.vars.insert(v.clone());
+                    if let Some(at) = expr.span {
+                        self.first_read.entry(v.clone()).or_insert(at);
+                    }
+                }
+            }
+            ExprKind::MapProjection(projection) => {
+                for item in &projection.items {
+                    if let relate_parser::MapProjectionItem::Variable(name) = item {
+                        if !self.binders.shadows(name) {
+                            self.vars.insert(name.clone());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn bind_name(&mut self, name: &SmallName) -> Result<(), EngineError> {
+        self.binders.bind(name);
+        Ok(())
+    }
+
+    fn unbind_name(&mut self) -> Result<(), EngineError> {
+        self.binders.unbind();
+        Ok(())
     }
 }
 
 /// Whether a pattern is relationship-bearing: a `Relationship` element, or
 /// a `Quantified` element (which always wraps a relationship-bearing body —
-/// CIP-28 Rule 3, which the parser already enforces). The one test every
+/// the parser already enforces that). The one test every
 /// "is this a single-node pattern" gate consults.
 pub(crate) fn has_relationship(pattern: &PatternPath) -> bool {
     pattern.elements.iter().any(|e| {
@@ -380,7 +537,7 @@ pub(crate) fn has_relationship(pattern: &PatternPath) -> bool {
 /// satisfy `allowed`, else [`EngineError::undefined_variable`] naming the
 /// sorted-first offender.
 pub(crate) fn check_pattern_vars_allowed(
-    patterns: &[PatternPath],
+    patterns: &[Spanned<PatternPath>],
     allowed: impl Fn(&SmallName) -> bool,
 ) -> Result<(), EngineError> {
     let mut vars = IdentHashSet::default();
@@ -393,9 +550,9 @@ pub(crate) fn check_pattern_vars_allowed(
 /// item's target) rather than an expression to walk.
 pub(crate) fn check_name_defined(
     name: &SmallName,
-    scope: &IdentHashSet<SmallName>,
+    scope: &impl NameSet,
 ) -> Result<(), EngineError> {
-    if scope.contains(name) {
+    if scope.contains_name(name) {
         return Ok(());
     }
     Err(name.with_str(EngineError::undefined_variable))
@@ -410,13 +567,26 @@ pub(crate) fn check_names_allowed(
     names: &IdentHashSet<SmallName>,
     allowed: impl Fn(&SmallName) -> bool,
 ) -> Result<(), EngineError> {
+    check_names_allowed_at(names, &Default::default(), allowed)
+}
+
+/// [`check_names_allowed`] with where each name was first read: the
+/// rejection is located at the offender's read when the caller knows it
+/// (ADR-0867).
+pub(crate) fn check_names_allowed_at(
+    names: &IdentHashSet<SmallName>,
+    spans: &crate::ident_hash::IdentHashMap<SmallName, Span>,
+    allowed: impl Fn(&SmallName) -> bool,
+) -> Result<(), EngineError> {
     // `SmallName`'s `Ord` is name-text order, so the sorted-first offender
     // is the lexicographically smallest name text (ADR-0505 §4).
     let mut sorted: Vec<&SmallName> = names.iter().collect();
     sorted.sort();
     for name in sorted {
         if !allowed(name) {
-            return Err(name.with_str(EngineError::undefined_variable));
+            return Err(name
+                .with_str(EngineError::undefined_variable)
+                .located(spans.get(name).copied()));
         }
     }
     Ok(())
@@ -433,545 +603,63 @@ pub(crate) fn interp_embeds(parts: &[InterpPart]) -> impl Iterator<Item = &Expr>
     })
 }
 
-/// Every arm of a statement's UNION chain, with the `all` flag of the link
-/// that attached it (`UNION ALL` vs plain `UNION`), in source order — the
-/// head statement itself is not an arm. `link` is the head statement's own
-/// `union` edge ([`crate::ast::StmtRef::union`] for a walked statement,
-/// `Statement::union` for one in hand); `None` yields no arms. The one
-/// canonical enumeration of a UNION chain for the validate battery, the
-/// lowering's parts fold and [`crate::call_scope`].
-pub(crate) fn union_arms<'a>(
-    link: Option<&'a UnionPart>,
-) -> impl Iterator<Item = (&'a Statement, bool)> + 'a {
-    let mut link = link;
-    std::iter::from_fn(move || {
-        let part = link?;
-        let arm = (&part.statement, part.all);
-        link = part.statement.union.as_deref();
-        Some(arm)
-    })
-}
-
-/// One statement plus every statement of its `UNION` chain, in order: the
-/// chain cursor spelled once for the walkers that must visit a whole
-/// chain (`once(stmt)` then [`union_arms`]' own traversal).
-pub(crate) fn union_chain(stmt: &Statement) -> impl Iterator<Item = &Statement> {
-    std::iter::once(stmt).chain(union_arms(stmt.union.as_deref()).map(|(arm, _)| arm))
-}
-
-/// The end of a statement's `NEXT` chain — its true terminal stage (CIP-213),
-/// not its own first stage. This is the front's spelling of the cursor; the
-/// parser has a private twin beside its `call_projects` screening (the two
-/// should converge onto one `Statement`-level method — tracked with the
-/// parser-side consolidation ticket).
-pub(crate) fn tail_stage(mut stmt: &Statement) -> &Statement {
-    while let Some(next) = &stmt.next {
-        stmt = next.as_ref();
-    }
-    stmt
-}
-
-/// The column names a WITH/RETURN item list projects: a `*` item passes
-/// the incoming scope through, every other item contributes its
-/// [`effective_name`]. The one project-items-to-names skeleton: both
-/// projection arms of [`crate::output_vars`]'s
-/// `local_stage_output_vars`, [`crate::validate::search`]'s WITH arm (a WITH
-/// replaces the scope), and the WITH arm of [`clause_introduced_names`]
-/// (introduction is exactly projection over an empty incoming scope).
-pub(crate) fn projected_names(
-    items: &[ReturnItem],
-    bound: &IdentHashSet<SmallName>,
-) -> IdentHashSet<SmallName> {
-    // Pre-sized (ADR-0505 §4): a `*` passes at most `bound.len()` names
-    // through and every other item contributes at most one name.
-    let mut out =
-        IdentHashSet::with_capacity_and_hasher(bound.len() + items.len(), IdentBuildHasher);
-    for item in items {
-        if item.all {
-            out.extend(bound.iter().cloned());
-            continue;
-        }
-        if let Some(name) = effective_name(item) {
-            out.insert(name);
-        }
-    }
-    out
-}
-
-/// The **node-safe** names a projection carries forward: only a bare
-/// variable that is already node-safe keeps node-ness (under its alias, if
-/// any), and a `*` item passes the whole scope through. Any other projected
-/// expression yields a value the executor will not reuse as an existing node
-/// (`create_or_bind_node` reuses only `Value::Node` bindings), so a
-/// `WITH o` over a may-be-null `OPTIONAL MATCH` binding does not make `o`
-/// node-safe. Safe mode's label-less-write guardrail and the default
-/// validation walk both thread it instead of [`projected_names`].
-pub(crate) fn projected_node_scope(
-    items: &[ReturnItem],
-    bound: &IdentHashSet<SmallName>,
-) -> IdentHashSet<SmallName> {
-    // Pre-sized (ADR-0505 §4): same bound as [`projected_names`] — a `*`
-    // passes at most the incoming scope through, each other item at most
-    // one name. The fold clones the AST's `SmallName`s — no text render,
-    // no re-classification (ADR-0509 §1).
-    let mut out =
-        IdentHashSet::with_capacity_and_hasher(bound.len() + items.len(), IdentBuildHasher);
-    for item in items {
-        if item.all {
-            out.extend(bound.iter().cloned());
-        } else if let Expr::Variable(name) = &item.expr {
-            if bound.contains(name) {
-                out.insert(item.alias.clone().unwrap_or_else(|| name.clone()));
-            }
-        }
-    }
-    out
-}
-
-/// The **node-safe** names a clause introduces: the pattern node variables of
-/// `MATCH`/`CREATE`/`MERGE` only. `UNWIND`/`LOAD CSV` aliases, procedure
-/// `YIELD`s and catalog columns bind values the executor will not reuse as a
-/// node, so they are not node-safe (safe mode's label-less-write guardrail).
-pub(crate) fn clause_node_names(clause: &Clause) -> IdentHashSet<SmallName> {
-    let mut names = IdentHashSet::default();
-    bind_node_name_refs(clause, &mut names);
-    names
-}
-
-/// The per-clause node-name fold: the canonical per-clause node-name fact,
-/// into a caller's set (a `SmallName` clone per name — no text render).
-/// [`clause_node_names`] is the fresh-set form (safe mode's scope walker);
-/// a scope-carrying validation walk rides this form directly, so no
-/// per-clause table lands in the lowering path.
-pub(crate) fn bind_node_name_refs(clause: &Clause, out: &mut IdentHashSet<SmallName>) {
-    let patterns: &[PatternPath] = match clause {
-        Clause::Match(mc) => &mc.pattern,
-        Clause::Create(cc) => &cc.pattern,
-        Clause::Merge(mc) => std::slice::from_ref(&mc.pattern),
-        _ => return,
-    };
-    bind_pattern_node_name_refs(patterns, &mut |name| {
-        out.insert(name.clone());
-    });
-}
-
-/// Names a single clause *introduces* into its body's scope, as one set:
-/// pattern variables (plus a SEARCH clause's SCORE variable) for
-/// MATCH/CREATE/MERGE, the alias for UNWIND/LOAD CSV, the alias-resolved
-/// YIELD names for a procedure call, and the catalog columns for the
-/// SHOW/TERMINATE family. The canonical per-clause introduction fact: the
-/// composed-SHOW `WHERE` check, [`crate::validate::search`]'s Rule 5 scope
-/// walk and `validate::expressions`'s catalog arm all derive from it.
-/// `call_scope` derives every arm except its catalog arm, which iterates
-/// [`crate::show_columns::catalog_output_columns`] directly — its ordered
-/// `Vec` fixes the shadow-error order, which this set-typed fold cannot.
-/// Consumers that
-/// need *more* than introduction — a WITH replaces the scope (a projection,
-/// [`crate::validate::search`]'s Rule 5 walk) and a `CALL { }` body's
-/// exports depend on the enclosing scope — spell those arms themselves.
-pub(crate) fn clause_introduced_names(clause: &Clause) -> IdentHashSet<SmallName> {
-    let mut names = IdentHashSet::default();
-    match clause {
-        Clause::Match(mc) => {
-            bind_pattern_vars(&mc.pattern, &mut names);
-            if let Some(sv) = search_score_var(mc) {
-                names.insert(sv.clone());
-            }
-        }
-        Clause::With(wc) => {
-            names = projected_names(&wc.items, &IdentHashSet::default());
-        }
-        Clause::Unwind(uw) => {
-            names.insert(uw.alias.clone());
-        }
-        Clause::LoadCSV(lc) => {
-            names.insert(lc.alias.clone());
-        }
-        Clause::Create(cc) => {
-            bind_pattern_vars(&cc.pattern, &mut names);
-        }
-        Clause::Merge(mc) => {
-            bind_pattern_vars(std::slice::from_ref(&mc.pattern), &mut names);
-        }
-        Clause::CallProcedure(cp) => {
-            names.extend(cp.yields.effective_names());
-        }
-        clause if is_catalog_clause(clause) => {
-            names.extend(catalog_output_names(clause));
-        }
-        _ => {}
-    }
-    names
-}
-
-/// The scope-aware expression visit: the consumer owns what a *read* and a
-/// *binder* mean for its rule — which reads count, what a binder shadows,
-/// how a nested statement's own scope is modeled — while this module owns
-/// the one table of which construct binds which name and where each scope
-/// begins and ends. The scope-tracking validators implement the visit and
-/// ride [`walk_expr_scoped`] instead of re-listing the expression child
-/// edges beside the walker family (ADR-0513's 42I58 collector is the
-/// first consumer).
-pub(crate) trait ScopedExprVisitor {
-    /// Pre-order visit of an expression node. An `Err` stops the whole
-    /// walk and propagates.
-    fn enter_expr(&mut self, expr: &Expr) -> Result<(), EngineError>;
-    /// A name read outside expression position: a pattern variable of a
-    /// pattern predicate, `shortestPath()` or pattern comprehension, or a
-    /// map projection's bare variable selector.
-    fn read_name(&mut self, name: &SmallName) -> Result<(), EngineError>;
-    /// One binder's scope begins: the name is in scope until the matching
-    /// [`unbind_name`](Self::unbind_name).
-    fn bind_name(&mut self, name: &SmallName) -> Result<(), EngineError>;
-    /// The most recently bound, still-open scope ends. The event stream is
-    /// well-nested: this is always the youngest open binder.
-    fn unbind_name(&mut self) -> Result<(), EngineError>;
-    /// An `EXISTS`/`COUNT`/`COLLECT { … }` body. The consumer owns the
-    /// statement-level scope model; the walker does not descend further.
-    fn subquery_body(&mut self, statement: &Statement) -> Result<(), EngineError>;
-}
-
-/// Walk one expression with [`ScopedExprVisitor`] semantics: every
-/// expression child edge the plain expression walker reaches, plus the
-/// scope-introducing constructs' binder events — a comprehension's binders
-/// scope their WHERE and projection (the list is outside), a map
-/// comprehension's key/value binders scope theirs, `reduce`/`allReduce`
-/// scope their body (and `allReduce`'s predicate), a quantifier's binder
-/// scopes its predicate, and a pattern comprehension's pattern names are
-/// read and then bound around its WHERE and projection. A subquery body is
-/// handed to [`subquery_body`](ScopedExprVisitor::subquery_body) instead
-/// of being descended. Three edges are deliberately not reads of an
-/// entity, so they are not walked: the distance-metric keyword argument of
-/// `vector_distance`/`vector_norm` (the one
-/// [`distance_metric_arg_index`] table every variable reach consults), a
-/// property's dynamic-key expression, and `hasLabel`'s label expression.
-/// A pattern predicate's and `shortestPath()`'s embedded expressions are
-/// likewise the pattern walk's own reach — only their pattern variables
-/// are read here. Nesting is capped at [`MAX_NESTING_DEPTH`] from the
-/// walk's root with the one shared
-/// [`nesting_depth_error`](super::tree::nesting_depth_error); a nested
-/// statement's clause roots each start a fresh walk, so a body's
-/// expressions restart the count exactly as the per-expression walks
-/// always did.
-pub(crate) fn walk_expr_scoped(
-    expr: &Expr,
-    visitor: &mut dyn ScopedExprVisitor,
+/// The one VALUE-binding admission rule, the shared half of every gate: a
+/// name may bind once per statement (`seen`) and once per clause
+/// (`clause_names`) — a second binding is the authored
+/// `VariableAlreadyBinding`. [`bind_new_value_names`] folds it for the
+/// gates whose per-binding work is a check; the type pass's typed
+/// admission reads the predicate inside its two-phase loop (its kind
+/// commit waits for the clause's end, so same-clause bindings stay
+/// invisible to each other's classification).
+pub(crate) fn admit_value_binding(
+    name: &SmallName,
+    seen: &IdentHashSet<SmallName>,
+    clause_names: &mut IdentHashSet<SmallName>,
 ) -> Result<(), EngineError> {
-    walk_expr_scoped_at(expr, 0, visitor)
+    if seen.contains(name) || !clause_names.insert(name.clone()) {
+        return Err(name.with_str(EngineError::duplicate_variable));
+    }
+    Ok(())
 }
 
-fn walk_expr_scoped_at(
-    expr: &Expr,
-    depth: usize,
-    visitor: &mut dyn ScopedExprVisitor,
-) -> Result<(), EngineError> {
-    use relate_parser::MapProjectionItem;
-    if depth > MAX_NESTING_DEPTH {
-        return Err(nesting_depth_error());
+/// The one VALUE-binding admission fold: [`admit_value_binding`]'s rule
+/// statement-wide, each binding's own expression checked against the
+/// pre-clause scope (`seen`, extended per clause, so a same-clause
+/// binding is invisible to its siblings — the one per-binding check,
+/// inlined here because every caller runs it; the admission predicate
+/// itself stays the one gate in [`admit_value_binding`]). Returns every
+/// admitted name for the caller's own stickiness bookkeeping; the
+/// per-walk scope types stay the callers' business.
+pub(crate) fn bind_new_value_names<'a>(
+    defs: impl IntoIterator<Item = &'a relate_parser::ValueClause>,
+    seen: &mut IdentHashSet<SmallName>,
+) -> Result<IdentHashSet<SmallName>, EngineError> {
+    let mut consts = IdentHashSet::default();
+    for vc in defs {
+        let mut clause_names = IdentHashSet::default();
+        for binding in &vc.bindings {
+            check_expr_vars_defined(&binding.expr, seen)?;
+            admit_value_binding(&binding.name, seen, &mut clause_names)?;
+        }
+        // `consts` is exactly the union of the per-clause admitted names —
+        // derived, never a second per-binding insert.
+        consts.extend(clause_names.iter().cloned());
+        seen.extend(clause_names.iter().cloned());
     }
-    visitor.enter_expr(expr)?;
-    match expr {
-        Expr::Literal(_)
-        | Expr::Variable(_)
-        | Expr::Parameter(_)
-        | Expr::CountStar
-        | Expr::Star
-        | Expr::OptionValuePlaceholder => Ok(()),
-        Expr::StringInterp(parts) => {
-            for part in parts {
-                if let InterpPart::Interp(embed) = part {
-                    walk_expr_scoped_at(embed, depth + 1, visitor)?;
-                }
-            }
-            Ok(())
-        }
-        // The projection's base and key/value selectors are ordinary
-        // expression children; a bare `Variable` selector pulls a
-        // same-named variable from the surrounding scope, so it is a read
-        // of that variable.
-        Expr::MapProjection(projection) => {
-            walk_expr_scoped_at(&projection.expr, depth + 1, visitor)?;
-            for item in &projection.items {
-                match item {
-                    MapProjectionItem::Variable(name) => visitor.read_name(name),
-                    MapProjectionItem::KeyValue(_, value) => {
-                        walk_expr_scoped_at(value, depth + 1, visitor)
-                    }
-                    MapProjectionItem::AllProperties | MapProjectionItem::Property(_) => Ok(()),
-                }?;
-            }
-            Ok(())
-        }
-        // The list is outside the binder's scope; the WHERE and the
-        // projection are inside it.
-        Expr::ListComprehension(comprehension) => {
-            walk_expr_scoped_at(&comprehension.list_expr, depth + 1, visitor)?;
-            visitor.bind_name(&comprehension.variable)?;
-            if let Some(where_expr) = &comprehension.where_expr {
-                walk_expr_scoped_at(where_expr, depth + 1, visitor)?;
-            }
-            if let Some(map_expr) = &comprehension.map_expr {
-                walk_expr_scoped_at(map_expr, depth + 1, visitor)?;
-            }
-            visitor.unbind_name()
-        }
-        Expr::MapComprehension(comprehension) => {
-            walk_expr_scoped_at(&comprehension.source_expr, depth + 1, visitor)?;
-            let binds = 1 + usize::from(comprehension.key_var.is_some());
-            if let Some(key_var) = &comprehension.key_var {
-                visitor.bind_name(key_var)?;
-            }
-            visitor.bind_name(&comprehension.value_var)?;
-            if let Some(where_expr) = &comprehension.where_expr {
-                walk_expr_scoped_at(where_expr, depth + 1, visitor)?;
-            }
-            walk_expr_scoped_at(&comprehension.key_expr, depth + 1, visitor)?;
-            walk_expr_scoped_at(&comprehension.value_expr, depth + 1, visitor)?;
-            for _ in 0..binds {
-                visitor.unbind_name()?;
-            }
-            Ok(())
-        }
-        // The init and the list are outside the binders' scope; the body
-        // (and `allReduce`'s predicate) are inside it.
-        Expr::Reduce(reduce) => {
-            walk_expr_scoped_at(&reduce.init_expr, depth + 1, visitor)?;
-            walk_expr_scoped_at(&reduce.list_expr, depth + 1, visitor)?;
-            visitor.bind_name(&reduce.accumulator)?;
-            visitor.bind_name(&reduce.variable)?;
-            walk_expr_scoped_at(&reduce.expression, depth + 1, visitor)?;
-            visitor.unbind_name()?;
-            visitor.unbind_name()
-        }
-        Expr::AllReduce(reduce) => {
-            walk_expr_scoped_at(&reduce.init_expr, depth + 1, visitor)?;
-            walk_expr_scoped_at(&reduce.list_expr, depth + 1, visitor)?;
-            visitor.bind_name(&reduce.accumulator)?;
-            visitor.bind_name(&reduce.variable)?;
-            walk_expr_scoped_at(&reduce.expression, depth + 1, visitor)?;
-            walk_expr_scoped_at(&reduce.predicate, depth + 1, visitor)?;
-            visitor.unbind_name()?;
-            visitor.unbind_name()
-        }
-        Expr::Quantifier(quantifier) => {
-            walk_expr_scoped_at(&quantifier.list, depth + 1, visitor)?;
-            visitor.bind_name(&quantifier.variable)?;
-            if let Some(predicate) = &quantifier.predicate {
-                walk_expr_scoped_at(predicate, depth + 1, visitor)?;
-            }
-            visitor.unbind_name()
-        }
-        // A pattern variable that is already bound is a reference, not a
-        // fresh binding; the pattern's own names then shadow its WHERE and
-        // projection. The pattern's embedded expressions are the pattern
-        // walk's own reach, exactly as the scope-aware check pair treats
-        // them.
-        Expr::PatternComprehension(comprehension) => {
-            let names = pattern_vars(std::slice::from_ref(&comprehension.pattern));
-            for name in &names {
-                visitor.read_name(name)?;
-            }
-            for name in &names {
-                visitor.bind_name(name)?;
-            }
-            if let Some(where_expr) = &comprehension.where_expr {
-                walk_expr_scoped_at(where_expr, depth + 1, visitor)?;
-            }
-            walk_expr_scoped_at(&comprehension.map_expr, depth + 1, visitor)?;
-            for _ in &names {
-                visitor.unbind_name()?;
-            }
-            Ok(())
-        }
-        Expr::PatternPredicate(predicate) => {
-            for name in pattern_vars(std::slice::from_ref(&predicate.pattern)) {
-                visitor.read_name(name)?;
-            }
-            Ok(())
-        }
-        Expr::ShortestPath(shortest) => {
-            for name in pattern_vars(std::slice::from_ref(&shortest.pattern)) {
-                visitor.read_name(name)?;
-            }
-            Ok(())
-        }
-        // A subquery body reads the enclosing scope: a name it mentions is
-        // the outer entity, exactly as a `MATCH` on it inside the subquery
-        // would be. The body's own scope model is the visitor's.
-        Expr::ExistsSubquery(subquery) => visitor.subquery_body(&subquery.statement),
-        Expr::CountSubquery(subquery) => visitor.subquery_body(&subquery.statement),
-        Expr::CollectSubquery(subquery) => visitor.subquery_body(&subquery.statement),
-        Expr::List(items) => {
-            for item in items {
-                walk_expr_scoped_at(item, depth + 1, visitor)?;
-            }
-            Ok(())
-        }
-        Expr::Map(pairs) => {
-            for pair in pairs {
-                walk_expr_scoped_at(&pair.value, depth + 1, visitor)?;
-            }
-            Ok(())
-        }
-        // The dynamic-key form's key expression is not a read of an entity.
-        Expr::Property(access) => walk_expr_scoped_at(&access.expr, depth + 1, visitor),
-        Expr::FunctionCall(call) => {
-            let skip = call.name.with_str(distance_metric_arg_index);
-            for (index, arg) in call.args.iter().enumerate() {
-                if skip != Some(index) {
-                    walk_expr_scoped_at(arg, depth + 1, visitor)?;
-                }
-            }
-            Ok(())
-        }
-        Expr::Binary(binary) => {
-            walk_expr_scoped_at(&binary.left, depth + 1, visitor)?;
-            walk_expr_scoped_at(&binary.right, depth + 1, visitor)
-        }
-        Expr::Unary(unary) => walk_expr_scoped_at(&unary.expr, depth + 1, visitor),
-        Expr::Comparison(comparison) => {
-            walk_expr_scoped_at(&comparison.left, depth + 1, visitor)?;
-            walk_expr_scoped_at(&comparison.right, depth + 1, visitor)
-        }
-        Expr::In(in_expr) => {
-            walk_expr_scoped_at(&in_expr.expr, depth + 1, visitor)?;
-            walk_expr_scoped_at(&in_expr.list, depth + 1, visitor)
-        }
-        Expr::IsNull(check) => walk_expr_scoped_at(&check.expr, depth + 1, visitor),
-        Expr::IsType(check) => walk_expr_scoped_at(&check.expr, depth + 1, visitor),
-        Expr::IsNormalized(check) => walk_expr_scoped_at(&check.expr, depth + 1, visitor),
-        Expr::ChronologicalCompare(comparison) => {
-            walk_expr_scoped_at(&comparison.left, depth + 1, visitor)?;
-            walk_expr_scoped_at(&comparison.right, depth + 1, visitor)
-        }
-        Expr::StringMatch(match_expr) => {
-            walk_expr_scoped_at(&match_expr.left, depth + 1, visitor)?;
-            walk_expr_scoped_at(&match_expr.right, depth + 1, visitor)
-        }
-        Expr::Case(case) => {
-            for when in &case.whens {
-                walk_expr_scoped_at(&when.condition, depth + 1, visitor)?;
-                walk_expr_scoped_at(&when.result, depth + 1, visitor)?;
-            }
-            if let Some(else_expr) = &case.else_expr {
-                walk_expr_scoped_at(else_expr, depth + 1, visitor)?;
-            }
-            Ok(())
-        }
-        Expr::Subscript(subscript) => {
-            walk_expr_scoped_at(&subscript.expr, depth + 1, visitor)?;
-            if let Some(index) = &subscript.index {
-                walk_expr_scoped_at(index, depth + 1, visitor)?;
-            }
-            if let Some(from) = &subscript.from {
-                walk_expr_scoped_at(from, depth + 1, visitor)?;
-            }
-            if let Some(to) = &subscript.to {
-                walk_expr_scoped_at(to, depth + 1, visitor)?;
-            }
-            Ok(())
-        }
-        // The label expression is the dynamic-label half's own walk; only
-        // the base expression is a read here.
-        Expr::HasLabel(has_label) => walk_expr_scoped_at(&has_label.expr, depth + 1, visitor),
-        Expr::Paren(inner) => walk_expr_scoped_at(inner, depth + 1, visitor),
-    }
+    Ok(consts)
 }
+
+mod chain;
+mod projection;
+mod scoped;
+
+pub(crate) use chain::{
+    stage_chain, union_arms, union_chain, union_links, walk_statement_scoped, StagePos, UnionKind,
+};
+pub(crate) use projection::{
+    clause_introduced_names, clause_node_names, project_with, projected_names, projected_node_scope,
+};
+pub(crate) use scoped::{walk_expr_scoped, BinderStack, ScopedExprVisitor};
 
 #[cfg(test)]
-mod tests {
-    use super::super::tree::tests::return_expr_of;
-    use super::*;
-    use crate::agg::contains_aggregation;
-
-    #[test]
-    fn collect_expr_variables_matches_historical_reach() {
-        // The walker-based collector must visit exactly the node set the
-        // hand-rolled recursion did.
-        let collected = |query: &str| {
-            let e = return_expr_of(query);
-            let mut vars = IdentHashSet::default();
-            collect_expr_variables(&e, &mut vars);
-            vars
-        };
-        // Plain combinators are descended into.
-        let vars = collected("RETURN a.prop + (b IN [c]) AND CASE WHEN d THEN e ELSE f END");
-        for v in ["a", "b", "c", "d", "e", "f"] {
-            assert!(vars.contains(&SmallName::from(v)), "missing `{v}`");
-        }
-        // Scope-introducing constructs are NOT descended into at all — not
-        // even their list expressions (historical semantics).
-        let vars = collected("RETURN [x IN n.list | x + q]");
-        assert!(vars.is_empty(), "comprehension leaked: {vars:?}");
-        let vars = collected("RETURN reduce(s = i, y IN m.list | s + y)");
-        assert!(vars.is_empty(), "reduce leaked: {vars:?}");
-        // CIP-214: the bare distance-metric keyword is not a variable.
-        let vars = collected("RETURN vector_distance(v1, v2, EUCLIDEAN)");
-        assert!(vars.contains(&SmallName::from("v1")) && vars.contains(&SmallName::from("v2")));
-        assert!(
-            !vars.contains(&SmallName::from("EUCLIDEAN")),
-            "metric keyword collected"
-        );
-        // A dynamic property KEY (`n[<expr>]`) is not descended into; the
-        // value side is. (Only SET/REMOVE targets parse key_expr, so build
-        // the node directly.)
-        let e = Expr::Property(Box::new(relate_parser::PropertyAccess {
-            expr: Expr::Variable(SmallName::from_name("n")),
-            property: SmallName::from_name(""),
-            key_expr: Some(Expr::Variable(SmallName::from_name("k"))),
-        }));
-        let mut vars = IdentHashSet::default();
-        collect_expr_variables(&e, &mut vars);
-        assert!(vars.contains(&SmallName::from("n")));
-        assert!(
-            !vars.contains(&SmallName::from("k")),
-            "dynamic property key collected"
-        );
-    }
-
-    #[test]
-    fn contains_aggregation_matches_historical_reach() {
-        // The walker-based check must look through exactly the combinators
-        // the hand-rolled recursion did: function args, binary/unary/
-        // comparison operands, parens, property values — and nothing else.
-        assert!(contains_aggregation(&return_expr_of("RETURN count(*)")));
-        assert!(contains_aggregation(&return_expr_of("RETURN 1 + count(*)")));
-        assert!(contains_aggregation(&return_expr_of(
-            "RETURN abs((sum(x)))"
-        )));
-        assert!(contains_aggregation(&return_expr_of(
-            "RETURN n.p < max(m.q)"
-        )));
-        // Aggregates inside a list literal, CASE arm, IN operand or
-        // comprehension are NOT "contained" (historical verdict); a
-        // subscript/slice *index or bound* is not walked either, but the
-        // postfix *base* is.
-        assert!(!contains_aggregation(&return_expr_of("RETURN [count(*)]")));
-        assert!(!contains_aggregation(&return_expr_of(
-            "RETURN CASE WHEN true THEN count(*) ELSE 0 END"
-        )));
-        assert!(!contains_aggregation(&return_expr_of("RETURN n[count(*)]")));
-        assert!(!contains_aggregation(&return_expr_of(
-            "RETURN 1 IN [count(*)]"
-        )));
-        assert!(!contains_aggregation(&return_expr_of(
-            "RETURN [x IN [1] | count(*)]"
-        )));
-        // Aggregates in the postfix base of a subscript or slice ARE
-        // "contained" (the walker descends into the base, not the
-        // index/bounds).
-        assert!(contains_aggregation(&return_expr_of(
-            "RETURN collect(x)[..1]"
-        )));
-        assert!(contains_aggregation(&return_expr_of(
-            "RETURN collect(x)[0]"
-        )));
-        // Nor one hiding in a dynamic property key.
-        let e = Expr::Property(Box::new(relate_parser::PropertyAccess {
-            expr: Expr::Variable(SmallName::from_name("n")),
-            property: SmallName::from_name(""),
-            key_expr: Some(Expr::CountStar),
-        }));
-        assert!(!contains_aggregation(&e));
-    }
-}
+pub(crate) mod tests;

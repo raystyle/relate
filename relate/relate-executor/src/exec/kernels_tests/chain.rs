@@ -7,9 +7,8 @@ use std::collections::BTreeMap;
 
 use relate_core::Value;
 
-use super::super::kernels::{take_kernel_engagements, with_kernels_disabled};
 use super::super::test_support::{exec_autocommit, try_exec_cypher_params, Builder};
-use super::{differential, families};
+use super::{differential, differential_with, families, ExpectedEngagement};
 
 /// The chain family: the corridor walk with predicates at both ends, a
 /// mid predicate, undirected hops, a named rel, and a parameter bound.
@@ -20,7 +19,7 @@ fn chain_matches_the_row_path() {
         &g,
         "MATCH (a:Alpha)-[:R]->(b:Beta)-[:S]->(g:Gamma) \
          WHERE a.k >= 1 AND g.name CONTAINS 'o' RETURN a.k AS ak, g.name AS gn LIMIT 99",
-        true,
+        ExpectedEngagement::Engaged,
     );
     // a1 -> b1 -> {one, two}, a2 -> b2 -> two, a3 -> b1 -> {one, two}:
     // five trails.
@@ -32,7 +31,7 @@ fn chain_matches_the_row_path() {
         &g,
         "MATCH (a:Alpha)-[r:R]-(b:Beta)-[:S]-(g:Gamma) WHERE b.k > 15 \
          RETURN a.k AS ak, g.name AS gn LIMIT 99",
-        true,
+        ExpectedEngagement::Engaged,
     );
     assert_eq!(
         undirected.rows,
@@ -41,24 +40,11 @@ fn chain_matches_the_row_path() {
 
     // A parameter bound evaluates once per clause, not per row.
     let params = BTreeMap::from([("min".to_string(), Value::Int(2))]);
-    let kernaled = try_exec_cypher_params(
-        &g,
-        "MATCH (a:Alpha)-[:R]->(b:Beta)-[:S]->(g:Gamma) WHERE a.k >= $min \
-         RETURN a.k AS ak LIMIT 99",
-        &params,
-    )
-    .unwrap();
-    assert_eq!(take_kernel_engagements(), 1);
-    let per_row = with_kernels_disabled(|| {
-        try_exec_cypher_params(
-            &g,
-            "MATCH (a:Alpha)-[:R]->(b:Beta)-[:S]->(g:Gamma) WHERE a.k >= $min \
-             RETURN a.k AS ak LIMIT 99",
-            &params,
-        )
-    })
-    .unwrap();
-    assert_eq!(kernaled.rows, per_row.rows);
+    let cypher = "MATCH (a:Alpha)-[:R]->(b:Beta)-[:S]->(g:Gamma) WHERE a.k >= $min \
+                  RETURN a.k AS ak LIMIT 99";
+    differential_with(cypher, ExpectedEngagement::Engaged, || {
+        try_exec_cypher_params(&g, cypher, &params)
+    });
 }
 
 /// The chain's rel-uniqueness rule: two hops over the same type cannot
@@ -76,7 +62,7 @@ fn chain_keeps_the_different_relationships_rule() {
     let trails = differential(
         &g,
         "MATCH (x:X)-[:K]->(y:Y)-[:K]->(z:Z) RETURN x.k AS xk, z.k AS zk LIMIT 99",
-        true,
+        ExpectedEngagement::Engaged,
     );
     assert_eq!(trails.rows.len(), 4);
     // Two rels between one pair: both orderings of the undirected pair
@@ -85,7 +71,7 @@ fn chain_keeps_the_different_relationships_rule() {
     let both_ways = differential(
         &g,
         "MATCH (p:P)-[:Q]-(m:M)-[:Q]-(w:P) RETURN p.k AS pk LIMIT 99",
-        true,
+        ExpectedEngagement::Engaged,
     );
     assert_eq!(both_ways.rows.len(), 2);
     // One rel between the pair: no trail can take it twice — zero rows.
@@ -93,7 +79,7 @@ fn chain_keeps_the_different_relationships_rule() {
     let one_rel = differential(
         &g,
         "MATCH (s:S)-[:Q]-(n)-[:Q]-(w) RETURN s.k AS sk LIMIT 99",
-        true,
+        ExpectedEngagement::Engaged,
     );
     assert_eq!(one_rel.rows, Vec::<Vec<Value>>::new());
 }
@@ -126,14 +112,16 @@ fn the_chain_kernel_batches_past_one_chunk() {
     let trails = differential(
         &g,
         "MATCH (t:Tip)-[:PREV]->(b:Bulk)-[:TAIL]->(e:End) RETURN b.n AS bn LIMIT 999",
-        true,
+        ExpectedEngagement::Engaged,
     );
     assert_eq!(trails.rows.len(), 100);
 }
 
-/// The stellar pre-push suspects (blockers 9–11): the anonymous-binding
-/// shapes and the one-node side. Every verdict is a differential — the
-/// kernel path's rows exactly the per-row path's, engagement counted.
+/// The stellar pre-push suspects (blockers 9–11), the chain's share: the
+/// anonymous-binding shapes. Every verdict is a differential — the kernel
+/// path's rows exactly the per-row path's, engagement counted. The
+/// hub-star's anonymous-terminal shapes live in `hub_star.rs` and the
+/// matcher's declines in `gate.rs`.
 ///
 /// - **B11, rows (real bug, fixed):** a pattern that names no element
 ///   binds nothing, so the clause's output is one empty row per complete
@@ -144,16 +132,8 @@ fn the_chain_kernel_batches_past_one_chunk() {
 ///   named remainder. A fully anonymous chain with no labels at all keeps
 ///   the walker: its start is unmeasurable, so the cost gate's rank
 ///   sentinel declines it.
-/// - **B10, sides (real bug, declined):** a one-node pattern (zero hops)
-///   reached the cost gate, whose terminal estimate read an empty side —
-///   a reachable expect-panic. The matcher now declines the shape before
-///   engagement.
-/// - **B11, pair:** a fully anonymous pair shares no hub variable — the
-///   hub-star is defined by one — so it declines; the hub's own variable
-///   keeps the hub-star's projection non-empty by construction, and its
-///   zero-binding rows mode emits nothing off the binding counter.
 #[test]
-fn anonymous_and_degenerate_shapes_match_the_row_path() {
+fn anonymous_chain_shapes_match_the_row_path() {
     let g = families();
     // The fully anonymous chain with labels: the corridor's five trails,
     // each an empty binding — the shape that answered zero rows before
@@ -161,81 +141,42 @@ fn anonymous_and_degenerate_shapes_match_the_row_path() {
     let anonymous = differential(
         &g,
         "MATCH (:Alpha)-[:R]->(:Beta)-[:S]->(:Gamma) RETURN 1 AS one LIMIT 99",
-        true,
+        ExpectedEngagement::Engaged,
     );
     assert_eq!(anonymous.rows.len(), 5);
     assert_eq!(anonymous.rows[0], vec![Value::Int(1)]);
-    // The same shape with no labels: unmeasurable start, the cost gate's
-    // rank sentinel declines it — the walker's rows identical.
+    // The same shape with no labels and a bounded LIMIT: streaming IdVec
+    // AllNodesScan engages the morsel pipeline with bounded output rows.
     differential(
         &g,
         "MATCH ()-[:R]->()-[:S]->() RETURN 1 AS one LIMIT 99",
-        false,
+        ExpectedEngagement::Engaged,
     );
     // Partially anonymous: an anonymous mid, anonymous far ends — the
-    // named remainder is the projection. The far-ends shape keeps the
-    // walker: the planner leaves its unmeasurable anonymous end at the
-    // scan end, so the cost gate declines it — rows identical either way.
+    // named remainder is the projection. When an unlabeled start precedes a
+    // selective interior `:Beta`, the cost gate stays authoritative so the
+    // walker can start from `:Beta`.
     differential(
         &g,
         "MATCH (a:Alpha)-[:R]->()-[:S]->() RETURN a.k AS ak LIMIT 99",
-        true,
+        ExpectedEngagement::Engaged,
     );
     differential(
         &g,
         "MATCH ()-[:R]->(b:Beta)-[:S]->() RETURN b.k AS bk LIMIT 99",
-        false,
+        ExpectedEngagement::Declined,
     );
     differential(
         &g,
         "MATCH (a:Alpha)-[:R]->(b)-[:S]->(g:Gamma) RETURN a.k AS ak LIMIT 99",
-        true,
-    );
-    differential(
-        &g,
-        "MATCH (h:Hub)-[:A]->(), (h)-[:B]->(t:Tag) RETURN h.k AS hk, t.name AS tn LIMIT 99",
-        true,
+        ExpectedEngagement::Engaged,
     );
     // Existence over the fully anonymous chain: every complete binding
     // counts, none of them projects.
     let exists = differential(
         &g,
         "RETURN EXISTS { MATCH (:Alpha)-[:R]->(:Beta)-[:S]->(:Gamma) } AS hit",
-        true,
+        ExpectedEngagement::Engaged,
     );
     assert_eq!(exists.rows, vec![vec![Value::Bool(true)]]);
-
-    // A one-node pattern is not a side: declined at the matcher (0
-    // engagements), the walker's rows identical — both orderings, and the
-    // both-sides-one-node shape.
-    differential(
-        &g,
-        "MATCH (h:Hub), (h)-[:A]->(t:Tag) RETURN h.k AS hk, t.name AS tn LIMIT 99",
-        false,
-    );
-    differential(
-        &g,
-        "MATCH (h:Hub)-[:A]->(t:Tag), (h) RETURN h.k AS hk, t.name AS tn LIMIT 99",
-        false,
-    );
-    differential(
-        &g,
-        "MATCH (h:Hub {k: 5}), (h) RETURN h.k AS hk LIMIT 99",
-        false,
-    );
-    // A fully anonymous pair shares no hub variable: no hub-star.
-    differential(
-        &g,
-        "MATCH ()-[:A]->(), ()-[:B]->() RETURN 1 AS one LIMIT 99",
-        false,
-    );
-    // The hub-star's zero-binding rows mode: nothing emitted, off the
-    // binding counter rather than a column's emptiness.
-    let none = differential(
-        &g,
-        "MATCH (h:Hub)-[:A]->(t:Tag), (h)-[:B]->(u:Tag) WHERE t.name = 'zz' \
-         RETURN h.k AS hk LIMIT 99",
-        true,
-    );
-    assert_eq!(none.rows, Vec::<Vec<Value>>::new());
 }

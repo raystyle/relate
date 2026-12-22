@@ -4,8 +4,10 @@ The list is derived from `docs/api/python/examples/`, so a new example is
 picked up automatically — never a hand-maintained mirror.
 """
 
+import os
 import pathlib
 import runpy
+from unittest import mock
 
 import pytest
 
@@ -33,8 +35,9 @@ class TestDocumentedExample:
         ),
     )
     def test_example_runs(self, example):
-        """docs/api/python/examples/<file> runs end to end."""
-        import runpy
-        runpy.run_path(str(EXAMPLES_DIR / example), run_name="__main__")
+        """docs/api/python/examples/<file> runs end to end; an environment
+        variable it sets never leaks into later tests."""
+        with mock.patch.dict(os.environ):
+            runpy.run_path(str(EXAMPLES_DIR / example), run_name="__main__")
 
 

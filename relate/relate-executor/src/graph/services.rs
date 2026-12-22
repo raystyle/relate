@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use dashmap::DashMap;
-use relate_core::PreviewFeatures;
+use relate_core::{PreviewFeatures, PreviewSources};
 
 use crate::csv::CsvPolicy;
 use crate::pattern_engine::PatternEngine;
@@ -25,12 +25,18 @@ use super::{DatabasesCatalog, Graph, Procedure};
 /// the catalog and the `CALL` gate read it back through [`Graph::preview`].
 ///
 /// The members split into two kinds. The procedure registry, CSV policy,
-/// preview set and pattern-engine switch (ADR-0519) are configuration the
+/// preview set, advertised serving address (ADR-0729) and pattern-engine
+/// switch (ADR-0519) are configuration the
 /// store owns and a follower keeps across
 /// a reload. The databases catalog is durable state: a checkpoint restores
 /// it into the loaded graph's fresh bundle, so the follow reload installs
 /// it with [`Graph::install_databases_from`] before adopting the surviving
-/// bundle instead of letting that bundle's stale copy win.
+/// bundle instead of letting that bundle's stale copy win. A third member
+/// walks the line: the nested-evaluation budget is plain data in every
+/// build (never production configuration beyond its constant
+/// initializer, never reloaded by a follower), whose only writer is a
+/// `cfg(test)` setter — the budget-bomb seam, absent from every
+/// production build's write surface.
 #[derive(Debug)]
 pub(crate) struct StoreServices {
     /// Registered procedures (TCK / user). Store-level state (ADR-0116 §10).
@@ -38,9 +44,25 @@ pub(crate) struct StoreServices {
     /// LOAD CSV capability (ADR-0081). The policy is store-level
     /// (ADR-0116 §10), so it lives in the shared bundle.
     pub(crate) csv_policy: CsvPolicy,
-    /// The store's resolved preview set (ADR-0371, ADR-0378), installed at
-    /// open and on follow reload; read by the catalog and the `CALL` gate.
-    pub(crate) preview: PreviewFeatures,
+    /// The store's resolved preview sources (ADR-0371, ADR-0378,
+    /// ADR-0719), installed at open and carried on follow reload: the
+    /// three additive carriers, kept per-set so the provenance `SHOW
+    /// SETTINGS` reports stays answerable. The union every gate reads
+    /// derives in [`Graph::preview`], never stored beside its parts.
+    pub(crate) preview_sources: PreviewSources,
+    /// The store's resolved markdown exclusion list (ADR-0804): the
+    /// canonical `markdown.exclude` patterns of the markdown store
+    /// that declared them, installed at open (the one resolution the
+    /// whole session uses — the storage layer carries its own copy on
+    /// the sidecar) so `SHOW SETTINGS` reports the resolved list from
+    /// the same open that walked under it. Empty on every other store
+    /// and every store that declares none.
+    pub(crate) markdown_exclude: Vec<String>,
+    /// The address a serving surface advertises for the store (ADR-0729):
+    /// the bound `host:port` of the Bolt or HTTP listener the store is
+    /// opened for. `None` — the embedded engine, which listens nowhere —
+    /// makes `SHOW DATABASES` report a null `address`.
+    pub(crate) advertised_address: Option<String>,
     /// The store-level databases catalog (ADR-0276; ADR-0116 §8
     /// invariants): the three fixed
     /// namespaces' settings. One table for the whole store — per-graph
@@ -51,12 +73,24 @@ pub(crate) struct StoreServices {
     /// of the store enforces. `None` is the explicit opt-out; the default is
     /// [`crate::memory::EXPRESSION_BUDGET_BYTES`].
     pub(crate) expression_memory_limit: Option<u64>,
+    /// The shared memo live-bytes budget (ADR-0657) every statement of the
+    /// store enforces, in bytes (the open-time setting is whole MiB).
+    /// `0` disables the budgeted memo tables.
+    pub(crate) memo_budget_bytes: u64,
     /// The store's diagnostic pattern-engine switch (ADR-0519), resolved
     /// once at open from `RELATE_PATTERN_ENGINE` and read by the
     /// kernel rungs' routing. Configuration the store owns, like the
     /// preview set; the default [`PatternEngine::Auto`] is today's
     /// routing exactly.
     pub(crate) pattern_engine: PatternEngine,
+    /// The per-statement nested-evaluation budget (ADR-0395, 1 000 000
+    /// since ADR-0670) — plain data in every build, whose only
+    /// production initializer is the published constant; the only writer
+    /// is the `cfg(test)` `set_nested_eval_budget` (the budget bombs).
+    /// The no-knob rule holds by write-path: no production code reads
+    /// anything but the default, and no process-global or thread-local
+    /// channel exists.
+    pub(crate) nested_eval_budget: u64,
 }
 
 impl Default for StoreServices {
@@ -64,10 +98,16 @@ impl Default for StoreServices {
         Self {
             procedures: DashMap::default(),
             csv_policy: CsvPolicy::default(),
-            preview: PreviewFeatures::default(),
+            preview_sources: PreviewSources::default(),
+            markdown_exclude: Vec::new(),
+            advertised_address: None,
             databases: DatabasesCatalog::default(),
             expression_memory_limit: Some(crate::memory::EXPRESSION_BUDGET_BYTES),
+            memo_budget_bytes: crate::memory::memo_budget_bytes(
+                crate::memory::DEFAULT_MEMO_BUDGET_MIB,
+            ),
             pattern_engine: PatternEngine::Auto,
+            nested_eval_budget: crate::memory::NESTED_EVAL_BUDGET,
         }
     }
 }
@@ -94,6 +134,18 @@ impl Graph {
     #[doc(hidden)]
     pub fn configure_expression_memory_limit(&mut self, limit: Option<u64>) {
         self.services_mut().expression_memory_limit = limit;
+    }
+
+    /// Install the shared memo budget (ADR-0657), in whole MiB, before the
+    /// services bundle is shared. `0` disables the budgeted memo tables.
+    #[doc(hidden)]
+    pub fn configure_expression_memo_budget(&mut self, mib: u64) {
+        self.services_mut().memo_budget_bytes = crate::memory::memo_budget_bytes(mib);
+    }
+
+    /// The configured shared memo budget in bytes (ADR-0657).
+    pub(crate) fn memo_budget_bytes(&self) -> u64 {
+        self.services.memo_budget_bytes
     }
 
     /// The configured per-allocation expression cap (`None` = no cap).
@@ -130,11 +182,11 @@ impl Graph {
 
     /// Point this graph at the store-level service bundle of `other`
     /// (ADR-0116 §10), so every namespace of a store shares one procedure
-    /// registry, one LOAD CSV policy, one resolved preview set and one
-    /// databases catalog. Called when the store creates or swaps a
+    /// registry, one LOAD CSV policy, one resolved preview set, one advertised
+    /// address and one databases catalog. Called when the store creates or swaps a
     /// namespace slot, and by the follow reload (`follow::reload`). The
     /// bundle mixes configuration the store owns (procedure registry, CSV
-    /// policy, preview set) with durable state restored from a checkpoint
+    /// policy, preview set, advertised address) with durable state restored from a checkpoint
     /// (the databases catalog, ADR-0276), so a caller that loaded this graph
     /// from disk must first install its catalog into `other` with
     /// [`Graph::install_databases_from`]; a plain share replaces the loaded
@@ -173,18 +225,62 @@ impl Graph {
         &self.services.csv_policy
     }
 
-    /// Install the store's resolved preview set (ADR-0371, ADR-0378) on the
-    /// one bundle; same pre-share contract as [`Graph::configure_load_csv`].
+    /// Install the store's resolved preview sources (ADR-0371,
+    /// ADR-0378, ADR-0719) on the one bundle; same pre-share contract
+    /// as [`Graph::configure_load_csv`]. The parts are the stored
+    /// fact; the union derives in [`Graph::preview`].
     #[doc(hidden)]
-    pub fn configure_preview(&mut self, preview: PreviewFeatures) {
-        self.services_mut().preview = preview;
+    pub fn configure_preview(&mut self, sources: PreviewSources) {
+        self.services_mut().preview_sources = sources;
+    }
+
+    /// Install the address a serving surface advertises (ADR-0729) on the
+    /// one bundle; same pre-share contract as [`Graph::configure_preview`].
+    #[doc(hidden)]
+    pub fn configure_advertised_address(&mut self, address: Option<String>) {
+        self.services_mut().advertised_address = address;
+    }
+
+    /// The store's advertised serving address (ADR-0729); `None` when the
+    /// store is embedded and no surface serves it.
+    pub(crate) fn advertised_address(&self) -> Option<&str> {
+        self.services.advertised_address.as_deref()
     }
 
     /// The store-level preview set (ADR-0371, ADR-0378) the `SHOW
-    /// PROCEDURES` catalog and the `CALL` gate read.
+    /// PROCEDURES` catalog and the `CALL` gate read — the sources'
+    /// derived union.
     #[doc(hidden)]
     pub fn preview(&self) -> PreviewFeatures {
-        self.services.preview
+        self.services.preview_sources.union()
+    }
+
+    /// The store's resolved preview sources (ADR-0719 decision 6) —
+    /// the parts behind the derived union, for the provenance `SHOW
+    /// SETTINGS` reports.
+    pub(crate) fn preview_sources(&self) -> PreviewSources {
+        self.services.preview_sources
+    }
+
+    /// Install the store's resolved markdown exclusion list (ADR-0804)
+    /// on the one bundle; same pre-share contract as
+    /// [`Graph::configure_preview`]. The facade installs it on the
+    /// markdown store whose open resolved it — never on a store whose
+    /// codec leaves the declaration inert.
+    #[doc(hidden)]
+    pub fn configure_markdown_exclude(&mut self, patterns: Vec<String>) {
+        self.services_mut().markdown_exclude = patterns;
+    }
+
+    /// The store's resolved markdown exclusion list (ADR-0804) — the
+    /// `SHOW SETTINGS` row's value; empty when the store declared none
+    /// (or is not a markdown store, where the key is inert). The
+    /// facade's follow path reads the open's frozen resolution here
+    /// (the surviving bundle's copy) so a gap reload walks under the
+    /// session's set.
+    #[doc(hidden)]
+    pub fn markdown_exclude(&self) -> &[String] {
+        &self.services.markdown_exclude
     }
 
     /// Install the store's resolved pattern-engine switch (ADR-0519) on
@@ -197,6 +293,20 @@ impl Graph {
     #[doc(hidden)]
     pub fn configure_pattern_engine(&mut self, engine: PatternEngine) {
         self.services_mut().pattern_engine = engine;
+    }
+
+    /// The store's nested-evaluation budget (ADR-0395/ADR-0670) — the
+    /// field's contract is stated once, at the field.
+    pub(crate) fn nested_eval_budget(&self) -> u64 {
+        self.services.nested_eval_budget
+    }
+
+    /// The budget field's only writer (`cfg(test)` only): the budget
+    /// bombs lower their own store's budget. See the field's contract
+    /// for the no-knob rule it preserves.
+    #[cfg(test)]
+    pub(crate) fn set_nested_eval_budget(&mut self, budget: u64) {
+        self.services_mut().nested_eval_budget = budget;
     }
 
     /// The store-level pattern-engine switch (ADR-0519) the kernel

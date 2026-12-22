@@ -3,7 +3,9 @@
 Command-kind extensions: userland commands that install as packages and
 mount as `relate run <name> [flags]` (ADR-0429), speaking MCP stdio to
 a host that alone owns the store (ADR-0442, ADR-0447). The child is a
-minimal MCP client over the two pipes — an MCP SDK works unchanged, and so
+minimal MCP client over the two pipes — an MCP SDK's protocol layer works
+once it has read the envelope line and runs over a client transport on the
+child's own pipes (the SDKs' stock stdio transport spawns a server), and so
 does a shell script that writes one JSON-RPC line per request.
 
 ## Install
@@ -30,7 +32,7 @@ error — a query run never fetches anything.
 | Verb | What it does |
 | --- | --- |
 | `extension init <name> [--lang sh\|py\|ts\|rust]` | Scaffold a package into a new `<name>/` directory: the manifest, the language's minimal MCP client generated inline (no published dependency to install), a TODO-marked `walk()`, a README quickstart |
-| `extension install <name> [--github REPO@TAG\|@SHA \| --url URL \| --from DIR] [--version V] [--force] [--re-approve \| --approve SHA]` | Put a package on the machine — the signed first-party channel by default, `--github` the commit-pinned GitHub release, `--from DIR` the offline local act, `--url` the explicit third-party one |
+| `extension install <name> [--github REPO@TAG\|@SHA \| --url URL \| --from DIR\|URL] [--version V] [--force] [--re-approve \| --approve SHA]` | Put a package on the machine — the signed first-party channel by default, `--github` the commit-pinned GitHub release, `--from DIR` the offline local act, `--from URL` the remote-manifest one (https only: the manifest the URL names — or the path `extension.json` is appended to — plus the executable beside it; a pasted github.com blob URL works), `--url` the explicit third-party tarball one |
 | `extension list [--available \| --trust]` | The installed set (offline), the channel's catalog with `--available`, or the recorded GitHub pins with `--trust` |
 | `extension remove <name> [--forget-pin]` | Take a package off (the provenance marker is required); `--forget-pin` also clears its recorded GitHub pin |
 | `extension check <dir>` | Run a package directory through the mount's six stages without a store or network (see below) |
@@ -43,8 +45,9 @@ mount's six stages — `manifest`, `executable`, `spawn`, `initialize`,
 and stopping at the first failure, then one advisory line on the recorded
 GitHub pin (`approved` / `drifted` / `not from a GitHub source`, from the
 provenance marker and the per-user trust store; it never changes the exit
-code). It opens no store (no `--database`), fetches nothing and runs no
-tool, so it is safe anywhere: exit **2** for the package's declaration and
+code). It starts the package's own executable (stages 3-6) as your user,
+with no sandbox, so check only a package you would run. It opens no store
+(no `--database`), fetches nothing and runs no tool: exit **2** for the package's declaration and
 contents, **1** for what it does when run, **0** when it would mount. Run
 it after every manifest or handshake change; the authoring loop — with a
 failing check and its fix — is in `docs/api/extensions/authoring.md`, and
@@ -55,7 +58,11 @@ the check verb's stages are in `docs/api/extensions/spec.md`.
 Fastest path: `relate extension init my-ext` writes a complete package
 (`./my-ext/` — manifest, executable, README), then `extension install my-ext
 --from ./my-ext` and `relate run my-ext -d ./store` run it as it is.
-Edit only `walk()`; the glue around it is generated. The author loop
+Edit only `walk()`; the glue around it is generated. Remote: `relate extension
+install so-to-graph-py --from <github blob URL of extension.python.json>` (unsigned,
+`third-party`; the executable is fetched beside the manifest; refused over an
+existing `local` install of the same name).
+ The author loop
 (`init → edit → check → install --from → run`), the language tiers and the
 transport contract are `docs/api/extensions/authoring.md`; the trust tiers
 and what the install prints are `docs/api/extensions/install.md`.
@@ -96,7 +103,7 @@ relate query --database ./graph "MATCH (n:N) RETURN count(n) AS n"
 The full walkthrough (every flag kind, a positional, the summary's
 starter queries, the discovery error) is
 `docs/api/extensions/examples/run.md`; the same fixture runs in CI as
-`surfaces/relate-cli/tests/e2e_run.rs`.
+`surfaces/relate-cli/tests/integration/e2e_run.rs`.
 
 ## The MCP wire
 
@@ -164,9 +171,11 @@ the same shape.
   the run with `the extension wrote no MCP request within 10s` rather
   than hanging it.
 - **The host caps the child** — 8 MiB per JSON-RPC line, 1000 rows per
-  writing call, 4096 statements per `batch_cypher` call, 128 MiB total
-  stream; the first violation kills the child and fails the run, never
-  truncates.
+  writing call, 4096 statements per `batch_cypher` call, and 128 MiB
+  across the session under `whole-import` framing only (a `per-batch`
+  session has no whole-run cap — the per-call caps and the store's
+  live-graph limit are its bounds); the first violation kills the child
+  and fails the run, never truncates.
 - **`protocol` must be `"2025-06-18"`** — the MCP revision this host
   serves; any other value fails closed naming both, before the child
   runs. The protocol is the only host↔package coupling — not the CLI
@@ -179,6 +188,54 @@ the same shape.
 - **A hidden extension still runs** — `"hidden": true` removes it from
   listings only; `"requires-fresh-store": true` refuses a populated
   target before the child spawns.
+
+## Codec extensions: folders as stores
+
+A `"kind": "codec"` package (ADR-0834) is a folder codec, not a `run`
+action: `relate -d DIR --snapshot-format FORMAT` opens a folder of its
+files (those its `select` answer picks, ADR-0863) as a live writable store, and
+each checkpoint writes back only the files whose bytes changed.
+First-party codecs ship separately as installable packages. A codec
+declares its `refusalPoint` in `initialize` (ADR-0837): `commit` (the
+default) checks every commit through `check` — the writes pending since
+the last checkpoint, reading only the files the codec names, so commit
+cost does not grow with the folder — and an edit the codec cannot write
+back fails the statement with exit 6 (`folder codec 'F': …`),
+nothing reaching the WAL; `checkpoint` and `total` commit unchecked (and
+keep pipelined write batches), a `checkpoint` codec refusing when the
+checkpoint encodes. The ontology comes from `relate.yaml`'s `folder.ontology` key (alias `markdown.ontology`), else the
+root `ontology.yaml` / `ontology.json` (both present refuses), and is sent only to
+a codec that asks for it (`wantsOntology`); for
+every codec that keeps the default `checksLoadedGraph`, a loaded value the
+store's graph type refuses fails the open (exit 1) naming its codec key,
+property and constraint.
+The manifest carries `name`, `version`, `protocol: "relate-codec/1"`,
+`format` (the flag value; never a built-in codec name, unique among
+installed codecs) and `executable`. The `.relate/` sidecar records the
+format, so the folder reopens without the flag — opening it launches
+that installed codec's child; an unknown format or an uninstalled
+recorded codec is exit 2. A store can name its codec itself:
+`relate.yaml` `folder.codec: F` (or `{name: F, version: '^1.2', sha256:
+'<hex>'}`) opens with that installed codec and no flag, from the CLI,
+Python, the C ABI and its clients alike; an uninstalled declared codec is
+exit 2, a package outside the pin (version, or executable SHA-256 checked
+before every spawn) exit 1. The lookup reads only codec packages, so a
+broken extension of another kind never blocks an open. A built-in `--snapshot-format` on a folder
+store is the codec mismatch (exit 1), never the recorded codec. The child's `initialize` must answer the
+manifest's `name` and `version`; `initialize` carries the codec's
+`settings` (absent while empty). Hidden files are offered to `select`
+only when the codec declares `walksHiddenFiles: true`; hidden directories
+are never walked. A `viewFileNames` entry must be one plain file name,
+never a store file. The child runs in its package directory with a
+cleared environment (`PATH`, `HOME`, `LANG`, `LC_*`, `TMPDIR` kept), as its
+own process group; its stderr reaches the host's stderr, never an error.
+The package directory must not be group- or world-writable, and the
+executable must resolve inside it. A codec restarting more than 3 times
+in 60 s fails the store until reopened. `implicitKeys` and `legacyRelIdentities` are optional:
+a child answering `-32601` gives their empty answer. A Rust child is one
+`relate_wire::codec::serve(open)` over a `FolderCodec`.
+Contract:
+`docs/api/extensions/spec.md#codec-extensions`.
 
 Full contract: `docs/api/extensions/spec.md` (manifest schema, the
 Transport contract section, caps, host execution, errors); the author loop

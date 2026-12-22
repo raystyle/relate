@@ -4,13 +4,41 @@ on:
   pull_request:
     paths:
       - ".github/scripts/**"
+      # The CI gate's needs list is pinned against ci.yml's jobs
+      # (test_ci_gate.py): a ci.yml-only edit must run it (ADR-0976).
+      - ".github/workflows/ci.yml"
       - "scripts/**"
       - "Makefile"
       - "surfaces/relate-cli/tests/fixtures/releases.json"
       - "surfaces/relate-cli/tests/fixtures/extension/extensions.json"
       - "distribution/extension-packages.json"
+      # The repository signing key and its fixture move together
+      # (RELEASING.md, "Repository signing key"): a rotation touching
+      # only distribution/ must still run the suite whose first case
+      # fails a fixture left on the old key — the blind spot the 11-25
+      # rotation slipped through.
+      - "distribution/repo-signing-key.asc"
+      - "distribution/repo-signing-key.fingerprint"
+      - "scripts/tests/fixtures/repo-signing/**"
       - "extensions/*/Cargo.toml"
       - "extensions/*/package/extension.json"
+      # The integration-test binary layout (test-merge-test-binaries): a
+      # file added directly under a crate's tests/ is a new separate
+      # binary unless the scan keeps it, and it arrives without touching
+      # scripts/. Top level only: files under tests/integration/ change in
+      # most engine PRs.
+      - "relate/relate/tests/*.rs"
+      - "surfaces/relate-cli/tests/*.rs"
+      # Shard coverage (test-shard-coverage.bats) checks workspace
+      # membership against .sonic/ci.yml's shard lists; trigger whenever
+      # a member manifest or shard list changes so a new crate cannot
+      # land uncovered and break unrelated PRs.
+      - "Cargo.toml"
+      - "relate/*/Cargo.toml"
+      - "surfaces/*/Cargo.toml"
+      - "testing/*/Cargo.toml"
+      - ".sonic/ci.yml"
+      - ".github/workflows/review-scripts-test.yml"
       - ".agents/skills/stellar-review/tools/**"
       - ".agents/skills/stellar-review/passes/**"
       - ".agents/skills/stellar-review/SKILL.md"
@@ -20,6 +48,9 @@ on:
       - ".github/workflows/stellar-nightshift.yml"
       - ".github/workflows/release.yml"
       - ".github/workflows/release-notes.yml"
+      - ".github/workflows/publish-releases-json.yml"
+      - ".github/workflows/slack-announce.yml"
+      - ".github/workflows/install-smoke.yml"
   workflow_dispatch:
 
 permissions:
@@ -40,12 +71,20 @@ jobs:
           # replaying validly-signed metadata could otherwise make the
           # upgrade a silent no-op behind a green check. A fixed runner
           # image satisfies this too, so it never false-fails the lane.
-          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
             echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
             exit 1
           fi
           dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install bats
         run: |
@@ -57,6 +96,11 @@ jobs:
 
       - name: Run the PR review digest suite
         run: python3 scripts/tests/test_pr_review_digest.py
+
+      - name: Check the all-features clippy feature list
+        run: python3 scripts/tests/test_non_vortex_features.py
+      - name: Check the CI gate job (needs list and workflow-only verdict)
+        run: python3 scripts/tests/test_ci_gate.py
 
       - name: Check releases.json skeleton contract
         run: python3 scripts/compare-releases-json-skeletons.py
@@ -74,8 +118,42 @@ jobs:
       - name: Run the spec-harness coverage suite (ADR-0482)
         run: python3 scripts/tests/test_spec_harness_coverage.py
 
+      - name: Run the spec-harness gate suite (ADR-0661)
+        run: python3 scripts/tests/test_spec_harness_gate.py
+
+      - name: Run the spec-harness id-model suite (ADR-0661)
+        run: python3 scripts/tests/test_spec_harness_ids.py
+
+      - name: Run the spec-harness baseline suite (ADR-0661)
+        run: python3 scripts/tests/test_spec_harness_baseline.py
+
       - name: Run the scripts/tests suites (one owner, the aggregate)
         run: make test-scripts
+
+  # The winget manifests (ADR-0659 §4) are generated at release time from
+  # the release asset manifest, so no manifest is committed: this lane
+  # generates them from the checked-in fixture asset manifest — the same
+  # input shape the release job hands the generator — and puts them through
+  # the winget client's own schema gate before any release can submit them.
+  winget-manifests:
+    name: winget manifest validation
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Generate the manifests from the fixture release manifest
+        run: >
+          python scripts/winget_manifests.py generate
+          scripts/tests/fixtures/winget/assets.json
+          --version 0.16.2 --output winget-manifests
+
+      - name: Validate the manifests with winget
+        run: winget validate --manifest winget-manifests
+
+      - name: Run the winget manifest suite
+        run: python scripts/tests/test_winget_manifests.py
 
   stellar-tools:
     runs-on: ubuntu-latest
@@ -91,12 +169,20 @@ jobs:
           # replaying validly-signed metadata could otherwise make the
           # upgrade a silent no-op behind a green check. A fixed runner
           # image satisfies this too, so it never false-fails the lane.
-          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
             echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
             exit 1
           fi
           dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Run stellar-review tool tests (facts, ledger, poster, agent sync)
         run: python3 -m unittest discover -s .agents/skills/stellar-review/tools/tests -v

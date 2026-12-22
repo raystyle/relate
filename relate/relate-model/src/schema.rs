@@ -198,7 +198,7 @@ fn default_node_entity_type() -> String {
 /// `relationship: bool` flag and of the `"NODE"`/`"RELATIONSHIP"`
 /// `entityType` string ([`Constraint::entity_type`], the `SHOW INDEXES` /
 /// `SHOW CONSTRAINTS` `entityType` column, CIP-11).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EntityKind {
     Node,
     Relationship,

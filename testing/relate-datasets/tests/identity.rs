@@ -39,6 +39,8 @@ fn identity_ci_scale_detects_planted_patterns() {
     let db = Database::open(":memory:").unwrap();
     let mut c = db.connect().unwrap();
     load_identity(&mut c, &graph).expect("load identity");
+    relate_datasets::loadtest::identity::assert_identity_invariants(&mut c)
+        .expect("identity invariants after load");
 
     let nested = c
         .query_with_params(
@@ -169,6 +171,41 @@ fn identity_ci_scale_detects_planted_patterns() {
         )]),
     )
     .expect("clear expiry");
+}
+
+#[test]
+fn identity_survives_reopen_and_satisfies_invariants() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("identity.db").to_str().unwrap().to_string();
+    let cfg = IdentityConfig::ci();
+    let graph = generate(&cfg);
+
+    // Initial load
+    {
+        let db = Database::open(&db_path).unwrap();
+        let mut c = db.connect().unwrap();
+        load_identity(&mut c, &graph).expect("load identity");
+        relate_datasets::loadtest::identity::assert_identity_invariants(&mut c)
+            .expect("identity invariants after load");
+    }
+
+    // WAL reopen
+    {
+        let db = Database::open(&db_path).unwrap();
+        let mut c = db.connect().unwrap();
+        relate_datasets::loadtest::identity::assert_identity_invariants(&mut c)
+            .expect("identity invariants after WAL reopen");
+        let cp = c.query("CALL db.checkpoint()").expect("checkpoint");
+        assert_eq!(cp.rows[0][0], Value::Bool(true));
+    }
+
+    // Checkpoint reopen
+    {
+        let db = Database::open(&db_path).unwrap();
+        let mut c = db.connect().unwrap();
+        relate_datasets::loadtest::identity::assert_identity_invariants(&mut c)
+            .expect("identity invariants after checkpoint reopen");
+    }
 }
 
 #[test]

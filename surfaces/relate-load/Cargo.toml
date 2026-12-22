@@ -7,6 +7,9 @@ description = "Load a Neo4j/Aura subgraph into relate::Database (ADR-0080)"
 publish = false
 license.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 relate = { workspace = true }
 # The typed wire decoder (ADR-0181 item 9): parse_iso, PointValue,
@@ -27,5 +30,5 @@ ureq = { workspace = true }
 relate = { workspace = true, features = ["parquet"] }
 # Loopback Query API fixture (ADR-0103 R3: surfaces dev-deps may target
 # testing/relate-test-support).
-relate-test-support = { workspace = true, features = ["loopback"] }
+relate-test-support = { workspace = true, features = ["loopback", "store_names"] }
 tempfile = { workspace = true }

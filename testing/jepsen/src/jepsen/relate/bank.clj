@@ -221,12 +221,10 @@
                                          "total" total}]}))
      ;; jepsen's bank checker reads these off the test map.
      :test-opts {:accounts account-ids :total-amount total}
-     :generator (gen/phases
-                 (w/limited (->> (transfer-gen account-ids max-transfer)
+     :generator (w/lane-phases (->> (transfer-gen account-ids max-transfer)
                                  (gen/stagger (/ 1.0 (:op-rate opts))))
-                            opts)
-                 (when fault-cycle (w/stop-faults-phase fault-cycle))
-                 (w/final-read-phase))
+                            opts
+                            (w/final-read-phase))
      :checker (checker/compose
                (cond-> (assoc (elle/bank-checkers ->elle-history)
                               :stats (checker/stats)

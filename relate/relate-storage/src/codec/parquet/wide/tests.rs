@@ -1,4 +1,7 @@
 use super::*;
+use relate_core::Node;
+use relate_core::VectorCoordKind;
+use relate_model::VectorCoords;
 
 fn props(pairs: &[(&str, Value)]) -> Arc<PropertyMap> {
     let mut map = PropertyMap::new();
@@ -37,6 +40,114 @@ fn below_half_stays_residual() {
         columns,
         vec![("common".to_string(), ColumnType::Int)],
         "2 of 5 rows misses the threshold; 3 of 5 meets it"
+    );
+}
+
+/// A kind of ten rows where `key` is an integer on `present` of them.
+fn counts_of(key: &str, present: u64, value: Value) -> GlobalCounts {
+    let mut counts = GlobalCounts::default();
+    for row in 0..10 {
+        let pairs: Vec<(&str, Value)> = if row < present {
+            vec![(key, value.clone())]
+        } else {
+            Vec::new()
+        };
+        counts.observe_row(props(&pairs).iter());
+    }
+    counts
+}
+
+fn names(columns: &[(String, ColumnType)]) -> Vec<&str> {
+    columns.iter().map(|(key, _)| key.as_str()).collect()
+}
+
+#[test]
+fn a_promoted_key_stays_down_to_a_quarter_of_the_rows() {
+    // 3 of 10 rows: under the promotion share, over the demotion share.
+    let counts = counts_of("k", 3, Value::Int(1));
+    assert!(
+        decide_columns(&counts, &[]).is_empty(),
+        "a new key needs half"
+    );
+    let previous = [("k".to_string(), ColumnType::Int)];
+    assert_eq!(
+        decide_columns(&counts, &previous),
+        vec![("k".to_string(), ColumnType::Int)],
+        "a key the store already promotes keeps its column at a quarter"
+    );
+    // 2 of 10 rows is under the demotion share: the column goes.
+    let sparse = counts_of("k", 2, Value::Int(1));
+    assert!(decide_columns(&sparse, &previous).is_empty());
+    // The same key promoted earlier as another type is a new key.
+    let other_type = [("k".to_string(), ColumnType::Str)];
+    assert!(decide_columns(&counts, &other_type).is_empty());
+}
+
+#[test]
+fn previously_promoted_keys_come_first_then_the_most_present() {
+    let mut counts = GlobalCounts::default();
+    for row in 0..8u64 {
+        let mut pairs: Vec<(&str, Value)> = vec![("common", Value::Int(1))];
+        if row < 7 {
+            pairs.push(("often", Value::Int(1)));
+        }
+        if row < 3 {
+            pairs.push(("old", Value::Int(1)));
+        }
+        counts.observe_row(props(&pairs).iter());
+    }
+    let previous = [("old".to_string(), ColumnType::Int)];
+    // `old` is at 3 of 8 (over a quarter): kept, and listed first; then
+    // `common` (8) before `often` (7).
+    assert_eq!(
+        names(&decide_columns(&counts, &previous)),
+        vec!["old", "common", "often"]
+    );
+    // With no previous parts `old` (3 of 8) misses the half share.
+    assert_eq!(
+        names(&decide_columns(&counts, &[])),
+        vec!["common", "often"]
+    );
+}
+
+#[test]
+fn a_vector_key_promotes_by_kind_family_and_dimension() {
+    let vector = |dim: usize| Value::Vector {
+        coord: VectorCoordKind::Float32,
+        coords: VectorCoords::F32(vec![0.5f32; dim].into()),
+    };
+    let counts = counts_of("emb", 10, vector(4));
+    let columns = decide_columns(&counts, &[]);
+    assert!(matches!(columns.as_slice(), [(key, ColumnType::Vector(_))] if key == "emb"));
+    // Two dimensions under one key are two shapes: mixed, residual.
+    let mut mixed = counts_of("emb", 10, vector(4));
+    mixed.observe_row(props(&[("emb", vector(8))]).iter());
+    assert!(decide_columns(&mixed, &[]).is_empty());
+    // A dimension no column can hold stays residual.
+    assert!(decide_columns(&counts_of("emb", 10, vector(0)), &[]).is_empty());
+}
+
+#[test]
+fn counts_from_a_walk_and_merged_chunks_decide_alike() {
+    let rows: Vec<Arc<PropertyMap>> = (0..10)
+        .map(|i| {
+            let mut pairs: Vec<(&str, Value)> = vec![("all", Value::Int(i))];
+            if i < 2 {
+                pairs.push(("rare", Value::Bool(true)));
+            }
+            pairs.push(("listy", Value::List(Arc::new(vec![Value::Int(1)]))));
+            props(&pairs)
+        })
+        .collect();
+    let whole = count_rows(&ids(10), |id| Some(Arc::clone(&rows[id as usize])));
+    let mut merged = count_rows(&ids(10)[..4], |id| Some(Arc::clone(&rows[id as usize])));
+    merged.merge(&count_rows(&ids(10)[4..], |id| {
+        Some(Arc::clone(&rows[id as usize]))
+    }));
+    assert_eq!(merged, whole);
+    assert_eq!(
+        decide_columns(&whole, &[]),
+        vec![("all".to_string(), ColumnType::Int)]
     );
 }
 
@@ -131,11 +242,11 @@ fn no_rows_derive_no_columns() {
 }
 
 fn node(id: i64, labels: &[&str], pairs: &[(&str, Value)]) -> Node {
-    Node {
+    Node::new(
         id,
-        labels: Arc::new(labels.iter().map(|l| l.to_string()).collect()),
-        properties: props(pairs),
-    }
+        Arc::new(labels.iter().map(|l| l.to_string()).collect()),
+        props(pairs),
+    )
 }
 
 fn field_names(schema: &Schema) -> Vec<&str> {
@@ -295,14 +406,14 @@ fn merge_columns_keeps_carried_keys_and_fills_with_derived() {
         ("z".to_string(), ColumnType::Str),
     ];
     assert_eq!(
-        merge_columns(&carried, derived),
+        merge_columns(&carried, derived, MIN_COLUMN_CAP),
         vec![
             ("a".to_string(), ColumnType::Bool),
             ("z".to_string(), ColumnType::Int),
         ]
     );
     assert_eq!(
-        merge_columns(&[], vec![]),
+        merge_columns(&[], vec![], MIN_COLUMN_CAP),
         Vec::<(String, ColumnType)>::new()
     );
 }
@@ -311,20 +422,24 @@ fn merge_columns_keeps_carried_keys_and_fills_with_derived() {
 fn merge_columns_never_drops_a_carried_key_at_the_cap() {
     // A carried set at the cap leaves no room; a carried set below it
     // fills with derived keys in key order, carried keys always kept.
-    let full: Vec<(String, ColumnType)> = (0..MAX_PROMOTED_COLUMNS)
+    let full: Vec<(String, ColumnType)> = (0..MIN_COLUMN_CAP)
         .map(|i| (format!("c{i:02}"), ColumnType::Int))
         .collect();
     assert_eq!(
-        merge_columns(&full, vec![("new".to_string(), ColumnType::Bool)]),
+        merge_columns(
+            &full,
+            vec![("new".to_string(), ColumnType::Bool)],
+            MIN_COLUMN_CAP
+        ),
         full,
         "a derived key beyond the cap stays residual"
     );
     let carried = vec![("z".to_string(), ColumnType::Int)];
-    let derived: Vec<(String, ColumnType)> = (0..MAX_PROMOTED_COLUMNS)
+    let derived: Vec<(String, ColumnType)> = (0..MIN_COLUMN_CAP)
         .map(|i| (format!("d{i:02}"), ColumnType::Bool))
         .collect();
-    let merged = merge_columns(&carried, derived);
-    assert_eq!(merged.len(), MAX_PROMOTED_COLUMNS);
+    let merged = merge_columns(&carried, derived, MIN_COLUMN_CAP);
+    assert_eq!(merged.len(), MIN_COLUMN_CAP);
     assert!(
         merged.contains(&("z".to_string(), ColumnType::Int)),
         "the carried key survives the cap"
@@ -457,9 +572,8 @@ fn recover_columns_rejects_every_off_shape() {
     // it is malformed, never a wider one to admit.
     let over_cap = {
         let mut fields = reserved();
-        fields.extend(
-            (0..=MAX_PROMOTED_COLUMNS).map(|i| field(&format!("p_{i}"), DataType::Int64, true)),
-        );
+        fields
+            .extend((0..=COLUMN_CEILING).map(|i| field(&format!("p_{i}"), DataType::Int64, true)));
         fields.push(field("properties", DataType::Utf8, true));
         Arc::new(Schema::new(fields))
     };
@@ -530,4 +644,47 @@ fn a_wide_part_round_trips_preflight_rules_and_copy() {
         matches!(refused, Err(super::super::encode::ShardError::Fatal(_))),
         "a source-only column must be refused"
     );
+}
+
+/// The names of a part's promoted columns repeat in its schema and in every
+/// row group's column metadata, so their total bytes bound a one-row file's
+/// footer, which cannot be halved (ADR-0086). The cap alone is not enough
+/// once it can reach 512 columns: 512 keys of 64 KiB would be 32 MiB of
+/// names against the reader's 16 MiB metadata bound. New promotions stop at
+/// the old worst case (32 keys of the largest size), whatever the cap allows.
+#[test]
+fn the_promoted_key_bytes_are_bounded_whatever_the_cap() {
+    let key_len = 32 * 1024;
+    let derived: Vec<(String, ColumnType)> = (0..300)
+        .map(|i| {
+            (
+                format!("{i:04}{}", "k".repeat(key_len - 4)),
+                ColumnType::Int,
+            )
+        })
+        .collect();
+    let merged = merge_columns(&[], derived, COLUMN_CEILING);
+    let bytes: usize = merged.iter().map(|(key, _)| key.len()).sum();
+    assert!(
+        bytes <= MAX_PROMOTED_KEY_TOTAL_BYTES,
+        "{} columns carry {bytes} bytes of names",
+        merged.len()
+    );
+    assert_eq!(merged.len(), MAX_PROMOTED_KEY_TOTAL_BYTES / key_len);
+    // Carried columns are never dropped for the budget: a store written
+    // under the old cap keeps every column it has.
+    let carried: Vec<(String, ColumnType)> = (0..32)
+        .map(|i| {
+            (
+                format!("c{i:03}{}", "k".repeat(MAX_PROMOTED_KEY_BYTES - 4)),
+                ColumnType::Int,
+            )
+        })
+        .collect();
+    let kept = merge_columns(
+        &carried,
+        vec![("new".into(), ColumnType::Int)],
+        COLUMN_CEILING,
+    );
+    assert_eq!(kept.len(), 32, "the budget is spent: no new promotion");
 }

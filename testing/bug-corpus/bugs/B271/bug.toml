@@ -1,0 +1,12 @@
+id = "B271"
+prs = [1160]
+fix_sha = "1322a94f07e59c0952f11edbedb05151a8daecec"
+class = "RESOURCE-BOUND"
+components = ["relate-executor"]
+kind = "switch"
+base_sha = "ddaa520f288d26e4fe572915eb19dcd09c34c678"
+port_tier = 1
+witness = ["relate-executor::a_cancelled_hub_read_stops_within_one_window_of_relationships"]
+fix_tests = ["a_cancelled_hub_read_stops_within_one_window_of_relationships", "a_cancelled_search_stops_at_the_node_entry_the_sampled_tick_reads"]
+predicate_kind = "guard"
+status = "verified"

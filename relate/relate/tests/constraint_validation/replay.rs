@@ -9,9 +9,9 @@ use relate::{Database, Value, WalRecord};
 use relate_executor::RedoOp;
 use relate_storage::{SnapshotCodecKind, VfsOpen};
 
-use crate::common::{
-    active_segment, err_text, scalar, seed_store_with, store_vfs, uniqueness, wal_frame,
-};
+use crate::common::rows::{err_text, scalar};
+use crate::common::store::{active_segment, seed_store_with, store_vfs, wal_frame};
+use crate::common::values::uniqueness;
 use crate::support::UNIQUE;
 
 /// Seed a legacy/replay duplicate: two committed entities holding the same
@@ -73,10 +73,10 @@ fn pre_existing_violation_fails_only_writes_that_touch_it() {
     // violation.
     assert_eq!(
         err_text(c.query("MATCH (n:P {id: 77}) SET n.touched = true")),
-        uniqueness("p_id")
+        uniqueness("p_id", "P", &["id"])
     );
     assert_eq!(
         err_text(c.query("CREATE (:P {id: 77})")),
-        uniqueness("p_id")
+        uniqueness("p_id", "P", &["id"])
     );
 }

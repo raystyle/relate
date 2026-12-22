@@ -5,13 +5,15 @@ use std::collections::BTreeMap;
 use relate_core::{Result, Value};
 use relate_model::EntityKind;
 
-use crate::ctx::QueryCtx;
 use crate::overlay::ExecGraph;
 use crate::row::Row;
 
 use super::super::QueryResult;
-use super::entity_variable;
-use crate::exec::catalog::{backtick, catalog_row, optional_string_cell, string_list};
+use super::{entity_pattern, entity_variable};
+use crate::exec::catalog::{
+    backtick, catalog_row, optional_string_cell, read_stat_cells, string_list,
+};
+use crate::exec::default_lookup::{effective_index_rules, IndexRuleOrigin};
 use crate::redo::{backing_constraint_by_name, IndexDetailSpec, IndexFacts, IndexKindSpec};
 
 // `SHOW INDEXES` rendering helpers over the shared
@@ -20,21 +22,6 @@ use crate::redo::{backing_constraint_by_name, IndexDetailSpec, IndexFacts, Index
 // `relationship: bool` at each use site; the pattern variable itself is
 // the shared `super::entity_variable` decision. The `entityType` column
 // uses `EntityKind::display_name` directly.
-
-/// The `FOR` pattern for a label/type-token index, quoting and
-/// `|`-joining the labels itself: `(n:`A`|`B`)` / `()-[r:`T`]-()`.
-fn entity_pattern(entity: EntityKind, labels: &[String]) -> String {
-    let variable = entity_variable(entity);
-    let tokens = labels
-        .iter()
-        .map(|label| backtick(label))
-        .collect::<Vec<_>>()
-        .join("|");
-    match entity {
-        EntityKind::Node => format!("({variable}:{tokens})"),
-        EntityKind::Relationship => format!("()-[{variable}:{tokens}]-()"),
-    }
-}
 
 /// The LOOKUP pattern and EACH expression:
 /// `FOR (n) ON EACH labels(n)` / `FOR ()-[r]-() ON EACH type(r)`.
@@ -95,23 +82,20 @@ fn scalar_option_text(value: &Value) -> Option<String> {
 
 /// The `createStatement` column for one index row: Neo4j CE's rendered
 /// CREATE statement, or `None` when it cannot be faithfully rendered
-/// (Cypher 5 hides the multi-label / WITH-properties forms; an empty
-/// property list or a non-scalar `indexConfig` entry has no faithful
-/// rendering). The caller maps `None` to the column's NULL. The kind is
-/// the renderer's own `detail.kind` — this renderer is reached only
-/// when the detail join hits, so [`IndexKindSpec::resolve`]'s binding
-/// equals it by construction; no threaded second channel.
+/// (an empty property list or a non-scalar `indexConfig` entry has no
+/// faithful rendering). The caller maps `None` to the column's NULL. The
+/// kind is the renderer's own `detail.kind` — this renderer is reached
+/// only when the detail join hits, so [`IndexKindSpec::resolve`]'s
+/// binding equals it by construction; no threaded second channel.
 fn index_create_statement(
     detail: &IndexDetailSpec,
     name: &str,
-    entity: EntityKind,
     stored_options: &BTreeMap<String, Value>,
-    cypher5: bool,
 ) -> Option<String> {
     let kind = detail.kind;
-    if cypher5 && (detail.labels.len() > 1 || !detail.with_properties.is_empty()) {
-        return None;
-    }
+    // The entity kind is the detail's own `relationship` flag — derived
+    // once here, never threaded in beside the detail that carries it.
+    let entity = EntityKind::from_relationship_flag(detail.relationship);
     let variable = entity_variable(entity);
     let name = backtick(name);
     // The EACH form ([`is_lookup`]'s one LOOKUP decision): Neo4j CE's
@@ -129,7 +113,7 @@ fn index_create_statement(
     if detail.properties.is_empty() {
         return None;
     }
-    let pattern = entity_pattern(entity, &detail.labels);
+    let pattern = entity_pattern(entity, &detail.labels)?;
     let prop_refs = |props: &[String]| {
         props
             .iter()
@@ -169,32 +153,26 @@ fn stored_options<'a>(
     index_options.get(name).unwrap_or(&EMPTY)
 }
 
-/// The entity kind and `createStatement` for one index — the one binding
-/// the `SHOW INDEXES` row's columns and the ADR-0481 `schema.cypher`
-/// mirror share: both callers resolve the row's [`IndexFacts`] once and
-/// render through the one [`index_create_statement`] renderer (one
-/// renderer, two callers — never a second copy). `None` is the SHOW
-/// column's NULL.
-fn index_statement_binding(
-    facts: &IndexFacts,
+/// The `createStatement` for one index — the one binding the `SHOW
+/// INDEXES` row's column and the ADR-0481 `schema.cypher` mirror share:
+/// both callers resolve the row's [`IndexFacts`] once and render through
+/// the one [`index_create_statement`] renderer (one renderer, two callers
+/// — never a second copy). `None` is the SHOW column's NULL.
+fn index_statement(
     detail: Option<&IndexDetailSpec>,
     name: &str,
-    stored_options: &BTreeMap<String, Value>,
-    cypher5: bool,
-) -> (EntityKind, Option<String>) {
-    let entity = EntityKind::from_relationship_flag(facts.relationship);
-    let statement =
-        detail.and_then(|d| index_create_statement(d, name, entity, stored_options, cypher5));
-    (entity, statement)
+    options: &BTreeMap<String, Value>,
+) -> Option<String> {
+    detail.and_then(|d| index_create_statement(d, name, options))
 }
 
 /// The index's CREATE statement for the checkpoint's schema mirror
 /// (ADR-0481 §3), resolved from the committed SHOW metadata exactly as
-/// the SHOW row resolves it, with no `CYPHER 5` preamble — a schema
-/// mirror must recreate, not hide, so the DDL renders the dialect's full
-/// form. `None` is the SHOW column's NULL (a legacy detail-less catalog
-/// row, or a form with no faithful CREATE rendering); the mirror omits
-/// the entry rather than fabricate a statement.
+/// the SHOW row resolves it — a schema mirror must recreate, not hide, so
+/// the DDL renders the dialect's full form. `None` is the SHOW column's
+/// NULL (a legacy detail-less catalog row, or a form with no faithful
+/// CREATE rendering); the mirror omits the entry rather than fabricate a
+/// statement.
 pub(super) fn index_ddl_statement(
     idx: &relate_catalog::IndexDef,
     details: &BTreeMap<String, IndexDetailSpec>,
@@ -209,16 +187,11 @@ pub(super) fn index_ddl_statement(
     if backing_constraint_by_name(&idx.name, constraints).is_some() {
         return None;
     }
-    let detail = details.get(&idx.name);
-    let facts = IndexFacts::resolve(idx, detail, None);
-    index_statement_binding(
-        &facts,
-        detail,
+    index_statement(
+        details.get(&idx.name),
         &idx.name,
         stored_options(index_options, &idx.name),
-        false,
     )
-    .1
 }
 
 /// One `SHOW INDEXES` row: the `labelsOrTypes` and `properties` lists and
@@ -238,15 +211,12 @@ fn index_row(
     ctx: IndexRowContext<'_>,
 ) -> Row {
     let options = stored_options(ctx.index_options, &idx.name);
-    let (entity, index_statement) =
-        index_statement_binding(facts, detail, &idx.name, options, ctx.cypher5);
+    let entity = EntityKind::from_relationship_flag(facts.relationship);
     // A constraint's backing index shows the owning constraint's CREATE
     // CONSTRAINT (Neo4j parity); every standalone index shows its own.
     let create_statement = match backing {
-        Some(def) => {
-            super::constraints::constraint_statement_for(def, ctx.current, ctx.derived, ctx.cypher5)
-        }
-        None => index_statement,
+        Some(def) => super::constraints::constraint_statement_for(def, ctx.current, ctx.derived),
+        None => index_statement(detail, &idx.name, options),
     };
     // The options column always carries an `indexConfig` entry in Neo4j's
     // shape; the stored map omits it for kinds that carry no config. The
@@ -263,6 +233,14 @@ fn index_row(
         (string_list(facts.labels.clone()), string_list(properties))
     };
     let create_statement = optional_string_cell(create_statement.as_deref());
+    let stats = ctx.graph.index_read_stats(
+        idx.name.as_str(),
+        kind,
+        facts.relationship,
+        &facts.labels,
+        &facts.properties,
+    );
+    let (read_count, last_read, tracked_since) = read_stat_cells(stats);
     catalog_row([
         ("id", crate::exec::catalog::schema_id_cell(committed)),
         ("name", Value::String(idx.name.as_str().into())),
@@ -274,16 +252,9 @@ fn index_row(
         ("properties", properties_value),
         ("indexProvider", Value::String(kind.provider_name().into())),
         ("owningConstraint", owning),
-        ("lastRead", Value::Null),
-        ("readCount", Value::Int(0)),
-        (
-            "trackedSince",
-            Value::Temporal(relate_core::Temporal::DateTime {
-                utc: chrono::Utc::now().naive_utc() - chrono::Duration::minutes(1),
-                offset: 0,
-                zone: None,
-            }),
-        ),
+        ("lastRead", last_read),
+        ("readCount", read_count),
+        ("trackedSince", tracked_since),
         ("options", options_value),
         ("failureMessage", Value::String("".into())),
         ("createStatement", create_statement),
@@ -291,15 +262,15 @@ fn index_row(
 }
 
 /// The shared per-row inputs of [`index_row`]: the stored options map, the
-/// current graph type (for a backing constraint's classification), its
-/// derived records, and the dialect flag — bundled so the row producer
-/// stays within the argument-count budget.
+/// current graph type (for a backing constraint's classification), and its
+/// derived records — bundled so the row producer stays within the
+/// argument-count budget.
 #[derive(Clone, Copy)]
 struct IndexRowContext<'a> {
+    graph: &'a ExecGraph<'a>,
     index_options: &'a BTreeMap<String, BTreeMap<String, Value>>,
     current: &'a relate_parser::GraphTypeBody,
     derived: &'a BTreeMap<String, relate_model::Constraint>,
-    cypher5: bool,
 }
 
 /// The planner-IR `Clause::ShowIndexes` result (a fixed four-column
@@ -337,83 +308,50 @@ pub(crate) fn show_indexes_result(graph: &ExecGraph<'_>) -> Result<QueryResult> 
     ))
 }
 
-/// The two lookup indexes every store carries without a DDL statement:
-/// the engine-generated, stable names live Neo4j 2026.10.1 reports
-/// (`SHOW INDEXES` on a fresh database), relationship first, node second.
-/// They ride no stored catalog — SHOW synthesizes their rows, so this
-/// table is their one definition.
-///
-/// shortcut: a synthesized default cannot be `DROP`ped (there is no
-/// catalog row to remove); seed them into the catalog if a surface ever
-/// needs `DROP INDEX index_460996c0` without `IF EXISTS`.
-const DEFAULT_LOOKUP_INDEXES: [(&str, bool); 2] =
-    [("index_1b9dcc97", true), ("index_460996c0", false)];
-
-/// One default lookup index's `SHOW INDEXES` row, built through the same
-/// [`index_row`] as a stored index: a LOOKUP index carries no
-/// label/property tokens, so its detail is the entity kind alone.
-fn default_lookup_row(name: &str, relationship: bool, ctx: IndexRowContext<'_>) -> Row {
-    let detail = IndexDetailSpec {
-        kind: IndexKindSpec::Lookup,
-        relationship,
-        labels: Vec::new(),
-        properties: Vec::new(),
-        with_properties: Vec::new(),
-    };
-    let idx = relate_catalog::IndexDef {
-        name: name.to_string(),
-        label: String::new(),
-        property: String::new(),
-    };
-    let facts = IndexFacts::resolve(&idx, Some(&detail), None);
-    index_row(idx, Some(&detail), &facts, None, true, ctx)
-}
-
 pub(crate) fn show_indexes_rows(
     graph: &ExecGraph<'_>,
     c: &relate_parser::ShowIndexesClause,
-    qctx: QueryCtx<'_>,
 ) -> Result<Vec<Row>> {
-    let show = graph.show_schema()?;
-    let details = &show.data.index_details;
-    let current = show.data.current_graph_type.to_body();
+    let captured = graph.capture_schema()?;
+    let current = captured.show.data.current_graph_type.to_body();
     let ctx = IndexRowContext {
-        index_options: &show.data.index_options,
+        graph,
+        index_options: &captured.show.data.index_options,
         current: &current,
-        derived: &show.data.derived_constraints,
-        cypher5: qctx.is_cypher5(),
+        derived: &captured.show.data.derived_constraints,
     };
-    let constraints = graph.named_constraints();
-    // One kind filter, one predicate, both streams: the defaults are
-    // LOOKUP rows, so a lookup-only SHOW renders exactly the two rows
-    // live does — and the defaults lead by construction.
+    // One effective rule stream (synthesized default lookup indexes followed
+    // by stored catalog rows) derived from the single capture and filtered
+    // by one kind predicate.
     let wanted = c.kind_filter.map(IndexKindSpec::from);
     let passes = |kind: IndexKindSpec| wanted.is_none_or(|w| w == kind);
-    let default_rows = DEFAULT_LOOKUP_INDEXES
-        .iter()
-        .filter(|_| passes(IndexKindSpec::Lookup))
-        .map(|&(name, relationship)| default_lookup_row(name, relationship, ctx));
-    let named_rows = graph
-        .named_indexes()
+    let rows = effective_index_rules(&captured)
         .into_iter()
-        .filter_map(|idx| {
-            // Resolve the row's facts once, through the one [`IndexFacts`]
-            // precedence; the kind filter and the row's columns read from
-            // this single binding (the createStatement renderer reads its
-            // own `detail.kind`, equal by construction).
-            let detail = details.get(&idx.name);
-            let backing = backing_constraint_by_name(&idx.name, &constraints);
-            let facts = IndexFacts::resolve(&idx, detail, backing);
-            passes(facts.kind).then_some((idx, detail, facts, backing))
+        .filter_map(|entry| {
+            // Synthesized defaults carry no stored catalog row (never owned
+            // by a constraint) and always render a schema id; stored rows
+            // resolve their backing constraint by name and render a schema id
+            // only once committed.
+            let (backing, has_schema_id) = match entry.origin {
+                IndexRuleOrigin::Stored { committed } => (
+                    backing_constraint_by_name(&entry.index.name, &captured.constraints),
+                    committed,
+                ),
+                IndexRuleOrigin::Default => (None, true),
+            };
+            let facts = IndexFacts::resolve(&entry.index, entry.detail.as_ref(), backing);
+            passes(facts.kind).then(|| {
+                index_row(
+                    entry.index,
+                    entry.detail.as_ref(),
+                    &facts,
+                    backing,
+                    has_schema_id,
+                    ctx,
+                )
+            })
         })
-        .map(|(idx, detail, facts, backing)| {
-            // The committed catalog alone decides the schema id: a rule the
-            // open transaction created is uncommitted (NULL), exactly as the
-            // constraint row reports its twin.
-            let committed = graph.base().named_index(&idx.name).is_some();
-            index_row(idx, detail, &facts, backing, committed, ctx)
-        });
-    let rows: Vec<Row> = default_rows.chain(named_rows).collect();
+        .collect();
     Ok(rows)
 }
 
@@ -527,21 +465,26 @@ mod tests {
     fn options_column_carries_the_empty_index_config() {
         let g = Graph::default();
         exec_autocommit(&g, "CREATE INDEX r1 FOR (n:Label) ON (n.prop)").unwrap();
-        let options = column(
-            &exec_cypher(&g, "SHOW INDEXES YIELD options"),
-            "options",
-            |value| match value {
-                relate_core::Value::Map(map) => Some(map.clone()),
-                _ => None,
-            },
-        );
-        assert!(
-            options[0]
-                .get(crate::exec::ddl_options::KEY_INDEX_CONFIG)
-                .is_some(),
-            "{:?}",
-            options[0]
-        );
+        // The unfiltered listing leads with the synthesized lookup rows, so
+        // the index under test is selected by name, never by position.
+        let result = exec_cypher(&g, "SHOW INDEXES YIELD name, options");
+        let names = column(&result, "name", string_cell);
+        let options = column(&result, "options", |value| match value {
+            relate_core::Value::Map(map) => {
+                Some(std::sync::Arc::<relate_core::ValueMap>::clone(map))
+            }
+            _ => None,
+        });
+        let row = names
+            .iter()
+            .position(|name| name == "r1")
+            .expect("index r1 is listed");
+        // The whole value, not key presence: a non-empty config fails.
+        let expected = std::collections::BTreeMap::from([(
+            crate::exec::ddl_options::KEY_INDEX_CONFIG.to_string(),
+            relate_core::Value::map(std::collections::BTreeMap::new()),
+        )]);
+        assert_eq!(*options[row], expected);
     }
 
     /// A rule created inside an open transaction is not committed yet, so

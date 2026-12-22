@@ -197,6 +197,7 @@ mod tests {
 /// injectivity probes.
 #[cfg(test)]
 mod class_tests {
+    use relate_model::VectorCoords;
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
@@ -212,21 +213,21 @@ mod class_tests {
     }
 
     fn node(id: i64) -> Node {
-        Node {
+        Node::new(
             id,
-            labels: Arc::new(Vec::new()),
-            properties: PropertyMap::share(BTreeMap::new()),
-        }
+            Arc::new(Vec::new()),
+            PropertyMap::share(BTreeMap::new()),
+        )
     }
 
     fn rel(id: i64) -> Relationship {
-        Relationship {
+        Relationship::new(
             id,
-            start: 1,
-            end: 2,
-            rel_type: "R".to_string(),
-            properties: PropertyMap::share(BTreeMap::new()),
-        }
+            1,
+            2,
+            "R".to_string(),
+            PropertyMap::share(BTreeMap::new()),
+        )
     }
 
     #[test]
@@ -246,7 +247,7 @@ mod class_tests {
             ("Str", Value::String("s".into()), General),
             ("Bytes", Value::Bytes(Arc::from(vec![1u8])), General),
             ("List", Value::List(vec![Value::Int(1)].into()), General),
-            ("Map", Value::Map(BTreeMap::new().into()), General),
+            ("Map", Value::map(BTreeMap::new()), General),
             ("Node", Value::from_node(node(7)), Word(WordTag::Node, 7)),
             (
                 "Rel",
@@ -261,10 +262,10 @@ mod class_tests {
                 })),
                 General,
             ),
-            ("Temporal", Value::Temporal(Temporal::Date(date)), General),
+            ("Temporal", Value::temporal(Temporal::Date(date)), General),
             (
                 "Point",
-                Value::Point(PointValue {
+                Value::point(PointValue {
                     srid: 7203,
                     x: 1.0,
                     y: 2.0,
@@ -275,10 +276,7 @@ mod class_tests {
             ("Uuid", Value::Uuid(42), General),
             (
                 "Vector",
-                Value::Vector {
-                    coord: VectorCoordKind::Float64,
-                    values: vec![Value::Float(1.0)].into(),
-                },
+                Value::vector(VectorCoordKind::Float64, VectorCoords::from_f64(vec![1.0])),
                 General,
             ),
         ];

@@ -21,7 +21,7 @@
 //!   `USE neo4j … USE foo …` is 42NA5 even though `foo` does not exist,
 //!   while a lone `USE foo` is 42N00. The same target twice is fine.
 
-use relate_core::{ce_messages, ElementIdRef, Namespace, Result};
+use relate_core::{ce_messages, ElementIdRef, ListedNamespace, Namespace, Result};
 use relate_ir::{Clause, Expr};
 
 use crate::expr_text::{graph_call_text, graph_expr_text};
@@ -31,8 +31,9 @@ use crate::LogicalPlan;
 /// not-found error is deferred until after the distinct-targets check (see
 /// the module doc).
 enum UseTarget {
-    /// A fixed namespace (static name or resolved element-id segment).
-    Namespace(Namespace),
+    /// A listed namespace (static name or resolved element-id segment;
+    /// a hidden one never resolves, ADR-0830).
+    Namespace(ListedNamespace),
     /// A static name that is not a fixed namespace (deferred 42N00).
     UnknownName(String),
     /// An element id whose middle segment names no namespace (deferred
@@ -59,7 +60,7 @@ impl UseTarget {
     /// of the 42NA5 text.
     fn attempted_text(&self) -> String {
         match self {
-            UseTarget::Namespace(ns) => ns.as_str().to_string(),
+            UseTarget::Namespace(ns) => ns.namespace().as_str().to_string(),
             UseTarget::UnknownName(name) => name.clone(),
             UseTarget::UnknownSegment(id) => id.clone(),
         }
@@ -68,7 +69,7 @@ impl UseTarget {
 
 /// Resolve the statement's single `USE` target, or `None` when the
 /// statement carries no `USE` clause (the session namespace applies).
-pub(crate) fn resolve_use_target(plan: &LogicalPlan) -> Result<Option<Namespace>> {
+pub(crate) fn resolve_use_target(plan: &LogicalPlan) -> Result<Option<ListedNamespace>> {
     let mut distinct: Vec<UseTarget> = Vec::new();
     for graph in use_graph_exprs(plan) {
         let target = resolve_graph_expr(graph)?;
@@ -94,7 +95,7 @@ pub(crate) fn resolve_use_target(plan: &LogicalPlan) -> Result<Option<Namespace>
 /// deferred to [`resolve_use_target`].
 fn resolve_graph_expr(expr: &Expr) -> Result<UseTarget> {
     if let Some(name) = static_graph_name(expr) {
-        return Ok(match Namespace::parse(&name) {
+        return Ok(match Namespace::resolve(&name) {
             Some(ns) => UseTarget::Namespace(ns),
             None => UseTarget::UnknownName(name),
         });
@@ -155,11 +156,14 @@ pub(crate) fn static_graph_name(expr: &Expr) -> Option<String> {
 }
 
 /// ADR-0116 §7, ADR-0554: an element id is `<kind>:<segment>:<n|r><id>`;
-/// the dash-bearing middle segment names the namespace (`rl-id`,
-/// `rl-onto`). An id naming no namespace keeps
+/// the dash-bearing middle segment names the namespace (`rl-id`; a hidden
+/// namespace has none, ADR-0830). An id naming no namespace keeps
 /// its full text so the 42NA7 error can echo it as CE does.
 fn resolve_element_id(id: &str) -> UseTarget {
-    match ElementIdRef::parse(id).and_then(|parsed| parsed.namespace()) {
+    match ElementIdRef::parse(id)
+        .and_then(|parsed| parsed.namespace())
+        .and_then(Namespace::listed_form)
+    {
         Some(ns) => UseTarget::Namespace(ns),
         None => UseTarget::UnknownSegment(id.to_string()),
     }
@@ -202,9 +206,36 @@ fn use_graph_exprs(plan: &LogicalPlan) -> Vec<&Expr> {
 mod tests {
     use super::*;
 
+    fn plan_of(cypher: &str) -> Result<crate::LogicalPlan> {
+        crate::plan(relate_front::parse_cypher(cypher).unwrap(), &mut |_| false)
+    }
+
     fn resolve(cypher: &str) -> Result<Option<Namespace>> {
-        let plan = crate::plan(relate_front::parse_cypher(cypher).unwrap(), &mut |_| false)?;
-        Ok(plan.use_target)
+        Ok(plan_of(cypher)?.use_target.map(Namespace::from))
+    }
+
+    fn nested_only(cypher: &str) -> bool {
+        plan_of(cypher).unwrap().use_is_nested_only()
+    }
+
+    /// ADR-0116 §3: only a statement whose every `USE` is nested leaves its
+    /// own clauses on the session namespace; a part-level `USE` (the head of
+    /// the statement, of a UNION arm or of a NEXT stage) routes it.
+    #[test]
+    fn nested_only_marks_a_statement_whose_every_use_sits_in_a_subquery() {
+        assert!(nested_only("CALL { USE neo4j RETURN 1 AS x } RETURN x"));
+        assert!(nested_only("CALL { USE system RETURN 1 AS x } RETURN x"));
+        assert!(nested_only("CALL () { USE system RETURN 1 AS x } RETURN x"));
+        assert!(nested_only(
+            "MATCH (n) CALL { USE neo4j RETURN 1 AS x } RETURN x"
+        ));
+        assert!(!nested_only("USE neo4j RETURN 1 AS x"));
+        assert!(!nested_only(
+            "USE neo4j CALL { USE neo4j RETURN 1 AS x } RETURN x"
+        ));
+        assert!(!nested_only("RETURN 2 AS x UNION USE neo4j RETURN 1 AS x"));
+        assert!(!nested_only("RETURN 1 AS x NEXT USE neo4j RETURN x AS y"));
+        assert!(!nested_only("RETURN 1 AS x"));
     }
 
     #[test]
@@ -217,11 +248,19 @@ mod tests {
             resolve("USE SYSTEM RETURN 1").unwrap(),
             Some(Namespace::System)
         );
-        assert_eq!(
-            resolve("USE System_Ontologies RETURN 1").unwrap(),
-            Some(Namespace::SystemOntologies)
-        );
         assert_eq!(resolve("RETURN 1").unwrap(), None);
+    }
+
+    #[test]
+    fn hidden_names_are_unknown_names() {
+        // ADR-0830: a hidden namespace's name resolves like any unknown
+        // name, in any case.
+        for name in ["system_ontologies", "System_Ontologies"] {
+            let err = resolve(&format!("USE {name} RETURN 1"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.ends_with(&format!("Graph not found: {name}")), "{err}");
+        }
     }
 
     #[test]
@@ -292,10 +331,6 @@ mod tests {
             resolve("USE graph.byElementId('4:rl-id:n1') RETURN 1").unwrap(),
             Some(Namespace::Neo4j)
         );
-        assert_eq!(
-            resolve("USE graph.byElementId('4:rl-onto:n1') RETURN 1").unwrap(),
-            Some(Namespace::SystemOntologies)
-        );
     }
 
     #[test]
@@ -303,6 +338,8 @@ mod tests {
         for id in [
             "4:00000000-0000-0000-0000-000000000000:n1",
             "4:relate.system:n1",
+            // The retired hidden-namespace segment (ADR-0830).
+            "4:rl-onto:n1",
             "garbage",
         ] {
             let err = resolve(&format!("USE graph.byElementId('{id}') RETURN 1"))

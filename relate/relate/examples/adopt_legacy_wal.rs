@@ -60,7 +60,7 @@ fn main() -> relate::Result<()> {
         serde_json::from_slice(&std::fs::read(root.join("graph.json"))?)
             .expect("migrated graph.json parses");
     assert_eq!(
-        graph_after["value_encoding"], 2,
+        graph_after["value_encoding"], 4,
         "open migrated the legacy (value_encoding-1) snapshot"
     );
     let manifest_after: serde_json::Value =

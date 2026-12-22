@@ -7,9 +7,29 @@ description = "Planner IR (lowered Cypher AST)"
 license.workspace = true
 repository.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 relate-parser = { workspace = true }
 # ADR-0509 §4: the IR's name fields carry SmallName (stage 3); one edge on
 # the dependency-free leaf, R1-legal.
 relate-names = { workspace = true }
 relate-core = { workspace = true }
+
+[features]
+# Test-only AST fixtures a dependent crate's test suite builds its
+# subjects from across the crate boundary (the shared body-descent
+# constructors, ADR-0740; `cfg(test)` items do not exist for a
+# dependent's tests — relate-executor's own `test-hooks` is the
+# precedent). A hidden test seam, never in a shipped build: off in every
+# bundle, `#[doc(hidden)]` at the re-export, and the module docs name
+# the one rejected home — `testing/relate-test-support` cannot serve
+# type-bearing fixtures to this crate (its dev-dep would build a second
+# copy of `relate-ir` whose types do not unify with the crate under
+# test). A dependent enables it from its `[dev-dependencies]`.
+test-hooks = []
+# Non-default test seam (ADR-0978 follow-up): the shared walkers count the
+# nodes they visit so the planning-work fuzzer can bound walk work by text
+# length. Off in every bundle; no shipped build enables it.
+fuzz-counters = []

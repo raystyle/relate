@@ -1,0 +1,9 @@
+# The package-managed refusal sentences, one copy for every test that pins
+# them: the CLI's `relate upgrade` (surfaces/relate-cli/src/upgrade_cmd/
+# provenance.rs), distribution/install.sh and distribution/install.ps1 all
+# speak the same words. One `key=value` per line; the value is everything
+# after the first `=`; `#` lines are comments.
+manager=homebrew
+upgrade=brew upgrade relate
+declared=relate was installed by homebrew; upgrade it with: brew upgrade relate
+malformed_prefix=relate is package-managed; marker

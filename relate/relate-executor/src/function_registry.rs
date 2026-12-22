@@ -130,11 +130,50 @@ impl FunctionMeta {
         }
     }
 
+    /// An alias row: `self` under another display spelling, every other
+    /// cell shared, so an alias cannot drift from the row it aliases.
+    pub(crate) const fn renamed(self, name: &'static str) -> Self {
+        Self { name, ..self }
+    }
+
+    /// A deprecated row: `self` with the replacement its 01N01
+    /// notification and `SHOW FUNCTIONS` cell name — the one construction
+    /// for a row the deprecation lookup resolves, so the flag and its
+    /// replacement cannot disagree.
+    pub(crate) const fn deprecated(self, by: DeprecatedBy) -> Self {
+        Self {
+            deprecated_by: Some(by),
+            ..self
+        }
+    }
+
     /// Whether the row is an aggregate: its own CIP-84 category *is* the
     /// `aggregating` catalog column, so a row cannot report one without the
     /// other.
     pub(crate) fn is_aggregating(&self) -> bool {
         matches!(self.category, FunctionCategory::Aggregating)
+    }
+
+    /// Whether the declared return type is a list — the type-shape
+    /// question asked of the model, the declared-type parse stated once
+    /// here beside the field it reads. ADR-0715's drift test filters on
+    /// this rather than sniffing the string at the use site; test-gated
+    /// because that guard is its one reader today (the
+    /// `parse_and_check_static_ops` precedent).
+    #[cfg(test)]
+    pub(crate) fn returns_list(&self) -> bool {
+        self.return_type.starts_with("LIST")
+    }
+
+    /// The temporal kind a row's declared return type names, or `None`
+    /// when it is not temporal — the declared-type parse stated once
+    /// beside the field it reads, delegated to the kind's own wire-name
+    /// inverse (`TemporalKind::from_wire_name`, the one home of the
+    /// UPPER wire spellings), the [`Self::returns_list`] precedent.
+    /// Test-gated because that guard is its one reader.
+    #[cfg(test)]
+    pub(crate) fn temporal_return_kind(&self) -> Option<relate_core::temporal::TemporalKind> {
+        relate_core::temporal::TemporalKind::from_wire_name(self.return_type)
     }
 }
 
@@ -249,6 +288,45 @@ mod tests {
         assert!(builtin_function_deprecation("no.such.function").is_none());
     }
 
+    /// The misspelled legacy standard-deviation pair is the deprecated
+    /// half of the aggregate catalogue, and the catalogue is the whole
+    /// guard: exactly the misspelled pair carries a replacement, each
+    /// replacement is an identifier naming a graduated row that exists
+    /// exactly once (compared lowercased — the remedy's display casing
+    /// is pinned where it renders, by the facade and `SHOW FUNCTIONS`
+    /// tests), and the per-name lookup answers the same replacement in
+    /// any casing.
+    #[test]
+    fn the_misspelled_stdev_aggregate_pair_is_the_deprecated_half() {
+        let deprecated: Vec<(&'static str, DeprecatedBy)> = all_function_metas()
+            .filter(|meta| meta.is_aggregating())
+            .filter_map(|meta| meta.deprecated_by.map(|by| (meta.name, by)))
+            .collect();
+        let mut names: Vec<&str> = deprecated.iter().map(|(name, _)| *name).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            ["stdev_pop", "stdev_samp"],
+            "the deprecated aggregate rows are exactly the misspelled pair"
+        );
+        for (name, by) in deprecated {
+            let DeprecationForm::Identifier(replacement) = by.form() else {
+                panic!("{name}'s replacement is a clause")
+            };
+            let graduated = replacement.to_ascii_lowercase();
+            assert_eq!(
+                function_metas(graduated.as_str()).count(),
+                1,
+                "{name}'s replacement names the graduated row exactly once"
+            );
+            assert_eq!(
+                builtin_function_deprecation(&name.to_ascii_uppercase()),
+                Some(by),
+                "{name} deprecated in any casing"
+            );
+        }
+    }
+
     /// The table covers exactly the functions that can ever be listed — every
     /// name `SHOW FUNCTIONS` can iterate (with every preview gate enabled) has
     /// metadata, and the table invents no name the registry does not admit —
@@ -293,21 +371,128 @@ mod tests {
         }
     }
 
-    /// The four recased aggregate names and the front's alias table are one
-    /// fact in two layers (ADR-0497 §11, CIP-128): `AGGREGATE_ALIASES`'s
-    /// display column — the spelling the lowering emits into IR — must equal
-    /// the catalogue name the registry renders, or `RETURN percentile_cont(x)`
-    /// and `SHOW FUNCTIONS` would print two different spellings for one
-    /// function.
+    /// The recased aggregate names and the front's alias table are one fact in
+    /// two layers (ADR-0497 §11): `FUNCTION_ALIASES`'s aggregate-class display
+    /// — the spelling the lowering emits into IR — must equal the catalogue
+    /// name the registry renders so the lowered IR and `SHOW FUNCTIONS` stay
+    /// aligned.
     #[test]
     fn aggregate_alias_display_columns_match_the_registry_keys() {
-        for &(alias, canonical, display) in relate_front::agg::AGGREGATE_ALIASES {
+        for a in relate_front::agg::aggregate_aliases() {
+            let (alias, canonical, display) = (a.spelling, a.canonical, a.display);
             let metas: Vec<&FunctionMeta> = function_metas(canonical).collect();
             assert_eq!(metas.len(), 1, "{alias} -> {canonical} has no unique row");
             assert_eq!(
                 metas[0].name, display,
                 "{canonical}'s catalogue name disagrees with the alias table's display column"
             );
+        }
+    }
+    /// ADR-0715's drift guard: the statically-list-returning names in
+    /// relate-core (the type-discipline fact the front's boolean-position
+    /// rule reads) are exactly this registry's non-aggregating
+    /// `LIST<…>`-returning rows — the shared-arity-table contract, so the
+    /// core table cannot drift from the catalogue and a new list-returning
+    /// builtin is one edit plus a decision.
+    #[test]
+    fn the_core_list_returning_table_matches_the_registry() {
+        let mut registry_list_names: Vec<String> = all_function_metas()
+            .filter(|meta| !meta.is_aggregating())
+            .filter(|meta| meta.returns_list())
+            .map(|meta| meta.name.to_ascii_lowercase())
+            .collect();
+        registry_list_names.sort_unstable();
+        registry_list_names.dedup();
+        // The core table is the asserted list — spelled there, read here,
+        // AS-IS: the table's stated invariant is lower-case entries and
+        // production reads it with an exact `contains` against callers'
+        // lowercased names, so a mixed-case entry must fail here on the
+        // exact comparison production performs — not pass under a
+        // normalization.
+        let mut core_names: Vec<String> = relate_core::list_returning_names()
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        core_names.sort_unstable();
+        core_names.dedup();
+        assert_eq!(
+            registry_list_names, core_names,
+            "this registry's non-aggregating LIST rows (left) and \
+             relate-core's list_returns table (right) disagree"
+        );
+    }
+
+    /// The temporal half of the same contract (REL8-2761): relate-core's
+    /// temporal-returning classification — the type-discipline fact the
+    /// front's boolean-position policy and `IN` list rule read — answers
+    /// exactly this registry's non-aggregating temporal-returning rows,
+    /// kind for kind, and its value-accessing table invents no name the
+    /// registry does not carry. The core classification therefore cannot
+    /// drift from the catalogue, and a new temporal-returning builtin is
+    /// one edit plus a decision.
+    #[test]
+    fn the_core_temporal_returning_classification_matches_the_registry() {
+        // Registry → core: every non-aggregating row's declared return
+        // type is exactly what the core classification answers — a
+        // temporal row classifies with its kind, every other row answers
+        // `None`. Constructor and clock spellings pass through here with
+        // the rest: their classification reads their own canonical
+        // vocabularies, and this direction pins those rows to the
+        // catalogue too.
+        for meta in all_function_metas().filter(|meta| !meta.is_aggregating()) {
+            assert_eq!(
+                relate_core::temporal::builtin_temporal_kind(meta.name),
+                meta.temporal_return_kind(),
+                "{} declares return type `{}`; relate-core's \
+                 temporal-returning classification disagrees",
+                meta.name,
+                meta.return_type
+            );
+        }
+        // Core → registry: the value-accessing table invents no name —
+        // every row is a catalogued, non-aggregating, temporal-returning
+        // name declaring that very kind.
+        for (name, kind) in relate_core::temporal::temporal_returning_rows() {
+            let metas: Vec<&FunctionMeta> = function_metas(name).collect();
+            assert!(!metas.is_empty(), "{name} has no catalog row");
+            assert!(
+                metas.iter().all(
+                    |meta| !meta.is_aggregating() && meta.temporal_return_kind() == Some(*kind)
+                ),
+                "{name} is not catalogued as a non-aggregating {kind:?}-returning builtin"
+            );
+        }
+    }
+
+    /// The drift guard for relate-core's statically-typed input table
+    /// (the front's compile-time argument rule reads it): every row names
+    /// a function this registry lists, and the row's judged-argument-count
+    /// bounds cover every count the catalog's own signature rows declare —
+    /// so the table never judges a count the catalog rejects and never
+    /// misses a catalogued arity (the direction is one-way on purpose:
+    /// which of the catalogued rows join the live-verified table is a
+    /// decision, never a derivation — `reverse`, declared `STRING |
+    /// LIST<ANY>`, and `timestamp`'s `INTEGER` return stay out on live
+    /// evidence). Read AS-IS, like the list table above: production
+    /// compares the entries to callers' lowercased names exactly.
+    #[test]
+    fn the_core_static_input_rows_match_the_registry_arities() {
+        for signature in relate_core::static_input_signatures() {
+            let name = signature.name;
+            assert_eq!(*name, name.to_ascii_lowercase(), "{name}");
+            let metas: Vec<&FunctionMeta> = function_metas(name).collect();
+            assert!(!metas.is_empty(), "{name} has no catalog row");
+            for meta in &metas {
+                let count = meta.args.len();
+                assert!(
+                    signature.judges_count(count),
+                    "{}'s catalog signature declares {} arguments; the core table judges {}..={}",
+                    meta.name,
+                    count,
+                    signature.min_args,
+                    signature.max_args
+                );
+            }
         }
     }
 }

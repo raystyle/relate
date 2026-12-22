@@ -8,8 +8,17 @@
 
 mod accumulator;
 mod horizontal;
+mod sum;
 
-pub(crate) use accumulator::{
-    fold_aggregate, needs_numbers, FoldInput, Percentile, PercentileSample, StreamFold, SumAcc,
-};
+use relate_core::Error;
+
+pub(crate) use accumulator::{fold_aggregate, FoldInput, Percentile, PercentileSample, StreamFold};
 pub(crate) use horizontal::rewrite_horizontal_aggregates;
+pub(crate) use sum::{Aggregate, SumAcc};
+
+/// The one wrong-type sentence both number-only paths emit — the strict
+/// sum()/avg() offer (in [`sum`]) and the strict numeric extraction (in
+/// [`accumulator`]) — so the wording cannot drift between them.
+pub(crate) fn needs_numbers(name: &str) -> Error {
+    Error::ty(format!("{name}() needs numbers"))
+}

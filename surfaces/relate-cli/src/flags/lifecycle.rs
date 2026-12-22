@@ -1,16 +1,14 @@
 //! Lifecycle-verb parsing (ADR-0069). `query` stays in the session parser;
 //! every other first-positional command word is parsed here.
 
-use crate::help::HelpTopic;
-// The direct `usage_error` sites in this module are the pull/push
-// `--namespace` refusals; every other exit goes through
-// `command_usage_error`, which needs no `HelpScope` of its own.
-#[cfg(any(feature = "pull", feature = "push"))]
-use crate::help::HelpScope;
-use crate::parse_error::ParseError;
+use crate::help::{HelpScope, HelpTopic};
+// The direct `usage_error` site in this module is the pre-parse rider
+// conflict (and the pull/push `--namespace` refusals); every other exit
+// goes through `command_usage_error`, which needs no `HelpScope` of its
+// own.
+use crate::parse_error::{ParseError, Rider};
 
 use super::command_usage_error;
-#[cfg(any(feature = "pull", feature = "push"))]
 use super::usage_error;
 
 /// Every command word (ADR-0069, ADR-0200). The set is the same in every
@@ -30,8 +28,11 @@ pub(crate) const COMMAND_WORDS: &[&str] = &[
     "upgrade",
     "update",
     "telemetry",
+    "feedback",
+    "agent-feedback",
     "pull",
     "push",
+    "import",
     "run",
     "info",
     "serve",
@@ -67,6 +68,16 @@ pub(crate) enum LifecycleCommand {
     Telemetry {
         action: crate::telemetry_cmd::TelemetryAction,
     },
+    /// `relate feedback [TEXT | enable | disable]` (ADR-0588 §3): the
+    /// person's channel — a prefilled GitHub issue and the agent grant. The
+    /// grammar runs at dispatch, after the mode gate: the surface's absence
+    /// in agent mode must answer as an unknown command, never as this
+    /// grammar's usage error.
+    Feedback { args: Vec<String> },
+    /// `relate agent-feedback [flags]` (ADR-0588 §3): the agent's channel —
+    /// one consented report under the person's standing grant. Present only
+    /// in agent mode; `main` gates it, then parses the flags.
+    AgentFeedback { args: Vec<String> },
     /// `relate pull [--from FILE] --query Q [--param N=V] --database PATH` (ADR-0080,
     /// ADR-0158: `Q` may be a statement list, file, or `-`)
     #[cfg(feature = "pull")]
@@ -75,6 +86,11 @@ pub(crate) enum LifecycleCommand {
     /// (ADR-0401): pull's mirror, constraint-keyed MERGE, batched UNWIND.
     #[cfg(feature = "push")]
     Push { cmd: crate::push_cmd::PushCmd },
+    /// `relate import --database PATH --nodes TAG=FILE... [--relationships
+    /// TYPE=FILE...] [--on-error fail|skip] [--check]` (ADR-0724): bulk
+    /// build of a new store from CSV/Parquet files.
+    #[cfg(feature = "import")]
+    Import { cmd: crate::import_cmd::ImportCmd },
     /// `relate clone [--wal-dir DIR] [--to-snapshot-format F] SOURCE DEST`
     /// (ADR-0156, ADR-0282, ADR-0163). Built into every CLI bundle.
     Clone { cmd: crate::clone_cmd::CloneCmd },
@@ -119,6 +135,15 @@ pub(crate) enum LifecycleCommand {
 }
 
 impl LifecycleCommand {
+    /// Whether this command is help-shaped — the `command_topic` `None`
+    /// set (`Help`, `NotIncluded`, `RunHelp`): a page to print, never a
+    /// command with a query of its own. The end-of-parse conflict stage
+    /// exempts these exactly as it exempts `--help`/`--version` (round 4):
+    /// a help page is a no-side-effect exit, so no conflict can precede it.
+    pub(crate) fn is_help_shaped(&self) -> bool {
+        self.command_topic().is_none()
+    }
+
     /// The topic of the parsed command itself, or `None` for the
     /// help-shaped commands — `Help` (whose topic names the page to
     /// print, not a command to run), `NotIncluded` (whose page is
@@ -129,15 +154,6 @@ impl LifecycleCommand {
     /// descriptor. The help-shaped arms are ungated — their variants
     /// exist in every build — so only the arms of feature-gated
     /// variants carry a gate.
-    /// Whether this command is help-shaped — the `command_topic` `None`
-    /// set (`Help`, `NotIncluded`, `RunHelp`): a page to print, never a
-    /// command to run. The end-of-parse conflict stage exempts these
-    /// exactly as it exempts `--help`/`--version` (round 4): a help page
-    /// is a no-side-effect exit, so no conflict can precede it.
-    pub(crate) fn is_help_shaped(&self) -> bool {
-        self.command_topic().is_none()
-    }
-
     fn command_topic(&self) -> Option<HelpTopic> {
         match self {
             Self::Help { .. } | Self::NotIncluded { .. } => None,
@@ -147,10 +163,14 @@ impl LifecycleCommand {
             Self::Upgrade { .. } => Some(HelpTopic::Upgrade),
             #[cfg(feature = "telemetry")]
             Self::Telemetry { .. } => Some(HelpTopic::Telemetry),
+            Self::Feedback { .. } => Some(HelpTopic::Feedback),
+            Self::AgentFeedback { .. } => Some(HelpTopic::AgentFeedback),
             #[cfg(feature = "pull")]
             Self::Pull { .. } => Some(HelpTopic::Pull),
             #[cfg(feature = "push")]
             Self::Push { .. } => Some(HelpTopic::Push),
+            #[cfg(feature = "import")]
+            Self::Import { .. } => Some(HelpTopic::Import),
             Self::Clone { .. } => Some(HelpTopic::Clone),
             #[cfg(feature = "extensions")]
             Self::Run { .. } => Some(HelpTopic::Run),
@@ -164,6 +184,66 @@ impl LifecycleCommand {
             Self::Extension { .. } => Some(HelpTopic::Extension),
             #[cfg(feature = "extensions")]
             Self::RunHelp { .. } => None,
+        }
+    }
+
+    /// Whether a successful run of this command is eligible to resurface the
+    /// agent-feedback grant ask (LABS-1737): `skill install` and a real
+    /// `upgrade` (never `--check`).
+    #[cfg(any(feature = "skill", feature = "upgrade"))]
+    pub(crate) fn asks_feedback(&self) -> bool {
+        match self {
+            #[cfg(feature = "skill")]
+            Self::Skill { args } => matches!(
+                args.action,
+                crate::skill_cmd::SkillAction::Mutate {
+                    action: crate::skill_cmd::MutateAction::Install,
+                    ..
+                }
+            ),
+            #[cfg(feature = "upgrade")]
+            Self::Upgrade { opts } => !opts.check,
+            _ => false,
+        }
+    }
+
+    /// Whether dispatching this command must not open the telemetry
+    /// delivery window (ADR-0545 §5, ADR-0615): the `telemetry off`
+    /// transition is the one carve-out — a run about to forbid delivery
+    /// never starts one. The policy lives here, beside the command
+    /// vocabulary it reads, so the dispatcher stays dispatch-only.
+    pub(crate) fn forbids_delivery_window(&self) -> bool {
+        match self {
+            #[cfg(feature = "telemetry")]
+            Self::Telemetry {
+                action: crate::telemetry_cmd::TelemetryAction::Off,
+            } => true,
+            _ => false,
+        }
+    }
+
+    /// The sub-action word the `RELATE-CLI_COMMAND` event reports, derived
+    /// from the parsed command before dispatch consumes it. Static because
+    /// [`crate::telemetry::Event::Command`] stores `&'static str` — never a user
+    /// chosen name (ADR-0079 anonymity): `run` reports `extension`
+    /// (ADR-0429 §9), not the installed package. `None` for commands with
+    /// no action and for `feedback`, whose action is known only after its
+    /// grammar parses behind the mode gate.
+    pub(crate) fn action_label(&self) -> Option<&'static str> {
+        match self {
+            #[cfg(feature = "skill")]
+            Self::Skill { args } => Some(args.action.as_str()),
+            #[cfg(feature = "upgrade")]
+            Self::Upgrade { opts } => opts.check.then_some("check"),
+            #[cfg(feature = "telemetry")]
+            Self::Telemetry { action } => Some(action.as_str()),
+            #[cfg(feature = "extensions")]
+            Self::Run { .. } => Some("extension"),
+            #[cfg(feature = "agent-context")]
+            Self::AgentContext { command } => command.map(|spec| spec.word),
+            #[cfg(feature = "extensions")]
+            Self::Extension { action } => Some(action.as_str()),
+            _ => None,
         }
     }
 
@@ -184,70 +264,112 @@ impl LifecycleCommand {
                 .word(),
         }
     }
+}
 
-    /// The parse-tail conflict decision (ADR-0306 §6): the one answer for
-    /// a query or a pre-verb access flag (`--read-only`, ADR-0480's one
-    /// spelling) riding a lifecycle command line, where the command,
-    /// query, and access slot are all final. The canonical policy
-    /// statement is the `CommandSpec` descriptor row (`post_verb_access`,
-    /// `rejects_query`); this decision only reads it: a `post_verb_access`
-    /// row answers a pre-verb sighting with the command's own message
-    /// naming the post-verb spelling (from parse_error's one `ACCESS_FLAG`
-    /// fact — no message here hand-types it), a `rejects_query` row
-    /// answers a query or any access flag with the shared message, and
-    /// both riders are only meaningful to a query run — a command like
-    /// `clone`, which writes, must not silently drop the user's read-only
-    /// fence. `access` is the sighting slot itself (`None` = no flag), so
-    /// no caller resolves a default. `None` for a clean combination, a
-    /// command that runs the query engine itself, and `Help`, which wins
-    /// before the check. Pure on its inputs so the decision is
-    /// unit-tested at this level; the end-to-end exit-2 pins are the
-    /// e2e suite's.
-    pub(crate) fn conflict_error(
-        &self,
-        query: Option<&str>,
-        access: Option<relate::OpenMode>,
-    ) -> Option<(HelpTopic, String)> {
-        let topic = self.command_topic()?;
-        let spec = topic.spec();
-        // The one rider predicate: a pre-verb access sighting. The slot's
-        // only writer parks a read-only freshness, so supplied-ness is the
-        // whole fact here — the mode belongs to the open-time resolution
-        // (`parse_error::resolve_access`), not to this decision.
-        let pre_verb_sighting = access.is_some();
-        let flag = crate::parse_error::ACCESS_FLAG;
-        // The post-verb half first — a plain early return, so the
-        // precedence is structural, not call order.
-        if spec.post_verb_access && pre_verb_sighting {
-            return Some((
-                topic,
-                format!(
-                    "{} takes {flag} after the verb, not before it (relate {} {flag} …)",
-                    spec.word, spec.word
-                ),
-            ));
-        }
-        if spec.rejects_query && (query.is_some() || pre_verb_sighting) {
-            return Some((
-                topic,
-                format!(
-                    "{} cannot be combined with a query or an access flag ({flag})",
-                    spec.word
-                ),
-            ));
-        }
-        None
+/// The rider-conflict evaluation (ADR-0306 §6, REL8-2959): the one
+/// answer, as a message, for the riders a lifecycle command line
+/// carried before its verb, derived from the command's descriptor row —
+/// the [`RiderPolicy`](crate::help::RiderPolicy) stance — stated once,
+/// as one ordered walk over the riders, each rider's answer stated by
+/// the row:
+///
+/// 1. the access flag first — its answer always fires when sighted on a
+///    refusing row: the redirect to the row's post-verb example when it
+///    homes one (`serve`), the shared refusal when it does not. A
+///    read-only fence is never swallowed by another rider's redirect:
+///    `--read-only -d PATH run …` answers the fence, not the store
+///    flag;
+/// 2. then the store flag — a sighting on a row that homes it
+///    redirects to the row's post-verb example; a sighting on a
+///    storeless row (`clone`, `extension`, `agent-context`) states that
+///    the verb takes no store flag (REL8-2969);
+/// 3. then the snapshot-format flag (REL8-1207) — a refusing row names
+///    its own post-verb spelling when it has one (`serve`, `clone`) and
+///    states the refusal otherwise;
+/// 4. then the query — the shared refusal.
+///
+/// An accepted row never conflicts (consumed or inert, the row's own
+/// doc records which class it is). The flag spellings come from the
+/// slot, parse_error's one vocabulary facts, never from the row. Takes
+/// the row the caller already resolved (`find_command`); the message
+/// alone comes back — the caller owns the scope. Pure on its inputs so
+/// the evaluation is unit-tested at this level;
+/// [`parse_lifecycle_command`] calls it once, between the no-effect
+/// exits and the sub-parser, and the end-to-end exit-2 pins are the
+/// e2e suite's.
+pub(super) fn rider_conflict(spec: &crate::help::CommandSpec, riders: &[Rider]) -> Option<String> {
+    if !matches!(spec.riders, crate::help::RiderPolicy::Refused { .. }) {
+        return None;
+    }
+    Rider::WALK
+        .into_iter()
+        .find(|rider| riders.contains(rider))
+        .map(|rider| rider_answer(rider, spec.word, spec.riders.home(rider)))
+}
+
+/// One rider's refusal on a refusing row — the message shapes of the
+/// walk, stated per rider in one place: the access fence redirects to
+/// its home or takes the shared refusal; the store flag redirects to its
+/// home and otherwise states that the verb takes no store flag (a
+/// storeless verb, REL8-2969); the snapshot format names its home or
+/// states the refusal; the query is always the shared refusal.
+fn rider_answer(rider: Rider, word: &str, home: Option<&str>) -> String {
+    match rider {
+        Rider::Access => match home {
+            Some(example) => redirect(word, crate::parse_error::ACCESS_FLAG, example),
+            None => shared_refusal(word),
+        },
+        Rider::Store => match home {
+            Some(example) => redirect(word, crate::parse_error::STORE_FLAG, example),
+            None => format!("{word} takes no {} flag", crate::parse_error::STORE_FLAG),
+        },
+        Rider::Format => format_refusal(word, home),
+        Rider::Query => shared_refusal(word),
     }
 }
 
+/// The snapshot-format refusal (REL8-1207): the flag configures the
+/// statement session's open of an empty store, so a verb that does not
+/// consume it must not run as if it had — `clone --snapshot-format json`
+/// used to exit 0 and keep the source codec. A row with its own
+/// post-verb spelling names it as `home`; the rest state the refusal.
+fn format_refusal(word: &str, home: Option<&str>) -> String {
+    let flag = crate::parse_error::FORMAT_FLAG;
+    match home {
+        Some(example) => format!("{word} does not take {flag} before the verb (try: {example})"),
+        None => format!("{word} does not take {flag}"),
+    }
+}
+
+/// The redirect line, stated once for both homed riders: the flag's
+/// canonical spelling from the slot, the example from the row.
+fn redirect(word: &str, flag: &str, example: &str) -> String {
+    format!("{word} takes {flag} after the verb, not before it ({example})")
+}
+
+/// The shared refusal line (ADR-0306 §6's message, stated once): a
+/// command like `clone`, which writes, must not silently drop the
+/// user's read-only fence, and `run`'s host, which owns its store, must
+/// not silently drop either.
+fn shared_refusal(word: &str) -> String {
+    format!(
+        "{word} cannot be combined with a query or an access flag ({})",
+        crate::parse_error::ACCESS_FLAG
+    )
+}
+
 /// Parse a lifecycle command: `word` is the static [`COMMAND_WORDS`] member
-/// the caller matched at the parse site, `rest` the arguments after it. A
-/// word whose feature is not compiled in becomes
-/// [`LifecycleCommand::NotIncluded`] without looking at its arguments.
+/// the caller matched at the parse site, `rest` the arguments after it,
+/// `riders` the riders the same line carried before the verb (the one
+/// input [`rider_conflict`] reads; empty while the caller's `--version`
+/// no-side-effect exit is pending, so no conflict precedes it). A word whose feature is
+/// not compiled in becomes [`LifecycleCommand::NotIncluded`] without
+/// looking at its arguments.
 pub(super) fn parse_lifecycle_command(
     word: &'static str,
     rest: &[String],
     namespace: Option<relate::Namespace>,
+    riders: &[Rider],
 ) -> LifecycleCommand {
     // Only the pull and push arms consume `namespace`; discard it
     // explicitly in builds without either feature so the signature reads
@@ -260,6 +382,22 @@ pub(super) fn parse_lifecycle_command(
     // typed word reaches `NotIncluded` unchanged.
     #[cfg(feature = "upgrade")]
     let word = crate::help::canonical_word(word);
+    // REL8-2959's ordering, stated once: the rider conflict runs after
+    // the no-side-effect exits (a help token in the tail wins through
+    // `help_or`'s rule below; a pending `--version` is the caller's)
+    // and before the sub-parser (a rider's refusal outranks the verb's
+    // own validation, so `-d x info` answers the redirect, never `info
+    // requires --database` about a database the user did pass). The row
+    // comes through the one word→descriptor resolution (`find_command`);
+    // a word whose feature is compiled out has none, and its
+    // `NotIncluded` path answers no conflict.
+    if !wants_help(rest) {
+        if let Some(spec) = crate::help::find_command(word) {
+            if let Some(msg) = rider_conflict(spec, riders) {
+                usage_error(HelpScope::Command(spec.topic), &msg, None);
+            }
+        }
+    }
     match word {
         #[cfg(feature = "skill")]
         "skill" => help_or(HelpTopic::Skill, rest, || parse_skill_command(rest)),
@@ -267,6 +405,14 @@ pub(super) fn parse_lifecycle_command(
         "upgrade" => help_or(HelpTopic::Upgrade, rest, || parse_upgrade_command(rest)),
         #[cfg(feature = "telemetry")]
         "telemetry" => help_or(HelpTopic::Telemetry, rest, || parse_telemetry_command(rest)),
+        "feedback" => help_or(HelpTopic::Feedback, rest, || LifecycleCommand::Feedback {
+            args: rest.to_vec(),
+        }),
+        "agent-feedback" => help_or(HelpTopic::AgentFeedback, rest, || {
+            LifecycleCommand::AgentFeedback {
+                args: rest.to_vec(),
+            }
+        }),
         #[cfg(feature = "pull")]
         "pull" => help_or(HelpTopic::Pull, rest, || {
             parse_pull_command(rest, namespace)
@@ -274,6 +420,15 @@ pub(super) fn parse_lifecycle_command(
         #[cfg(feature = "push")]
         "push" => help_or(HelpTopic::Push, rest, || {
             parse_push_command(rest, namespace)
+        }),
+        #[cfg(feature = "import")]
+        "import" => help_or(HelpTopic::Import, rest, || {
+            parse_args_or_usage_error(
+                HelpTopic::Import,
+                rest,
+                crate::import_cmd::parse_import_args,
+                |cmd| LifecycleCommand::Import { cmd },
+            )
         }),
         "clone" => help_or(HelpTopic::Clone, rest, || parse_clone_command(rest)),
         #[cfg(feature = "extensions")]
@@ -456,7 +611,7 @@ fn parse_clone_command(rest: &[String]) -> LifecycleCommand {
 fn parse_run_command(rest: &[String]) -> LifecycleCommand {
     use crate::extensions::run::ParsedRun;
     match crate::extensions::run::parse_run_args(rest) {
-        Ok(ParsedRun::Run(cmd)) => LifecycleCommand::Run { cmd },
+        Ok(ParsedRun::Run(cmd)) => LifecycleCommand::Run { cmd: *cmd },
         Ok(ParsedRun::ActionHelp(page)) => LifecycleCommand::RunHelp { page },
         Ok(ParsedRun::VerbHelp) => LifecycleCommand::Help {
             topic: HelpTopic::Run,

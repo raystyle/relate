@@ -12,23 +12,27 @@
 //! formatter crate (ADR-0359); [`serialize`] is the machine-native wire
 //! form (ADR-0345).
 
+mod clause;
+mod estimate;
 #[cfg(test)]
 mod fixtures;
+mod fused;
+mod metric_args;
 mod notifications;
 mod seek;
 mod serialize;
 mod subject;
+mod tree;
 mod warning;
 
+pub use estimate::PlanEstimate;
+pub use fused::{FusedChild, FusedChildMetrics};
 pub use warning::PlanWarning;
 
 pub(crate) use notifications::{pattern_has_unbounded_expansion, tree_notifications};
-pub(crate) use warning::patterns_share_an_anchor;
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use relate_ir::{is_agg_expr, Clause, Expr, Projection, WithOrigin};
 use relate_model::wire::Notification;
 use relate_planner::LogicalPlan;
 
@@ -50,11 +54,11 @@ pub struct PlanNode {
     pub identifiers: Vec<String>,
     /// Child operators feeding this one, rendered beneath it.
     pub children: Vec<PlanNode>,
-    /// Cardinality estimate from ADR-0218 `PatternStats`, read from the
-    /// store at tree construction: what the stats offer honestly (a
-    /// scan's label count, a single typed relationship's count), `None`
-    /// where no signal covers the operator.
-    pub estimated_rows: Option<u64>,
+    /// The planner ladder's estimate for this operator and the level that
+    /// produced it (ADR-0708), `None` where the ladder offers no count.
+    /// One fact, never two fields: [`PlanNode::estimated_rows`] reads the
+    /// rows.
+    pub estimate: Option<PlanEstimate>,
     /// Pre-order id (parent before children), the one numbering fact both
     /// the text `Id` column and the wire form's `args.Id` read. Stamped
     /// when the engine builds the tree (`plan_tree`); a hand-built tree
@@ -83,15 +87,73 @@ pub struct PlanNode {
     /// admission is on. `None` when admission is off, including every
     /// hand-built tree.
     pub token_estimate: Option<TokenEstimate>,
+    /// Statement-wide peak working-set logical bytes across all operators
+    /// (ADR-0871), stamped on the root PROFILE node when nonzero. `None` on
+    /// EXPLAIN trees, non-root nodes, and statements that held zero charged
+    /// workspace.
+    pub statement_peak_working_set_bytes: Option<u64>,
     /// The store's active pattern-engine rung (LABS-1117):
     /// `RELATE_PATTERN_ENGINE`'s `auto`/`nfa`/`walk`, stamped on every
     /// `MATCH` operator at tree construction — the one static fact
     /// EXPLAIN can state about which rung governs the clause's gates.
     /// `None` on every other operator and on a hand-built tree; the wire
     /// emits the `PatternEngine` arg when present. The *executed* rung
-    /// (chain/hub-star/frontier/walker) is a runtime fact and lives on
+    /// (chain/hub-star/frontier/shortest-route/walker) is a runtime fact and lives on
     /// [`ClauseMetrics::kernel`].
     pub pattern_engine: Option<relate_executor::PatternEngine>,
+    /// The node's child role, when it is not the pipeline's data-flow
+    /// child: `None` on every real operator, `Some` on a child the walks
+    /// must tell apart from the clause it feeds — the one owner of that
+    /// fact, so a second role can never arrive as a second parallel field.
+    /// The two roles are mutually exclusive by construction (a node is
+    /// attached as one or the other), so the field is one `Option`.
+    pub role: Option<ChildRole>,
+}
+
+/// Why a node is not its parent's data-flow child — the one child-role
+/// fact [`PlanNode::is_executed_child`] reads.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ChildRole {
+    /// A display-only fused virtual step of its parent operator
+    /// (ADR-0622): the seek step of an index-seek-started MATCH or one
+    /// hop's `Expand` step. The parent link and the step's measured pair
+    /// travel together inside [`FusedChild`], so the half-states are
+    /// unrepresentable.
+    Fused(FusedChild),
+    /// The root of a display-only body subtree its parent operator renders
+    /// as a child (ADR-0681, ADR-0901): a `CALL { … }` body (batched or
+    /// plain) under its `CallSubquery`, or one branch of a `Conditional`.
+    /// `parent` is that operator's id: the body runs inside the operator, so
+    /// its work is that operator's record, never a per-body-operator one.
+    Body { parent: usize },
+}
+
+/// The typed plan tree drops **iteratively** (ADR-0628's security-round
+/// closure): the tree is built on the engine's big-stack worker but
+/// dropped wherever the caller's `QueryResult` drops — an FFI host
+/// thread (~1 MiB) — and a derived recursive drop overflows on a deep
+/// chain (~10k+ clauses). The drain below takes each node's children
+/// into a heap worklist and lets every other field drop naturally in
+/// place — all of them shallow: `FusedChild` carries the parent id and
+/// the seek metrics, never a nested node; the warnings, identifiers and
+/// metrics hold scalars — so dropping an arbitrary-depth plan tree
+/// costs constant stack. `children` is the struct's only PlanNode-bearing
+/// field; a future one must join the worklist here.
+impl Drop for PlanNode {
+    fn drop(&mut self) {
+        // A leaf needs no drain: its remaining fields are shallow, and
+        // the derived field drops after this body return suffice.
+        if self.children.is_empty() {
+            return;
+        }
+        // Each popped node surrenders its children to the worklist before
+        // it goes out of scope, so its own drop sees an empty children
+        // vector and stays one frame deep.
+        let mut work = std::mem::take(&mut self.children);
+        while let Some(mut node) = work.pop() {
+            work.append(&mut node.children);
+        }
+    }
 }
 
 /// The PROFILE metrics collected per `(stage, part, clause)` — one
@@ -145,6 +207,32 @@ impl PlanTree {
         self
     }
 
+    /// Attach the statement's constructor-memo facts at the plan root
+    /// (ADR-0654 §3): they serve any expression, so no operator owns them.
+    /// The root's own guarded-state sums keep their place and the
+    /// constructor sums add to them; `memo_kinds` then names every memo
+    /// type behind the total (empty when none was probed). A root that recorded no metrics
+    /// (nothing ran there to measure) has nowhere to carry them.
+    pub(crate) fn with_statement_memos(
+        mut self,
+        record: relate_executor::StatementMemoRecord,
+    ) -> Self {
+        if let Some(metrics) = self.root.metrics.as_mut() {
+            metrics.memo_kinds = record.kinds.union(metrics.memo.operator_kinds());
+            metrics.memo += record.counters;
+        }
+        self
+    }
+
+    /// Stamp the statement-wide peak working set (ADR-0871) on the root node
+    /// when nonzero (`0` remains `None` so it is omitted on the wire).
+    pub(crate) fn with_statement_peak(mut self, peak_bytes: u64) -> Self {
+        if peak_bytes > 0 {
+            self.root.statement_peak_working_set_bytes = Some(peak_bytes);
+        }
+        self
+    }
+
     /// The operator-scoped notifications staged on `operator_id` — empty
     /// when the node derived none.
     pub(crate) fn staged(&self, operator_id: usize) -> &[Notification] {
@@ -166,10 +254,12 @@ impl PlanTree {
 /// rows produced, store accesses, row-materialization bytes, and elapsed
 /// time, collected by the executor's dispatch loop and stamped onto the
 /// node the plan tree builds from the same clause.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ClauseMetrics {
-    /// Rows the operator produced (the rows flowing out of the clause).
-    pub rows: u64,
+    /// Rows the operator produced (the rows flowing out of the clause);
+    /// `None` when the engine did not count them, which `PROFILE` leaves
+    /// empty (ADR-0866).
+    pub rows: Option<u64>,
     /// Store accesses the clause's arm performed: the delta of the
     /// executor's three graph-access counters (hop expansions, neighbor
     /// walks and node-store reads) across the clause — the engine's
@@ -183,6 +273,9 @@ pub struct ClauseMetrics {
     /// the ADR-0463 statement budget — the `Expression Built (Bytes)` column,
     /// reported separately from the row-materialization bytes above.
     pub expression_built_bytes: u64,
+    /// Per-operator peak working-set logical bytes charged above clause entry
+    /// baseline while this operator executed (ADR-0871).
+    pub peak_working_set_bytes: u64,
     /// The operator's elapsed time, nanoseconds.
     pub time_ns: u128,
     /// The store-read mix behind [`ClauseMetrics::db_hits`] (LABS-369):
@@ -194,8 +287,10 @@ pub struct ClauseMetrics {
     /// large `Db Hits` total.
     pub start: Option<relate_executor::WalkStart>,
     /// Which rung served the clause's `MATCH` walk (LABS-1117): the chain
-    /// kernel, the hub-star kernel, the frontier-NFA rung, or the per-row
-    /// walker. `None` exactly when no `MATCH` operator ran: a non-`MATCH`
+    /// kernel, the hub-star kernel, the frontier-NFA rung, the
+    /// shortest-path route (ADR-0814: it answered at least one of the
+    /// clause's `SHORTEST` evaluations), or the per-row walker. `None`
+    /// exactly when no `MATCH` operator ran: a non-`MATCH`
     /// clause; a `MATCH` a fold answered; a `MATCH` inside a nested
     /// evaluation; and a `MATCH` the ADR-0468 batch chain answered
     /// ([`ClauseMetrics::batched`]). A `SEARCH` `MATCH` reports `Walker`
@@ -227,7 +322,7 @@ pub struct ClauseMetrics {
     /// visits, completed levels, and accepted endpoints, summed over the
     /// clause's per-seed runs — zero on every clause the frontier's
     /// compile gates declined (it never ran). A *run-time* decline
-    /// (`frontier_decline` set, ADR-0516) is the opposite: the rung ran,
+    /// (`frontier_decline` a `Run` reason, ADR-0516) is the opposite: the rung ran,
     /// so its counters stay recorded beside the reason — that pairing is
     /// how the profile shows what the declined run spent. The plan
     /// table's `Details` cell marks the operator
@@ -235,13 +330,103 @@ pub struct ClauseMetrics {
     /// wire emits the counter trio with the metric set when engaged
     /// (`levels > 0`, a run always completes its level 0).
     pub frontier: relate_executor::FrontierCounters,
-    /// The frontier rung's run-time decline (ADR-0516), when it engaged,
-    /// ran, and fell through — `None` on every clause that never
-    /// declined and on every compile-gate decline (which never ran). The
-    /// plan table's `Details` cell marks it (`[frontier-declined …]`)
-    /// and the wire emits `FrontierDeclineReason` with the metric set
-    /// when present.
-    pub frontier_decline: Option<relate_executor::FrontierRunDecline>,
+    /// Why the frontier rung did not serve the clause (ADR-0516,
+    /// extended): a plan-time gate's typed reason (the rung never ran,
+    /// counters zero) or the run-time decline of a rung that engaged,
+    /// ran, and fell through — `None` on every clause the rung served
+    /// and on every clause it never considered. The plan table's
+    /// `Details` cell marks it (`[frontier-declined …]`) and the wire
+    /// emits `FrontierDeclineReason` with the metric set when present.
+    pub frontier_decline: Option<relate_executor::FrontierDeclineReason>,
+    /// The expression-memo counters (ADR-0654): the guarded-state memos
+    /// the clause's stage ran, summed — and, on the plan root only, the
+    /// statement's constructor memos added ([`ClauseMetrics::memo_kinds`]
+    /// naming the memo types behind the sums). Zero when no memo was
+    /// probed; the wire emits the `Memo*` group only when `probes > 0`,
+    /// and the plan table's `Memo` column renders `hits/probes`.
+    pub memo: relate_executor::MemoCounters,
+    /// The memo types behind the root's [`ClauseMetrics::memo`] (ADR-0654
+    /// §3): empty on every operator but the root.
+    pub memo_kinds: relate_model::wire::MemoKindsWire,
+    /// The `CALL { … } IN TRANSACTIONS` batch facts (REL8-2047): batches
+    /// run, committed, rolled back, and the per-batch maxima — the input
+    /// batch's and the installed output's retained row bytes, the scratch
+    /// the batch created, and the redo log's reserved bytes at commit (the
+    /// WAL payload it wrote). All-zero on every other operator; carried by
+    /// the `CallSubquery` operator the batched call's record reports at.
+    /// Re-exported by this crate beside the other metric types.
+    pub intx: relate_executor::InTxBatches,
+    /// Bound-both-ends ExpandInto probe counters.
+    pub expand_into: relate_executor::ExpandIntoCounters,
+    /// Composable HashJoin and SemiMasker SIP counters.
+    pub hash_join: relate_executor::HashJoinCounters,
+    /// Vector scans by the path that served them (the binary companion or
+    /// the exact `Value` sweep), ADR-0424, with the sweep's filter-first
+    /// engagements counted beside them (ADR-0894).
+    pub vector_scan: relate_executor::VectorScanCounters,
+    /// Fulltext scans by their work facts (ADR-0897 §9): postings read,
+    /// documents scored, corpus resolves warm vs built.
+    pub fulltext_scan: relate_executor::FulltextScanCounters,
+    /// The `COMBINE` clause's per-source records and fused-stage facts
+    /// (ADR-0897 §9); empty on every clause that ran no COMBINE.
+    pub combine: relate_executor::CombineProfile,
+}
+
+/// The one record→metric conversion: destructured, so a new
+/// [`relate_executor::ClauseMetricsRecord`] field is a compile error
+/// here rather than a silently dropped metric. The position key stays with
+/// the caller; `db_hits` is derived from the read mix, never carried twice.
+impl From<relate_executor::ClauseMetricsRecord> for ClauseMetrics {
+    fn from(record: relate_executor::ClauseMetricsRecord) -> Self {
+        let relate_executor::ClauseMetricsRecord {
+            stage: _,
+            part: _,
+            clause: _,
+            rows,
+            memory_bytes,
+            expression_built_bytes,
+            peak_working_set_bytes,
+            time_ns,
+            reads,
+            phases,
+            start,
+            kernel,
+            batch,
+            frontier,
+            frontier_decline,
+            memo,
+            intx,
+            expand_into,
+            hash_join,
+            vector_scan,
+            fulltext_scan,
+            combine,
+        } = record;
+        ClauseMetrics {
+            rows,
+            db_hits: reads.total(),
+            memory_bytes,
+            expression_built_bytes,
+            peak_working_set_bytes,
+            time_ns,
+            reads,
+            start,
+            kernel,
+            phases,
+            batched: batch.ran(),
+            zone_skips: batch.zone_skips(),
+            frontier,
+            frontier_decline,
+            memo,
+            memo_kinds: Default::default(),
+            intx,
+            expand_into,
+            hash_join,
+            vector_scan,
+            fulltext_scan,
+            combine,
+        }
+    }
 }
 
 impl PlanNode {
@@ -260,13 +445,15 @@ impl PlanNode {
             details,
             identifiers,
             children,
-            estimated_rows: None,
+            estimate: None,
             id: 0,
             metrics: None,
             warnings: Vec::new(),
             statement_echo: String::new(),
             token_estimate: None,
+            statement_peak_working_set_bytes: None,
             pattern_engine: None,
+            role: None,
         }
     }
 
@@ -277,11 +464,21 @@ impl PlanNode {
         self
     }
 
-    /// Stamp the cardinality estimate (ADR-0344 phase 3) — the only way a
-    /// node gains one; `None` is the constructor's value everywhere else.
-    pub fn with_estimated_rows(mut self, estimated_rows: Option<u64>) -> PlanNode {
-        self.estimated_rows = estimated_rows;
+    /// Stamp an estimate with its ladder level (ADR-0344 phase 3,
+    /// ADR-0708) — rows and provenance together, the only way a node
+    /// gains one; `None` is the constructor's value everywhere else.
+    pub fn with_estimate(
+        mut self,
+        rows: u64,
+        provenance: relate_model::wire::EstimateProvenance,
+    ) -> PlanNode {
+        self.estimate = Some(PlanEstimate { rows, provenance });
         self
+    }
+
+    /// The estimated rows, when the ladder priced the operator.
+    pub fn estimated_rows(&self) -> Option<u64> {
+        self.estimate.map(|estimate| estimate.rows)
     }
 
     /// Stamp the typed warnings (typed node warnings) — the one way a
@@ -306,6 +503,69 @@ impl PlanNode {
     pub fn with_token_estimate(mut self, estimate: Option<TokenEstimate>) -> PlanNode {
         self.token_estimate = estimate;
         self
+    }
+
+    /// Mark the node a fused virtual child of `parent` (virtual plan
+    /// operators) — the breakdown builder's one stamp: the parent link
+    /// and the step's measured pair (the seek step's own; `None` on a
+    /// hop step and on EXPLAIN trees) are set together, so the
+    /// half-state is unrepresentable.
+    pub fn with_fused(mut self, parent: usize, metrics: Option<FusedChildMetrics>) -> PlanNode {
+        self.role = Some(ChildRole::Fused(FusedChild { parent, metrics }));
+        self
+    }
+
+    /// Mark the node the root of a body subtree (ADR-0681, ADR-0901) —
+    /// a `CALL { … }` body or a `Conditional` branch — naming its parent
+    /// operator: the body arm's one stamp, the [`Self::with_fused`] idiom,
+    /// so no caller writes the `role` field directly.
+    pub fn with_body(mut self, parent: usize) -> PlanNode {
+        self.role = Some(ChildRole::Body { parent });
+        self
+    }
+
+    /// The node's fused-child fact, when it is a display-only fused step
+    /// (ADR-0622) — the `role`'s fused arm, read by the walkers and the
+    /// wire emitter. The match is exhaustive over [`ChildRole`], so a
+    /// third role cannot compile without deciding this narrowing.
+    pub fn fused(&self) -> Option<FusedChild> {
+        match &self.role {
+            Some(ChildRole::Fused(fused)) => Some(*fused),
+            Some(ChildRole::Body { .. }) | None => None,
+        }
+    }
+
+    /// The parent operator's id (a `CallSubquery` or `Conditional`), when
+    /// this node is a body subtree's root (ADR-0681, ADR-0901) — the
+    /// `role`'s body arm,
+    /// exhaustive for the same reason as [`Self::fused`].
+    pub fn body_of(&self) -> Option<usize> {
+        match self.role {
+            Some(ChildRole::Body { parent }) => Some(parent),
+            Some(ChildRole::Fused(_)) | None => None,
+        }
+    }
+
+    /// Whether this node is an executed child of its parent — the one
+    /// child-role rule both walks read. Two child roles are skipped: a
+    /// display-only fused breakdown step (ADR-0622), whose measured pair
+    /// is a phase of the fused parent's clause totals, and a body
+    /// subtree's operator root (a `CALL { … }` body or a conditional
+    /// branch, ADR-0681/ADR-0901), whose work is its parent operator's
+    /// record. The wire
+    /// twin is `PlanNodeWire::is_executed_child`.
+    fn is_executed_child(&self) -> bool {
+        self.role.is_none()
+    }
+
+    /// The node's executed children: every child
+    /// [`Self::is_executed_child`] admits — the one skip policy for a
+    /// walk that reads executed operators or their metrics; the wire twin
+    /// is `PlanNodeWire::executed_children`.
+    pub fn executed_children(&self) -> impl Iterator<Item = &PlanNode> {
+        self.children
+            .iter()
+            .filter(|child| child.is_executed_child())
     }
 
     /// The echoed statement — the formatter's header input (external
@@ -337,7 +597,10 @@ impl PlanNode {
     /// Stamp the pre-order ids (parent before children) the text `Id`
     /// column and the wire form's `args.Id` both read. The engine's
     /// construction walk stamps its own tree as it builds it; a hand-built
-    /// tree calls this before rendering or serializing.
+    /// tree calls this before rendering or serializing. This pass is also
+    /// the role links' maintainer: a child's `role` carries the parent id
+    /// it nests under (a fused step's and a batched body root's alike), so
+    /// a renumbered tree cannot carry a stale link.
     pub fn assign_ids(&mut self) {
         let mut next = 0usize;
         self.assign_ids_at(&mut next);
@@ -347,7 +610,13 @@ impl PlanNode {
     fn assign_ids_at(&mut self, next: &mut usize) {
         self.id = *next;
         *next += 1;
+        let parent = self.id;
         for child in &mut self.children {
+            match &mut child.role {
+                Some(ChildRole::Fused(fused)) => fused.parent = parent,
+                Some(ChildRole::Body { parent: body }) => *body = parent,
+                None => {}
+            }
             child.assign_ids_at(next);
         }
     }
@@ -373,7 +642,7 @@ pub(crate) fn profiled_tree(
     stats: &dyn PlanStats,
 ) -> PlanTree {
     let mut cursor = BuildCursor::default();
-    let root = plan_tree_at(plan, 1, metrics, stats, &mut cursor);
+    let root = stage_tree(plan, StagePos::stage(1), metrics, stats, &mut cursor);
     PlanTree {
         root,
         staged: cursor.staged,
@@ -414,488 +683,4 @@ impl BuildCursor {
     }
 }
 
-/// The recursive stage builder: `stage` is this plan's number in the
-/// `NEXT` chain — the root of the chain is stage 1 and every `Next` child
-/// introduces the stage one later, named in its details.
-fn plan_tree_at(
-    plan: &LogicalPlan,
-    stage: usize,
-    metrics: Option<&ClauseMetricsMap>,
-    stats: &dyn PlanStats,
-    cursor: &mut BuildCursor,
-) -> PlanNode {
-    let mut node = stage_node(plan, stage, metrics, stats, cursor);
-    if let Some(next) = plan.next.as_deref() {
-        let mut next_node = PlanNode::new(
-            "Next",
-            format!("stage {}", stage + 1),
-            Vec::new(),
-            Vec::new(),
-        );
-        next_node.id = cursor.take_id();
-        next_node
-            .children
-            .push(plan_tree_at(next, stage + 1, metrics, stats, cursor));
-        node.children.push(next_node);
-    }
-    node
-}
-
-/// The node for one stage: the parts' pipelines under a `Union` node when
-/// the plan is multi-part, else the single part's pipeline.
-fn stage_node(
-    plan: &LogicalPlan,
-    stage: usize,
-    metrics: Option<&ClauseMetricsMap>,
-    stats: &dyn PlanStats,
-    cursor: &mut BuildCursor,
-) -> PlanNode {
-    if let [part] = plan.parts.as_slice() {
-        return part_tree(part, 0, stage, metrics, stats, cursor);
-    }
-    // The joiner is uniform across boundaries (mixing UNION and UNION ALL
-    // is a parse error), so the operator name carries it without loss;
-    // children are the parts' pipelines in statement order.
-    let union_all = plan
-        .union_all
-        .first()
-        .copied()
-        .expect("multi-part plan carries a joiner flag per boundary");
-    let mut node = PlanNode::new(
-        if union_all { "UnionAll" } else { "Union" },
-        format!("{} parts", plan.parts.len()),
-        Vec::new(),
-        Vec::new(),
-    );
-    node.id = cursor.take_id();
-    for (part_index, part) in plan.parts.iter().enumerate() {
-        node.children
-            .push(part_tree(part, part_index, stage, metrics, stats, cursor));
-    }
-    node
-}
-
-/// The pipeline of one plan part: one node per clause, the projection
-/// outermost, each earlier clause as the child of the one after it. A part
-/// is a strict single-child chain, so clause `i` of `n` is the chain's
-/// `n - 1 - i`-th node and takes the pre-order id `base + (n - 1 - i)`.
-/// That id and the clause's operator-scoped notifications are stamped here,
-/// in the one build pass — never through a positional list zipped by a later
-/// walk.
-fn part_tree(
-    part: &[Clause],
-    part_index: usize,
-    stage: usize,
-    metrics: Option<&ClauseMetricsMap>,
-    stats: &dyn PlanStats,
-    cursor: &mut BuildCursor,
-) -> PlanNode {
-    // One node per clause, the PROFILE metrics (ADR-0344 phase 2) stamped
-    // by the dispatch loop's `(stage, part, clause)` key — the same
-    // positions this walk reads.
-    let clauses = part.len();
-    let base = cursor.reserve(clauses);
-    let mut chain: Option<PlanNode> = None;
-    for (clause_index, clause) in part.iter().enumerate() {
-        let mut facts = clause_node(clause, stats);
-        let mut node = PlanNode::new(
-            facts.operator.name(),
-            facts.details,
-            facts.identifiers,
-            Vec::new(),
-        )
-        .with_estimated_rows(facts.estimated_rows)
-        .with_warnings(facts.warnings)
-        .with_metrics(
-            metrics
-                .and_then(|m| m.get(&(stage, part_index, clause_index)))
-                .copied(),
-        );
-        node.id = base + (clauses - 1 - clause_index);
-        // LABS-1117: the store's static pattern-engine rung, stamped on a
-        // MATCH operator so every EXPLAIN/PROFILE tree carries it.
-        node.pattern_engine = facts.pattern_engine;
-        // `EstimationMiss` (typed node warnings): derived beside the
-        // metrics through the one derivation helper — the same 10x
-        // policy the ratio cell's warning marker reads.
-        if let Some(miss) =
-            warning::estimation_miss_warning(node.estimated_rows, node.metrics.map(|m| m.rows))
-        {
-            node.warnings.push(miss);
-        }
-        // Each earlier clause becomes the child of its successor, so data
-        // flows bottom-up like Neo4j's plan (scans deepest,
-        // `ProduceResults` on top).
-        if let Some(child) = chain.take() {
-            node.children.push(child);
-        }
-        // The typed aggregation fact and the input child's estimate are
-        // both in hand here, so the eager-buffer notification is staged
-        // with the node instead of being re-derived by a tree walk.
-        if matches!(facts.operator, ClauseOperator::EagerAggregation) {
-            if let Some(notification) = notifications::eager_aggregation_notification(
-                node.children.first().and_then(|child| child.estimated_rows),
-                node.id,
-            ) {
-                facts.notifications.push(notification);
-            }
-        }
-        cursor.stage(node.id, facts.notifications);
-        chain = Some(node);
-    }
-    chain.expect("part has a clause")
-}
-
-/// One clause's plan-node content: the operator its typed fact renders to,
-/// the details, and every fact the node carries beyond it. [`clause_node`]
-/// returns this one channel instead of mutating out-of-band locals after the
-/// builder chain.
-struct ClauseNode {
-    /// The typed operator fact; [`ClauseOperator::name`] renders it.
-    operator: ClauseOperator,
-    details: String,
-    identifiers: Vec<String>,
-    estimated_rows: Option<u64>,
-    warnings: Vec<PlanWarning>,
-    notifications: Vec<Notification>,
-    /// The store's active pattern-engine rung (LABS-1117), set on a
-    /// `MATCH` clause and `None` on every other.
-    pattern_engine: Option<relate_executor::PatternEngine>,
-}
-
-impl ClauseNode {
-    fn new(
-        operator: impl Into<Cow<'static, str>>,
-        details: String,
-        identifiers: Vec<String>,
-    ) -> Self {
-        Self {
-            operator: ClauseOperator::Named(operator.into()),
-            details,
-            identifiers,
-            estimated_rows: None,
-            warnings: Vec::new(),
-            notifications: Vec::new(),
-            pattern_engine: None,
-        }
-    }
-
-    /// A grouping projection's node: the typed
-    /// [`ClauseOperator::EagerAggregation`] fact renders as
-    /// [`EAGER_AGGREGATION_OPERATOR`] and drives the eager-buffer
-    /// notification from its variant, never from the rendered name.
-    fn aggregation(details: String) -> Self {
-        Self {
-            operator: ClauseOperator::EagerAggregation,
-            details,
-            identifiers: Vec::new(),
-            estimated_rows: None,
-            warnings: Vec::new(),
-            notifications: Vec::new(),
-            pattern_engine: None,
-        }
-    }
-}
-
-/// The typed operator fact a clause lowers to. The grouping fact is the
-/// variant — stamped where `grouped` is known — so the eager-aggregation
-/// notification reads it instead of comparing rendered operator names
-/// (ADR-0363 decision 4).
-enum ClauseOperator {
-    /// A grouping projection (`GROUP BY` keys or an aggregating item).
-    EagerAggregation,
-    /// Every other operator, under its own name.
-    Named(Cow<'static, str>),
-}
-
-impl ClauseOperator {
-    /// The operator name the plan table and the wire form render.
-    fn name(&self) -> &str {
-        match self {
-            Self::EagerAggregation => EAGER_AGGREGATION_OPERATOR,
-            Self::Named(name) => name,
-        }
-    }
-}
-
-/// The rendered name of [`ClauseOperator::EagerAggregation`] — the one place
-/// the grouping fact's name is spelled. The name is a display detail: the
-/// eager notification reads the typed variant, never this string.
-const EAGER_AGGREGATION_OPERATOR: &str = "EagerAggregation";
-
-/// The node for one logical clause (ADR-0344 phase 3: clause-granularity
-/// operators, Neo4j names where the mapping is natural, this engine's own
-/// elsewhere — each naming its subject: patterns carry their text, a scan
-/// names its labels, an aggregation names its grouping keys, an estimate
-/// where ADR-0218 `PatternStats` offers one).
-fn clause_node(clause: &Clause, stats: &dyn PlanStats) -> ClauseNode {
-    match clause {
-        Clause::Match {
-            optional,
-            patterns,
-            where_clause,
-            search,
-            ..
-        } => {
-            // ADR-0486: an index-servable start narrates as the seek —
-            // one derivation the operator rename and the estimate both
-            // read, so the narration and the estimate gate together on
-            // the same `Option`.
-            let seek = seek::index_seek(patterns, where_clause.as_ref(), stats);
-            let (subject_operator, mut details) =
-                subject::match_subject(patterns, *optional, seek.as_ref());
-            if *optional {
-                details += ", optional";
-            }
-            if search.is_some() {
-                details += ", SEARCH";
-            }
-            if where_clause.is_some() {
-                details += ", WHERE filter";
-            }
-            ClauseNode {
-                estimated_rows: subject::match_estimate(
-                    patterns,
-                    stats,
-                    seek.as_ref().and_then(|seek| seek.rows),
-                ),
-                warnings: warning::match_warnings(
-                    patterns,
-                    where_clause.as_ref(),
-                    stats,
-                    seek.as_ref(),
-                ),
-                notifications: notifications::match_notifications(patterns, stats),
-                pattern_engine: stats.pattern_engine(),
-                ..ClauseNode::new(subject_operator, details, Vec::new())
-            }
-        }
-        Clause::Create { patterns } => {
-            ClauseNode::new("Create", subject::pattern_texts(patterns), Vec::new())
-        }
-        Clause::Merge {
-            pattern,
-            on_create,
-            on_match,
-            ..
-        } => {
-            let mut details = vec![subject::pattern_text(pattern)];
-            if !on_create.is_empty() {
-                details.push("ON CREATE SET".to_string());
-            }
-            if !on_match.is_empty() {
-                details.push("ON MATCH SET".to_string());
-            }
-            ClauseNode::new("Merge", details.join(", "), Vec::new())
-        }
-        Clause::Call { name, .. } => {
-            ClauseNode::new("ProcedureCall", format!("{name}()"), Vec::new())
-        }
-        Clause::Delete {
-            detach,
-            expressions,
-        } => ClauseNode::new(
-            if *detach {
-                Cow::Borrowed("DetachDelete")
-            } else {
-                Cow::Borrowed("Delete")
-            },
-            format!("{} expression(s)", expressions.len()),
-            Vec::new(),
-        ),
-        Clause::Set { items } => ClauseNode::new(
-            "SetProperty",
-            format!("{} item(s)", items.len()),
-            Vec::new(),
-        ),
-        Clause::Remove { items } => ClauseNode::new(
-            "RemoveProperty",
-            format!("{} item(s)", items.len()),
-            Vec::new(),
-        ),
-        Clause::With {
-            distinct,
-            group_by,
-            items,
-            where_clause,
-            origin,
-            order,
-            skip,
-            limit,
-        } => {
-            let operator = match origin {
-                WithOrigin::Explicit => "Projection",
-                WithOrigin::Let => "Let",
-                WithOrigin::Filter => "Filter",
-            };
-            projection_node(
-                operator,
-                *distinct,
-                grouped(group_by.as_deref(), items),
-                items.len(),
-                &grouping_keys(items),
-                &ProjectionTail {
-                    where_filter: where_clause.is_some(),
-                    ordered: !order.is_empty(),
-                    skipped: skip.is_some(),
-                    limited: limit.is_some(),
-                },
-            )
-        }
-        Clause::Unwind { alias, .. } => {
-            ClauseNode::new("Unwind", format!("AS {alias}"), vec![alias.to_string()])
-        }
-        Clause::Return {
-            distinct,
-            group_by,
-            items,
-            order,
-            skip,
-            limit,
-        } => projection_node(
-            "ProduceResults",
-            *distinct,
-            grouped(group_by.as_deref(), items),
-            items.len(),
-            &grouping_keys(items),
-            &ProjectionTail {
-                where_filter: false,
-                ordered: !order.is_empty(),
-                skipped: skip.is_some(),
-                limited: limit.is_some(),
-            },
-        ),
-        Clause::CreateIndex {
-            name,
-            label,
-            property,
-            ..
-        } => ClauseNode::new(
-            "CreateIndex",
-            match name {
-                Some(name) => format!("{name} FOR :{label}({property})"),
-                None => format!("FOR :{label}({property})"),
-            },
-            Vec::new(),
-        ),
-        Clause::DropIndex { .. } => ClauseNode::new("DropIndex", String::new(), Vec::new()),
-        Clause::ShowIndexes => ClauseNode::new("ShowIndexes", String::new(), Vec::new()),
-        Clause::Finish => ClauseNode::new("ProduceResults", "FINISH".to_string(), Vec::new()),
-        Clause::LoadCsv {
-            with_headers,
-            variable,
-            ..
-        } => ClauseNode::new(
-            "LoadCSV",
-            if *with_headers {
-                format!("WITH HEADERS AS {variable}")
-            } else {
-                format!("AS {variable}")
-            },
-            vec![variable.to_string()],
-        ),
-        Clause::CallSubquery {
-            optional,
-            in_transactions,
-            ..
-        } => {
-            let mut details = Vec::new();
-            if *optional {
-                details.push("optional");
-            }
-            if in_transactions.is_some() {
-                details.push("IN TRANSACTIONS");
-            }
-            ClauseNode::new("CallSubquery", details.join(", "), Vec::new())
-        }
-        Clause::Conditional {
-            branches,
-            else_query,
-        } => {
-            let mut details = format!("{} branch(es)", branches.len());
-            if else_query.is_some() {
-                details += ", ELSE";
-            }
-            ClauseNode::new("Conditional", details, Vec::new())
-        }
-        Clause::Foreach { variable, .. } => {
-            ClauseNode::new("Foreach", variable.to_string(), Vec::new())
-        }
-        Clause::Use { .. } => ClauseNode::new("Use", String::new(), Vec::new()),
-        // Catalog commands reuse the planner's canonical clause keyword
-        // (the same name the old rendering showed), never a Debug dump.
-        Clause::Catalog(command) => ClauseNode::new(
-            "Catalog",
-            relate_planner::clause_keyword(command).to_string(),
-            Vec::new(),
-        ),
-    }
-}
-
-/// The paging-and-filter tail a `WITH`/`RETURN` clause can carry — one
-/// named bundle so the node builder stays under the argument budget.
-struct ProjectionTail {
-    where_filter: bool,
-    ordered: bool,
-    skipped: bool,
-    limited: bool,
-}
-
-/// Whether the clause groups: explicit `GROUP BY` keys, or any
-/// aggregating item.
-fn grouped(group_by: Option<&[Expr]>, items: &[Projection]) -> bool {
-    group_by.is_some() || items.iter().any(|it| is_agg_expr(&it.expr))
-}
-
-/// The grouping keys an `EagerAggregation` names in its details: the
-/// non-aggregating items' output names — the same columns the clause
-/// groups by, whether the grouping was explicit (`GROUP BY n.name`) or
-/// inferred from the projection.
-fn grouping_keys(items: &[Projection]) -> Vec<String> {
-    items
-        .iter()
-        .enumerate()
-        .filter(|(_, it)| !is_agg_expr(&it.expr))
-        .map(|(idx, it)| it.output_name(idx))
-        .collect()
-}
-
-/// A projection-shaped node: `Projection`/`ProduceResults` (or
-/// `EagerAggregation` when the clause groups, naming its grouping keys),
-/// with the paging tail and filters named in the details.
-fn projection_node(
-    operator: &'static str,
-    distinct: bool,
-    grouped: bool,
-    items: usize,
-    keys: &[String],
-    tail: &ProjectionTail,
-) -> ClauseNode {
-    let mut d = format!("{items} item(s)");
-    if grouped {
-        if !keys.is_empty() {
-            d += &format!(", keys: {}", keys.join(", "));
-        }
-        d += ", aggregation";
-    }
-    if distinct {
-        d += ", distinct";
-    }
-    if tail.where_filter {
-        d += ", WHERE filter";
-    }
-    if tail.ordered {
-        d += ", ordered";
-    }
-    if tail.skipped {
-        d += ", skip";
-    }
-    if tail.limited {
-        d += ", limit";
-    }
-    if grouped {
-        ClauseNode::aggregation(d)
-    } else {
-        ClauseNode::new(operator, d, Vec::new())
-    }
-}
+use tree::{stage_tree, StagePos};

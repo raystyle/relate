@@ -18,11 +18,6 @@ use crate::repl::PromptStyle;
 #[cfg(feature = "eggs")]
 const LOCAL: &[relate_eggs::Entry] = &[(".archie", archie::run)];
 
-#[cfg(feature = "eggs")]
-fn real_env(k: &str) -> Option<String> {
-    std::env::var(k).ok()
-}
-
 /// The session hook: run `stmt` as an egg when its first word is registered
 /// and the gate is open; `None` leaves the caller's unknown-command error.
 #[cfg(feature = "eggs")]
@@ -60,7 +55,12 @@ pub(crate) fn try_dispatch(
 #[cfg(feature = "eggs")]
 pub(crate) fn print_banner(human_repl: bool, line: &str) -> bool {
     relate_eggs::gate_open(human_repl)
-        && archie::print_first_run_banner(&real_env, line, &mut std::io::stdout())
+        && archie::print_first_run_banner(
+            &crate::env::real_env,
+            crate::env::bool_env("RELATE_BANNER"),
+            line,
+            &mut std::io::stdout(),
+        )
 }
 
 #[cfg(not(feature = "eggs"))]
@@ -73,7 +73,7 @@ pub(crate) fn print_banner(_human_repl: bool, _line: &str) -> bool {
 #[cfg(feature = "eggs")]
 pub(crate) fn prompt_style(human_repl: bool) -> PromptStyle {
     if relate_eggs::gate_open(human_repl) {
-        archie::prompt_style(&real_env)
+        archie::prompt_style(&crate::env::real_env)
     } else {
         PromptStyle::Classic
     }

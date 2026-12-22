@@ -8,7 +8,7 @@
 //! detection, the wire parse, and every surface's rendering cannot drift
 //! (not three review-coordinated layers).
 
-use super::notification_wire::NotificationKind;
+use super::notification_wire::{NotificationKind, NotificationSeverity};
 use super::plan_keys;
 
 /// The typed warnings vocabulary's wire name, by variant — the one
@@ -55,15 +55,13 @@ const ESTIMATION_MISS_FACTOR: u64 = 10;
 ///     cartesian.message(),
 ///     "the MATCH patterns share no join anchor"
 /// );
-/// // The AllNodesScan warning carries the existing property index it
-/// // suggests, so the text names it.
-/// let scan = PlanWarning::AllNodesScan {
-///     index: ":Person(name)".to_string(),
-/// };
+/// // The AllNodesScan warning names no index: a label-less pattern
+/// // cannot use one, so the advice is the label.
+/// let scan = PlanWarning::AllNodesScan;
 /// assert_eq!(scan.name(), "AllNodesScan");
 /// assert_eq!(
 ///     scan.message(),
-///     "the scan matches every node; consider the property index (:Person(name))"
+///     "the scan matches every node; add a label to narrow it"
 /// );
 /// // The label-disjunction scan carries the per-label pairs its own
 /// // predicate wants indexed (LABS-1083).
@@ -88,12 +86,10 @@ pub enum PlanWarning {
     /// multiply instead of joining.
     CartesianProduct,
     /// A label-less scan (`MATCH (n)`) while the store carries a property
-    /// index: the warning carries the existing index's text
-    /// (`:Label(property)`) as the suggestion.
-    AllNodesScan {
-        /// The existing property index the suggestion names.
-        index: String,
-    },
+    /// index. The warning names no index: no property index serves a
+    /// pattern without a label, and the one the store carries may be
+    /// unrelated to the query, so the advice is the label alone.
+    AllNodesScan,
     /// A static label disjunction no seek serves (`MATCH (p) WHERE
     /// p:Model OR p:Source` after the planner's fold, LABS-1083): the
     /// scan answers per disjunct label, never every node — its own
@@ -106,52 +102,54 @@ pub enum PlanWarning {
     },
 }
 
-/// One variant's vocabulary row — the wire name, the base message text,
-/// and the notification kind the warning projects to, each named so a
-/// transposed read (`name()` reading the text) stops compiling, the
-/// same boundary the notification vocabulary's own row struct draws.
-struct VocabularyRow {
-    name: &'static str,
-    /// The base message text — `String` because the `EstimationMiss`
-    /// row names [`ESTIMATION_MISS_FACTOR`], built here rather than
-    /// spelled a second time.
-    text: String,
-    kind: NotificationKind,
-}
+/// The payload-less variants, the one table the wire parse searches by
+/// [`PlanWarning::name`] — a new payload-less variant is added here and
+/// to [`PlanWarning::identity`]'s exhaustive match.
+const PAYLOAD_LESS: [PlanWarning; 3] = [
+    PlanWarning::EstimationMiss,
+    PlanWarning::CartesianProduct,
+    PlanWarning::AllNodesScan,
+];
 
 impl PlanWarning {
-    /// One exhaustive variant mapping: the wire name, the base message
-    /// text, and the notification kind the warning projects to (ADR-0363
-    /// decision 1) — a fourth warning variant must choose all three
-    /// here rather than falling through a wildcard. Every projected kind
-    /// is a plan warning in the model's partition
+    /// One exhaustive variant mapping of the allocation-free half of the
+    /// vocabulary: the wire name and the notification kind the warning
+    /// projects to (ADR-0363 decision 1) — a fifth warning variant must
+    /// choose both here rather than falling through a wildcard. Every
+    /// projected kind is a plan warning in the model's partition
     /// ([`NotificationKind::is_plan_warning`]), so the plan table's
     /// warning text and the notification description are one spelling.
-    fn vocabulary(&self) -> VocabularyRow {
+    fn identity(&self) -> (&'static str, NotificationKind) {
         match self {
-            PlanWarning::EstimationMiss => VocabularyRow {
-                name: WARNING_ESTIMATION_MISS,
-                text: format!(
-                    "estimated rows {ESTIMATION_MISS_FACTOR}x or more above the actual rows"
-                ),
-                kind: NotificationKind::EstimationMiss,
-            },
-            PlanWarning::CartesianProduct => VocabularyRow {
-                name: WARNING_CARTESIAN_PRODUCT,
-                text: "the MATCH patterns share no join anchor".to_string(),
-                kind: NotificationKind::CartesianProduct,
-            },
-            PlanWarning::AllNodesScan { .. } => VocabularyRow {
-                name: WARNING_ALL_NODES_SCAN,
-                text: "the scan matches every node; consider the property index".to_string(),
-                kind: NotificationKind::AllNodesScan,
-            },
-            PlanWarning::LabelDisjunctionScan { .. } => VocabularyRow {
-                name: WARNING_LABEL_DISJUNCTION_SCAN,
-                text: "the disjunction scan answers per label; consider the property index"
-                    .to_string(),
-                kind: NotificationKind::LabelDisjunctionScan,
-            },
+            PlanWarning::EstimationMiss => {
+                (WARNING_ESTIMATION_MISS, NotificationKind::EstimationMiss)
+            }
+            PlanWarning::CartesianProduct => (
+                WARNING_CARTESIAN_PRODUCT,
+                NotificationKind::CartesianProduct,
+            ),
+            PlanWarning::AllNodesScan => (WARNING_ALL_NODES_SCAN, NotificationKind::AllNodesScan),
+            PlanWarning::LabelDisjunctionScan { .. } => (
+                WARNING_LABEL_DISJUNCTION_SCAN,
+                NotificationKind::LabelDisjunctionScan,
+            ),
+        }
+    }
+
+    /// The base message text, before any payload — one exhaustive match,
+    /// built only where a message is rendered ([`Self::message`]).
+    fn base_text(&self) -> String {
+        match self {
+            PlanWarning::EstimationMiss => {
+                format!("estimated rows {ESTIMATION_MISS_FACTOR}x or more above the actual rows")
+            }
+            PlanWarning::CartesianProduct => "the MATCH patterns share no join anchor".to_string(),
+            PlanWarning::AllNodesScan => {
+                "the scan matches every node; add a label to narrow it".to_string()
+            }
+            PlanWarning::LabelDisjunctionScan { .. } => {
+                "the disjunction scan answers per label; consider the property index".to_string()
+            }
         }
     }
 
@@ -159,18 +157,19 @@ impl PlanWarning {
     /// serializes (`warnings` on the node) and
     /// [`Self::from_wire_parts`] validates against.
     pub fn name(&self) -> &'static str {
-        self.vocabulary().name
+        self.identity().0
     }
 
-    /// The warning's index payload — the `AllNodesScan` warning's suggested
-    /// property index, `None` on the payload-less variants. The one spelling
+    /// The warning's index payload — the `LabelDisjunctionScan` warning's
+    /// per-label index pairs, `None` on the payload-less variants. The one spelling
     /// of which warnings carry a payload, read by both the message text
     /// and the wire form's `index` field, so the vocabulary is matched once.
     pub fn suggested_index(&self) -> Option<&str> {
         match self {
-            PlanWarning::AllNodesScan { index } => Some(index.as_str()),
             PlanWarning::LabelDisjunctionScan { indexes } => Some(indexes.as_str()),
-            PlanWarning::EstimationMiss | PlanWarning::CartesianProduct => None,
+            PlanWarning::EstimationMiss
+            | PlanWarning::CartesianProduct
+            | PlanWarning::AllNodesScan => None,
         }
     }
 
@@ -191,25 +190,42 @@ impl PlanWarning {
     ///     .is_plan_warning());
     /// ```
     pub fn notification_kind(&self) -> NotificationKind {
-        self.vocabulary().kind
+        self.identity().1
+    }
+
+    /// The warning's severity (ADR-0916): the severity of the
+    /// notification kind it projects to, read from that kind's row — the
+    /// plan entry and the notification cannot disagree, and there is no
+    /// second severity table.
+    ///
+    /// ```rust
+    /// # use relate_model::wire::PlanWarning;
+    /// # use relate_model::wire::NotificationSeverity;
+    /// assert_eq!(
+    ///     PlanWarning::CartesianProduct.severity(),
+    ///     NotificationSeverity::Information
+    /// );
+    /// ```
+    pub fn severity(&self) -> NotificationSeverity {
+        self.notification_kind().severity()
     }
 
     /// The warning's message text — the vocabulary's base text
-    /// ([`Self::vocabulary`]'s one spelling), with the payload appended in
-    /// parentheses when the warning carries one (the `AllNodesScan`
-    /// warning's suggested property index). The one spelling the engine
+    /// ([`Self::base_text`]'s one spelling), with the payload appended in
+    /// parentheses when the warning carries one (the `LabelDisjunctionScan`
+    /// warning's suggested index pairs). The one spelling the engine
     /// renderer and every surface's table layout render, so the text
     /// cannot drift between the forms.
     pub fn message(&self) -> String {
         match self.suggested_index() {
-            Some(index) => format!("{} ({index})", self.vocabulary().text),
-            None => self.vocabulary().text.to_string(),
+            Some(index) => format!("{} ({index})", self.base_text()),
+            None => self.base_text(),
         }
     }
 
     /// The wire parse — the one validating match back into the typed
     /// vocabulary: a name from it with the payload shape its variant
-    /// carries (`AllNodesScan` requires the index, the payload-less
+    /// carries (`LabelDisjunctionScan` requires the pairs, the payload-less
     /// variants carry none). `None` names a warning outside the
     /// vocabulary or a payload shape its variant does not carry — a
     /// wire-contract break the accessor fails loudly on, never a
@@ -218,18 +234,16 @@ impl PlanWarning {
     /// change as the first cross-crate consumer parsing raw wire
     /// warning maps.
     pub(crate) fn from_wire_parts(name: &str, index: Option<&str>) -> Option<Self> {
-        match (name, index) {
-            (WARNING_ESTIMATION_MISS, None) => Some(PlanWarning::EstimationMiss),
-            (WARNING_CARTESIAN_PRODUCT, None) => Some(PlanWarning::CartesianProduct),
-            (WARNING_ALL_NODES_SCAN, Some(index)) => Some(PlanWarning::AllNodesScan {
-                index: index.to_string(),
-            }),
-            (WARNING_LABEL_DISJUNCTION_SCAN, Some(indexes)) => {
-                Some(PlanWarning::LabelDisjunctionScan {
+        match index {
+            None => PAYLOAD_LESS.into_iter().find(|w| w.name() == name),
+            Some(indexes) => {
+                // The payload variant's name comes from `identity()`
+                // like every other, not a second hand comparison.
+                let candidate = PlanWarning::LabelDisjunctionScan {
                     indexes: indexes.to_string(),
-                })
+                };
+                (candidate.name() == name).then_some(candidate)
             }
-            _ => None,
         }
     }
 }
@@ -255,7 +269,7 @@ pub fn estimation_miss(estimated: u64, actual: u64) -> bool {
     ratio_defined(actual) && estimated / ESTIMATION_MISS_FACTOR >= actual
 }
 
-/// The wire shape of one typed warning: `{name, index?}`, built from
+/// The wire shape of one typed warning: `{name, severity, index?}`, built from
 /// the one [`PlanWarning`] vocabulary — the spelling the plan-wire
 /// warning projections read (the HTTP v2 plan), never a re-assembled
 /// `{name, index}` at each site. The agent-native document does not read
@@ -267,6 +281,10 @@ pub fn warning_wire_json(warning: &PlanWarning) -> serde_json::Value {
         plan_keys::WARNING_NAME.to_string(),
         serde_json::Value::String(warning.name().to_string()),
     );
+    out.insert(
+        plan_keys::WARNING_SEVERITY.to_string(),
+        serde_json::Value::String(warning.severity().as_str().to_string()),
+    );
     if let Some(index) = warning.suggested_index() {
         out.insert(
             plan_keys::WARNING_INDEX.to_string(),
@@ -274,4 +292,35 @@ pub fn warning_wire_json(warning: &PlanWarning) -> serde_json::Value {
         );
     }
     serde_json::Value::Object(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::Notification;
+
+    /// ADR-0916: for every warning the plan's wire entry carries the severity
+    /// of the notification the same warning projects to — the plan and the
+    /// notification list cannot disagree on how serious a finding is.
+    #[test]
+    fn every_warning_wire_severity_equals_its_notification_severity() {
+        let every = [
+            PlanWarning::EstimationMiss,
+            PlanWarning::CartesianProduct,
+            PlanWarning::AllNodesScan,
+            PlanWarning::LabelDisjunctionScan {
+                indexes: ":Model(id)".to_string(),
+            },
+        ];
+        for warning in every {
+            let notification = Notification::new(warning.notification_kind(), "x");
+            let wire = warning_wire_json(&warning);
+            assert_eq!(
+                wire[plan_keys::WARNING_SEVERITY],
+                notification.severity().as_str(),
+                "{warning:?}: {wire}"
+            );
+            assert_eq!(wire[plan_keys::WARNING_NAME], warning.name());
+        }
+    }
 }

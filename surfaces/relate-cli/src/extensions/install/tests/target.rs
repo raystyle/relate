@@ -90,10 +90,8 @@ fn a_same_tier_reinstall_replaces_cleanly() {
     world.install_fixture(
         "greet",
         &manifest_text("greet", "1.0.0"),
-        Some(&Provenance {
-            tier: Tier::Local,
+        Some(&Provenance::Local {
             source: "/elsewhere/pkg".to_string(),
-            pin: None,
         }),
     );
     check_target(
@@ -111,10 +109,8 @@ fn a_cross_tier_reinstall_refuses_naming_both_sides() {
     // §7: a first-party package can never be replaced by a third-party
     // one, or the reverse, without an explicit remove.
     let world = World::new();
-    let provenance = Provenance {
-        tier: Tier::ThirdParty,
+    let provenance = Provenance::ThirdParty {
         source: "https://example.test/greet.tar.gz".to_string(),
-        pin: None,
     };
     world.install_fixture("greet", &manifest_text("greet", "1.0.0"), Some(&provenance));
     let err = refusal(check_target(
@@ -166,23 +162,15 @@ fn a_tier_crossing_replace_refuses_at_land_time_even_though_check_target_saw_the
     world.install_fixture(
         "greet",
         &manifest_text("greet", "1.0.0"),
-        Some(&Provenance {
-            tier: Tier::FirstParty,
+        Some(&Provenance::FirstParty {
             source: "relate-extensions-greet-1.0.0".to_string(),
-            pin: None,
         }),
     );
     let source = world.source_package("greet", "2.0.0");
     let staged = staging_dir(&world);
     let trust_file = world.trust_file();
     let mut trust = TrustStore::load(&trust_file).unwrap();
-    let args = InstallArgs {
-        name: "greet".to_string(),
-        source: InstallSource::From(source.display().to_string()),
-        force: false,
-        re_approve: false,
-        approve: None,
-    };
+    let args = install_args("greet", InstallSource::From(source.display().to_string()));
 
     let err = stage_and_land(
         &world.extensions_dir(),
@@ -205,12 +193,11 @@ fn a_tier_crossing_replace_refuses_at_land_time_even_though_check_target_saw_the
     let provenance = Provenance::read(&target)
         .unwrap()
         .expect("the marker is back in place");
-    assert_eq!(provenance.tier, Tier::FirstParty);
+    assert_eq!(provenance.tier(), Tier::FirstParty);
     let manifest: Manifest =
         serde_json::from_str(&std::fs::read_to_string(target.join("extension.json")).unwrap())
             .unwrap();
-    let Manifest::Command(command) = &manifest;
-    assert_eq!(command.version, "1.0.0");
+    assert_eq!(manifest.version(), "1.0.0");
     // No parked-aside or staging sibling was left behind.
     let siblings: Vec<_> = std::fs::read_dir(world.extensions_dir())
         .unwrap()
@@ -228,10 +215,8 @@ fn a_name_claimed_from_another_directory_is_a_true_collision() {
     world.install_fixture(
         "greet-copy",
         &manifest_text("greet", "1.0.0"),
-        Some(&Provenance {
-            tier: Tier::Local,
+        Some(&Provenance::Local {
             source: "/x".to_string(),
-            pin: None,
         }),
     );
     let err = refusal(check_target(
@@ -281,10 +266,8 @@ fn the_loud_line_names_the_tier_the_version_and_the_source() {
         loud_line(
             "git-to-graph",
             "1.0.0",
-            &Provenance {
-                tier: Tier::FirstParty,
+            &Provenance::FirstParty {
                 source: "relate-extensions-git-to-graph-1.0.0".to_string(),
-                pin: None
             }
         ),
         "installed first-party extension git-to-graph 1.0.0 from the signed channel \
@@ -294,12 +277,32 @@ fn the_loud_line_names_the_tier_the_version_and_the_source() {
         loud_line(
             "greet",
             "1.2.3",
-            &Provenance {
-                tier: Tier::ThirdParty,
+            &Provenance::ThirdParty {
                 source: "https://example.test/greet.tar.gz".to_string(),
-                pin: None
             }
         ),
         "installed third-party extension greet 1.2.3 from https://example.test/greet.tar.gz"
     );
+}
+
+/// The installed set re-decides at land time (ADR-0834 §2): the pre-fetch
+/// check knows only the name, so a codec whose format another codec
+/// claims refuses there, with the load's own collision text — the landed
+/// set would refuse to load.
+#[test]
+fn a_codec_format_another_codec_claims_refuses_at_land_time() {
+    let codec =
+        |name: &str| crate::extensions::testkit::codec_manifest_for(name, "names", "run.sh");
+    let world = World::new();
+    world.install_fixture("alpha", &codec("alpha"), None);
+    let source = world.source_package_with("beta", &codec("beta"));
+    let err =
+        install_from(&world, "beta", &source).expect_err("the landed set would refuse to load");
+    assert_eq!(err.exit_code(), 1);
+    assert_eq!(
+        err.stderr_message(),
+        "Error: extension install: codec format 'names' collides with the already-installed \
+         extension (package 'alpha')"
+    );
+    assert!(!world.extensions_dir().join("beta").exists());
 }

@@ -47,7 +47,7 @@ inputs:
   sccache:
     description: Passed through to setup-rust-ci. Part of the cache env hash.
     required: false
-    default: "true"
+    default: "false"
   free-disk:
     description: Passed through to setup-rust-ci.
     required: false
@@ -60,6 +60,18 @@ inputs:
     description: Passed through to setup-rust-ci. Part of the cache env hash.
     required: false
     default: "true"
+  dockerhub-username:
+    description: >-
+      Docker Hub user for an authenticated pull of the stage runner images
+      (the `docker-cli` runner and the like). Empty skips the login, the
+      shape of a run with no secret access. Hosted runners share IPs, so the
+      anonymous pull limit trips (429) without it (LABS-248).
+    required: false
+    default: ""
+  dockerhub-token:
+    description: Docker Hub access token paired with dockerhub-username.
+    required: false
+    default: ""
 
 runs:
   using: composite
@@ -83,7 +95,7 @@ runs:
         cache-save-if-cold-only: ${{ inputs.cache-save-if-cold-only }}
         cache-workspace-crates: ${{ inputs.cache-workspace-crates }}
 
-    - uses: actions/download-artifact@v7
+    - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
       with:
         name: gosonic
         path: ${{ runner.temp }}/gosonic-bin
@@ -100,6 +112,36 @@ runs:
     - name: Make target writable for the stage
       shell: bash
       run: mkdir -p target && chmod 1777 target
+
+    # The stage runner images (the Docker Hub names in .sonic/ci.yml) are
+    # pulled by the host daemon on first use, anonymously, from a shared
+    # runner IP, which trips the pull limit. Pull them here instead, once,
+    # authenticated; the stage then finds them local. The credential never
+    # reaches the host's docker config: the login lives in a throwaway
+    # DOCKER_CONFIG directory that is deleted when this step ends, before any
+    # stage (and the PR code it runs, some of it with the Docker socket
+    # mounted) starts. Empty username skips the step (no secret access).
+    - name: Pre-pull the stage runner images from Docker Hub
+      if: inputs.dockerhub-username != ''
+      shell: bash
+      env:
+        DOCKERHUB_USERNAME: ${{ inputs.dockerhub-username }}
+        DOCKERHUB_TOKEN: ${{ inputs.dockerhub-token }}
+      run: |
+        set -euo pipefail
+        images="$(grep -oE 'docker\.io/[^[:space:]]+' .sonic/ci.yml | sort -u)"
+        if [[ -z "$images" ]]; then
+          echo "::error::no docker.io runner image found in .sonic/ci.yml" >&2
+          exit 1
+        fi
+        cfg="$(mktemp -d)"
+        trap 'rm -rf "$cfg"' EXIT
+        export DOCKER_CONFIG="$cfg"
+        printf '%s' "$DOCKERHUB_TOKEN" \
+          | docker login --username "$DOCKERHUB_USERNAME" --password-stdin >/dev/null
+        while read -r image; do
+          docker pull --quiet "$image"
+        done <<<"$images"
 
     - name: Run Sonic stage
       shell: bash

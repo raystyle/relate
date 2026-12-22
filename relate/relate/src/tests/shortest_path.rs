@@ -192,7 +192,7 @@ fn shortest_path_returns_path_nodes_in_both_forms() {
         let ids: Vec<_> = p
             .nodes
             .iter()
-            .map(|n| n.properties.get("id").cloned())
+            .map(|n| n.properties().get("id").cloned())
             .collect();
         assert_eq!(
             ids,

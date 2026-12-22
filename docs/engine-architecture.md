@@ -97,8 +97,9 @@ shape (`id` / `amount` / `ts`) used by the fraud graph. Public
 `Node` / `Relationship` maps are materialized at `node_at` / `rel_at`,
 checkpoint encode, and overlay copy-on-write.
 
-**Adjacency.** Out- and in-edges are **typed CSR chunks**: interned
-`type_id → Vec<RelId>`. An expand with `[:TRANSFER]` walks that
+**Adjacency.** Out- and in-edges are **typed adjacency chunks**: per node,
+interned `type_id → Vec<RelId>` — sorted hop vectors per (node, type), not a
+shared-offset CSR layout. An expand with `[:TRANSFER]` walks that
 partition only. A bare `-[]-` visits every partition. The lists are a
 **visibility superset**: delete does not punch a hole; `rel_at` at
 `snapshot_ts` decides if the edge is live.
@@ -119,7 +120,7 @@ still needs (`xmax` at or below the horizon).
 [0018](adr/0018-concurrent-snapshot-reads.md) apply during reads,
 [0023](adr/0023-incremental-version-gc.md) GC horizon,
 [0031](adr/0031-typed-adjacency.md) per-type adj,
-[0033](adr/0033-compact-live-records-typed-csr.md) intern + CSR,
+[0033](adr/0033-compact-live-records-typed-csr.md) intern + typed adjacency,
 [0038](adr/0038-lock-free-snapshot-pins.md) pin table.
 
 ## Persistence
@@ -153,7 +154,7 @@ Parquet requests at open with a typed storage error; it never falls
 back to JSON ([ADR-0105](adr/0105-optional-parquet-codec.md)). Every
 checkpoint of every codec — Parquet, JSON, and the markdown vault —
 also rewrites the store's schema text mirror under
-`.cypherlite/schema/` ([ADR-0481](adr/0481-schema-as-files.md)): the
+`.relate/schema/` ([ADR-0481](adr/0481-schema-as-files.md)): the
 canonical graph type body, the verbatim ontology document, and one
 SHOW-rendered `CREATE` statement per renderable catalog entry in the
 catalog's name order. The manifest and WAL stay authoritative; at open
@@ -166,10 +167,13 @@ property maps). A snapshot directory has
 `manifest.json` plus node and relationship parts. Properties are tagged
 JSON so a key can mix TCK types. Current manifests list **id-window
 shards** (`nodes/{lo}-{hi}.parquet`, same for relationships) so a
-checkpoint rewrites dirty ranges instead of the whole graph. A
-checkpoint coalesces a rewritten id range with its undersized neighbors
-into byte-budgeted shards
-([ADR-0183](adr/0183-coalesce-checkpoint-shards.md)). Legacy
+checkpoint rewrites dirty ranges instead of the whole graph. An
+explicit checkpoint coalesces a rewritten id range with its undersized
+neighbors into byte-budgeted shards
+([ADR-0183](adr/0183-coalesce-checkpoint-shards.md)); an automatic one —
+the timer or a WAL rotation — rewrites only the dirty ranges and leaves
+every clean shard untouched
+([ADR-0022](adr/0022-id-window-checkpoint-shards.md)). Legacy
 single `nodes.parquet` / `relationships.parquet` still load.
 
 **JSON layout.** Relate GraphData in `graph.json` (full rewrite each
@@ -280,7 +284,7 @@ without executing. The planner emits a `LogicalPlan`. The executor
 interprets that plan against the pinned snapshot.
 
 **MATCH.** After rewrite (below), the first node is an index seek, a
-label scan, or an all-node scan. Each hop expands the typed CSR
+label scan, or an all-node scan. Each hop expands the typed adjacency
 partition and checks `rel_at` visibility. Residual `WHERE` conjuncts
 run when every variable they mention is bound, not only after the
 full path. Relationship equality in `WHERE` folds into the rel map
@@ -292,14 +296,27 @@ not clone the full input row.
 **Operators worth calling out.** One-hop aggregates
 (`sum` / `count` / `CASE` + `count` over a bound node’s out-edges)
 can fold while walking adjacency instead of allocating one row per
-edge. Expand that is ordered by a relationship property (`ORDER BY
+edge. An aggregate over one labeled property — `MATCH (n:L) RETURN
+n.p, count(*)`, or `min(n.p)` / `max(n.p)` / `count(n.p)` — answers
+from the pair’s existing index instead of scanning the label
+([ADR-0611](adr/0611-index-backed-aggregates.md)): the grouped count
+reads the postings, an extremum the range index’s first or last key.
+Postings are a superset, so every posted id is checked against the
+statement’s snapshot. Everything else declines to the scan: any
+predicate, an unlabeled or multi-label pattern, `sum`/`avg`, a view
+that is not the latest committed state, and a pair with no index — the
+shortcut never builds one. PROFILE and EXPLAIN keep the scan’s plan.
+Expand that is ordered by a relationship property (`ORDER BY
 t.ts`) can walk a sorted view of that type’s chunk. `shortestPath` /
 `allShortestPaths` are **BFS**, not “expand every trail then keep the
 shortest”, both as expressions and in the `MATCH` clause forms
 (`MATCH p = shortestPath(...)`). The simple GQL shortest selectors
 (`ANY SHORTEST`, `SHORTEST 1`, `SHORTEST 1 GROUP`, `ALL SHORTEST`) over
-one variable-length relationship use the same BFS. Other selector
-shapes still enumerate, then select. Both forms share one search
+one variable-length relationship use the same BFS. `SHORTEST k` and
+`SHORTEST k GROUPS` between two fixed ends walk the trails one length
+class at a time, pruned by a distance ball from the end (ADR-0607). Other
+selector shapes (a count selector with one end open, among them) still
+enumerate, then select. Both forms share one search
 module, `relate-executor/src/shortest/`: a pair search for one
 shortest path between two bound ends (bidirectional, or a shallow
 intersection for a small hop bound), and a layered search for
@@ -316,7 +333,8 @@ one-to-many, all-shortest and closed paths. An expression with
 [0036](adr/0036-fold-one-hop-aggregates.md) agg fold,
 [0037](adr/0037-shallow-bound-shortestpath.md) shallow bound,
 [0186](adr/0186-match-clause-shortest-path-bfs.md) MATCH-clause BFS,
-[0189](adr/0189-shared-shortest-path-search.md) shared search.
+[0189](adr/0189-shared-shortest-path-search.md) shared search,
+[0611](adr/0611-index-backed-aggregates.md) index-backed aggregates.
 
 ## Planner
 

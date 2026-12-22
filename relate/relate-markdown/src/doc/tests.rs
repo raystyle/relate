@@ -461,6 +461,32 @@ fn rel_types_spelled_like_reserved_keys_fail_closed() {
 }
 
 #[test]
+fn the_yaml_parse_precedes_the_grammar_guard_on_the_text_entry_point() {
+    // ADR-0746's precedence, pinned: a file whose frontmatter does not
+    // parse errors on the parse — the file named, the parser's message
+    // with its line — even when the vocabulary would also refuse (a
+    // rel type spelled like a reserved key). The text entry point
+    // parses first and delegates, the same order the storage codec's
+    // load path runs (`parse_frontmatter` before
+    // `parse_node_doc_root`'s guard); the doctest's entry point and
+    // the codec's can never disagree on which refusal fires.
+    let types = rel_types(&[KEY_TYPE]);
+    let err = parse_node_doc(
+        "Person",
+        "Person/Ada.md",
+        "---\ntype: Person\nname: Ada\ntitle: Broken: title\n---\n",
+        &types,
+        &body_props(&["body"]),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("Person/Ada.md") && err.contains("line 3"),
+        "the yaml parse error names the file and line and wins: {err}"
+    );
+}
+
+#[test]
 fn properties_render_byte_sorted() {
     let doc = doc_with_properties(&[("b", json!(1)), ("a", json!(2)), ("C", json!(3))]);
     let text = render_node_doc(&doc, &rel_types(&[]), &body_props(&["body"])).unwrap();

@@ -16,6 +16,14 @@ session transactions (ADR-0028); `RUN` without `BEGIN` stays auto-commit.
 See the [LOGON example](examples/logon.md) for a driver-visible 5.4
 connection.
 
+An auto-commit `RUN` streams its result (ADR-0682): the server produces
+bounded batches as the client `PULL`s them, so a driver paging a multi-million
+row result with `PULL {n}` never makes the server hold the answer, and a
+client that stops pulling has its statement stopped by the PULL idle timeout.
+The paging sequence is exercised end to end by
+`surfaces/relate-bolt/src/protocol_stream_tests.rs`, which pulls a
+two-million-row result under a 16 MiB workspace pool.
+
 The HELLO SUCCESS identifies the server honestly — `server:
 "Relate/<version>"` — plus a per-connection `connection_id` the Java
 driver requires (ADR-0293) and Neo4j's receive-timeout hint, which the
@@ -35,11 +43,10 @@ see [Parameter value decoding](spec.md#parameter-value-decoding-adr-0177).
 Results go the other way with the same encodings, as latest Neo4j sends
 them at the negotiated version: temporal and point values are PackStream structures and
 byte arrays are Bytes, so drivers hydrate their native types (ADR-0325,
-ADR-0326, ADR-0328). Byte arrays are statement-scoped: they cannot be
-stored as properties yet (ADR-0327).
+ADR-0326, ADR-0328). Byte arrays also store as node and relationship
+properties (ADR-0915).
 
-Drivers select one of the fixed namespaces (`neo4j`, `system`,
-`system_ontologies`) the way they select a Neo4j database:
+Drivers select one of the fixed namespaces (`neo4j`, `system`) the way they select a Neo4j database:
 `session(database=…)` or `execute_query(database_=…)`, sent as `db` in the
 `BEGIN` or auto-commit `RUN` extra (ADR-0117). The selection is per request
 and never carries over; the final `PULL`/`DISCARD` SUCCESS reports the
@@ -59,6 +66,12 @@ nothing to pull — are protocol breaches that close the connection with
 `Neo.ClientError.Request.Invalid` (ADR-0314). See the
 [query-type example](examples/query_type.md).
 
+At 5.4 the ending summary of a statement that has notifications also carries
+a `statuses` list beside the legacy `notifications` list (ADR-0941): Neo4j's
+GQL status entries, so a driver's `gql_status_objects` reports the specific
+status (`01N50` for an unknown label, not a generic `01N42`). See the
+[GQL statuses example](examples/gql_statuses.md).
+
 Compatibility with the latest Neo4j is probed, not assumed: a boltkit
 wire probe and a one-time neo4rs 0.9.0-rc.10 driver probe compared
 every driver-visible behavior against **Neo4j 2026.09.0 (Community) at
@@ -73,7 +86,10 @@ per-finding [compatibility matrix](compatibility.md).
 Local CSV import over Bolt is denied by default. An operator can opt the
 server into bounded, rooted file reads with `--load-csv-dir PATH` or
 `RELATE_LOAD_CSV_DIR` (the flag wins); client queries cannot choose a
-new root. Rejected files report generic failures. This capability is
+new root. The per-file byte cap defaults to 8 MiB and is raised with
+`--load-csv-max-bytes SIZE` or `RELATE_LOAD_CSV_MAX_BYTES` (1 byte through
+64 MiB, ADR-0081). Rejected files report generic failures that name the
+configured cap, never the source's path. This capability is
 **library-level only** since ADR-0368 — no product binary exposes it; embed
 `relate_bolt::serve` to serve a store with a LOAD CSV root. See the
 [client example](examples/load_csv.md).
@@ -109,3 +125,5 @@ defaults to loopback plus the hosted Neo4j Browser and Console (loopback
 only under `--auth none`; ADR-0459). A WebSocket-only concurrency cap is
 opt-in via `--ws-max-connections`. See the
 [WebSocket example](examples/websocket.md).
+
+A seek-started `MATCH` in the `plan`/`profile` summary nests display-only fused children — the seek step and one `Expand` per hop — marked by `FusedInto` in `args` (ADR-0622). They carry no per-step rows, time or memory; the parent's totals stand.

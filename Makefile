@@ -6,7 +6,10 @@
 # own database — so the name grammar is spelled once and every drift
 # direction breaks a gate. (The hashes are escaped for make: an
 # assignment line strips comments at a bare '#', a rule line does not.)
-ANNOTATED := $(shell sed -n 's/^\#\# \([a-zA-Z0-9_-]*\):.*/\1/p' $(MAKEFILE_LIST))
+# TARGET_NAME is the one spelling of that grammar (an annotation name IS
+# a target name); the guard reads it back from make's database too.
+TARGET_NAME := [a-zA-Z0-9_][a-zA-Z0-9_-]*
+ANNOTATED := $(shell sed -n 's/^\#\# \($(TARGET_NAME)\):.*/\1/p' $(MAKEFILE_LIST))
 .PHONY: $(ANNOTATED)
 
 BASELINES ?= $(CURDIR)/baselines
@@ -39,7 +42,7 @@ help:
 build:
 	cargo build --release -p relate-cli
 
-## build-wasm: Build the relate-wasm package (release-wasm profile + wasm-bindgen + wasm-opt, ADR-0084/0100)
+## build-wasm: Build the relate-wasm package (release profile + wasm-bindgen + wasm-opt -O2, ADR-0084/0888; --mode size for the ADR-0100 size build)
 build-wasm:
 	bash scripts/build-wasm.sh --mode release
 
@@ -66,10 +69,15 @@ bindings: binding-java binding-js
 # The Swift targets link the locally built XCFramework, never a release binary
 # (Package.swift reads this; SwiftPM keys its manifest cache on the env).
 SWIFT_ENV := RELATE_LOCAL_XCFRAMEWORK=1
-SWIFT_EXAMPLES := quickstart transactions result-metadata namespaces persistence
+# Every example the examples package has: one directory per executable
+# target (docs/api/swift/examples/Package.swift is the inventory). Globbed,
+# not listed, so an example added there cannot be left out of the run; a
+# directory without a target fails `swift run` loudly.
+SWIFT_EXAMPLES = $(sort $(notdir $(wildcard docs/api/swift/examples/Sources/*)))
 
 ## swift-examples: Run every docs/api/swift example (each asserts its own output)
 swift-examples:
+	@test -n "$(SWIFT_EXAMPLES)" || { echo "swift-examples: no example directories under docs/api/swift/examples/Sources"; exit 2; }
 	cd docs/api/swift/examples && for e in $(SWIFT_EXAMPLES); do \
 		echo "== $$e"; $(SWIFT_ENV) swift run -q $$e || exit 1; done
 
@@ -82,15 +90,19 @@ test-swift: build-xcframework test-stamp-swift-package
 		-scheme SNOTELExplorer -destination 'generic/platform=iOS Simulator' \
 		-derivedDataPath $(CURDIR)/target/apple/DerivedData CODE_SIGNING_ALLOWED=NO build
 
-## test-go: The Go client gate: the FFI library, the client's tests, every documented example
+## test-go: The Go client gate: the FFI library, the client's tests, every documented example, the standalone-consumer recipe
 # The debug profile, not build-ffi's release one: every clients/go cgo
 # directive searches target/debug FIRST, so building release would let the
 # gate link a stale debug library. This is also the profile the sonic
 # `clients` stage builds (its CGO_LDFLAGS names that directory).
+# `scripts/check-go-standalone.sh` proves the out-of-tree recipe
+# (REL8-1234): the module copied outside the repository, linked only
+# through the staged library.
 test-go:
 	cargo build -p relate-ffi
 	cd clients/go && go test -count=1 ./...
 	bash scripts/check-go-examples.sh
+	bash scripts/check-go-standalone.sh
 
 ## test: Run all Rust tests (excluding the Python crate)
 test:
@@ -109,6 +121,12 @@ test-all: test test-python
 ## lint: Run Rust linters (fmt + clippy; exclude Python as CI)
 lint:
 	cargo fmt --all --check && cargo clippy --workspace --all-targets --exclude relate-python -- -D warnings
+
+## verify-local: Run the verification gates live on main, cheapest first
+##   (scripts/verify-local.sh; WITH_CLIPPY=1 adds the workspace lint;
+##   table of all gates: docs/testing/verification-gates.md)
+verify-local:
+	sh $(CURDIR)/scripts/verify-local.sh $(if $(WITH_CLIPPY),--with-clippy)
 
 ## run: Run the CLI with an in-memory database
 run:
@@ -266,8 +284,10 @@ gate:
 BASELINE_ENV ?= docker
 BASELINE_CPUS ?= 2
 BASELINE_MEMORY ?= 2g
-BASELINE_BUILD_IMAGE ?= rust:1.88-bookworm
-BASELINE_RUN_IMAGE ?= debian:bookworm-slim
+# The ADR-0070 images are NOT spelled here: baseline-env.sh owns the
+# digest-pinned values (LABS-1039) and exports them, so a make-driven
+# lane cannot override the pins with mutable tags. Override via the env
+# (BASELINE_BUILD_IMAGE=… make …), which env.sh still honors.
 BASELINE_ENV_SH := $(CURDIR)/scripts/baseline-env.sh
 
 SCALE ?= 0.10
@@ -360,7 +380,7 @@ TEXT_INDEXES ?= 0
 POINT_INDEXES ?= 0
 RANGE_INDEXES ?= 0
 
-export BASELINE_CPUS BASELINE_MEMORY BASELINE_BUILD_IMAGE BASELINE_RUN_IMAGE CARGO_PROFILE
+export BASELINE_CPUS BASELINE_MEMORY CARGO_PROFILE
 
 ## fraud-loadtest: In-tree fraud mixed-payments loadtest (ADR-0070 Docker env)
 fraud-loadtest:
@@ -541,6 +561,17 @@ query-latency-profile:
 	@test -n "$(QID)" || { echo "query-latency-profile: set QID (1-30), e.g. make query-latency-profile QID=19"; exit 2; }
 	cargo run --profile profiling -p relate-query-latency -- profile --sf $(SF) --qid $(QID) --seconds $(SECONDS) $(QUERY_LATENCY_PROFILE_ARGS)
 
+## load-perf: The REL8-211 load ground truth — 1M nodes + 1M rels through one
+##   UNWIND ... CREATE, three rounds on a fresh store, execute/wall/user/RSS
+##   per round with load stamps. Report-only: no envelope, no bands, nothing
+##   fails on a number (docs/testing/load-perf.md; the CI lane runs the same
+##   script on a quiet runner). The defaults (range, rounds, out-dir) are the
+##   script's own, spelled once there — overrides ride the script's own env
+##   names, which make passes through: LOAD_PERF_RANGE=… LOAD_PERF_ROUNDS=…
+##   make load-perf.
+load-perf: build
+	sh $(CURDIR)/scripts/load-perf.sh target/release/relate
+
 ## bulk-loadtest: Bulk create/merge/update/delete per batch size (ADR-0070 Docker env)
 bulk-loadtest:
 ifeq ($(BASELINE_ENV),host)
@@ -554,8 +585,8 @@ endif
 
 ## test-compare-loadtest: Unit-test the loadtest baseline comparator, the
 ##   comparison-document aggregator, the self-updating PR comment, the
-##   worst-of-N freeze envelope, and the ADR-0245 query-latency gate
-##   (freeze + compare)
+##   worst-of-N freeze envelope, the environment-class stamp, and the
+##   ADR-0245 query-latency gate (freeze + compare)
 test-compare-loadtest:
 	$(PYTHON) $(CURDIR)/scripts/tests/test_compare_loadtest.py
 	$(PYTHON) $(CURDIR)/scripts/tests/test_compare_baselines.py
@@ -565,17 +596,30 @@ test-compare-loadtest:
 	$(PYTHON) $(CURDIR)/scripts/tests/test_query_latency_gate.py
 	$(PYTHON) $(CURDIR)/scripts/tests/test_compare_memory_controls.py
 	$(PYTHON) $(CURDIR)/scripts/tests/test_compare_memory_shape.py
+	$(PYTHON) $(CURDIR)/scripts/tests/test_baseline_fingerprint.py
 
 ## test-adr-scripts: Unit-test the ADR number mint and the PR conflict
 ##   checker (scripts/adr_mint.py, scripts/check_adr_numbers.py)
 test-adr-scripts:
 	$(PYTHON) $(CURDIR)/scripts/tests/test_adr_mint.py
 	$(PYTHON) $(CURDIR)/scripts/tests/test_check_adr_numbers.py
+	$(PYTHON) $(CURDIR)/scripts/tests/test_check_adr_merge_gate.py
+
+## test-overfit-scripts: Unit-test the overfit audit's deterministic pre-pass,
+##   catalogs and inventory verifier (scripts/overfit/), no model, no network
+test-overfit-scripts:
+	$(PYTHON) $(CURDIR)/scripts/tests/test_overfit.py
 
 ## test-rename-residuals: Unit-test the pre-rename residual scanner and run
 ##   its tracked-tree gate (scripts/rename-residuals.py)
 test-rename-residuals:
 	$(PYTHON) $(CURDIR)/scripts/tests/test_rename_residuals.py
+
+## test-merge-test-binaries: Unit-test the integration-test-binary merge and
+##   hold each committed tests/integration/main.rs equal to the generator's
+##   output (scripts/merge-test-binaries.py)
+test-merge-test-binaries:
+	$(PYTHON) $(CURDIR)/scripts/tests/test_merge_test_binaries.py
 
 ## test-bolt-compat-scripts: Unit-test the Bolt compat probe's framing,
 ##   masking, selectors, transcript rendering, manifest decode and findings
@@ -583,18 +627,39 @@ test-rename-residuals:
 test-bolt-compat-scripts:
 	$(PYTHON) $(CURDIR)/scripts/tests/test_bolt_compat_probe.py
 
-## test-release-scripts: Unit-test the release sweep's version-token rule
-##   (scripts/version_tokens.py) and the CHANGELOG rotation
-##   (scripts/changelog_rotate.py) that scripts/release-bump.sh runs,
-##   the npm JSON reader (scripts/lib/npm_json.py),
-##   and the bump script end to end (first-release and steady-state paths)
+## test-release-scripts: Unit-test the release sweep, its changelog and
+##   release-notes guards, the per-channel packaging scripts, the crates.io
+##   publish-order resolver, the release workflow's Linux glibc-floor drift
+##   guard, and the release runners' signing-credentials gates
 test-release-scripts:
 	$(PYTHON) $(CURDIR)/scripts/tests/test_version_tokens.py
-	$(PYTHON) $(CURDIR)/scripts/tests/test_pom_py.py
+	$(PYTHON) $(CURDIR)/scripts/tests/test_version_element.py
 	$(PYTHON) $(CURDIR)/scripts/tests/test_npm_json.py
 	$(PYTHON) $(CURDIR)/scripts/tests/test_changelog_rotate.py
+	$(PYTHON) $(CURDIR)/scripts/tests/test_changes_collect.py
+	$(PYTHON) $(CURDIR)/scripts/tests/test_check_changelog_placement.py
+	$(PYTHON) $(CURDIR)/scripts/tests/test_check_changelog_presence.py
+	$(PYTHON) $(CURDIR)/scripts/tests/test_release_notes_validate.py
+	$(PYTHON) $(CURDIR)/scripts/tests/test_release_asset_manifest.py
+	$(PYTHON) $(CURDIR)/scripts/tests/test_winget_manifests.py
+	$(PYTHON) $(CURDIR)/scripts/tests/test_scoop_manifest.py
+	$(PYTHON) $(CURDIR)/scripts/tests/test_chocolatey_install.py
+	$(PYTHON) $(CURDIR)/scripts/tests/test_build_rpm_repo.py
+	$(PYTHON) $(CURDIR)/scripts/tests/test_homebrew_formula.py
+	$(PYTHON) $(CURDIR)/scripts/tests/test_install_smoke.py
+	$(PYTHON) $(CURDIR)/scripts/tests/test_third_party_licenses.py
+	$(PYTHON) $(CURDIR)/scripts/tests/test_crates_publish_order.py
+	$(PYTHON) $(CURDIR)/scripts/tests/test_golden_stores.py
 	sh $(CURDIR)/scripts/tests/test_release_bump.sh
+	sh $(CURDIR)/scripts/tests/test_release_advance.sh
 	sh $(CURDIR)/scripts/tests/test_toml_sh.sh
+	sh $(CURDIR)/scripts/tests/test_sedi_sh.sh
+	sh $(CURDIR)/scripts/tests/test_check_linux_isa.sh
+	sh $(CURDIR)/scripts/tests/test_check_glibc_floor.sh
+	sh $(CURDIR)/scripts/tests/test_check_package_env.sh
+	sh $(CURDIR)/scripts/tests/test_witness_scan.sh
+	sh $(CURDIR)/scripts/tests/test_release_linux_floor.sh
+	sh $(CURDIR)/scripts/tests/test_check_smctl_healthcheck.sh
 
 ## test-front-bench-scripts: Unit-test the front-bench statement corpus
 ##   builder (scripts/front_bench_corpus.py): the Gherkin walk's container
@@ -603,9 +668,170 @@ test-release-scripts:
 test-front-bench-scripts:
 	$(PYTHON) $(CURDIR)/scripts/tests/test_front_bench_corpus.py
 
+## test-opencode-review-post: Unit-test the per-kind review poster
+##   (.github/scripts/opencode-review-post.py): the posting-path verdict
+##   derivation on a fixture findings document, the per-kind no-op gates,
+##   and the findings-document diagnoses
+test-opencode-review-post:
+	$(PYTHON) $(CURDIR)/scripts/tests/test_opencode_review_post.py
+
+## test-api-gate-scripts: Unit-test the public-API gate (ADR-0960): the C
+##   header classifier with seeded breaks and the approval-label policy
+test-api-gate-scripts:
+	$(PYTHON) $(CURDIR)/scripts/tests/test_check_c_abi.py
+	$(PYTHON) $(CURDIR)/scripts/tests/test_api_gate.py
+
+## semver: Run the public-API gate (ADR-0960) as CI does: cargo-semver-checks
+##   over the published crates the change affects, against the merge base with
+##   BASE (default origin/main). SEMVER_ALL=1 compares every published crate.
+##   Needs cargo-semver-checks (scripts/install-cargo-semver-checks.sh).
+semver:
+	bash $(CURDIR)/scripts/check-api-stability.sh $(or $(BASE),origin/main) $(if $(SEMVER_ALL),--all)
+
+## test-pr-classify: Unit-test the PR classifier — the pure policy, the
+##   diff cut, the state-document layer, the large-PR transport, and the pinned contract, one
+##   test module per source module (scripts/pr_classify*.py)
+test-pr-classify:
+	$(PYTHON) $(CURDIR)/scripts/tests/test_pr_classify.py
+	$(PYTHON) $(CURDIR)/scripts/tests/test_pr_classify_diff.py
+	$(PYTHON) $(CURDIR)/scripts/tests/test_pr_classify_state.py
+	$(PYTHON) $(CURDIR)/scripts/tests/test_pr_classify_contract.py
+	$(PYTHON) $(CURDIR)/scripts/tests/test_pr_classify_io.py
+
+## test-pr-review-map: Unit-test the PR architecture review map — workspace
+##   graph parsing, auto-zoom module edges, Mermaid rendering, and sticky
+##   comment upsert (scripts/pr_review_map*.py)
+test-pr-review-map:
+	$(PYTHON) $(CURDIR)/scripts/tests/test_pr_review_map.py
+
 ## test-install-sh: Offline stub-curl harness for distribution/install.sh
 test-install-sh:
 	sh $(CURDIR)/scripts/tests/test_install_sh.sh
+
+## test-release-dryrun: The release dry-run lane's unit suites (ADR-0967, ADR-0970) —
+##   install.sh against a locally served, signed throwaway release over
+##   real HTTPS, with the one-line patched-key copy guard and the tamper,
+##   wrong-key and wrong-version refusals (needs openssl and ssh-keygen);
+##   the sdist and npm package checks' canaries
+test-release-dryrun:
+	$(PYTHON) $(CURDIR)/scripts/tests/test_release_dryrun_installer.py
+	$(PYTHON) $(CURDIR)/scripts/tests/test_release_dryrun_packages.py
+
+## test-release-dryrun-seeded: Seeded-failure proof for the heavy dry-run's
+##   archive-build and sdist-venv legs (ADR-0968, ADR-0971) — check-package.sh
+##   --verify fails on a crate whose archive lacks a file it reads and the
+##   default mode fails on an unversioned path dependency; the sdist install
+##   leg goes red on wrong rows, a missing build input, an unimportable
+##   package and zero or two sdists (needs cargo and a venv with pip; skips
+##   loudly without them unless RELATE_REQUIRE_TOOLS=1)
+test-release-dryrun-seeded:
+	sh $(CURDIR)/scripts/tests/test_check_package_verify.sh
+	$(PYTHON) $(CURDIR)/scripts/tests/test_release_dryrun_sdist_install.py
+
+## test-sign-repo-metadata: The repository signing key suite — the
+##   committed public key and fingerprint verify the committed fixture
+##   signature, and sign-repo-metadata.sh signs, self-verifies and fails
+##   closed on an empty or wrong secret key (skips without gpg)
+test-sign-repo-metadata:
+	sh $(CURDIR)/scripts/tests/test_sign_repo_metadata.sh
+
+## test-build-apt-repo: The Debian/Ubuntu channel builder suite
+##   (scripts/build-apt-repo.sh: the .deb control declares the glibc floor
+##   and carries the provenance marker, the Packages/Release indices carry
+##   the right digests, and Release is signed with the repository key the
+##   tree publishes; skips without dpkg-deb or gpg)
+test-build-apt-repo:
+	sh $(CURDIR)/scripts/tests/test_build_apt_repo.sh
+
+## test-android-aar: The Android AAR publisher suite (scripts/android-aar.sh):
+##   publish resolves a relative --out from any working directory before
+##   signing and zipping the Central Portal bundle under the group path
+##   (the v1.6.0 Central publish died on the opposite)
+test-android-aar:
+	sh $(CURDIR)/scripts/tests/test_android_aar.sh
+
+## test-common-sh: The scripts/lib/common.sh helper suite — sha256_of's
+##   bare-hex contract holds whatever the file's name looks like (the
+##   release runners' Windows legs hash $RUNNER_TEMP paths)
+test-common-sh:
+	sh $(CURDIR)/scripts/tests/test_common_sh.sh
+
+## test-stage-timing: scripts/stage-timing.sh — the label/seconds record, the
+##   wrapped command's exit status and arguments, the usage refusal
+test-stage-timing:
+	sh $(CURDIR)/scripts/tests/test_stage_timing.sh
+
+## test-ca-patch-copies: The eMudhra CA workaround's post-condition — every copy
+##   (the composite action and the inline pre-checkout steps) is one text,
+##   matches certificate subjects not file names, and fails closed on a store
+##   holding an eMudhra certificate (needs openssl)
+test-ca-patch-copies:
+	$(PYTHON) $(CURDIR)/scripts/tests/test_ca_patch_copies.py
+
+## test-zizmor-ratchet: scripts/zizmor_ratchet.py — a new finding fails, a
+##   resolved one does not, lines do not matter, the committed baseline is sorted
+test-zizmor-ratchet:
+	$(PYTHON) $(CURDIR)/scripts/tests/test_zizmor_ratchet.py
+
+## test-cache-save-guard: scripts/check_cache_save_main_only.py — every cache
+##   step that can save from a pull request is refused, the main-only shapes pass,
+##   and the repository itself is clean
+test-cache-save-guard:
+	$(PYTHON) $(CURDIR)/scripts/tests/test_check_cache_save_main_only.py
+
+## test-remediation: every gate script that can fail a PR ends its failure
+##   with the remediation block (why it is a rule, how to fix, escalation)
+test-remediation:
+	$(PYTHON) $(CURDIR)/scripts/tests/test_remediation.py
+
+## test-advisories-new: scripts/advisories_new.py — only an advisory on an added
+##   or version-changed package counts; an unreadable scan never passes
+test-advisories-new:
+	$(PYTHON) $(CURDIR)/scripts/tests/test_advisories_new.py
+
+## test-remediation-ci: the lint and dependency gates configured in CI end a
+##   failure with why / how to fix / escalation
+test-remediation-ci:
+	$(PYTHON) $(CURDIR)/scripts/tests/test_remediation_ci.py
+
+## test-process-metrics: scripts/process_metrics.py on recorded and built replies
+##   (no network): superseded is never red, main coverage and commits covered per
+##   failing verdict, per-PR stage clamping, an unreadable endpoint fails the run
+test-process-metrics:
+	$(PYTHON) $(CURDIR)/scripts/tests/test_process_metrics.py
+
+## test-gitleaks-scan: scripts/gitleaks-scan.sh on a throwaway repository — a
+##   committed token fails redacted, a clean or empty range passes (skips
+##   loudly without gitleaks; GITLEAKS_REQUIRED=1 fails instead, as the
+##   gitleaks workflow sets it)
+test-gitleaks-scan:
+	bash $(CURDIR)/scripts/tests/test_gitleaks_scan.sh
+
+## safe-invariance: ADR-0477's invariance claim over whole Gherkin corpora,
+##   on demand (not per PR): every statement safe mode does not refuse answers
+##   as it does with safe mode off. SAFE_INVARIANCE_FEATURES = space-separated
+##   directories of .feature files (the spec harness's features/tck, ...);
+##   fails on any difference and prints the refusals per rule
+SAFE_INVARIANCE_OUT ?= $(CURDIR)/target/safe-invariance
+safe-invariance:
+	@test -n "$(SAFE_INVARIANCE_FEATURES)" || { echo "set SAFE_INVARIANCE_FEATURES=DIR [DIR...] (directories of .feature files)" >&2; exit 2; }
+	mkdir -p $(SAFE_INVARIANCE_OUT)
+	set -e; files=""; n=0; for d in $(SAFE_INVARIANCE_FEATURES); do \
+		out=$(SAFE_INVARIANCE_OUT)/$$n-$$(basename $$d).jsonl; n=$$((n + 1)); \
+		$(PYTHON) $(CURDIR)/scripts/safe_invariance_extract.py $$d $$out; files="$$files $$out"; done; \
+		cargo run --release -p relate-test-support --features safe_invariance --example safe_invariance -- $$files
+
+## test-nextest-timing-report: scripts/nextest_timing_report.py ranks test
+##   binaries and tests from nextest's JUnit file
+test-nextest-timing-report:
+	$(PYTHON) $(CURDIR)/scripts/tests/test_nextest_timing_report.py
+
+## test-unchecked-invariants-scripts: scripts/unchecked_invariants_compare.py
+##   against negative fixtures (an unlisted failure, a listed test that now
+##   passes or is absent, a timeout, an empty run, bad lists) and its
+##   determinism; the weekly lane's verdict logic, no build
+test-unchecked-invariants-scripts:
+	sh $(CURDIR)/scripts/tests/test_unchecked_invariants_compare.sh
 
 ## test-stage-setup-scripts: Tests for the shared CI stage-setup scripts
 ##   (wait-for-port.sh, the wasm-toolchain and Docker-baseline wrappers)
@@ -613,11 +839,23 @@ test-install-sh:
 test-stage-setup-scripts:
 	sh $(CURDIR)/scripts/tests/test_stage_setup_scripts.sh
 
-## test-baseline-scripts: The shared baseline container ceremony's rules
-##   (scripts/baseline-container.sh: the --clear guard's authored refusals,
-##   asserted without a Docker daemon)
+## test-premerge-check: The pre-merge gate's argument surface
+##   (scripts/premerge-check.sh: --pr names a PR, a positional is a rev;
+##   every case exits before any merge or cargo run)
+test-premerge-check:
+	sh $(CURDIR)/scripts/tests/test_premerge_check_cli.sh
+
+## test-baseline-scripts: The baseline environment's own rules, without a
+##   Docker daemon or network: the container ceremony's flag refusals
+##   (scripts/baseline-container.sh), the image pins' one-home and shape
+##   guards (scripts/baseline-env.sh), the pin grammar's contract
+##   (scripts/baseline-pin.sh), and the drift check's file-vs-update rules
+##   (scripts/baseline-image-drift.sh, curl and gh stubbed)
 test-baseline-scripts:
 	sh $(CURDIR)/scripts/tests/test_baseline_container.sh
+	sh $(CURDIR)/scripts/tests/test_baseline_image_pins.sh
+	sh $(CURDIR)/scripts/tests/test_baseline_image_drift.sh
+	sh $(CURDIR)/scripts/tests/test_baseline_pin.sh
 
 ## test-makefile-targets: The Makefile's own inventory drift guards
 ##   (scripts/tests/test_makefile_targets.sh): every task target carries
@@ -633,16 +871,37 @@ test-makefile-targets:
 test-stamp-swift-package:
 	sh $(CURDIR)/scripts/tests/test_stamp_swift_package.sh
 
-## test-scripts: Every scripts/tests suite through one owner — the CI
-##   lanes invoke this aggregate, not each suite, so a new script guard
-##   extends the prerequisite list below instead of a lane's command
-##   flow. The prerequisite list is the member inventory; membership is
-##   enforced by test_makefile_targets.sh (every target whose recipe
-##   runs a scripts/tests suite hangs off this list)
-test-scripts: test-compare-loadtest test-install-sh test-stage-setup-scripts \
-	test-baseline-scripts test-bolt-compat-scripts test-adr-scripts \
-	test-release-scripts test-front-bench-scripts test-stamp-swift-package \
-	test-rename-residuals test-makefile-targets
+## test-build-xcframework: The Swift surface's build entry — its default
+##   build-and-assemble lane and the ADR-0572 split modes
+##   (scripts/tests/test_build_xcframework.sh, hermetic sandbox with
+##   stubbed toolchain and assembly tools)
+test-build-xcframework:
+	sh $(CURDIR)/scripts/tests/test_build_xcframework.sh
+
+## test-load-perf-scripts: The load-perf measurement script's parse suite —
+##   GNU and BSD time(1) shapes behind engine stubs, plus the failure
+##   rules; a real 1M round is the CI lane's job, not a test's
+test-load-perf-scripts:
+	sh $(CURDIR)/scripts/tests/test_load_perf.sh
+
+## test-perf-det-scripts: the exact-work-count comparison, report and
+##   improvement-only rules (ADR-0992) against fixture reports
+test-perf-det-scripts:
+	$(PYTHON) $(CURDIR)/scripts/tests/test_perf_det_compare.py
+	$(PYTHON) $(CURDIR)/scripts/tests/test_perf_det_variance.py
+
+## test-scripts: Every scripts/tests suite through one owner — the CI lanes
+##   run this aggregate; membership is enforced by test_makefile_targets.sh
+test-scripts: test-compare-loadtest test-install-sh test-release-dryrun test-release-dryrun-seeded test-sign-repo-metadata \
+	test-build-apt-repo test-android-aar test-common-sh test-stage-timing test-ca-patch-copies test-zizmor-ratchet test-cache-save-guard test-remediation test-process-metrics test-advisories-new test-gitleaks-scan test-remediation-ci test-nextest-timing-report \
+	test-stage-setup-scripts \
+	test-baseline-scripts test-bolt-compat-scripts test-adr-scripts test-api-gate-scripts \
+	test-release-scripts test-front-bench-scripts test-opencode-review-post \
+	test-stamp-swift-package \
+	test-build-xcframework test-rename-residuals test-merge-test-binaries \
+	test-makefile-targets test-premerge-check \
+	test-load-perf-scripts test-perf-det-scripts test-pr-classify test-pr-review-map \
+	test-unchecked-invariants-scripts test-overfit-scripts
 
 VERSION ?= $(shell sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -1)
 

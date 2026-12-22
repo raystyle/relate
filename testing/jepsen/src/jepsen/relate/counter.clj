@@ -121,11 +121,9 @@
    ;; No final read phase: final-state reads happen outside the Elle
    ;; history by design, and the lane has no non-Elle final-state
    ;; checker — the in-txn reads are Elle's inputs.
-   :generator (gen/phases
-               (w/limited (->> (txn-gen counters)
-                               (gen/stagger (/ 1.0 (:op-rate opts))))
-                          opts)
-               (when fault-cycle (w/stop-faults-phase fault-cycle)))
+   :generator (w/lane-phases (->> (txn-gen counters)
+                                 (gen/stagger (/ 1.0 (:op-rate opts))))
+                            opts)
    :checker (checker/compose
              (cond-> (assoc (elle/counter-checkers)
                             :stats (checker/stats)

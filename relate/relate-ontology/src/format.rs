@@ -22,6 +22,19 @@ impl DocumentFormat {
             DocumentFormat::Yaml => "yaml",
         }
     }
+
+    /// Every format, the one list [`DocumentFormat::from_name`] searches —
+    /// and the one vocabulary a rejection message names the formats from,
+    /// so the message cannot drift from the decode's acceptance set.
+    pub const ALL: [DocumentFormat; 2] = [DocumentFormat::Json, DocumentFormat::Yaml];
+
+    /// The inverse of [`DocumentFormat::as_str`]: the format a
+    /// `db.ontology.get` format argument names, `None` for any other
+    /// spelling.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|format| format.as_str() == name)
+    }
 }
 
 /// The uppercase syntax name (`JSON` or `YAML`) error messages carry.

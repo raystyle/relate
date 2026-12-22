@@ -79,11 +79,20 @@ type Point struct {
 	X, Y, Z   float64
 }
 
-// Vector is a VECTOR cell. DType is the engine's canonical coordinate-type
-// name. Ints holds the coordinates of the INTEGER* dtypes and Floats those of
-// the FLOAT* dtypes; the other slice is nil.
-type Vector struct {
+// IntVector is a VECTOR cell of the integer coordinate family. DType is the
+// engine's canonical coordinate-type name (INTEGER8, INTEGER16, INTEGER32,
+// INTEGER); the type itself names the family, so it binds through the integer
+// putter whatever Ints holds (nil binds a zero-dimension vector).
+type IntVector struct {
+	DType string
+	Ints  []int64
+}
+
+// FloatVector is a VECTOR cell of the floating coordinate family. DType is
+// the engine's canonical coordinate-type name (FLOAT16, BFLOAT16, FLOAT32,
+// FLOAT); the type itself names the family, so it binds through the floating
+// putter whatever Floats holds (nil binds a zero-dimension vector).
+type FloatVector struct {
 	DType  string
-	Ints   []int64
 	Floats []float64
 }

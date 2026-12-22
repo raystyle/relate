@@ -3,7 +3,7 @@
 //! needed, and map keys ride the same rules.
 
 use super::*;
-use relate_parser::{Clause, Expr, LiteralValue};
+use relate_parser::{Clause, ExprKind, LiteralValue};
 
 #[test]
 fn test_float_literal_preserves_type() {
@@ -29,8 +29,8 @@ fn test_float_literal_preserves_type() {
     let q = "RETURN 1.0 AS x";
     let parsed = relate_parser::parse(q).unwrap();
     match &parsed.clauses[..] {
-        [Clause::Return(ret)] => match &ret.items[0].expr {
-            Expr::Literal(LiteralValue::Float(f)) => {
+        [Clause::Return(ret)] => match &ret.items[0].expr.kind {
+            ExprKind::Literal(LiteralValue::Float(f)) => {
                 assert_eq!(*f, 1.0, "{q}");
             }
             other => panic!("{q}: expected a float literal, got {other:?}"),
@@ -50,6 +50,23 @@ fn test_string_literal_escapes_backslash_and_quote() {
     let toks = relate_parser::lexer::tokenize(&lit);
     assert_eq!(toks[0].ty, relate_parser::TokenType::String);
     assert_eq!(toks[0].literal, original);
+}
+
+#[test]
+fn test_uuid_literal_round_trips_the_constructor() {
+    // ADR-0747: the Cypher literal of a UUID is the `uuid('…')`
+    // constructor call, like the temporals.
+    let lit = cypher_literal(&CypherValue::Uuid(0x550e8400_e29b_41d4_a716_446655440000));
+    assert_eq!(lit, "uuid('550e8400-e29b-41d4-a716-446655440000')");
+    // It parses back as the constructor call.
+    let parsed = relate_parser::parse(&format!("RETURN {lit} AS x")).unwrap();
+    match &parsed.clauses[..] {
+        [Clause::Return(ret)] => match &ret.items[0].expr.kind {
+            ExprKind::FunctionCall(call) => assert_eq!(call.name.to_string(), "uuid"),
+            other => panic!("expected the uuid() constructor, got {other:?}"),
+        },
+        other => panic!("expected a single RETURN clause, got {other:?}"),
+    }
 }
 
 #[test]
@@ -199,8 +216,8 @@ fn test_keyword_map_key_is_backticked_and_round_trips() {
         .unwrap_or_else(|e| panic!("backticked reserved-word map key must parse: {q}: {e:?}"));
     // The key reads back as the original name, case preserved.
     match &parsed.clauses[..] {
-        [Clause::Return(ret)] => match &ret.items[0].expr {
-            Expr::Map(pairs) => {
+        [Clause::Return(ret)] => match &ret.items[0].expr.kind {
+            ExprKind::Map(pairs) => {
                 assert_eq!(pairs.len(), 1, "{q}");
                 assert_eq!(pairs[0].key, "order", "{q}");
             }

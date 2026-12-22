@@ -44,7 +44,7 @@ impl SnbBiLane {
     pub(super) fn new(opts: &GraphOptions, queries: &[CorpusQuery]) -> Result<Self> {
         let table = ParamsTable::load(&Workload::SnbBi.dir(), opts.sf)?;
         validate_params(&table, queries)?;
-        let (mut graph, origin) = GraphHandle::open_graph_benchmark_ldbc(opts)?;
+        let (mut graph, origin) = GraphHandle::open_graph_benchmark_ldbc(opts, Workload::SnbBi)?;
         let params = evaluate_table(&mut graph.conn, &table)?;
         Ok(Self {
             graph: Box::new(graph),
@@ -82,9 +82,9 @@ impl CorpusLane for SnbBiLane {
 mod tests {
     use crate::workload::ScaleFactor;
 
+    use super::super::fixtures::ok_query;
+    use super::super::fixtures::query;
     use super::super::graph::evaluate;
-    use super::super::ok_query;
-    use super::super::query;
     use super::*;
 
     /// A temp workload dir holding one scale factor's params file, named

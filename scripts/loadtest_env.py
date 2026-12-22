@@ -52,8 +52,9 @@ def environment_from(
     warmup: int | None,
     workers: int | None,
     runner: str,
+    cpu_model: str | None = None,
 ) -> dict[str, Any]:
-    return {
+    env = {
         "class": CLASS,
         "arch": arch,
         "os": os_name,
@@ -68,6 +69,64 @@ def environment_from(
         "workers": workers,
         "runner": runner,
     }
+    if cpu_model is not None:
+        env["cpu_model"] = cpu_model
+    return env
+
+
+def normalize_cpu_model(value: object) -> str | None:
+    """Normalize raw CPU model text by stripping and collapsing whitespace.
+
+    Returns None if value is not a string, or is empty after whitespace collapse.
+    """
+    if not isinstance(value, str):
+        return None
+    collapsed = " ".join(value.split())
+    return collapsed if collapsed else None
+
+
+def cpu_model_from(obj: Any) -> str | None:
+    """Extract normalized cpu_model from environment or top-level report."""
+    if not isinstance(obj, dict):
+        return None
+    env = obj.get("environment")
+    if isinstance(env, dict) and "cpu_model" in env:
+        norm = normalize_cpu_model(env.get("cpu_model"))
+        if norm:
+            return norm
+    if "cpu_model" in obj:
+        norm = normalize_cpu_model(obj.get("cpu_model"))
+        if norm:
+            return norm
+    return None
+
+
+class CpuMatch(NamedTuple):
+    base_cpu: str | None
+    cur_cpu: str | None
+
+    @property
+    def is_mismatch(self) -> bool:
+        return bool(self.base_cpu and self.cur_cpu and self.base_cpu != self.cur_cpu)
+
+    @property
+    def warning_message(self) -> str:
+        return (
+            f"different CPUs ({self.base_cpu!r} vs {self.cur_cpu!r}) — "
+            "raw wall-clock/ops/s comparison is not comparable"
+        )
+
+
+def compare_cpu_models(base_obj: Any, cur_obj: Any) -> CpuMatch:
+    """Compare baseline and current CPU models.
+
+    A mismatch occurs ONLY when BOTH sides record a non-empty cpu_model and
+    they differ. If either side lacks cpu_model, is_mismatch is False (for
+    backward compatibility with legacy frozen baselines).
+    """
+    base_cpu = cpu_model_from(base_obj)
+    cur_cpu = cpu_model_from(cur_obj)
+    return CpuMatch(base_cpu=base_cpu, cur_cpu=cur_cpu)
 
 
 class EnvMismatch(NamedTuple):

@@ -1,9 +1,18 @@
-//! The vendored fixtures: the authored 1.1.0-shape example and the schema
-//! it validates against (ADR-0364 §2/§6, ADR-0487 §2/§4).
+//! The vendored fixtures: the authored 1.1.0-shape example (accepted by
+//! the gate's read range, re-stamped at decode, ADR-0744 §2) and the
+//! published 2.0.0 schema it validates against (ADR-0364 §2/§6,
+//! ADR-0487 §2/§4, ADR-0874) — on the
+//! published model since ADR-0744 §4, which also re-pins the fixture's
+//! declarations the library's core validation now refuses (an empty
+//! existence-constraint property list, a negative endpoint count, a
+//! `pattern`+`one_of` pair, a mapping key the mapped element does not
+//! declare, a null inside a `custom` payload).
 
-use relate_ontology::{parse_ontology_document, ConstraintType, Neo4jType, PINNED_SCHEMA_URI};
+use relate_ontology::{
+    parse_ontology_document, ConstraintType, CustomValue, Neo4jType, PINNED_SCHEMA_URI,
+};
 
-use crate::support::{at, neo4j_type_tokens, vendored_schema, EXAMPLE_JSON};
+use crate::support::{neo4j_type_tokens, vendored_schema, EXAMPLE_JSON};
 
 // ---------------------------------------------------------------------------
 // Vendored fixtures
@@ -12,22 +21,22 @@ use crate::support::{at, neo4j_type_tokens, vendored_schema, EXAMPLE_JSON};
 #[test]
 fn vendored_example_document_validates() {
     let doc = parse_ontology_document(EXAMPLE_JSON.as_bytes()).expect("example validates");
-    assert_eq!(doc.schema(), PINNED_SCHEMA_URI);
-    assert_eq!(doc.id(), "relate-ontology-example");
-    assert_eq!(doc.version(), "1");
-    assert_eq!(doc.name(), Some("Relate 1.1.0 validator example"));
-    assert!(doc.description().is_some());
+    assert_eq!(doc.schema, PINNED_SCHEMA_URI);
+    assert_eq!(doc.id, "relate-ontology-example");
+    assert_eq!(doc.version, "1");
+    assert_eq!(doc.name, "Relate 1.1.0 validator example");
+    assert!(!doc.description.is_empty());
 
     // Nodes in document order; the map key is the element identity.
-    let node_keys: Vec<&str> = doc.nodes().iter().map(|n| n.key.as_str()).collect();
+    let node_keys: Vec<&str> = doc.nodes.keys().map(String::as_str).collect();
     assert_eq!(
         node_keys,
         ["person", "movie", "no-identifier", "type-showcase"]
     );
-    let person = &doc.nodes()[0];
-    assert_eq!(person.identifying_label(), Some("Person"));
+    let person = &doc.nodes["person"];
+    assert_eq!(person.labels.identifier.as_deref(), Some("Person"));
     assert_eq!(person.aliases, ["Individual"]);
-    let prop_ids: Vec<&str> = person.properties.iter().map(|p| p.id.as_str()).collect();
+    let prop_ids: Vec<&str> = person.properties.keys().map(String::as_str).collect();
     assert_eq!(
         prop_ids,
         [
@@ -41,23 +50,22 @@ fn vendored_example_document_validates() {
             ""
         ]
     );
-    assert_eq!(person.properties[0].property_type, Some(Neo4jType::String));
-    assert_eq!(person.properties[0].key, Some(true));
-    assert_eq!(
-        person.properties[1].one_of.as_deref(),
-        Some(&["Ada".to_owned(), "Grace".to_owned(), "Linus".to_owned()][..])
-    );
+    assert_eq!(person.properties["id"].r#type, Neo4jType::String);
+    // The example's pre-2.0.0 shape carried property display `name`s
+    // ("Identifier" here); the member is gone in 2.0.0 — this parse
+    // path's structural gate refuses it, the codec's set path drops
+    // it — and the fixture no longer carries one (ADR-0874 §2, the
+    // closed-envelope table carries the parse path's refusal row).
+    assert_eq!(person.properties["name"].one_of, ["Ada", "Grace", "Linus"]);
     // Nullable flags and dimensions are carried as `None`, not defaults.
-    assert_eq!(person.properties[3].dimension, None);
-    assert_eq!(person.properties[3].must_exist, None);
+    assert_eq!(person.properties["score"].dimension, None);
+    assert_eq!(person.properties["score"].must_exist, None);
 
     // Every constraint type of the spec's enum appears in the authored
-    // example.
-    let kinds: Vec<ConstraintType> = person
-        .constraints
-        .iter()
-        .map(|c| c.constraint_type)
-        .collect();
+    // example — the document's explicit entries first, then the
+    // decode-derived flag entries in property order (the person's `id`
+    // key, `name` unique and existence, `email` unique).
+    let kinds: Vec<ConstraintType> = person.constraints.values().map(|c| c.r#type).collect();
     assert_eq!(
         kinds,
         [
@@ -66,54 +74,58 @@ fn vendored_example_document_validates() {
             ConstraintType::Unique,
             ConstraintType::PropertyType,
             ConstraintType::Exists,
+            ConstraintType::Key,
+            ConstraintType::Unique,
+            ConstraintType::Exists,
+            ConstraintType::Unique,
         ]
     );
-    assert_eq!(person.constraints[0].id, "person-id-key");
-    assert_eq!(person.constraints[1].name, None);
-    assert!(person.constraints[4].properties.is_empty());
+    assert!(person.constraints.contains_key("person-id-key"));
+    assert_eq!(person.constraints["person-name-exists"].name, None);
+    assert_eq!(
+        person.constraints["person-email-exists"].properties,
+        ["email"]
+    );
 
     // A node with a null identifier: spec-valid, `apply` is the loud gate.
-    assert_eq!(doc.nodes()[2].identifying_label(), None);
+    assert_eq!(doc.nodes["no-identifier"].labels.identifier, None);
 
     // The labels-object form; 1.1.0 carries no node `name` member.
-    let movie = &doc.nodes()[1];
-    assert_eq!(movie.identifying_label(), Some("Movie"));
+    let movie = &doc.nodes["movie"];
+    assert_eq!(movie.labels.identifier.as_deref(), Some("Movie"));
     assert_eq!(movie.labels.implied, ["Media"]);
     assert_eq!(movie.labels.optional, ["Classic"]);
 
     // Every Neo4jType token is pinned by the type-showcase node.
-    let showcase = &doc.nodes()[3];
+    let showcase = &doc.nodes["type-showcase"];
     assert_eq!(showcase.properties.len(), 39);
 
     // Relationships and `RelationshipTarget` forms, in document order.
-    let rel_keys: Vec<&str> = doc.relationships().iter().map(|r| r.key.as_str()).collect();
+    let rel_keys: Vec<&str> = doc.relationships.keys().map(String::as_str).collect();
     assert_eq!(
         rel_keys,
         ["acted-in", "label-only", "empty-targets", "produced"]
     );
-    let acted_in = &doc.relationships()[0];
-    assert_eq!(acted_in.rel_type, "ACTED_IN");
-    assert_eq!(acted_in.from.node.as_deref(), Some("person"));
+    let acted_in = &doc.relationships["acted-in"];
+    assert_eq!(acted_in.r#type, "ACTED_IN");
+    assert_eq!(acted_in.from.node, "person");
     assert_eq!(acted_in.from.min_count, Some(0));
     assert_eq!(acted_in.to.count, None);
-    let label_only = &doc.relationships()[1];
-    assert_eq!(label_only.from.node, None);
-    assert_eq!(label_only.from.label.as_deref(), Some("Person"));
-    let empty = &doc.relationships()[2];
-    assert_eq!(empty.from.node, None);
-    assert_eq!(empty.to.min_count, Some(-1));
-    let produced = &doc.relationships()[3];
+    let label_only = &doc.relationships["label-only"];
+    assert_eq!(label_only.from.node, "");
+    assert_eq!(label_only.from.label, "Person");
+    let empty = &doc.relationships["empty-targets"];
+    assert_eq!(empty.from.node, "");
+    assert_eq!(empty.to.min_count, Some(0));
+    let produced = &doc.relationships["produced"];
     assert_eq!(produced.from.count, Some(2));
     assert_eq!(produced.to.min_count, Some(1));
     assert_eq!(produced.to.max_count, Some(5));
 
-    // Extension payloads stay on the retained root value tree, in source
-    // order; there is no second typed carrier (ADR-0364 §5.1).
-    let root = doc.root();
-    let node_extensions = at(root, &["nodes", "person", "extensions"]);
-    let indexes = at(node_extensions, &["indexes"])
-        .as_object()
-        .expect("indexes is an object");
+    // Extension payloads ride the typed model, in source order; there is
+    // no second value-tree carrier.
+    let extensions = &person.extensions;
+    let indexes = &extensions.indexes;
     let index_ids: Vec<&str> = indexes.keys().map(String::as_str).collect();
     assert_eq!(
         index_ids,
@@ -126,43 +138,28 @@ fn vendored_example_document_validates() {
             "person-vector"
         ]
     );
+    assert_eq!(indexes["person-range"].r#type.as_str(), "RANGE");
+    assert!(extensions.display.is_some());
     assert_eq!(
-        at(
-            root,
-            &[
-                "nodes",
-                "person",
-                "extensions",
-                "indexes",
-                "person-range",
-                "type"
-            ]
-        )
-        .as_str(),
-        Some("RANGE")
+        extensions.custom.get("owner"),
+        Some(&CustomValue::String("relate".to_owned()))
     );
-    assert!(!at(node_extensions, &["display"]).is_null());
 
-    let document_extensions = at(root, &["extensions"]);
-    let tables = at(document_extensions, &["data_source_tables"])
-        .as_object()
-        .expect("data_source_tables is an object");
-    assert_eq!(
-        tables.keys().map(String::as_str).collect::<Vec<_>>(),
-        ["people", "movies"]
-    );
-    let mappings = at(document_extensions, &["data_source_mappings"])
-        .as_object()
-        .expect("data_source_mappings is an object");
-    assert_eq!(
-        mappings.keys().map(String::as_str).collect::<Vec<_>>(),
-        ["import"]
-    );
-    assert!(!at(document_extensions, &["custom"]).is_null());
+    let document_extensions = &doc.extensions;
+    let tables: Vec<&str> = document_extensions
+        .data_source_tables
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(tables, ["people", "movies"]);
+    assert!(document_extensions
+        .data_source_mappings
+        .contains_key("import"));
+    assert!(document_extensions.custom.contains_key("owner"));
 }
 
 #[test]
-fn vendored_schema_is_the_published_1_1_0_schema() {
+fn vendored_schema_is_the_published_2_0_0_schema() {
     let schema = vendored_schema();
     assert_eq!(schema["$id"], PINNED_SCHEMA_URI);
     let required: Vec<&str> = schema["required"]
@@ -189,6 +186,24 @@ fn vendored_schema_is_the_published_1_1_0_schema() {
         ("Property", "aliases", true),
         ("NodeConstraint", "label", false),
         ("RelationshipConstraint", "label", false),
+        // The 1.2.0 delta: every data-source mapping entry — node,
+        // relationship and query — carries a `custom` map, the same
+        // closed-value payload the document-level `custom` takes.
+        ("NODE", "custom", true),
+        ("RELATIONSHIP", "custom", true),
+        ("QUERY", "custom", true),
+        // The 2.0.0 deltas (ADR-0874): the property display `name`
+        // member is removed; mapping entries identify by properties or
+        // columns, with relationship endpoints identified by
+        // `IdentifierMapping`; every extension envelope — document,
+        // node and relationship — carries `tools`.
+        ("Property", "name", false),
+        ("NODE", "identifying_properties", true),
+        ("NODE", "identifying_columns", true),
+        ("RELATIONSHIP", "from_node_identifier", true),
+        ("GraphModelExtensions", "tools", true),
+        ("NodeExtensions", "tools", true),
+        ("RelationshipExtensions", "tools", true),
     ] {
         let properties = schema["$defs"][def]["properties"]
             .as_object()
@@ -208,6 +223,11 @@ fn vendored_schema_is_the_published_1_1_0_schema() {
     document_extensions.sort_unstable();
     assert_eq!(
         document_extensions,
-        ["custom", "data_source_mappings", "data_source_tables"]
+        [
+            "custom",
+            "data_source_mappings",
+            "data_source_tables",
+            "tools"
+        ]
     );
 }

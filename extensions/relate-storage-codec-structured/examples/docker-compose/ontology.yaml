@@ -1,0 +1,74 @@
+schema: https://neo4j.com/docs/ontology-graph-spec/2.0.0/schema.json
+version: "1"
+id: docker-compose
+nodes:
+  service:
+    labels: {identifier: Service}
+    properties:
+      name: {type: STRING}
+      image: {type: STRING}
+  port:
+    labels: {identifier: Port}
+    properties:
+      mapping: {type: STRING}
+relationships:
+  exposes:
+    type: EXPOSES
+    from: {node: service}
+    to: {node: port}
+  depends_on:
+    type: DEPENDS_ON
+    from: {node: service}
+    to: {node: service}
+extensions:
+  data_source_tables:
+    services:
+      source: local
+      columns:
+        - {name: name, custom: {relate: {path: $key(0)}}}
+        - {name: image}
+      custom:
+        relate: {files: docker-compose.yml, rows: "$.services.*"}
+    ports:
+      source: local
+      columns:
+        - {name: service, custom: {relate: {path: $key(0)}}}
+        - {name: mapping, custom: {relate: {path: "@"}}}
+      custom:
+        relate: {files: docker-compose.yml, rows: "$.services.*.ports[*]"}
+    depends_on:
+      source: local
+      columns:
+        - {name: service, custom: {relate: {path: $key(0)}}}
+        - {name: target, custom: {relate: {path: "@"}}}
+      custom:
+        relate: {files: docker-compose.yml, rows: "$.services.*.depends_on[*]"}
+  data_source_mappings:
+    compose:
+      - type: NODE
+        node: service
+        table: services
+        identifying_properties: [name]
+        properties:
+          name: {column: name}
+          image: {column: image}
+      - type: NODE
+        node: port
+        table: ports
+        identifying_properties: [mapping]
+        properties:
+          mapping: {column: mapping}
+      - type: RELATIONSHIP
+        relationship: exposes
+        table: ports
+        from_node_identifier:
+          - {node_property: name, relationship_column: service}
+        to_node_identifier:
+          - {node_property: mapping, relationship_column: mapping}
+      - type: RELATIONSHIP
+        relationship: depends_on
+        table: depends_on
+        from_node_identifier:
+          - {node_property: name, relationship_column: service}
+        to_node_identifier:
+          - {node_property: name, relationship_column: target}

@@ -56,6 +56,10 @@ jobs:
     name: LDBC SF0.1 full latency suite
     if: github.event_name == 'workflow_dispatch' || github.event.schedule == '30 3 * * *'
     runs-on: ubuntu-latest
+    # Checkout is the only token use; the SF0.1 extract fetch and the
+    # report upload need no scopes.
+    permissions:
+      contents: read
     steps:
       - name: Patch CVE-2026-111943 (eMudhra CA compromise)
         if: runner.os == 'Linux'
@@ -68,18 +72,27 @@ jobs:
           # replaying validly-signed metadata could otherwise make the
           # upgrade a silent no-op behind a green check. A fixed runner
           # image satisfies this too, so it never false-fails the lane.
-          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
             echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
             exit 1
           fi
           dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
       - name: Free runner disk (Linux)
         if: runner.os == 'Linux'
         run: scripts/free-disk.sh
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
           shared-key: ldbc
       - name: Fetch the SF0.1 extract (19 MB, cached in target/)
         run: cargo run --release -p relate-query-latency -- fetch --sf 0.1
@@ -87,7 +100,7 @@ jobs:
         run: cargo run --release -p relate-query-latency -- run --sf 0.1 --min-time 5
       - name: Upload the latency report
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ldbc-sf01-report
           path: target/query-latency/report-graph-benchmark-ldbc-sf0.1.json
@@ -107,14 +120,16 @@ jobs:
       BASELINE_RUNNER: github-actions:${{ vars.LOADTEST_RUNNER }}
       CI_COMPARE: "1"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Check the Sonic socket policy
         run: bash scripts/check-sonic-socket-policy.sh
 
       - name: Log in to Docker Hub
         if: env.DOCKERHUB_USERNAME != ''
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
         with:
@@ -122,13 +137,14 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Check out gosonic
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           repository: triha74/gosonic
           ref: 36b8e47f575c2436515e3ba5f4819771131e83ff
           path: gosonic-src
 
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: gosonic-src/go.mod
 
@@ -157,7 +173,7 @@ jobs:
 
       - name: Upload the full memory-controls report
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: memory-controls-full-report
           path: |
@@ -179,14 +195,16 @@ jobs:
       BASELINE_RUNNER: github-actions:${{ vars.LOADTEST_RUNNER }}
       CI_COMPARE: "1"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Check the Sonic socket policy
         run: bash scripts/check-sonic-socket-policy.sh
 
       - name: Log in to Docker Hub
         if: env.DOCKERHUB_USERNAME != ''
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
         with:
@@ -194,13 +212,14 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Check out gosonic
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           repository: triha74/gosonic
           ref: 36b8e47f575c2436515e3ba5f4819771131e83ff
           path: gosonic-src
 
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: gosonic-src/go.mod
 
@@ -226,7 +245,7 @@ jobs:
 
       - name: Upload the memory-shape report
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: memory-shape-report
           path: |
@@ -247,6 +266,10 @@ jobs:
     name: Docker image build + smoke (ADR-0128)
     if: github.event_name == 'workflow_dispatch' || github.event.schedule == '30 3 * * *'
     runs-on: ubuntu-latest
+    # Checkout plus `make docker`'s pinned sccache-release fetch through
+    # the API with the job token.
+    permissions:
+      contents: read
     steps:
       - name: Patch CVE-2026-111943 (eMudhra CA compromise)
         if: runner.os == 'Linux'
@@ -259,13 +282,21 @@ jobs:
           # replaying validly-signed metadata could otherwise make the
           # upgrade a silent no-op behind a green check. A fixed runner
           # image satisfies this too, so it never false-fails the lane.
-          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
             echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
             exit 1
           fi
           dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - run: python -m pip install neo4j
@@ -275,7 +306,7 @@ jobs:
       # (forks), so the step is guarded via env indirection.
       - name: Log in to Docker Hub
         if: env.DOCKERHUB_USERNAME != ''
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
         with:
@@ -284,7 +315,7 @@ jobs:
       # The docker-container driver is required for `make docker`'s build,
       # and --load lands the image in the daemon store for the smoke run.
       # BUILDX_BUILDER points `docker build` at the created builder.
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
         id: buildx
       - name: Full in-container image build and smoke
         env:
@@ -301,6 +332,9 @@ jobs:
     name: Full-scale dataset fixtures (RELATE_FULL_DATA=1)
     if: github.event_name == 'workflow_dispatch' || github.event.schedule == '30 3 * * *'
     runs-on: ubuntu-latest
+    # Checkout is the only token use.
+    permissions:
+      contents: read
     steps:
       - name: Patch CVE-2026-111943 (eMudhra CA compromise)
         if: runner.os == 'Linux'
@@ -313,24 +347,78 @@ jobs:
           # replaying validly-signed metadata could otherwise make the
           # upgrade a silent no-op behind a green check. A fixed runner
           # image satisfies this too, so it never false-fails the lane.
-          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
             echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
             exit 1
           fi
           dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
       - name: Free runner disk (Linux)
         if: runner.os == 'Linux'
         run: scripts/free-disk.sh
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
           shared-key: fixtures
       # Release: at scale=1.0 the debug profile crawls.
       - name: Fraud fixtures, full scale
         run: RELATE_FULL_DATA=1 cargo test --release -p relate-datasets --test fraud -- --ignored
       - name: Identity fixtures, full scale
         run: RELATE_FULL_DATA=1 cargo test --release -p relate-datasets --test identity -- --ignored
+
+  # The ADR-0664 multi-store open churn RSS gate. It asserts the process
+  # high-water RSS against 2x the held state under mimalloc's default purge
+  # delay; that peak is not reproducible run to run (wall-clock purge timing
+  # and thread interleaving), so it is `#[ignore]`d in the per-PR lanes and
+  # runs here, where a red run files a ticket instead of blocking a PR. The
+  # allocator-independent open budget (`open_peak_transient_bytes`) stays a
+  # per-PR test in the shared integration binary. The bound is not widened.
+  open-peak-rss:
+    name: Open churn peak RSS (ADR-0664)
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '30 3 * * *'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/setup-rust-ci
+        with:
+          cache-shared-key: open-peak-rss
+      - name: Open churn peak RSS gate
+        run: cargo test --locked -p relate --test open_peak_rss_churn -- --ignored --nocapture
+
+  # The baseline image pins (REL8-2081): the pins in
+  # scripts/baseline-env.sh keep the ADR-0071 class stable, so a moved
+  # upstream tag is not a build failure — the lanes still resolve the pinned
+  # bytes — it is a security signal. Debian republishes bookworm-slim every
+  # 1-3 weeks (8 repushes in the 16 weeks to 2026-11-24, security-driven),
+  # and a pin left alone accumulates CVEs. This lane compares the pinned
+  # pair with Docker Hub and files, or comments on, one issue per image; the
+  # re-pin itself is deliberate (docs/testing/cadences.md).
+  baseline-image-drift:
+    name: Baseline image drift (Docker Hub vs the pins)
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '30 3 * * *'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Compare the pins with Docker Hub
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/baseline-image-drift.sh
 
   # The full wasm lane, moved off the continuous path (ADR-0251 §6): the
   # headless-Firefox browser smokes, the release-wasm bundle (ADR-0100)
@@ -340,35 +428,25 @@ jobs:
     name: WASM full (browser smokes + release bundle)
     if: github.event_name == 'workflow_dispatch' || github.event.schedule == '17 */6 * * *'
     runs-on: ubuntu-latest
+    # Checkout plus the wasm-toolchain release download the
+    # setup action fetches through the API with the job token.
+    permissions:
+      contents: read
     steps:
-      - name: Patch CVE-2026-111943 (eMudhra CA compromise)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install --only-upgrade -y ca-certificates
-          sudo update-ca-certificates --fresh
-          # Post-condition (remediation assurance): the compromised root
-          # must be absent from the rebuilt store -- an on-path attacker
-          # replaying validly-signed metadata could otherwise make the
-          # upgrade a silent no-op behind a green check. A fixed runner
-          # image satisfies this too, so it never false-fails the lane.
-          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
-            echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
-            exit 1
-          fi
-          dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          targets: wasm32-unknown-unknown
-      - name: Free runner disk (Linux)
-        if: runner.os == 'Linux'
-        run: scripts/free-disk.sh
-      - uses: Swatinem/rust-cache@v2
+          persist-credentials: false
+      # The export round trip below also builds the native CLI (ADR-0935),
+      # so the job joins the shared preamble (the pinned toolchain
+      # with the wasm32 target, free-disk, mold, the per-target cache key)
+      # instead of hand-rolling it — the native compile is served from the
+      # shared compile cache.
+      - uses: ./.github/actions/setup-rust-ci
         with:
-          shared-key: wasm
+          toolchain-targets: wasm32-unknown-unknown
+          cache-shared-key: wasm
       # ADR-0255: prebuilt wasm-pack binary (~2 s) instead of the ~2-4 min
-      # from-source `cargo install wasm-pack --version 0.13.1 --locked`;
+      # from-source `cargo install wasm-pack --version 0.15.1 --locked`;
       # same pinned version.
       - name: Install wasm-pack (pinned, for browser smoke test)
         run: bash scripts/install-wasm-pack.sh
@@ -382,12 +460,40 @@ jobs:
         run: wasm-pack test --headless --firefox surfaces/relate-wasm
       - name: Build wasm bundle (release-wasm profile, ADR-0100)
         run: bash scripts/build-wasm.sh --mode release
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '22'
       # AGENTS.md §2: the documented API examples are tests.
       - name: WASM API examples run against the bundle
         run: node surfaces/relate-wasm/tests/examples.mjs
+      - name: WASM envelope helper pins (pure JS)
+        run: node --test surfaces/relate-wasm/tests/envelope.test.mjs
+      - name: WASM cross-thread cancel against the bundle (ADR-0870)
+        run: node --test surfaces/relate-wasm/tests/cancel_signal.test.mjs
+      - name: WASM batched-call budget window (ADR-0845)
+        run: node --test surfaces/relate-wasm/tests/batch-budget.test.mjs
+      - name: WASM workspace limit refuses cleanly
+        run: node --test surfaces/relate-wasm/tests/workspace-limit.test.mjs
+      - name: WASM host-stack budget holds under half the host stack (ADR-0982)
+        run: node --test surfaces/relate-wasm/tests/host-stack.test.mjs
+      - name: WASM nesting-cap statements, rendered from the shared table
+        run: cargo test -p relate-wasm --test input_cap_statements
+      - name: WASM nesting caps at each construct's budget cap, on a fresh instance per probe
+        run: node --test surfaces/relate-wasm/tests/input-caps.test.mjs
+      # ADR-0935: the export test writes graph.rl and reads it back through
+      # the product CLI, so build the binary here rather than relying on a
+      # release build.
+      - name: Build the relate CLI for the export round trip
+        run: cargo build -p relate-cli
+      - name: WASM exported bundle reads back through the CLI (ADR-0935)
+        run: RELATE_BIN="$PWD/target/debug/relate" node --test surfaces/relate-wasm/tests/export-bundle.test.mjs
+      # ADR-0982: a TEST bundle with the `trap-probe` feature (never shipped),
+      # last in the lane because it overwrites the cargo artifact the earlier
+      # steps' bundle came from.
+      - name: Build the trap-probe test bundle
+        run: RELATE_WASM_CARGO_FEATURES=trap-probe BUILD_WASM_OUT_DIR="$RUNNER_TEMP/pkg-probe" bash scripts/build-wasm.sh --mode release
+      - name: WASM dead-module latch refuses every call after a trap (ADR-0982)
+        run: RELATE_WASM_PKG="$RUNNER_TEMP/pkg-probe" node --test surfaces/relate-wasm/tests/dead-module.test.mjs
 
   # The full multi-OS sweep (ADR-0251 §2/§6): the continuous ci.yml lanes
   # run the OS-dependent delta (storage filesystem depth plus one-query
@@ -399,6 +505,9 @@ jobs:
     name: OS sweep (${{ matrix.os }})
     if: github.event_name == 'workflow_dispatch' || github.event.schedule == '17 */6 * * *'
     runs-on: ${{ matrix.os }}
+    # Checkout is the only token use.
+    permissions:
+      contents: read
     defaults:
       run:
         shell: bash
@@ -407,9 +516,11 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
 
       # Same ImDisk ramdisk as ci.yml's Windows lanes (NTFS metadata I/O
       # dominates the Windows build/test wall-clock); macOS skips it.
@@ -418,21 +529,34 @@ jobs:
         shell: bash
         run: scripts/ramdisk-imdisk.sh
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
           shared-key: os-sweep
 
       - name: MSVC developer environment
         if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@v1
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
 
+      # On Windows every step that runs cargo sources the MSVC linker setup
+      # first: Git Bash has GNU coreutils' link.exe in /usr/bin ahead of the
+      # MSVC linker, so without it the build scripts link with the wrong one
+      # (REL8-3123).
       - name: Filesystem depth (storage)
         shell: bash
-        run: cargo test -p relate-storage
+        run: |
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            source scripts/msvc-env.sh --require --label os-sweep
+          fi
+          cargo test -p relate-storage
 
       - name: Filesystem depth (storage, no default features)
         shell: bash
-        run: cargo test -p relate-storage --no-default-features
+        run: |
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            source scripts/msvc-env.sh --require --label os-sweep
+          fi
+          cargo test -p relate-storage --no-default-features
 
       # The complete surface harness suites — the continuous lanes run one
       # test per harness; here each harness runs in full. On Windows the
@@ -446,4 +570,4 @@ jobs:
           cargo test -p relate-mcp --test stdio_tools
           cargo test -p relate-bolt --lib
           cargo test -p relate-http --lib
-          cargo test -p relate-cli --test e2e_bundles
+          cargo test -p relate-cli --test integration e2e_bundles::

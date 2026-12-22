@@ -139,7 +139,7 @@ keeps the default, and a null one nulls the call.
 | `toIntegerOrNull(x)` | Convert to integer; `null` instead of an error | `RETURN toIntegerOrNull('x')` → `null` |
 | `toFloatOrNull(x)` | Convert to float; `null` instead of an error | `RETURN toFloatOrNull('x')` → `null` |
 | `toBooleanOrNull(x)` | Convert to boolean; `null` instead of an error | `RETURN toBooleanOrNull('nope')` → `null` |
-| `toStringOrNull(x)` | Convert to string; `null` instead of a runtime error | `CYPHER 5 RETURN toStringOrNull([1, 2])` → `null` |
+| `toStringOrNull(x)` | Convert to string; `null` instead of a runtime error | `RETURN toStringOrNull([1, 'a'])` → `'[1, a]'` |
 | `toBoolean(x)` | Convert to boolean | `RETURN toBoolean('true')` → `true` |
 | `toBooleanList(x)` | Convert each list element to a boolean; a non-convertible element becomes `null` | `RETURN toBooleanList(['true', 'x'])` → `[true,null]` |
 
@@ -256,56 +256,97 @@ truncate toward zero, NaN converts to `0`, and ±Infinity and out-of-range
 values saturate (`range(head([1.5, 'x']), 5)` → `[1,2,3,4,5]`,
 `range(head([0.0/0.0, 'x']), 5)` → `[0,1,2,3,4,5]`). A zero step — a NaN
 step included — raises `NumberOutOfRange: range() step cannot be 0`
-(`range(1, 5, head([0.0/0.0, 'x']))` → error), and a size computation
-that overflows the INTEGER range raises `integer out of range`
-(`range(1, head([-1.0/0.0, 'x']))` → error, while
-`range(5, 1, head([-1.0/0.0, 'x']))` → `[5]`). A float *literal* is
+(`range(1, 5, head([0.0/0.0, 'x']))` → error). A range whose step runs
+away from its end bound is empty before any size is computed, a
+saturated bound included
+([ADR-0886](../adr/0886-range-empty-direction-before-size.md);
+`range(1, head([-1.0/0.0, 'x']))` → `[]`,
+`range(5, 1, head([-1.0/0.0, 'x']))` → `[5]`), and a non-empty range whose
+size overflows the INTEGER range raises `integer out of range`
+(`range(head([-1.0/0.0, 'x']), 5)` → error). A float *literal* is
 rejected before execution (`range(1.5, 5)` → error
 `InvalidArgumentType: range() start`).
 
 List index and slice bounds follow Neo4j
-([ADR-0175](../adr/0175-list-and-string-form-conversions.md)): a FLOAT
-index — `1.0` and NaN included — raises
+([ADR-0175](../adr/0175-list-and-string-form-conversions.md),
+[ADR-0631](../adr/0631-dynamic-slice-bounds-saturate-into-int32.md)): a
+FLOAT index — `1.0` and NaN included — raises
 `InvalidArgumentType: list index must be an integer`
 (`[1,2,3][head([1.0, 'x'])]` → error), while slice bounds truncate toward
-zero, convert NaN to `0`, and saturate, and must then fit the 32-bit
-range (`[1,2,3][head([1.5, 'x'])..head([2.9, 'x'])]` → `[2]`,
-`[1,2,3][head([1.0/0.0, 'x'])..2]` → error
-`NumberOutOfRange: slice start`); negative bounds keep the usual
-negative-index semantics. A float *literal* in an index or slice bound is
-rejected before execution (`[1,2,3][1.0]` → error
-`InvalidArgumentType: list index must be an integer`).
+zero, convert NaN to `0`, and saturate into the 32-bit range — an
+oversized dynamic bound reads as past-the-end or before-the-start, never
+a range fault (`[1,2,3][head([1.5, 'x'])..head([2.9, 'x'])]` → `[2]`,
+`[1,2,3][head([1.0/0.0, 'x'])..2]` → `[]`,
+`[1,2,3][head([2147483648.0, 'x'])..]` → `[]`); negative bounds keep the
+usual negative-index semantics. A float *literal* in an index or slice
+bound is rejected before execution (`[1,2,3][1.0]` → error
+`InvalidArgumentType: list index must be an integer`). Slicing a STRING
+with a range subscript is a type error wherever the operand type is
+statically known — a string literal, or a constant string the type
+resolver decides (a `+` concatenation: `('a' + 'bc')[1..]`) —
+(`'abc'[1..]` →
+error `InvalidArgumentType: subscript requires a list or map`), the same
+rejection the single-index form (`'abc'[1]`) raises at runtime; a value
+whose type is only known per row keeps its runtime slice.
 
 ### UUID functions
 
-The UUID value type (CIP-246): constructors and 64-bit-half accessors.
+The UUID value type: constructors and 64-bit-half accessors.
 
 | Function | Description | Example |
 |----------|-------------|---------|
 | `uuid()` | Random UUID (v7-shaped) | `RETURN toString(uuid())` |
-| `uuid(s)` | Parse a strict RFC-4122 string | `RETURN uuid('f066ecfc-5151-4121-8a36-b35e00d72918')` |
+| `uuid(s)` | Parse a strict RFC-9562 string | `RETURN uuid('f066ecfc-5151-4121-8a36-b35e00d72918')` |
 | `uuid(msb, lsb)` | Build from two 64-bit halves | `RETURN uuid(0, 0)` |
 | `uuid.mostSignificantBits(u)` | High 64 bits | `RETURN uuid.mostSignificantBits(uuid('...'))` |
 | `uuid.leastSignificantBits(u)` | Low 64 bits | `RETURN uuid.leastSignificantBits(uuid('...'))` |
-| `randomUUID()` | Random UUID **as a STRING** | `RETURN valueType(randomUUID())` |
+| `randomUUID()` | Random UUID (v4) **as a STRING** | `RETURN valueType(randomUUID())` |
 
-`toString` also renders maps, heterogeneous lists, and graph values in
-display form (CIP-271): `toString({a: 1})` → `'{a: 1}'`. The display form is
+`toString` also renders maps, lists, and graph values in
+display form: `toString({a: 1})` → `'{a: 1}'`. The display form is
 the cypher-shell one — map keys sorted with a backtick-quoted key outside the
 plain identifier shape, node labels sorted and quoted the same way, relationship
-types backticked, and temporals in their canonical `HH:MM:SS` form
-(`toString(localtime('10:00'))` → `'10:00:00'`).
+types backticked, strings unquoted, and temporals in their canonical `HH:MM:SS`
+form (`toString(localtime('10:00'))` → `'10:00:00'`).
 
-A list *literal* whose elements all share one statically known type
-(`[1, 2]`, `['a', 'b']`, `[1, 2.0]`, `[[1]]`) is a `LIST<T>`, not the
-`LIST<ANY>` these functions accept, so `toString()`/`toStringOrNull()`
-reject it during semantic analysis (a compile-time `TypeError`). A
-dynamically typed list — a property, parameter or variable read — has no
-statically known element type and renders normally.
+Every list renders — a literal, a variable, a property, a parameter, or a
+function result alike, homogeneous elements or not
+([ADR-0688](../adr/0688-tostring-renders-every-list.md)):
+`toString([1, 2])` → `'[1, 2]'`, `toString(['a', 'b'])` → `'[a, b]'`,
+`toString([[1, 2], [3]])` → `'[[1, 2], [3]]'`. `toStringOrNull()` renders
+the same values. The one value with no string form is a byte array:
+`toString()` raises a type error, `toStringOrNull()` is null.
 
-CIP-271 is Cypher-25-only. Under a `CYPHER 5` statement preamble the
-pre-CIP-271 contract holds: containers and graph values are a type error for
-`toString`, and `toStringOrNull` returns `null` for them.
+A FLOAT renders as Java's `Double.toString`
+([ADR-0759](../adr/0759-tostring-float-java-double-text.md)), the same text
+Neo4j returns. A finite nonzero float whose magnitude is in
+`0.001 <= abs(f) < 10000000` is plain decimal with at least one fractional
+digit; outside that interval it is computerized scientific notation
+(a mantissa with one integer digit, then `E` and the exponent):
+
+| Input | `toString(f)` |
+| --- | --- |
+| `0.0001` | `'1.0E-4'` |
+| `0.001` | `'0.001'` |
+| `9999999.0` | `'9999999.0'` |
+| `10000000.0` | `'1.0E7'` |
+| `40175000000.0` | `'4.0175E10'` |
+
+`0.0` is `'0.0'`, `-0.0` is `'-0.0'`, and the non-finite values are `'NaN'`,
+`'Infinity'` and `'-Infinity'`. This text is display output, not a stable
+serialization: it changed in release 1.6 (earlier releases printed
+`40175000000.0` and `0.0001`), and a later release may change a display form
+again. Do not hash it, sort by it or persist it as a key. To compare or
+fingerprint results, use the typed value: read FLOAT columns through a client's
+numeric type, or through the Query API v2 `Float` encoding, and hash that. If an
+application needs its own text form, define the normalization in the
+application.
+
+The display-form rendering applies to every statement: with `CYPHER 25` the only Cypher
+version — its preamble an accepted no-op
+([ADR-0584](../adr/0584-one-cypher-version-cypher25-noop.md)) — there is no
+dialect in which containers and graph values are a type error for `toString`
+or `null` from `toStringOrNull`.
 
 ## Vector functions
 
@@ -359,13 +400,19 @@ RETURN vector_distance(vector([0,0], 2, INT8), vector([3,4], 2, INT8), MANHATTAN
 
 ### Vector constructor
 
-`vector(list, dimensions, coordinateType)` constructs a first-class
-`VECTOR<type>(dim)` value. All **three** arguments are required, and
-`coordinateType` is a **bare keyword** (not a string): one of `INT8`/`INTEGER8`,
-`INT16`/`INTEGER16`, `INT32`/`INTEGER32`, `FLOAT32`, or the 64-bit
-`INT`/`INTEGER`/`FLOAT`.
+`vector(list, dimensions[, coordinateType])` constructs a first-class
+`VECTOR<type>(dim)` value. The coordinate type is **optional**; omitted, the
+vector is stored at the default **FLOAT16** kind and each coordinate rounds at
+ingest (nearest binary16, ties to even), so `0.1` reads back
+`0.0999755859375`. A non-finite or out-of-range coordinate is refused with a
+typed error. When declared, `coordinateType` is a **bare keyword** (not a
+string): one of `INT8`/`INTEGER8`, `INT16`/`INTEGER16`, `INT32`/`INTEGER32`,
+`FLOAT32`, or the 64-bit `INT`/`INTEGER`/`FLOAT`.
 
 ```cypher
+RETURN vector([1, 2], 2)
+-- vector([1, 2], 2, FLOAT16)
+
 RETURN vector([1, 2, 3], 3, INT8)
 -- vector([1, 2, 3], 3, INTEGER8 NOT NULL)
 
@@ -410,6 +457,11 @@ properties.
 A `POINT INDEX` accelerates both `point.withinBBox(prop, lo, hi)` and
 `point.distance(prop, center) < bound` predicates in a `WHERE` clause.
 
+On Cartesian 2D (SRID 7203) points it also serves the k nearest without a
+radius: `RETURN n.id AS id, point.distance(n.p, origin) AS d ORDER BY d, id
+LIMIT k` over one labelled node pattern with no `WHERE` (see the
+[geospatial guide](../guides/geospatial-queries.md#nearest-without-a-radius)).
+
 ## GQL / Neo4j extensions
 
 Implemented beyond the openCypher function set (Neo4j Cypher 25 / GQL alignment):
@@ -421,30 +473,33 @@ Implemented beyond the openCypher function set (Neo4j Cypher 25 / GQL alignment)
 - `char_length(str)` / `character_length(str)` — GQL aliases for `size()` on strings
 - `nullIf(a, b)` — returns null if `a = b`, else `a`
 - graduated APOC text functions
-- the `||` operator — string and list concatenation
+- the `||` operator — string and list concatenation; also joins two paths at a shared boundary node when preview-gated by `RELATE_PREVIEW=path-concatenation` (ADR-0637; while off, `||` on paths keeps the existing `||` operand type error)
 
 ### Numeric
 
 - IEEE-conformant math (`ceil`, `floor`, `round`, `sign` over Infinity/NaN), `isNaN(x)`
-- hyperbolic trigonometric functions: `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`
+- hyperbolic trigonometric functions: `sinh`, `cosh`, `tanh`, `coth` — exactly
+  the Neo4j Cypher 25 set; the inverse-hyperbolic spellings `asinh`, `acosh`,
+  `atanh` are APOC-only (`apoc.math.*`), not Cypher, and answer as unknown
+  functions here
 - Infinity/NaN literals
 
 ### List
 
-- `coll.zip(list1, list2, ...)` (CIP-274) — zip two or more lists into a list of per-index lists, to the length of the longest input, padding missing positions with `null`; a `null` argument returns `null`, fewer than two arguments or a non-list argument is an error. Gated by `RELATE_PREVIEW=coll-zip` (ADR-0497): without the opt-in the name is the ordinary unknown-function error (42N48) and `SHOW FUNCTIONS` lists no row
-- `coll.hasAnyOf(list, values)` / `coll.hasAllOf(list, subset)` / `coll.hasNoneOf(list, values)` (CIP-286) — quantifiers over the `IN` membership predicate: `any(x IN values WHERE x IN list)`, `all(x IN subset WHERE x IN list)` (set logic — duplicates in the subset are not new elements; the direction is asymmetric), and `none(x IN values WHERE x IN list)`. Equality is Cypher's (`1 = 1.0`, structural lists/maps, `NaN <> NaN`); a `null` element is an unknown value, so an undecided outcome is `null`, never a fabricated boolean; a `null` argument returns `null`. All three are gated by `RELATE_PREVIEW=coll-has` (ADR-0497) with the same unknown-function disabled form
+- `coll.zip(list1, list2, ...)` — zip two or more lists into a list of per-index lists, to the length of the longest input, padding missing positions with `null`; a `null` argument returns `null`, fewer than two arguments or a non-list argument is an error. Default dialect (ADR-0881): callable and `SHOW FUNCTIONS`-listed with no opt-in
+- `coll.hasAnyOf(list1, list2)` / `coll.hasAllOf(list, subset)` / `coll.hasNoneOf(list1, list2)` — quantifiers over the `IN` membership predicate: `any(x IN list2 WHERE x IN list1)`, `all(x IN subset WHERE x IN list)` (set logic — duplicates in the subset are not new elements; the direction is asymmetric), and `none(x IN list2 WHERE x IN list1)`. Equality is Cypher's (`1 = 1.0`, structural lists/maps, `NaN <> NaN`); a `null` element is an unknown value, so an undecided outcome is `null`, never a fabricated boolean; a `null` argument returns `null`. All three are default dialect (ADR-0881): callable and `SHOW FUNCTIONS`-listed with no opt-in
 
 ### Type
 
 - `valueType(x)` — the Cypher type name of a value (e.g. `LIST<INTEGER NOT NULL> NOT NULL`)
 - `x IS :: TYPE` / `x IS NOT :: TYPE` — type-predicate expressions
 - `elementId(n)` — stable element id string
-- `vector(list, dimensions, coordinateType)` — construct a `VECTOR<type>(dim)` value; `valueType` reports the vector type
+- `vector(list, dimensions[, coordinateType])` — construct a `VECTOR<type>(dim)` value, the omitted coordinate type defaulting to FLOAT16; `valueType` reports the vector type
 
 ### Aggregation
 
 - set-quantifiers on aggregates: `count(DISTINCT x)`, `count(ALL x)`, and the same for `sum`/`avg`/`collect`/`stDev`/`percentileCont`/`percentileDisc`
-- GQL aggregate name aliases (e.g. `collect_list`, `percentile_cont`, `stdev_samp`); the `stddev_samp`/`stddev_pop` spellings are also reachable, but only under `RELATE_PREVIEW=gql-stddev-aliases` (ADR-0497) — the default dialect advertises and dispatches the canonical `stdev_samp`/`stdev_pop` rows only
+- GQL aggregate name aliases (e.g. `collect_list`, `percentile_cont`, `stdev_samp`), including the GQL standard-deviation spellings `stddev_samp` (= `stDev`) and `stddev_pop` (= `stDevP`) (ADR-0873); every spelling takes the `DISTINCT`/`ALL` set quantifiers and is listed by `SHOW FUNCTIONS`
 
 ## Unlisted functions
 

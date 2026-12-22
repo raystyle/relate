@@ -16,9 +16,42 @@ pub const THREE_HOP_CORRIDOR: &str = "CREATE (a1:Alpha {id:'a1', k:1}), \
      (b1)-[:S]->(g1), (b2)-[:S]->(g2), \
      (g1)-[:T]->(d1), (g2)-[:T]->(d2)";
 
+/// The chain past its head node, the one literal every spelling of the
+/// pattern ends with: [`THREE_HOP_PATTERN`], [`THREE_HOP_MATCH`] and
+/// [`three_hop_inline_head`].
+macro_rules! three_hop_tail {
+    () => {
+        "-[:R]->(b:Beta)-[:S]->(g:Gamma)-[:T]->(d:Delta)"
+    };
+}
+
+/// The chain's `MATCH` pattern, spelled at compile time from its head and
+/// [`three_hop_tail!`].
+macro_rules! three_hop_pattern {
+    () => {
+        concat!("MATCH (a:Alpha)", three_hop_tail!())
+    };
+}
+
+/// The `MATCH` clause over [`THREE_HOP_CORRIDOR`]'s chain, with no
+/// `WHERE` or projection: the prefix a test composes its own predicate
+/// and `RETURN` onto.
+pub const THREE_HOP_PATTERN: &str = three_hop_pattern!();
+
+/// [`THREE_HOP_PATTERN`] with `predicate` as its head node's inline
+/// `WHERE`: `MATCH (a:Alpha WHERE <predicate>)-…`.
+pub fn three_hop_inline_head(predicate: &str) -> String {
+    format!(
+        concat!("MATCH (a:Alpha WHERE {})", three_hop_tail!()),
+        predicate
+    )
+}
+
 /// The statement over [`THREE_HOP_CORRIDOR`] the chain kernel serves. The
 /// `WHERE` and the `LIMIT` keep the sink projection off the clause, which
 /// is what lets the kernel rung take it (the ladder's gate).
-pub const THREE_HOP_MATCH: &str = "MATCH (a:Alpha)-[:R]->(b:Beta)-[:S]->(g:Gamma)-[:T]->(d:Delta) \
-     WHERE a.k >= 1 AND d.name CONTAINS 'o' \
-     RETURN a.k AS ak, d.name AS dn LIMIT 99";
+pub const THREE_HOP_MATCH: &str = concat!(
+    three_hop_pattern!(),
+    " WHERE a.k >= 1 AND d.name CONTAINS 'o' \
+     RETURN a.k AS ak, d.name AS dn LIMIT 99"
+);

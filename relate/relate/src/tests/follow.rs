@@ -5,7 +5,7 @@ use std::io::Read;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::test_opts::{count, following, wait_count, writable};
+use crate::test_opts::{count, following, latest_wal_segment, wait_count, writable};
 use crate::{Database, Error, FollowGapPolicy, OpenOptions, Value};
 
 #[test]
@@ -68,35 +68,7 @@ fn follow_behind_recycle_reloads_from_the_snapshot() {
     assert_eq!(count(&fresh, "Missed"), count(&follower, "Missed"));
 }
 
-/// The `defaultLanguage` `SHOW DATABASES` reports for `name` — the
-/// store-level databases catalog (ADR-0276).
-fn show_default_language(db: &Database, name: &str) -> Value {
-    let result = db
-        .connect()
-        .unwrap()
-        .query("SHOW DATABASES YIELD name, defaultLanguage")
-        .unwrap();
-    let name_col = result
-        .header
-        .columns
-        .iter()
-        .position(|column| column == "name")
-        .expect("SHOW DATABASES carries a name column");
-    let language_col = result
-        .header
-        .columns
-        .iter()
-        .position(|column| column == "defaultLanguage")
-        .expect("SHOW DATABASES carries a defaultLanguage column");
-    let row = result
-        .rows
-        .into_iter()
-        .find(|row| row[name_col] == Value::String(name.into()))
-        .unwrap_or_else(|| panic!("SHOW DATABASES carries a {name} row"));
-    row[language_col].clone()
-}
-
-/// The parked-gap-reload scenario both carry tests walk: open a writer with
+/// The parked-gap-reload scenario the carry test walks: open a writer with
 /// one seeded checkpoint, let a follower catch up, park the follower, run
 /// the writer's `write` plus a checkpoint while the follower sees nothing,
 /// assert the follower still holds its stale state (`stale`), then resume it
@@ -235,38 +207,6 @@ fn follow_apply_failure_yields_without_reloading() {
     );
 }
 
-/// ADR-0276 across a gap reload: the databases catalog is durable state.
-/// `open_store_readonly` restores the checkpoint's table into the freshly
-/// loaded graph's own bundle, so the reload must install that table into
-/// the store's surviving bundle before `share_services_from` adopts it.
-/// Without the carry the share keeps the follower's stale in-memory table,
-/// and an `ALTER DATABASE` committed in the checkpoint's gap window stays
-/// invisible until the next such write.
-#[test]
-fn follow_gap_reload_keeps_the_checkpoint_databases_catalog() {
-    let (_dir, follower) = park_gap_and_reload(
-        |writer| {
-            writer
-                .connect()
-                .unwrap()
-                .execute("ALTER DATABASE neo4j SET DEFAULT LANGUAGE CYPHER 5")
-                .unwrap();
-        },
-        |follower| {
-            assert_eq!(
-                show_default_language(follower, "neo4j"),
-                Value::String("CYPHER 25".into()),
-                "the parked follower must still hold the stale catalog"
-            );
-        },
-    );
-    assert_eq!(
-        show_default_language(&follower, "neo4j"),
-        Value::String("CYPHER 5".into()),
-        "the reload discarded the checkpoint's databases catalog"
-    );
-}
-
 /// A valid ontology document for the gap-reload test (the shape
 /// `tests/ontology_store.rs` uses).
 const ONTOLOGY_DOC: &str = concat!(
@@ -280,9 +220,11 @@ const ONTOLOGY_DOC: &str = concat!(
 /// ADR-0120 §1: the checkpoint's ontology document is store-level durable
 /// state, so the gap reload must install it — a follower parked across a
 /// writer's `db.ontology.set` + checkpoint would otherwise serve the stale
-/// (absent) document until the next such write. The databases-catalog
-/// sibling of this carry is pinned by
-/// `follow_gap_reload_keeps_the_checkpoint_databases_catalog`.
+/// (absent) document until the next such write. (A databases-catalog
+/// sibling once pinned the same carry through an `ALTER DATABASE` to a
+/// differing language; the one-version contract, ADR-0584, made that
+/// divergence unobservable — the one admitted value equals the fixed
+/// default — so this document carry is the pin.)
 #[test]
 fn follow_gap_reload_keeps_the_checkpoint_ontology_document() {
     let (_dir, follower) = park_gap_and_reload(
@@ -320,7 +262,7 @@ fn follow_truncation_reloads_without_trimming() {
     follower.park_follow();
     writer.leak_without_checkpoint();
 
-    let segment = wal_segment(&path);
+    let segment = latest_wal_segment(&path);
     let before = fs::metadata(&segment).unwrap().len();
     assert!(before > 8);
     let file = fs::OpenOptions::new().write(true).open(&segment).unwrap();
@@ -403,7 +345,7 @@ fn follow_trimmed_tail_reloads_instead_of_applying_regrowth() {
     follower.park_follow();
     writer.leak_without_checkpoint();
 
-    let segment = wal_segment(&path);
+    let segment = latest_wal_segment(&path);
     let mut bytes = fs::read(&segment).unwrap();
     let magic = relate_storage::MAGIC.len();
     assert!(bytes.len() > magic);
@@ -543,16 +485,6 @@ fn follow_transient_poll_error_clears_on_the_next_apply() {
     follower.connect().unwrap();
 }
 
-fn wal_segment(root: &std::path::Path) -> std::path::PathBuf {
-    let mut logs: Vec<_> = fs::read_dir(root.join("wal"))
-        .unwrap()
-        .map(|ent| ent.unwrap().path())
-        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("log"))
-        .collect();
-    logs.sort();
-    logs.pop().unwrap()
-}
-
 #[test]
 fn follow_refuses_memory_and_bundle() {
     let err = match Database::open_with(
@@ -581,4 +513,183 @@ fn follow_refuses_memory_and_bundle() {
         Ok(_) => panic!("follow on a bundle opened"),
     };
     assert!(err.to_string().contains("native directory"), "{err}");
+}
+
+/// A store with a committed schema (ADR-0649): the reload resolves it
+/// under the follow thread's own read guard, which a stored transient
+/// follow error does not refuse — the reload that clears that error
+/// recovers instead of meeting it.
+#[test]
+fn a_reload_recovers_past_a_stored_follow_error() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("ontology.yaml"),
+        concat!(
+            "schema: https://neo4j.com/docs/ontology-graph-spec/1.1.0/schema.json\n",
+            "id: vault-schema\n",
+            "version: \"1\"\n",
+            "nodes:\n",
+            "  person:\n",
+            "    label: Person\n",
+            "    properties:\n",
+            "      title: { type: STRING, key: true }\n",
+            "relationships: {}\n",
+        ),
+    )
+    .unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let markdown = |options: OpenOptions| OpenOptions {
+        snapshot_codec: Some(relate_storage::SnapshotCodecKind::Markdown),
+        ..options
+    };
+    let writer = Database::open_with(uri, markdown(writable())).unwrap();
+    writer.checkpoint().unwrap();
+    let follower = Database::open_with(uri, markdown(following())).unwrap();
+    follower.park_follow();
+    follower
+        .inner
+        .record_failure(Error::storage("a transient follow error"));
+    crate::follow::reload(&follower.inner).expect("the reload recovers");
+    follower.resume_follow();
+}
+
+#[test]
+fn follow_newly_interned_rel_type_is_atomic_with_cached_plan() {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let query = "MATCH (p:Project {id: $project})-[:HAS_MEMORY]->(m:MemoryEntry)
+                 OPTIONAL MATCH (m)-[:ABOUT]->(t:Topic)
+                 OPTIONAL MATCH (m)-[:CONCERNS]->(c:Component)
+                 OPTIONAL MATCH (m)-[:SUPERSEDES]->(previous:MemoryEntry)
+                 RETURN p.generation AS generation, m.id AS id, m.lifecycleStatus AS status,
+                        t.id AS topic, c.id AS component, previous.id AS previous
+                 ORDER BY id LIMIT 100";
+
+    for _ in 0..8 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let uri = path.to_str().unwrap();
+        let writer = Database::open_with(uri, writable()).unwrap();
+        let mut wconn = writer.connect().unwrap();
+        wconn
+            .execute(
+                "CREATE (p:Project {id: 'fixture-primary', generation: 0})
+                 CREATE (te:Topic {id: 'topic-even'}), (to:Topic {id: 'topic-odd'})
+                 CREATE (ce:Component {id: 'component-even'}), (co:Component {id: 'component-odd'})
+                 CREATE (v0:MemoryEntry {id: 'version-0', lifecycleStatus: 'active'})
+                 CREATE (p)-[:HAS_MEMORY]->(v0)
+                 CREATE (v0)-[:ABOUT]->(te)
+                 CREATE (v0)-[:CONCERNS]->(ce)",
+            )
+            .unwrap();
+        writer.checkpoint().unwrap();
+
+        let follower = Arc::new(Database::open_with(uri, following()).unwrap());
+        let mut params = BTreeMap::new();
+        params.insert("project".into(), Value::String("fixture-primary".into()));
+
+        let mut warmup = follower.connect().unwrap();
+        let initial = warmup.query_with_params(query, params.clone()).unwrap();
+        assert_eq!(initial.rows.len(), 1);
+        assert_eq!(initial.rows[0][0], Value::Int(0));
+        assert_eq!(initial.rows[0][5], Value::Null);
+
+        let saw_gen1 = Arc::new(AtomicBool::new(false));
+        let reader_db = Arc::clone(&follower);
+        let reader_flag = Arc::clone(&saw_gen1);
+        let reader_params = params.clone();
+        let reader = thread::spawn(move || {
+            let mut conn = reader_db.connect().unwrap();
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_secs(3) {
+                let res = conn
+                    .query_with_params(query, reader_params.clone())
+                    .unwrap();
+                let gen = res.rows[0][0].clone();
+                if gen == Value::Int(0) {
+                    assert_eq!(res.rows.len(), 1);
+                } else {
+                    assert_eq!(gen, Value::Int(1));
+                    assert_eq!(res.rows.len(), 2);
+                    assert_eq!(res.rows[0][1], Value::String("version-0".into()));
+                    assert_eq!(res.rows[0][2], Value::String("superseded".into()));
+                    assert_eq!(res.rows[0][5], Value::Null);
+                    assert_eq!(res.rows[1][1], Value::String("version-1".into()));
+                    assert_eq!(res.rows[1][2], Value::String("active".into()));
+                    assert_eq!(
+                        res.rows[1][5],
+                        Value::String("version-0".into()),
+                        "generation 1 visible with null predecessor"
+                    );
+                    reader_flag.store(true, Ordering::Release);
+                    return;
+                }
+            }
+            panic!("follower never observed generation 1");
+        });
+
+        thread::sleep(Duration::from_millis(5));
+        wconn.begin().unwrap();
+        wconn
+            .execute(
+                "MATCH (p:Project {id: 'fixture-primary'})-[:HAS_MEMORY]->(v0:MemoryEntry {id: 'version-0'})
+                 MATCH (to:Topic {id: 'topic-odd'}), (co:Component {id: 'component-odd'})
+                 SET p.generation = 1, v0.lifecycleStatus = 'superseded'
+                 CREATE (v1:MemoryEntry {id: 'version-1', lifecycleStatus: 'active'})
+                 CREATE (p)-[:HAS_MEMORY]->(v1)
+                 CREATE (v1)-[:ABOUT]->(to)
+                 CREATE (v1)-[:CONCERNS]->(co)
+                 CREATE (v1)-[:SUPERSEDES]->(v0)",
+            )
+            .unwrap();
+        wconn.commit().unwrap();
+        reader.join().unwrap();
+        assert!(saw_gen1.load(Ordering::Acquire));
+    }
+}
+
+#[test]
+fn follow_gap_reload_between_admission_and_pin_replans_against_new_graph() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let uri = path.to_str().unwrap();
+    let writer = Database::open_with(uri, writable()).unwrap();
+    writer
+        .connect()
+        .unwrap()
+        .execute("CREATE (:Alpha {name: 'a'}), (:Beta {name: 'b'})")
+        .unwrap();
+    writer.checkpoint().unwrap();
+
+    let follower = Database::open_with(uri, following()).unwrap();
+    let query = "MATCH (n:Alpha) RETURN n.name AS name ORDER BY name";
+    let mut reader = follower.connect().unwrap();
+    assert_eq!(
+        reader.query(query).unwrap().rows,
+        vec![vec![Value::String("a".into())]]
+    );
+
+    let out = reader
+        .run_with_between_admit_and_pin(query, std::collections::BTreeMap::new(), || {
+            follower.park_follow();
+            writer
+                .connect()
+                .unwrap()
+                .execute("CREATE (:Alpha {name: 'a2'}), (:Gamma {name: 'g'})")
+                .unwrap();
+            writer.checkpoint().unwrap();
+            follower.resume_follow();
+            wait_count(&follower, "Gamma", 1);
+            assert!(follower.follow_reloads() >= 1);
+        })
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        vec![
+            vec![Value::String("a".into())],
+            vec![Value::String("a2".into())],
+        ]
+    );
 }

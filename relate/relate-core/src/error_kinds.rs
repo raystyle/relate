@@ -12,12 +12,53 @@
 
 use std::fmt;
 
-/// One of the eight openCypher TCK error *classes*. The spec harness
-/// (ADR-0482) asserts an expected class, while [`ErrorKind`] carries the
-/// finer-grained detail. Every [`ErrorKind`] maps to exactly one class via
-/// [`ErrorKind::tck_class`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TckErrorClass {
+/// Generates [`TckErrorClass`] with its `as_str` / `from_name` tables and
+/// the [`TckErrorClass::ALL`] roster from one variant list, so the enum,
+/// the spelling and the inverse cannot drift apart.
+macro_rules! tck_error_classes {
+    ($($variant:ident),+ $(,)?) => {
+        /// One of the eight openCypher TCK error *classes*. The spec harness
+        /// (ADR-0482) asserts an expected class, while [`ErrorKind`] carries
+        /// the finer-grained detail. Every [`ErrorKind`] maps to exactly one
+        /// class via [`ErrorKind::tck_class`].
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum TckErrorClass {
+            $($variant,)+
+        }
+
+        impl TckErrorClass {
+            /// Every class, in declaration order.
+            pub const ALL: &'static [TckErrorClass] = &[$(TckErrorClass::$variant,)+];
+
+            /// The canonical openCypher class name.
+            pub fn as_str(&self) -> &'static str {
+                match self {
+                    $(TckErrorClass::$variant => stringify!($variant),)+
+                }
+            }
+
+            /// Parses one of the eight canonical openCypher class names back
+            /// into a [`TckErrorClass`]; the inverse of
+            /// [`TckErrorClass::as_str`]. Returns `None` for any other
+            /// string.
+            ///
+            /// The spec harness's `should be raised` matcher makes the same
+            /// call over the same eight names (its `clspec/errors.py`,
+            /// ADR-0482): a step whose class is not one of them (e.g. the
+            /// harness `cip-eval` suite's `GraphTypeError`, `SchemaError`,
+            /// `ConstraintValidationFailed`) falls back to lenient any-error
+            /// matching rather than a strict class assertion.
+            pub fn from_name(name: &str) -> Option<TckErrorClass> {
+                match name {
+                    $(stringify!($variant) => Some(TckErrorClass::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+tck_error_classes! {
     SyntaxError,
     TypeError,
     ArgumentError,
@@ -26,46 +67,6 @@ pub enum TckErrorClass {
     ProcedureError,
     ParameterMissing,
     ConstraintVerificationFailed,
-}
-
-impl TckErrorClass {
-    /// The canonical openCypher class name.
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            TckErrorClass::SyntaxError => "SyntaxError",
-            TckErrorClass::TypeError => "TypeError",
-            TckErrorClass::ArgumentError => "ArgumentError",
-            TckErrorClass::EntityNotFound => "EntityNotFound",
-            TckErrorClass::SemanticError => "SemanticError",
-            TckErrorClass::ProcedureError => "ProcedureError",
-            TckErrorClass::ParameterMissing => "ParameterMissing",
-            TckErrorClass::ConstraintVerificationFailed => "ConstraintVerificationFailed",
-        }
-    }
-
-    /// Parses one of the eight canonical openCypher class names back into a
-    /// [`TckErrorClass`]; the inverse of [`TckErrorClass::as_str`]. Returns
-    /// `None` for any other string.
-    ///
-    /// The spec harness's `should be raised` matcher makes the same call
-    /// over the same eight names (its `clspec/errors.py`, ADR-0482): a
-    /// step whose class is not one of them (e.g. the harness `cip-eval`
-    /// suite's `GraphTypeError`, `SchemaError`,
-    /// `ConstraintValidationFailed`) falls back to lenient any-error
-    /// matching rather than a strict class assertion.
-    pub fn from_name(name: &str) -> Option<TckErrorClass> {
-        match name {
-            "SyntaxError" => Some(TckErrorClass::SyntaxError),
-            "TypeError" => Some(TckErrorClass::TypeError),
-            "ArgumentError" => Some(TckErrorClass::ArgumentError),
-            "EntityNotFound" => Some(TckErrorClass::EntityNotFound),
-            "SemanticError" => Some(TckErrorClass::SemanticError),
-            "ProcedureError" => Some(TckErrorClass::ProcedureError),
-            "ParameterMissing" => Some(TckErrorClass::ParameterMissing),
-            "ConstraintVerificationFailed" => Some(TckErrorClass::ConstraintVerificationFailed),
-            _ => None,
-        }
-    }
 }
 
 impl fmt::Display for TckErrorClass {
@@ -96,6 +97,11 @@ macro_rules! error_kinds {
         }
 
         impl ErrorKind {
+            /// Every non-`Uncategorized` kind, in declaration order —
+            /// generated from the same list, so coverage tests iterate the
+            /// vocabulary itself rather than a hand copy.
+            pub const ALL: &'static [ErrorKind] = &[$(ErrorKind::$variant,)+];
+
             /// The canonical string form of this kind — the inverse of
             /// [`ErrorKind::from_name`] for every non-`Uncategorized` variant.
             pub fn as_str(&self) -> &'static str {
@@ -141,6 +147,11 @@ error_kinds! {
     InvalidLabelExpression => SyntaxError,
     InvalidNodePatternPredicate => SyntaxError,
     InvalidClauseComposition => SyntaxError,
+    // REL8-2518: a conditional whose arms disagree on their compatibility
+    // class — one returns rows, another updates the graph or explicitly
+    // finishes, a third only reads (Neo4j 42001 / 42N3A, live-verified
+    // 2026.10.1: every arm must "either return rows or update the graph").
+    IncompatibleConditionalQuery => SyntaxError,
     InvalidAggregation => SyntaxError,
     AmbiguousAggregationExpression => SyntaxError,
     NestedAggregation => SyntaxError,
@@ -188,12 +199,14 @@ error_kinds! {
     // invalid before the walker ever runs (Bolt
     // `Neo.ClientError.Statement.SyntaxError`, HTTP 400/42N06).
     TraversalDepthExceeded => SyntaxError,
-    // LABS-680 (ADR-0477): a statement shape `--safe` refuses. Like
-    // `TraversalDepthExceeded` it is raised at the lowering boundary and
-    // surfaces as a syntax error (Bolt `Neo.ClientError.Statement.SyntaxError`,
-    // HTTP 400/42N06, CLI exit 6). The message states that it is a policy,
-    // not a database limit.
-    SafeModeViolation => SyntaxError,
+    // LABS-680 (ADR-0477): a statement shape `--safe` refuses. Raised at the
+    // lowering boundary, but a policy the store was opened under, not a
+    // grammar failure, so it is a semantic error (Bolt
+    // `Neo.ClientError.Statement.SemanticError`, CLI kind `semantic`, exit
+    // 6), the class of the other refusals a session's configuration earns
+    // (`WriteOnReadOnlyAccessDatabase`). The message states that it is a
+    // policy, not a database limit.
+    SafeModeViolation => SemanticError,
     // Literal-lexing / literal-range failures raised by the parser and surfaced
     // through `EngineError::Syntax`'s `ParseError::detail` tag. All are
     // `SyntaxError`-class compile-time failures in the TCK error grammar
@@ -225,6 +238,14 @@ error_kinds! {
     // Indexing a map with a non-string key (`{name: 'Apa'}[0]`) is a runtime
     // `TypeError: MapElementAccessByNonString` (Map2).
     MapElementAccessByNonString => TypeError,
+    // REL8-2829: the temporal truncation unit-vs-kind conditions' detail
+    // tokens — the typed `Error::TruncationUnit` condition selects its
+    // row for the Display, as the other token-carrying Type variants
+    // select theirs. Live reports both as `TypeError`, under GQLSTATUS
+    // `22G05` (too small) / `22000` (too large), probed 2026-12-04 on
+    // 2026.10.1.
+    TruncationUnitTooSmall => TypeError,
+    TruncationUnitTooLarge => TypeError,
     // --- Argument value / arithmetic errors ---
     ArgumentError => ArgumentError,
     // The `InvalidArgumentValue` detail is classified as TypeError by both the
@@ -290,6 +311,16 @@ error_kinds! {
     // ADR-0116 §9: a write against the read-only `system_ontologies`
     // namespace (GQLSTATUS 42N18).
     WriteOnReadOnlyAccessDatabase => SemanticError,
+    // ADR-0649 §7: a `db.ontology.set`/`drop` (procedure or API) on a
+    // store whose ontology document is sourced from the vault's
+    // committed ontology file — the file is the document's source, so
+    // the swap is a statement-level semantic rejection (the write-
+    // policy twin of read-only's 42N18), never a storage failure.
+    CommittedOntologyImmutable => SemanticError,
+    // ADR-0742: a write, read-write or schema statement run under a
+    // connection armed READ access mode (Neo4j's
+    // `Neo.ClientError.Statement.AccessMode`, GQLSTATUS 42N02).
+    AccessMode => SemanticError,
 }
 
 impl ErrorKind {

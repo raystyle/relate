@@ -3,13 +3,14 @@
 # (ADR-0084, size pipeline in ADR-0100).
 #
 # Modes:
-#   release  cargo --profile release-wasm  →  wasm-bindgen  →  wasm-opt -Oz
-#   dev      cargo --release               →  wasm-bindgen  →  wasm-opt -O2
+#   release  cargo --release               →  wasm-bindgen  →  wasm-opt -O2
+#   size     cargo --profile release-wasm  →  wasm-bindgen  →  wasm-opt -Oz
+#   dev      the same pipeline as release (an accepted spelling)
 #
-# Release is what CI and shipped bundles use (~4.3 MB / ~1.0 MB brotli).
-# Dev is what iterative work wants: skips the release-wasm profile
-# (fat LTO + codegen-units=1) so the cargo step is ~3× faster, and uses
-# `-O2` instead of `-Oz` so wasm-opt is a few seconds instead of ~30 s.
+# Release is what the npm package, CI and the release lane ship, built for
+# speed (ADR-0888): about twice the scan speed of the size build, for a
+# larger bundle. Size is the ADR-0100 pipeline for transfer-bound hosts
+# (the playground and demos); it also pays fat LTO and a slower wasm-opt.
 #
 # Output goes into `surfaces/relate-wasm/pkg/` (same layout wasm-pack
 # used), so downstream consumers (docs snippets, the relate-web site's
@@ -37,17 +38,24 @@ wbg_version_from_lock() {
   }
 }
 
+# The mode vocabulary, once: the usage and error texts derive from it, the
+# `case` below is the behavioral table (the header names the modes).
+MODES=(release size dev)
+MODE_LIST="${MODES[*]}"
+MODE_LIST="${MODE_LIST// /|}"
 MODE="release"
+AUDITABLE=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --mode) MODE="$2"; shift 2 ;;
     --mode=*) MODE="${1#*=}"; shift ;;
+    --auditable) AUDITABLE=1; shift ;;
     --print-bindgen-version)
       wbg_version_from_lock
       exit 0
       ;;
     -h|--help)
-      echo "usage: $0 [--mode dev|release] | $0 --print-bindgen-version" >&2
+      echo "usage: $0 [--mode $MODE_LIST] [--auditable] | $0 --print-bindgen-version" >&2
       exit 0
       ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
@@ -55,18 +63,16 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$MODE" in
-  release)
-    PROFILE="release-wasm"
-    PROFILE_DIR="release-wasm"
-    WASM_OPT_LEVEL="-Oz"
-    ;;
-  dev)
+  release|dev)
     PROFILE="release"
-    PROFILE_DIR="release"
     WASM_OPT_LEVEL="-O2"
     ;;
+  size)
+    PROFILE="release-wasm"
+    WASM_OPT_LEVEL="-Oz"
+    ;;
   *)
-    echo "invalid --mode '$MODE' (expected: dev | release)" >&2
+    echo "invalid --mode '$MODE' (expected: ${MODE_LIST//|/ | })" >&2
     exit 2
     ;;
 esac
@@ -115,16 +121,36 @@ else
   echo "warning: could not read the binaryen version from 'wasm-opt --version'; need $MIN_BINARYEN or newer" >&2
 fi
 
-echo "[build-wasm] mode=$MODE  cargo build (--profile $PROFILE)"
-cargo build \
+# --auditable: build through `cargo auditable` so the shipped bundle embeds
+# its dependency list in the .dep-v0 custom section — verified to survive
+# the wasm-bindgen and wasm-opt stages below on both the release and size
+# paths; read it back with `cargo audit bin <bundle>_bg.wasm`.
+# Opt-in for the release lane (.github/workflows/release.yml, npm-wasm);
+# the other callers (make build-wasm, background-cadences.yml) keep the
+# plain build and need no extra tool.
+CARGO_BUILD=(cargo build)
+if [[ "$AUDITABLE" = 1 ]]; then
+  need cargo-auditable "Install: bash scripts/install-cargo-auditable.sh DIR, then add DIR to PATH"
+  CARGO_BUILD=(cargo auditable build)
+fi
+
+echo "[build-wasm] mode=$MODE  ${CARGO_BUILD[*]} (--profile $PROFILE)"
+# RELATE_WASM_CARGO_FEATURES: extra cargo features for a TEST bundle only
+# (the liveness test's `trap-probe`); never set on a shipping build.
+FEATURE_ARGS=()
+if [[ -n "${RELATE_WASM_CARGO_FEATURES:-}" ]]; then
+  FEATURE_ARGS=(--features "$RELATE_WASM_CARGO_FEATURES")
+fi
+"${CARGO_BUILD[@]}" \
   --manifest-path "$CRATE_DIR/Cargo.toml" \
   --lib \
   --profile "$PROFILE" \
+  ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"} \
   --target wasm32-unknown-unknown
 
 # Honor CARGO_TARGET_DIR (the Pages deploy shares one target dir between
 # its main and release-tag builds).
-RAW="${CARGO_TARGET_DIR:-$REPO/target}/wasm32-unknown-unknown/$PROFILE_DIR/relate_wasm.wasm"
+RAW="${CARGO_TARGET_DIR:-$REPO/target}/wasm32-unknown-unknown/$PROFILE/relate_wasm.wasm"
 if [[ ! -f "$RAW" ]]; then
   echo "expected artifact not found: $RAW" >&2
   exit 1
@@ -147,12 +173,16 @@ wasm-opt "$WASM_OPT_LEVEL" \
   "$BG" -o "$BG.opt"
 mv "$BG.opt" "$BG"
 
-# The trap classifier every host shares (isWasmTrap) and the OPFS helper
-# (ADR-0145) ship with the bundle. wasm-bindgen also copies opfs.js into
+# The hand-maintained JS the bundle ships (the trap classifier every host
+# shares, the OPFS helper — ADR-0145) is the whole js/ directory, not a
+# per-file list here: js/ is the one inventory, npm/package.json.template's
+# `files` array mirrors it, and `cargo xtask check-boundaries` (the
+# wasm-package guard, REL8-1234) fails the build when the two drift — so
+# a helper added to js/ ships without a second list to edit, and a
+# template entry nothing produces is caught instead of publishing an
+# unresolvable subpath export. wasm-bindgen also copies opfs.js into
 # snippets/ because the glue imports it.
-cp "$CRATE_DIR/js/trap.js" "$CRATE_DIR/js/trap.d.ts" \
-   "$CRATE_DIR/js/opfs.js" "$CRATE_DIR/js/opfs.d.ts" \
-   "$OUT_DIR/"
+cp -R "$CRATE_DIR/js/." "$OUT_DIR/"
 
 # Stamp the npm package manifest from the template with the workspace
 # version and ship the package README, so pkg/ is publishable as
@@ -164,7 +194,14 @@ if [[ -z "$PKG_VERSION" ]]; then
 fi
 sed "s/__VERSION__/$PKG_VERSION/g" \
   "$CRATE_DIR/npm/package.json.template" > "$OUT_DIR/package.json"
-cp "$CRATE_DIR/npm/README.md" "$OUT_DIR/README.md"
+# The sources copied unchanged from npm/ to the same path in pkg/: the README,
+# and the library skill (library-skills.io) at the path the other packages use,
+# so `npx library-skills` finds it. COPIED_SOURCES in
+# testing/xtask/src/wasm_pkg.rs mirrors this list (the wasm-package guard).
+for source in README.md .agents/skills/relate/SKILL.md; do
+  mkdir -p "$OUT_DIR/$(dirname "$source")"
+  cp "$CRATE_DIR/npm/$source" "$OUT_DIR/$source"
+done
 echo "[build-wasm] stamped $OUT_DIR/package.json (version $PKG_VERSION)"
 
 SIZE=$(wc -c <"$BG" | tr -d ' ')

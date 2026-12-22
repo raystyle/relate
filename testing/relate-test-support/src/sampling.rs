@@ -178,6 +178,7 @@ fn parse_status_kb(rest: &str) -> Option<u64> {
 }
 
 #[cfg(target_os = "macos")]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
 fn macos_resident_size() -> Option<u64> {
     // SAFETY: `mach_task_basic_info` is a POD struct of integer fields,
     // so all-zero bits are a valid value; `mach_task_self` returns this

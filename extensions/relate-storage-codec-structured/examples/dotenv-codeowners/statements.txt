@@ -1,0 +1,6 @@
+MATCH (s:Setting) RETURN s.name, s.value ORDER BY s.name
+
+MATCH (r:OwnerRule) WHERE r.owners CONTAINS '@acme/docs' RETURN r.pattern, r.owners
+
+MATCH (s:Setting {name: 'LOG_LEVEL'}) SET s.value = 'debug'
+CREATE (:OwnerRule {pattern: '/examples/', owners: '@acme/devrel'})

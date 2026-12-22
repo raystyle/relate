@@ -4,7 +4,11 @@
 // all with `make swift-examples`.
 import PackageDescription
 
-let examples = ["quickstart", "transactions", "result-metadata", "namespaces", "persistence"]
+let examples = [
+    "quickstart", "transactions", "result-metadata", "namespaces", "persistence", "errors",
+    "bridges", "records", "statements", "async-access", "bundle-bytes",
+    "observation", "provisioning", "live-values", "classify", "read-only", "cancel",
+]
 
 let package = Package(
     name: "RelateSwiftExamples",

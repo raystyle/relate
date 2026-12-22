@@ -7,9 +7,13 @@
 //! `relate_ir::{walk_pattern_payloads, PatternPayload}` remains the one
 //! public path.
 
+use std::collections::hash_map::Entry;
+use std::collections::HashMap;
+
 use relate_names::SmallName;
 
-use crate::{NodePattern, PathPattern, PatternElement, QuantifiedPathPattern, RelPattern};
+use crate::walk::each_label_expr_child;
+use crate::{Expr, NodePattern, PathPattern, PatternElement, QuantifiedPathPattern, RelPattern};
 
 /// One node, relationship or quantified-group payload of a path pattern, as
 /// [`walk_pattern_payloads`] visits it.
@@ -18,6 +22,30 @@ pub enum PatternPayload<'a> {
     Node(&'a NodePattern),
     Relationship(&'a RelPattern),
     Quantified(&'a QuantifiedPathPattern),
+}
+
+impl<'a> PatternPayload<'a> {
+    /// The payload one element carries — the element view's entry to the
+    /// same payload vocabulary the path walk visits, so a consumer that
+    /// already holds `elements` need not re-spell the three-variant match.
+    pub fn of(element: &'a PatternElement) -> Self {
+        match element {
+            PatternElement::Node(node) => PatternPayload::Node(node),
+            PatternElement::Relationship(rel) => PatternPayload::Relationship(rel),
+            PatternElement::Quantified(qpp) => PatternPayload::Quantified(qpp),
+        }
+    }
+
+    /// The variable this payload binds: a node's or relationship's own
+    /// name, a quantified group's subpath name — the one three-variant
+    /// variable read every payload consumer shares.
+    pub fn variable(&self) -> Option<&'a SmallName> {
+        match self {
+            PatternPayload::Node(node) => node.variable.as_ref(),
+            PatternPayload::Relationship(rel) => rel.variable.as_ref(),
+            PatternPayload::Quantified(qpp) => qpp.subpath_variable.as_ref(),
+        }
+    }
 }
 
 /// Visit every node and relationship payload of `pattern` exactly once,
@@ -49,6 +77,42 @@ pub fn walk_pattern_payloads<'a>(
     }
 }
 
+/// One payload's field enumeration — its binding, the dynamic operands of
+/// its label/type expression, its property map and its inline predicate.
+/// The one payload field list: the clause-tree walk and the read-set
+/// collector both build on it, so a new payload field is handled here once.
+pub fn for_each_payload_field<'a>(payload: PatternPayload<'a>, on_expr: &mut impl FnMut(&'a Expr)) {
+    match payload {
+        PatternPayload::Node(node) => {
+            if let Some(labels) = &node.label_expr {
+                each_label_expr_child(labels, on_expr);
+            }
+            if let Some(properties) = &node.properties {
+                on_expr(properties);
+            }
+            if let Some(where_clause) = &node.where_clause {
+                on_expr(where_clause);
+            }
+        }
+        PatternPayload::Relationship(rel) => {
+            if let Some(types) = &rel.type_expr {
+                each_label_expr_child(types, on_expr);
+            }
+            if let Some(properties) = &rel.properties {
+                on_expr(properties);
+            }
+            if let Some(where_clause) = &rel.where_clause {
+                on_expr(where_clause);
+            }
+        }
+        PatternPayload::Quantified(quantified) => {
+            if let Some(where_clause) = &quantified.where_clause {
+                on_expr(where_clause);
+            }
+        }
+    }
+}
+
 /// [`walk_pattern_payloads`]' one-shot boolean twin: whether any payload
 /// of `pattern` satisfies `pred`. The walk owns the accumulator, so a
 /// payload predicate stays one call instead of a hand-rolled
@@ -63,19 +127,18 @@ pub fn any_pattern_payload<'a>(
     found
 }
 
-/// The [`PatternElement`] recursion behind [`walk_pattern_payloads`].
-fn walk_pattern_elements<'a>(
+/// The [`PatternElement`] recursion behind [`walk_pattern_payloads`], and
+/// the one element-granular walk for a consumer that already holds an
+/// `elements` list: the element→payload mapping lives in
+/// [`PatternPayload::of`]; only the quantified descent is element-specific.
+pub fn walk_pattern_elements<'a>(
     elements: &'a [PatternElement],
     on_payload: &mut impl FnMut(PatternPayload<'a>),
 ) {
     for element in elements {
-        match element {
-            PatternElement::Node(node) => on_payload(PatternPayload::Node(node)),
-            PatternElement::Relationship(rel) => on_payload(PatternPayload::Relationship(rel)),
-            PatternElement::Quantified(quantified) => {
-                on_payload(PatternPayload::Quantified(quantified));
-                walk_pattern_elements(&quantified.elements, on_payload);
-            }
+        on_payload(PatternPayload::of(element));
+        if let PatternElement::Quantified(quantified) = element {
+            walk_pattern_elements(&quantified.elements, on_payload);
         }
     }
 }
@@ -109,17 +172,54 @@ pub fn pattern_node_anchor_variables(pattern: &PathPattern) -> Vec<SmallName> {
 /// promised here.
 pub fn pattern_anchor_variables(pattern: &PathPattern) -> Vec<SmallName> {
     let mut variables: Vec<SmallName> = pattern.path_names().cloned().collect();
+    if let Some(name) = pattern.length_variable.as_deref() {
+        variables.push(name.clone());
+    }
     walk_pattern_payloads(pattern, &mut |payload| {
-        let variable = match payload {
-            PatternPayload::Node(node) => node.variable.as_ref(),
-            PatternPayload::Relationship(rel) => rel.variable.as_ref(),
-            PatternPayload::Quantified(quantified) => quantified.subpath_variable.as_ref(),
-        };
-        if let Some(name) = variable {
+        if let Some(name) = payload.variable() {
             variables.push(name.clone());
         }
     });
     variables
+}
+
+/// Whether the patterns form one join-connected whole: linking patterns
+/// that share a node variable, every pattern is reachable from the first.
+/// A variable reused within one pattern joins inside it and is not an
+/// anchor across patterns. One pattern disconnected from an otherwise
+/// connected group (`(a)-->(b), (b)-->(c), (x)-->(y)`) is a cartesian
+/// product even though other pairs share anchors. Fewer than two patterns
+/// are trivially one whole.
+pub fn patterns_share_an_anchor(patterns: &[PathPattern]) -> bool {
+    if patterns.len() < 2 {
+        return true;
+    }
+    // Union-find over pattern indices; the first pattern seen binding a
+    // variable is that variable's representative.
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let mut parent: Vec<usize> = (0..patterns.len()).collect();
+    let mut first_binder: HashMap<SmallName, usize> = HashMap::new();
+    for (index, pattern) in patterns.iter().enumerate() {
+        for variable in pattern_node_anchor_variables(pattern) {
+            match first_binder.entry(variable) {
+                Entry::Vacant(slot) => {
+                    slot.insert(index);
+                }
+                Entry::Occupied(slot) => {
+                    let (a, b) = (root(&mut parent, *slot.get()), root(&mut parent, index));
+                    parent[b] = a;
+                }
+            }
+        }
+    }
+    let first = root(&mut parent, 0);
+    (1..patterns.len()).all(|index| root(&mut parent, index) == first)
 }
 
 #[cfg(test)]
@@ -139,6 +239,42 @@ mod tests {
         }
     }
 
+    /// A lone-node path pattern bound to `variable`.
+    fn lone(variable: &str) -> PathPattern {
+        PathPattern {
+            variable: None,
+            subpath_variable: None,
+            length_variable: None,
+            nodes: vec![node(variable, "L")],
+            rels: Vec::new(),
+            elements: Vec::new(),
+            where_clause: None,
+            mode: None,
+            selector: None,
+            is_shortest_path_function: false,
+        }
+    }
+
+    #[test]
+    fn patterns_without_a_shared_anchor_do_not_join() {
+        assert!(patterns_share_an_anchor(&[]), "no patterns: trivially one");
+        assert!(patterns_share_an_anchor(&[lone("a")]), "one pattern");
+        assert!(!patterns_share_an_anchor(&[lone("a"), lone("b")]));
+        assert!(patterns_share_an_anchor(&[lone("a"), lone("a")]));
+        // A variable reused within one pattern only: not an anchor
+        // across patterns.
+        let mut within = lone("a");
+        within.nodes.push(node("a", "L"));
+        assert!(!patterns_share_an_anchor(&[within, lone("b")]));
+        // One pattern disconnected from an otherwise connected group is a
+        // cartesian product even though two other patterns share `a`.
+        assert!(!patterns_share_an_anchor(&[
+            lone("a"),
+            lone("a"),
+            lone("x")
+        ]));
+    }
+
     /// The payload visitor owns the post-rewrite precedence: a non-GPM
     /// pattern reads the compact view (where `fold_where` wrote), while a
     /// quantified/GPM shape reads the lossless element sequence and
@@ -149,6 +285,7 @@ mod tests {
         let mut folded = PathPattern {
             variable: None,
             subpath_variable: None,
+            length_variable: None,
             nodes: vec![node("compact", "Compact")],
             rels: Vec::new(),
             elements: vec![PatternElement::Node(element_only.clone())],

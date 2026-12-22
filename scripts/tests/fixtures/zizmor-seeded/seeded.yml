@@ -1,0 +1,28 @@
+# SEEDED DEFECTS, never run. This file is a test fixture for
+# scripts/tests/test_zizmor_ratchet.py (class Recall): it holds one instance
+# of each pattern the repository relies on zizmor to catch, and the test
+# requires zizmor to report every one by rule id. It lives outside .github/,
+# so GitHub never runs it and the ratchet's scan (`zizmor .github`) never
+# sees it.
+name: seeded
+
+on:
+  pull_request_target:
+
+jobs:
+  seeded:
+    runs-on: ubuntu-latest
+    steps:
+      # persist-credentials left at its default (artipacked), and a
+      # pull_request_target job checking out the PR head (dangerous-triggers
+      # context: untrusted code with a privileged token).
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      # An unpinned third-party action (unpinned-uses).
+      - uses: someone/unpinned-action@main
+
+      # A PR title expanded into a shell script (template-injection).
+      - name: Echo the title
+        run: echo "${{ github.event.pull_request.title }}"

@@ -6,10 +6,9 @@
 //! about that lifecycle or about capacity.
 //!
 //! Split out of `lib.rs` per the crate's per-concern file convention
-//! (ADR-0371's split precedent): the three `start_*` helpers below are the
-//! one gate the open path (`open.rs`), `Database::promote`, and
-//! `Database::demote` all share for deciding whether a timer or the follow
-//! thread should be running right now, so that decision lives once.
+//! (ADR-0371's split precedent). Worker start/stop/signal gates live in
+//! `crate::shared::background` so open, promote, demote, and drop share one
+//! lifecycle module.
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -20,12 +19,10 @@ use relate_core::Error;
 #[cfg(not(target_arch = "wasm32"))]
 use relate_storage::take_writer_lease;
 
-use crate::checkpoint::{
-    begin_publication, checkpoint_now, spawn_checkpoint_timer, spawn_durability_timer,
-};
+use crate::checkpoint::begin_publication;
 use crate::follow;
-use crate::shared::stop_and_join;
-use crate::{Database, DurabilityMode, Result, Shared, ThreadStop};
+use crate::shared::{start_follow_thread, start_writer_timers, DrainGuard};
+use crate::{Database, Result, Shared};
 
 /// How long [`Database::demote`] waits for the group-commit queue to empty
 /// before giving up and handing the writer back to service rather than
@@ -45,93 +42,37 @@ fn best_effort_worker(what: &str, result: Result<()>) {
     }
 }
 
-/// Start the checkpoint timer if this handle is writable right now, its
-/// resolved interval is nonzero, and the WAL is not `:memory:` — and one is
-/// not already installed. Used by the open path for a bootstrap `Writable`
-/// open and by [`Database::promote`] turning a follower into the writer;
-/// both want exactly this gate, so it is written once.
-pub(crate) fn start_checkpoint_timer(shared: &Arc<Shared>) -> Result<()> {
-    if !shared.writable.load(Ordering::Acquire)
-        || shared.resolved.checkpoint_interval == Duration::ZERO
-        || shared.store.wal_is_memory()
-    {
-        return Ok(());
-    }
-    let mut slot = shared.timer.lock()?;
-    if slot.is_some() {
-        return Ok(());
-    }
-    let stop = Arc::new(ThreadStop::new());
-    if let Some(handle) = spawn_checkpoint_timer(
-        Arc::downgrade(shared),
-        Arc::clone(&stop),
-        shared.resolved.checkpoint_interval,
-    )? {
-        *slot = Some((stop, handle));
-    }
-    Ok(())
+fn restart_timers(shared: &Arc<Shared>) {
+    best_effort_worker("writer timer restart", start_writer_timers(shared));
 }
 
-/// Start the 1s WAL-sync timer under the same writability gate as
-/// [`start_checkpoint_timer`], when `DurabilityMode::EverySecond` is the
-/// resolved policy.
-pub(crate) fn start_durability_timer(shared: &Arc<Shared>) -> Result<()> {
-    if !shared.writable.load(Ordering::Acquire)
-        || shared.resolved.durability_mode != DurabilityMode::EverySecond
-        || shared.store.wal_is_memory()
-    {
-        return Ok(());
-    }
-    let mut slot = shared.durability_timer.lock()?;
-    if slot.is_some() {
-        return Ok(());
-    }
-    let stop = Arc::new(ThreadStop::new());
-    if let Some(handle) = spawn_durability_timer(
-        Arc::downgrade(shared),
-        Arc::clone(&stop),
-        Duration::from_secs(1),
-    )? {
-        *slot = Some((stop, handle));
-    }
-    Ok(())
+fn restart_follow(shared: &Arc<Shared>) {
+    best_effort_worker("follow thread restart", start_follow_thread(shared));
 }
 
-/// Start the follow thread when this handle should tail the WAL and is not
-/// the writer. True at open for a follower, and true again after
-/// [`Database::demote`] for either a follower or a writable open. A frozen
-/// `ReadOnly` open never follows.
-pub(crate) fn start_follow_thread(shared: &Arc<Shared>) -> Result<()> {
-    if shared.writable.load(Ordering::Acquire) {
-        return Ok(());
+/// Stop and join both writer timers as one unit; if either panicked, restart
+/// both before returning the error so the writer is not left half-running.
+fn stop_timers(shared: &Arc<Shared>) -> Result<()> {
+    let checkpoint = shared.timer.stop_and_join();
+    let durability = shared.durability_timer.stop_and_join();
+    if let Err(err) = checkpoint.and(durability) {
+        restart_timers(shared);
+        return Err(err);
     }
-    if shared.resolved.read_only && !shared.resolved.opened_as_follow {
-        return Ok(());
-    }
-    let mut slot = shared.follow_ctl.lock()?;
-    if slot.is_some() {
-        return Ok(());
-    }
-    let stop = Arc::new(ThreadStop::new());
-    let handle = follow::spawn(Arc::downgrade(shared), Arc::clone(&stop))?;
-    *slot = Some((stop, handle));
     Ok(())
 }
 
 /// Poll the group-commit queue until it is both leaderless and empty, or
 /// `DRAIN_TIMEOUT` elapses. Called only after `draining` is set, so no new
 /// commit can join the queue while this waits.
-fn wait_for_drain(shared: &Shared) -> Result<bool> {
+fn wait_for_drain(shared: &Shared) -> bool {
     let started = Instant::now();
     loop {
-        {
-            let gc = shared.group.lock()?;
-            if gc.is_quiescent() {
-                return Ok(true);
-            }
+        if shared.lock_group().is_quiescent() {
+            return true;
         }
         if started.elapsed() > DRAIN_TIMEOUT {
-            return Ok(false);
+            return false;
         }
         std::thread::sleep(DRAIN_POLL);
     }
@@ -144,13 +85,13 @@ fn promote_inner(shared: &Arc<Shared>) -> Result<()> {
         let err = shared.check_healthy();
         // `promote` already joined the follow thread. The WAL was not
         // swapped, so the thread has to resume.
-        best_effort_worker("follow thread restart", start_follow_thread(shared));
+        restart_follow(shared);
         return err;
     }
     let root = match shared.store.filesystem_dir() {
         Some(root) => root,
         None => {
-            best_effort_worker("follow thread restart", start_follow_thread(shared));
+            restart_follow(shared);
             return Err(Error::semantic(
                 "promote is only supported for native directory databases",
             ));
@@ -165,13 +106,13 @@ fn promote_inner(shared: &Arc<Shared>) -> Result<()> {
         let lease = match take_writer_lease(root, wal_dir) {
             Ok(lease) => lease,
             Err(err) => {
-                best_effort_worker("follow thread restart", start_follow_thread(shared));
+                restart_follow(shared);
                 return Err(err);
             }
         };
         if let Err(err) = adopt_writer(shared) {
             drop(lease);
-            best_effort_worker("follow thread restart", start_follow_thread(shared));
+            restart_follow(shared);
             return Err(err);
         }
         *shared.writer_lease.lock()? = Some(lease);
@@ -180,14 +121,22 @@ fn promote_inner(shared: &Arc<Shared>) -> Result<()> {
     {
         let _ = root;
         if let Err(err) = adopt_writer(shared) {
-            best_effort_worker("follow thread restart", start_follow_thread(shared));
+            restart_follow(shared);
             return Err(err);
         }
     }
-    shared.writable.store(true, Ordering::Release);
+    if let Err(role) = shared.write_role.try_promote() {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            *shared.writer_lease.lock()? = None;
+        }
+        restart_follow(shared);
+        return Err(Error::internal(format!(
+            "cannot promote writer from unexpected role {role:?}"
+        )));
+    }
     shared.persist_on_drop.store(true, Ordering::Release);
-    start_checkpoint_timer(shared)?;
-    start_durability_timer(shared)?;
+    restart_timers(shared);
     Ok(())
 }
 
@@ -204,11 +153,26 @@ fn adopt_writer(shared: &Shared) -> Result<()> {
     if shared.needs_reopen() {
         return shared.check_healthy();
     }
+    // The followed commits created ids this handle's allocators never
+    // issued: its first write allocates past them.
+    shared.advance_allocators()?;
+    // ADR-0837: a folder store's load record stayed at this handle's own
+    // load while the previous writer checkpointed; the new writer's commit
+    // checks and checkpoints read the folder as the last checkpoint left
+    // it.
+    shared.store.refresh_folder()?;
     let applied = {
         let wal = shared.wal.lock()?;
         wal.lsn
     };
-    let mut wal = relate_storage::open_writer_wal(&shared.store)?;
+    // A promote trims a torn tail exactly as a bootstrap open does, so it
+    // reports it the same way (LABS-1535) — one helper, both writable opens,
+    // each tail the moment it is trimmed so a failure below cannot swallow it.
+    let mut wal = relate_storage::open_writer_wal_notifying(
+        &shared.store,
+        shared.resolved.wal_payload_limit,
+        &mut crate::report_trimmed_tail,
+    )?;
     if wal.lsn != applied {
         return Err(Error::storage(format!(
             "promote WAL LSN {} does not match the applied LSN {applied}",
@@ -225,23 +189,21 @@ fn adopt_writer(shared: &Shared) -> Result<()> {
 /// the writer lease is still held and `writable` is still `true`: the
 /// timers this handle needs as the writer are restarted before returning,
 /// so a failed demote leaves the writer exactly as it was.
-fn demote_inner(shared: &Arc<Shared>) -> Result<()> {
-    if !wait_for_drain(shared)? {
+fn demote_inner(shared: &Arc<Shared>, drain: DrainGuard<'_>) -> Result<()> {
+    if !wait_for_drain(shared) {
         return Err(Error::internal(
             "demote timed out waiting for in-flight commits to finish",
         ));
     }
-    checkpoint_now(shared)?;
-    stop_and_join(&shared.timer);
-    stop_and_join(&shared.durability_timer);
+    crate::checkpoint::checkpoint_with(shared, crate::checkpoint::Trigger::Explicit)?;
+    stop_timers(shared)?;
     // Hold the publication write lock across the WAL swap and the lease
     // release. `commit_replicated` re-checks `ensure_writable` under that
     // lock, so it either finishes first or observes the follower.
     let publication = match begin_publication(shared) {
         Ok(publication) => publication,
         Err(err) => {
-            best_effort_worker("checkpoint timer restart", start_checkpoint_timer(shared));
-            best_effort_worker("durability timer restart", start_durability_timer(shared));
+            restart_timers(shared);
             return Err(err);
         }
     };
@@ -251,8 +213,7 @@ fn demote_inner(shared: &Arc<Shared>) -> Result<()> {
     // writer lease means no other writer can append during the scan.
     if let Err(err) = adopt_follower_wal(shared) {
         drop(publication);
-        best_effort_worker("checkpoint timer restart", start_checkpoint_timer(shared));
-        best_effort_worker("durability timer restart", start_durability_timer(shared));
+        restart_timers(shared);
         return Err(err);
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -260,7 +221,7 @@ fn demote_inner(shared: &Arc<Shared>) -> Result<()> {
         *shared.writer_lease.lock()? = None;
     }
     shared.persist_on_drop.store(false, Ordering::Release);
-    shared.writable.store(false, Ordering::Release);
+    drain.complete();
     drop(publication);
     Ok(())
 }
@@ -268,7 +229,7 @@ fn demote_inner(shared: &Arc<Shared>) -> Result<()> {
 /// Replace the append WAL with a read-only one positioned at the published
 /// checkpoint. The loaded graph stays.
 fn adopt_follower_wal(shared: &Shared) -> Result<()> {
-    let wal = relate_storage::open_follower_wal(&shared.store)?;
+    let wal = relate_storage::open_follower_wal(&shared.store, shared.resolved.wal_payload_limit)?;
     let mut slot = shared.wal.lock()?;
     *slot = wal;
     Ok(())
@@ -304,15 +265,18 @@ impl Database {
         // writable check, and the loser's failure path restarts a follow
         // thread against the winner's append WAL.
         let _role = shared.role.lock()?;
-        if shared.resolved.read_only && !shared.resolved.opened_as_follow {
+        if shared.resolved.mode.is_fixed_read_only() {
             return Err(Error::semantic(
                 "promote cannot make a read-only open the writer",
             ));
         }
-        if shared.writable.load(Ordering::Acquire) {
+        if shared.write_role.is_writer() {
             return Ok(());
         }
-        stop_and_join(&shared.follow_ctl);
+        if let Err(err) = shared.follow_ctl.stop_and_join() {
+            restart_follow(shared);
+            return Err(err);
+        }
         promote_inner(shared)
     }
 
@@ -337,10 +301,17 @@ impl Database {
     /// the release is best-effort: a spawn failure is logged and does not
     /// report the demotion as failed. `draining` clears whether this
     /// succeeds or fails.
+    ///
+    /// A writer detaches its database by calling this and then dropping
+    /// the handle (ADR-0684): one full checkpoint covers every
+    /// acknowledged commit, including under `EverySecond` durability, and
+    /// it is published before the lease is released. The drop that
+    /// follows writes no second checkpoint. A follower detaches by the
+    /// drop alone.
     pub fn demote(&self) -> Result<()> {
         let shared = &self.inner;
         let _role = shared.role.lock()?;
-        if !shared.writable.load(Ordering::Acquire) {
+        if shared.write_role.is_read_only() {
             return Ok(());
         }
         if shared.store.filesystem_dir().is_none() {
@@ -348,11 +319,12 @@ impl Database {
                 "demote is only supported for native directory databases",
             ));
         }
-        shared.draining.store(true, Ordering::Release);
-        let result = demote_inner(shared);
-        shared.draining.store(false, Ordering::Release);
-        result?;
-        best_effort_worker("follow thread restart", start_follow_thread(shared));
+        let drain = shared
+            .write_role
+            .begin_drain()
+            .map_err(|role| Error::internal(format!("cannot begin demote drain from {role:?}")))?;
+        demote_inner(shared, drain)?;
+        restart_follow(shared);
         Ok(())
     }
 
@@ -361,6 +333,6 @@ impl Database {
     /// (ADR-0440). A client implementing embedded Relate can read this
     /// while it still serves the open handle.
     pub fn is_draining(&self) -> bool {
-        self.inner.draining.load(Ordering::Acquire)
+        self.inner.write_role.is_draining()
     }
 }

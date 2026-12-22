@@ -135,6 +135,14 @@ pub struct Query {
     pub sha256: String,
 }
 
+impl Query {
+    /// The `PROFILE` form of the statement: the one spelling every
+    /// checked execution (latency run and exact counts) sends.
+    pub fn profile_text(&self) -> String {
+        format!("PROFILE {}", self.text)
+    }
+}
+
 /// The query file of `qid`.
 pub fn query_path(qid: u32) -> PathBuf {
     workload_dir().join(format!("queries/q{qid:02}.cypher"))
@@ -303,26 +311,8 @@ pub fn expected(sf: ScaleFactor) -> Result<BTreeMap<u32, Expected>> {
 pub fn parse_expected(json: &str) -> Result<BTreeMap<u32, Expected>> {
     let mut out = BTreeMap::new();
     for (qid, (key, v)) in query_entries(json)? {
-        let rows = v["rows"]
-            .as_array()
-            .ok_or_else(|| format!("{key}: rows is not a list"))?
-            .iter()
-            .map(|r| {
-                r.as_object()
-                    .cloned()
-                    .ok_or_else(|| format!("{key}: a row is not an object"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let order_sensitive = v["order_sensitive"]
-            .as_bool()
-            .ok_or_else(|| format!("{key}: order_sensitive is not a bool"))?;
-        out.insert(
-            qid,
-            Expected {
-                rows,
-                order_sensitive,
-            },
-        );
+        let expected = Expected::from_json(&v).map_err(|e| format!("{key}: {e}"))?;
+        out.insert(qid, expected);
     }
     Ok(out)
 }
@@ -333,6 +323,11 @@ pub fn pinned_sha256(sf: ScaleFactor) -> Result<String> {
     let archive = format!("{}.tar.zst", sf.dataset_name());
     let pins = fetch::parse_pins(&read(&path)?, &path)?;
     Ok(fetch::pin_sha256(&pins, &archive, &path)?)
+}
+
+/// A query id: one of [`QIDS`].
+pub fn qid_parser() -> clap::builder::RangedI64ValueParser<u32> {
+    clap::value_parser!(u32).range(i64::from(*QIDS.start())..=i64::from(*QIDS.end()))
 }
 
 #[cfg(test)]

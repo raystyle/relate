@@ -113,16 +113,19 @@ def finish(diags: list[Diag]) -> int:
     if mismatch is not None and not _env.in_github_actions():
         print(f"compare-loadtest: {mismatch.note}", file=sys.stderr)
     if any(_hard(d) for d in diags):
-        print(f"compare-loadtest: {len(diags)} check(s) failed", file=sys.stderr)
+        failed_count = sum(1 for d in diags if d.level != _verdict.WARNING)
+        print(f"compare-loadtest: {failed_count} check(s) failed", file=sys.stderr)
         return 1
-    if diags:
+    if any(d.level == INCOMPATIBLE for d in diags):
         print("compare-loadtest: ok (correctness only)")
         return 0
     print("compare-loadtest: ok")
     return 0
 
 
-def gate(base: dict, cur: dict, th: Thresholds) -> int:
+def gate(
+    base: dict, cur: dict, th: Thresholds, warn_on_different_cpu: bool = False
+) -> int:
     """The ADR-0071 merge gate: diagnostics and exit code, no rendering.
     The pair's kind — the resolve_report_kind vocabulary, always sniffed
     (`--report-kind` is a render-only flag) — selects its policy record
@@ -147,7 +150,16 @@ def gate(base: dict, cur: dict, th: Thresholds) -> int:
             Diag.mismatch("; ".join(checks.env_messages), policy.skip_note)
         )
         return finish(diags)
-    policy.perf(base, cur, th, diags)
+    if checks.cpu_match.is_mismatch:
+        diags.append(Diag.warn(checks.cpu_match.warning_message))
+    policy.perf(
+        base,
+        cur,
+        th,
+        diags,
+        warn_on_different_cpu=warn_on_different_cpu,
+        cpu_match=checks.cpu_match,
+    )
     return finish(diags)
 
 
@@ -186,13 +198,19 @@ def main() -> int:
         "memory-shape, checkpoint) instead of sniffing the report contents; "
         "ignored in gate mode",
     )
+    p.add_argument(
+        "--warn-on-different-cpu",
+        action="store_true",
+        default=os.environ.get("LOADTEST_WARN_ON_DIFFERENT_CPU", "0") == "1",
+        help="demote cross-CPU timing regressions to warnings instead of failing the gate",
+    )
     args = p.parse_args()
 
     base = json.loads(args.baseline.read_text())
     cur = json.loads(args.current.read_text())
     th = load_thresholds()
 
-    rc = 0 if args.render_only else gate(base, cur, th)
+    rc = 0 if args.render_only else gate(base, cur, th, warn_on_different_cpu=args.warn_on_different_cpu)
     if args.render_only or args.markdown_out is not None:
         rendered = render_markdown(
             base,
@@ -201,6 +219,7 @@ def main() -> int:
             cur_path=args.current,
             th=th,
             report_kind=args.report_kind,
+            warn_on_different_cpu=args.warn_on_different_cpu,
         )
         write_markdown(rendered.markdown, args.markdown_out)
         if args.render_only and args.status_out is not None:

@@ -21,11 +21,13 @@ use std::time::Duration;
 
 use relate::{Connection, Database, OpenOptions, Value};
 use relate_storage::{
-    is_bundle_path, read_to_vec, SnapshotCodecKind, Vfs, LOCK_MARKER, MAGIC, ROOT_ROLE, WAL_ROLE,
+    is_bundle_path, read_to_vec, SnapshotCodecKind, Vfs, LEGACY_LOCK_MARKER, LEGACY_ROOT_ROLE,
+    LEGACY_WAL_ROLE, LOCK_MARKER, MAGIC, ROOT_ROLE, WAL_ROLE,
 };
+use relate_test_support::copy_dir_all;
 use relate_test_support::vfs_walk::walk_vfs;
 
-use common::store_vfs;
+use common::store::store_vfs;
 
 /// Committed before the generator's checkpoint: the schema, the databases,
 /// and the base graph every golden store shares.
@@ -74,9 +76,8 @@ const WAL_TAIL: &[&str] = &[
     "MATCH (t:Tail) DELETE t",
 ];
 
-/// Every committed versioned set, oldest first: one per generating
-/// release, never regenerated in place (see `testdata/stores/README.md`).
-const SETS: &[&str] = &["v0.8.0", "v0.16.0"];
+/// Every committed versioned set, oldest first (the shared list).
+const SETS: &[&str] = relate_test_support::GOLDEN_STORE_SETS;
 
 /// One fixture store: a subdirectory (or file) of a versioned set. The store
 /// kind is derived from the path — a `.cl` subpath is a single-file bundle,
@@ -90,10 +91,59 @@ struct GoldenStore {
     codec: SnapshotCodecKind,
 }
 
-fn stores_root(set: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../testdata/stores")
-        .join(set)
+impl GoldenStore {
+    /// The committed fixture (never opened in place).
+    fn fixture(&self) -> PathBuf {
+        relate_test_support::golden_store(self.set, self.subpath)
+    }
+
+    /// Whether a read-only open serves the store (ADR-0136): the pre-rename
+    /// directory fixtures still carry the legacy lock markers, so a
+    /// read-only open refuses them until one writable open adopts the
+    /// spelling (ADR-0738) — a refusal writes nothing, which the read-only
+    /// pin's byte comparison still holds — while a bundle carries no
+    /// markers and opens.
+    fn opens_read_only(&self) -> bool {
+        is_bundle_path(Path::new(self.subpath))
+    }
+}
+
+/// Every committed fixture store, each set's stores in one list — the one
+/// table the roundtrip tests and the read-only pin both derive from, so the
+/// (subpath, codec) pairing is stated once. The Parquet layouts exist only
+/// with the `parquet` feature.
+fn golden_stores() -> Vec<GoldenStore> {
+    let layouts = [
+        ("json", SnapshotCodecKind::Json),
+        #[cfg(feature = "parquet")]
+        ("parquet", SnapshotCodecKind::Parquet),
+        #[cfg(feature = "parquet")]
+        ("graph.cl", SnapshotCodecKind::Parquet),
+    ];
+    stores_of(&layouts)
+}
+
+/// `stores` of every set, oldest set first.
+fn stores_of(stores: &[(&'static str, SnapshotCodecKind)]) -> Vec<GoldenStore> {
+    SETS.iter()
+        .flat_map(|&set| {
+            stores.iter().map(move |&(subpath, codec)| GoldenStore {
+                set,
+                subpath,
+                codec,
+            })
+        })
+        .collect()
+}
+
+/// The fixture stores at `subpath`, one per set.
+fn golden_at(subpath: &'static str) -> Vec<GoldenStore> {
+    let stores: Vec<GoldenStore> = golden_stores()
+        .into_iter()
+        .filter(|store| store.subpath == subpath)
+        .collect();
+    assert!(!stores.is_empty(), "no golden store at {subpath}");
+    stores
 }
 
 /// Write one versioned set into `$RELATE_GOLDEN_STORES_OUT`. Run from
@@ -154,40 +204,128 @@ fn write_store(path: &Path, codec: Option<SnapshotCodecKind>) {
 #[cfg(feature = "parquet")]
 #[test]
 fn golden_store_parquet_directory_opens_checkpoints_and_reopens() {
-    for &set in SETS {
-        run_golden(&GoldenStore {
-            set,
-            subpath: "parquet",
-            codec: SnapshotCodecKind::Parquet,
-        });
+    for store in golden_at("parquet") {
+        run_golden(&store);
     }
 }
 
 #[test]
 fn golden_store_json_directory_opens_checkpoints_and_reopens() {
-    for &set in SETS {
-        run_golden(&GoldenStore {
-            set,
-            subpath: "json",
-            codec: SnapshotCodecKind::Json,
-        });
+    for store in golden_at("json") {
+        run_golden(&store);
     }
 }
 
 #[cfg(feature = "parquet")]
 #[test]
 fn golden_store_graph_bundle_opens_checkpoints_and_reopens() {
-    for &set in SETS {
-        run_golden(&GoldenStore {
-            set,
-            subpath: "graph.cl",
-            codec: SnapshotCodecKind::Parquet,
-        });
+    for store in golden_at("graph.cl") {
+        run_golden(&store);
+    }
+}
+
+/// A read-only open never rewrites a store, whatever format it was
+/// written in (ADR-0127 §7, ADR-0136): every committed fixture — each
+/// with a checkpoint, a WAL tail and an older format marker — is opened
+/// read-only, queried and closed, and its bytes (manifest, shards, WAL
+/// segments, or the whole `.cl` file) are identical afterwards. Every
+/// surface (CLI `--read-only`, Python `read_only=True`, the C ABI's
+/// `relate_database_open_read_only`, WASM, `serve`) opens through
+/// `OpenMode::ReadOnly`, so this is the one pin they share.
+#[test]
+fn a_read_only_open_of_every_golden_store_leaves_its_bytes_identical() {
+    for store in golden_stores() {
+        let (set, subpath) = (store.set, store.subpath);
+        let tmp = tempfile::tempdir().unwrap();
+        let working = tmp.path().join(subpath);
+        copy_fixture(&store.fixture(), &working);
+        let before = store_file_bytes(&working);
+        let opened = Database::open_with(
+            working.to_str().unwrap(),
+            OpenOptions {
+                snapshot_codec: Some(store.codec),
+                ..OpenOptions::with_mode(relate::OpenMode::ReadOnly)
+            },
+        );
+        match (opened, store.opens_read_only()) {
+            (Ok(db), true) => {
+                let mut conn = db.connect().unwrap();
+                conn.query("MATCH (n) RETURN count(n) AS n").unwrap();
+            }
+            (Err(relate::Error::Storage(_)), false) => {}
+            (opened, opens) => panic!(
+                "{set}/{subpath}: a read-only open {} serve the store, got {:?}",
+                if opens { "must" } else { "must not" },
+                opened.map(|_| ())
+            ),
+        }
+        assert_eq!(
+            store_file_bytes(&working),
+            before,
+            "{set}/{subpath}: a read-only open changed the store"
+        );
+    }
+}
+
+/// A directory store whose `manifest.json` is gone while its snapshot parts
+/// remain is damaged, never empty: a writable open refuses it and deletes
+/// nothing, so the next open can still be repaired by restoring the manifest.
+/// The synthetic case lives with the snapshot loader; this applies the same
+/// input to every committed Parquet directory store
+/// (the JSON codec's directory is one `graph.json` that loads without one).
+#[cfg(feature = "parquet")]
+#[test]
+fn a_golden_directory_store_without_its_manifest_is_refused_and_kept() {
+    for store in golden_at("parquet") {
+        let fixture = store.fixture();
+        let (set, subpath) = (store.set, store.subpath);
+        assert!(
+            fixture.join("manifest.json").is_file(),
+            "{set}/{subpath}: a Parquet directory fixture carries its manifest"
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let working = tmp.path().join(subpath);
+        copy_fixture(&fixture, &working);
+        std::fs::remove_file(working.join("manifest.json")).unwrap();
+        // Only the data files are compared: lock markers and the derived
+        // schema mirror are adopted or rewritten by any open (ADR-0738).
+        let data = |files: BTreeMap<String, Vec<u8>>| {
+            files
+                .into_iter()
+                .filter(|(path, _)| {
+                    path.starts_with("nodes/")
+                        || path.starts_with("relationships/")
+                        || (path.starts_with("wal/") && path.ends_with(".log"))
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        let before = data(store_file_bytes(&working));
+        assert!(
+            !before.is_empty(),
+            "{set}/{subpath}: no data files to compare"
+        );
+        let opened = Database::open_with(
+            working.to_str().unwrap(),
+            OpenOptions {
+                snapshot_codec: Some(store.codec),
+                ..OpenOptions::default()
+            },
+        );
+        assert!(
+            matches!(opened, Err(relate::Error::Storage(_))),
+            "{set}/{subpath}: a writable open of parts without a manifest must refuse, got {:?}",
+            opened.map(|_| ())
+        );
+        assert_eq!(
+            data(store_file_bytes(&working)),
+            before,
+            "{set}/{subpath}: the refused open changed the store"
+        );
     }
 }
 
 fn run_golden(store: &GoldenStore) {
-    let fixture = stores_root(store.set).join(store.subpath);
+    let fixture = store.fixture();
     assert!(
         fixture.exists(),
         "fixture {} is missing; see testdata/stores/README.md for its generating release",
@@ -197,22 +335,58 @@ fn run_golden(store: &GoldenStore) {
     let working = tmp.path().join(store.subpath);
     copy_fixture(&fixture, &working);
 
-    // A bundle locks the host file itself; only a Native directory carries
-    // marker files.
-    if !is_bundle_path(&working) {
-        assert_eq!(std::fs::read(working.join(LOCK_MARKER)).unwrap(), ROOT_ROLE);
-        assert_eq!(
-            std::fs::read(working.join("wal").join(LOCK_MARKER)).unwrap(),
-            WAL_ROLE
-        );
-        let mut tmp_files = Vec::new();
-        collect_tmp_files(&working, &mut tmp_files);
-        assert!(tmp_files.is_empty(), "stray *.tmp files: {tmp_files:?}");
+    assert_legacy_markers(&working);
+    assert_fixture_wal_tail(&working);
+
+    {
+        let db = Database::open(working.to_str().unwrap()).unwrap();
+        let mut conn = db.connect().unwrap();
+        assert_contents(&mut conn);
+        db.checkpoint().unwrap();
     }
 
-    let vfs = store_vfs(&working);
+    assert_adopted_markers(&working);
+
+    // LABS-132: re-checkpointing a golden store is byte-stable.
+    assert_recheckpoint_byte_stable(&working, store);
+
+    assert_upgraded_format(&working, store, &fixture);
+
+    let db = Database::open(working.to_str().unwrap()).unwrap();
+    let mut conn = db.connect().unwrap();
+    assert_contents(&mut conn);
+}
+
+/// The frozen fixtures keep their historical bytes: a Native directory
+/// carries the pre-rename lock markers and no stray `*.tmp` file (a bundle
+/// carries no markers at all).
+fn assert_legacy_markers(working: &Path) {
+    // A bundle locks the host file itself; only a Native directory carries
+    // marker files. The frozen fixtures keep their historical bytes —
+    // the pre-rename marker spelling and role bytes (ADR-0738); the
+    // first writable open below adopts them, pinned after the open.
+    if !is_bundle_path(working) {
+        assert_eq!(
+            std::fs::read(working.join(LEGACY_LOCK_MARKER)).unwrap(),
+            LEGACY_ROOT_ROLE
+        );
+        assert_eq!(
+            std::fs::read(working.join("wal").join(LEGACY_LOCK_MARKER)).unwrap(),
+            LEGACY_WAL_ROLE
+        );
+        let mut tmp_files = Vec::new();
+        collect_tmp_files(working, &mut tmp_files);
+        assert!(tmp_files.is_empty(), "stray *.tmp files: {tmp_files:?}");
+    }
+}
+
+/// The untouched fixture copy carries a WAL tail of every record kind the
+/// golden contents need, every segment still a pre-ADR-0735 `MDBWAL01`.
+fn assert_fixture_wal_tail(working: &Path) {
+    let vfs = store_vfs(working);
     let checkpoint_lsn = manifest_checkpoint_lsn(&*vfs);
-    let scan = scan_wal(&*vfs, checkpoint_lsn);
+    // The untouched fixture copy: every segment is a pre-ADR-0735 MDBWAL01.
+    let scan = scan_wal(&*vfs, checkpoint_lsn, &[b"MDBWAL01"]);
     assert!(scan.segments > 0, "fixture must carry a WAL tail");
     assert!(
         scan.tail_records > 0,
@@ -246,24 +420,30 @@ fn run_golden(store: &GoldenStore) {
         .any(|kind| scan.tail_ops.contains(*kind)),
         "WAL tail is missing an index/constraint record"
     );
+}
 
-    // Release the store handle before opening the database: a bundle VFS
-    // holds the host file's exclusive lock.
-    drop(vfs);
-    {
-        let db = Database::open(working.to_str().unwrap()).unwrap();
-        let mut conn = db.connect().unwrap();
-        assert_contents(&mut conn);
-        db.checkpoint().unwrap();
+/// ADR-0738: the first writable open adopted the frozen fixtures' legacy
+/// markers — renamed in place, the typed roles retyped, nothing left at the
+/// legacy spelling (a bundle carries none).
+fn assert_adopted_markers(working: &Path) {
+    if !is_bundle_path(working) {
+        assert_eq!(std::fs::read(working.join(LOCK_MARKER)).unwrap(), ROOT_ROLE);
+        assert_eq!(
+            std::fs::read(working.join("wal").join(LOCK_MARKER)).unwrap(),
+            WAL_ROLE
+        );
+        assert!(!working.join(LEGACY_LOCK_MARKER).exists());
+        assert!(!working.join("wal").join(LEGACY_LOCK_MARKER).exists());
     }
+}
 
-    // LABS-132: re-checkpointing a golden store is byte-stable.
-    assert_recheckpoint_byte_stable(&working, store);
-
+/// The state after the first checkpoint: the wide encoding, no ontology
+/// anywhere, only the fixed namespaces, and the WAL magics the open left.
+fn assert_upgraded_format(working: &Path, store: &GoldenStore, fixture: &Path) {
     // The first checkpoint upgraded the legacy golden to the wide
-    // encoding (ADR-0553) — one re-encode, then steady; the WAL stays
-    // MDBWAL01.
-    let vfs = store_vfs(&working);
+    // encoding (ADR-0553) — one re-encode, then steady; the fixture's WAL
+    // segment stays MDBWAL01 and new segments take the current magic.
+    let vfs = store_vfs(working);
     let manifest = read_to_vec(&*vfs, "manifest.json").unwrap();
     let manifest: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
     // LABS-132: no ontology anywhere in a re-checkpointed golden store —
@@ -279,13 +459,13 @@ fn run_golden(store: &GoldenStore) {
     // load).
     let theater = match store.codec {
         SnapshotCodecKind::Parquet => {
-            assert_eq!(manifest["format_version"], 5);
+            assert_eq!(manifest["format_version"], 9);
             manifest["theater"].clone()
         }
         SnapshotCodecKind::Json => {
             let graph = read_to_vec(&*vfs, "graph.json").unwrap();
             let graph: serde_json::Value = serde_json::from_slice(&graph).unwrap();
-            assert_eq!(graph["value_encoding"], 2);
+            assert_eq!(graph["value_encoding"], 4);
             assert!(
                 graph.get("ontology").is_none(),
                 "{} graph.json carries no ontology field: {graph}",
@@ -296,7 +476,10 @@ fn run_golden(store: &GoldenStore) {
         // No golden fixture can exist for a codec that postdates it: the
         // markdown codec (ADR-0406) is new, so the versioned store
         // fixtures only ever enumerate Parquet and JSON.
-        SnapshotCodecKind::Markdown | SnapshotCodecKind::Rkyv => {
+        SnapshotCodecKind::Markdown
+        | SnapshotCodecKind::Rkyv
+        | SnapshotCodecKind::Vortex
+        | SnapshotCodecKind::Folder => {
             unreachable!(
                 "no versioned golden store can exist for a codec that postdates the fixtures; \
              fixtures are Parquet/JSON only"
@@ -320,13 +503,12 @@ fn run_golden(store: &GoldenStore) {
         .collect();
     names.sort();
     assert_eq!(names, ["neo4j", "system", "system_ontologies"]);
-    let scan = scan_wal(&*vfs, u64::MAX);
+    // After the open: the fixture's own segment keeps MDBWAL01 (WAL segments
+    // are never rewritten); a segment the open created carries the current
+    // magic.
+    let scan = scan_wal(&*vfs, u64::MAX, &[b"MDBWAL01", MAGIC]);
     assert!(scan.segments > 0);
     drop(vfs);
-
-    let db = Database::open(working.to_str().unwrap()).unwrap();
-    let mut conn = db.connect().unwrap();
-    assert_contents(&mut conn);
 }
 
 /// The exact graph and catalog every golden store holds after recovery:
@@ -468,13 +650,15 @@ fn assert_catalog_rows(conn: &mut Connection) {
     );
 }
 
-/// ADR-0116 §1/§8: exactly the three fixed namespaces. The fixture's
-/// `CREATE DATABASE analytics`/`CREATE DATABASE staging` theater rows
-/// (snapshot and WAL tail) are ignored on load.
+/// ADR-0116 §1/§8 with ADR-0830: the listing carries the two listed
+/// fixed namespaces — `system_ontologies` is hidden, while the durable
+/// theater catalog still carries its row (asserted at the theater check
+/// above). The fixture's `CREATE DATABASE analytics`/
+/// `CREATE DATABASE staging` theater rows (snapshot and WAL tail) are
+/// ignored on load.
 fn assert_fixed_namespaces(conn: &mut Connection) {
-    // ADR-0116 §1/§8: exactly the three fixed namespaces. The fixture's
-    // `CREATE DATABASE analytics`/`CREATE DATABASE staging` theater rows
-    // (snapshot and WAL tail) are ignored on load.
+    // ADR-0116 §1/§8 with ADR-0830: the listing is the two listed fixed
+    // namespaces; the hidden third stays in the durable catalog only.
     let r = conn
         .query(
             "SHOW DATABASES YIELD name, type, home, defaultLanguage \
@@ -506,12 +690,6 @@ fn assert_fixed_namespaces(conn: &mut Connection) {
             (
                 "system".to_string(),
                 "system".to_string(),
-                false,
-                "CYPHER 25".to_string(),
-            ),
-            (
-                "system_ontologies".to_string(),
-                "standard".to_string(),
                 false,
                 "CYPHER 25".to_string(),
             ),
@@ -559,19 +737,6 @@ fn copy_fixture(fixture: &Path, working: &Path) {
         copy_dir_all(fixture, working);
     } else {
         std::fs::copy(fixture, working).unwrap();
-    }
-}
-
-fn copy_dir_all(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_dir_all(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), &target).unwrap();
-        }
     }
 }
 
@@ -675,7 +840,7 @@ struct WalScan {
 
 /// Read every WAL segment by hand: 8-byte magic, then `crc32-le + len-le +
 /// JSON payload` frames. Every frame must pass its CRC and parse as JSON.
-fn scan_wal(vfs: &dyn Vfs, checkpoint_lsn: u64) -> WalScan {
+fn scan_wal(vfs: &dyn Vfs, checkpoint_lsn: u64, magics: &[&[u8; 8]]) -> WalScan {
     let segments = wal_segments(vfs);
     let mut scan = WalScan {
         segments: segments.len(),
@@ -684,8 +849,8 @@ fn scan_wal(vfs: &dyn Vfs, checkpoint_lsn: u64) -> WalScan {
     };
     for (name, bytes) in &segments {
         assert!(
-            bytes.len() >= 8 && &bytes[..8] == MAGIC,
-            "WAL segment {name} does not start with MDBWAL01"
+            bytes.len() >= 8 && magics.iter().any(|m| &bytes[..8] == *m),
+            "WAL segment {name} does not start with one of the expected magics {magics:?}"
         );
         let mut offset = 8;
         while offset < bytes.len() {

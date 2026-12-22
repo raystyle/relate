@@ -283,9 +283,7 @@ fn repeatable_unbounded_dfs_cap_is_one_rule_across_spellings() {
                 _ => unreachable!("the position search found a quantified group"),
             };
             let mut var_length = rel;
-            var_length.var_length = true;
-            var_length.min_hops = min;
-            var_length.max_hops = None;
+            var_length.quantification = relate_ir::RelQuantification::VarLength { min, max: None };
             elements[index] = relate_ir::PatternElement::Relationship(var_length);
         } else {
             let relate_ir::PatternElement::Quantified(qpp) = &mut elements[index] else {
@@ -314,7 +312,56 @@ fn repeatable_unbounded_dfs_cap_is_one_rule_across_spellings() {
             .max()
     };
     // The unified rule is the satiety cap, not the raw rel count (6): the
-    // deepest enumerated walk is 7 hops.
+    // deepest enumerated walk is 7 hops. The rows are equal (above), so one
+    // read of the cap covers both spellings.
     assert_eq!(longest(&quantified), Some(7));
-    assert_eq!(longest(&legacy), Some(7));
+}
+
+#[test]
+fn optional_match_unbounded_var_length_matches_bounded_and_uses_o1_cap() {
+    let b = crate::exec::test_support::Builder::new();
+    for s in 0..4 {
+        let mut student_nodes = Vec::new();
+        for i in 0..10 {
+            let n = b.prop_node(
+                &format!("c_{s}_{i}"),
+                &["Concept"],
+                &[("student", Value::Int(s)), ("id", Value::Int(i))],
+            );
+            student_nodes.push(n);
+        }
+        for i in 1..10 {
+            b.rel(
+                student_nodes[i],
+                student_nodes[(i - 1) / 2],
+                "REQUIRES",
+                &[],
+            );
+        }
+    }
+    let g = b.done();
+    let view = crate::overlay::ExecGraph::read(&g);
+    assert_eq!(
+        super::unbounded_dfs_cap(&view, relate_ir::MatchMode::DifferentRelationships),
+        u32::try_from(view.rel_count_upper_bound()).unwrap().max(1)
+    );
+    assert_eq!(view.rel_count_upper_bound(), 36);
+
+    let unbounded_opt = crate::exec::test_support::exec_cypher(
+        &g,
+        "MATCH (c:Concept {student: 1}) \
+         OPTIONAL MATCH (c)<-[:REQUIRES*1..]-(d) \
+         RETURN c.id AS id, count(DISTINCT d) AS n ORDER BY id",
+    );
+    let bounded_opt = crate::exec::test_support::exec_cypher(
+        &g,
+        "MATCH (c:Concept {student: 1}) \
+         OPTIONAL MATCH (c)<-[:REQUIRES*1..30]-(d) \
+         RETURN c.id AS id, count(DISTINCT d) AS n ORDER BY id",
+    );
+    assert_eq!(unbounded_opt.rows, bounded_opt.rows);
+    assert_eq!(
+        unbounded_opt.rows[0],
+        vec![Value::String("c_1_0".into()), Value::Int(9)]
+    );
 }

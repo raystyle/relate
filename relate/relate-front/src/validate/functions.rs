@@ -1,22 +1,25 @@
 //! The canonical known-function registry: every function name the engine
 //! accepts on lowered IR, advertised (`KNOWN_FUNCTIONS`, the `SHOW
 //! FUNCTIONS` source) or unadvertised (`UNADVERTISED_FUNCTIONS`, e.g. the
-//! lowering's internal renames). The planner binds against
-//! [`is_known_function`], so a name `SHOW FUNCTIONS` advertises can no
-//! longer be rejected by the binder (and vice versa). Unknown calls are
-//! rejected by the planner on the lowered IR (`UnknownFunction`).
+//! lowering's internal renames), plus the advertised grammar-form rows
+//! (`SYNTAX_FORM_FUNCTIONS`) `SHOW FUNCTIONS` also lists but no plain call
+//! reaches. The planner binds against [`is_known_function`], so a callable
+//! name `SHOW FUNCTIONS` advertises can no longer be rejected by the binder
+//! (and vice versa). Unknown calls are rejected by the planner on the
+//! lowered IR (`UnknownFunction`).
 //!
-//! Six registry names are additionally gated behind an ADR-0371 preview
-//! feature ([`PREVIEW_FUNCTIONS`], ADR-0497): they stay in the registry so
-//! an admitted call binds, but [`validate_function_admission`] rejects them
-//! — as ordinary unknown functions — unless the store enabled their flag,
-//! and `SHOW FUNCTIONS` filters their rows the same way.
+//! A registry name can additionally be gated behind an ADR-0371 preview
+//! feature ([`PREVIEW_FUNCTIONS`], ADR-0497): it stays in the registry so
+//! an admitted call binds, but [`validate_function_admission`] rejects it
+//! — as an ordinary unknown function — unless the store enabled its flag,
+//! and `SHOW FUNCTIONS` filters its row the same way. The table is empty
+//! while every approved name has shipped.
 
 use relate_core::{PreviewFeature, PreviewFeatures};
 use relate_error::{EngineError, ErrorKind};
-use relate_parser::{Expr, Statement};
+use relate_parser::{Expr, ExprKind, Statement};
 
-use crate::ast::tree::walk_statement_tree;
+use crate::ast::tree::{contains_call_matching, walk_statement_tree, SubqueryDescent};
 
 /// The preview gate's rejection, byte-identical to
 /// [`relate_core::Error::unknown_function`]'s pinned 42N48 text: the
@@ -29,7 +32,7 @@ fn unknown_function_error(name: &str) -> EngineError {
     )
 }
 
-/// Known built-in function names.
+/// Known built-in function names: the advertised callable rows.
 ///
 /// Entries must be lowercase: `is_known_function` lowercases the call name
 /// before the lookup, so a mixed-case entry can never match a real call (it
@@ -97,9 +100,7 @@ pub const KNOWN_FUNCTIONS: &[&str] = &[
     "collect_list",
     "stdev_samp",
     "stdev_pop",
-    // CIP-245's GQL spellings: the canonical advertised pair is
-    // `stdev_samp`/`stdev_pop` (the corpus catalogue's rows), so these two
-    // are preview-gated (`gql-stddev-aliases`, ADR-0497).
+    // The GQL spellings of the two standard-deviation aggregates.
     "stddev_samp",
     "stddev_pop",
     "percentile_cont",
@@ -160,13 +161,6 @@ pub const KNOWN_FUNCTIONS: &[&str] = &[
     "duration.inseconds",
     "pi",
     "e",
-    "none",
-    "any",
-    "all",
-    "single", // quantifiers parsed as functions sometimes
-    "reduce",
-    "shortestpath",
-    "allshortestpaths",
     "tobooleanornull",
     "tofloatornull",
     "tointegerornull",
@@ -198,10 +192,7 @@ pub const KNOWN_FUNCTIONS: &[&str] = &[
     "coll.max",
     "coll.min",
     "coll.distinct",
-    // GQL collection functions (CIP-274, CIP-286): preview-gated
-    // (`coll-zip` / `coll-has`, ADR-0497) — the live probe records the
-    // `coll.zip` name as unreachable and CIP-286 is unreleased, so neither
-    // family may be default surface.
+    // The reference release 2026.11 ships these names: default surface.
     "coll.zip",
     "coll.hasanyof",
     "coll.hasallof",
@@ -209,11 +200,6 @@ pub const KNOWN_FUNCTIONS: &[&str] = &[
     // GQL compliance (CIP-263, CIP-247)
     "cardinality",
     "property_exists",
-    // The two adds (ADR-0497): CIP-217's `allReduce` parses to its own AST
-    // node, and the corpus's `toBooleanList` row (ShowFunctions.feature:231)
-    // converts element-wise — so each needs its catalogue row plus, for the
-    // latter, its dispatch.
-    "allreduce",
 ];
 
 /// Function names the binder accepts on lowered IR but which are *not* part
@@ -227,6 +213,11 @@ pub const KNOWN_FUNCTIONS: &[&str] = &[
 /// - `graph.byname` -- valid only as a `USE` graph selector; it is listed
 ///   by `SHOW FUNCTIONS` through the executor's catalog-only entries, not
 ///   through `KNOWN_FUNCTIONS`.
+/// - the `graph.*` composite-only selector calls (`graph.names`,
+///   `graph.byElementId`, `graph.propertiesByName`) -- known via
+///   relate-core's `GRAPH_SELECTOR_FUNCTIONS` (the planner's per-name rule
+///   answers them with the composite-only refusal, not UnknownFunction),
+///   never listed; the one table is read, not re-spelled.
 /// - `string.interp` -- the CIP-261 interpolated string literal's lowered
 ///   form (`s'...{expr}...'`); users write the literal, never the call.
 /// - `trim_spec` -- the comma spelling of the GQL trim special form
@@ -250,6 +241,25 @@ pub(crate) const UNADVERTISED_FUNCTIONS: &[&str] = &[
     "trim_spec",
     "trim_leading",
     "trim_trailing",
+];
+
+/// Advertised catalogue rows whose only call shape is their own grammar
+/// form — the list-predicate quantifiers (`any(x IN list WHERE p)`),
+/// `reduce`, `allReduce` (ADR-0497's add: CIP-217's form parses to its own
+/// AST node) and the shortest-path pair. `SHOW FUNCTIONS` lists them beside
+/// [`KNOWN_FUNCTIONS`], but they are not callable names: a plain call
+/// spelling (`any(1)`, which the parser leaves a function call when no
+/// `x IN` follows) names no function, so the binder refuses it as unknown.
+/// Each name sits in exactly one of the two tables.
+pub const SYNTAX_FORM_FUNCTIONS: &[&str] = &[
+    "all",
+    "allreduce",
+    "allshortestpaths",
+    "any",
+    "none",
+    "reduce",
+    "shortestpath",
+    "single",
 ];
 
 /// Every function-name gate enabled, derived from [`PREVIEW_FUNCTIONS`]
@@ -286,34 +296,10 @@ struct PreviewFunction {
 /// ([`function_passes_name_gate`]) both read it, so a name cannot be
 /// rejected while advertised or admitted
 /// while unlisted. The table is temporary by construction: a row is deleted
-/// when its CIP ships in a reference release (the registry row then becomes
-/// default surface) or when its scenario is re-pinned.
-const PREVIEW_FUNCTIONS: &[PreviewFunction] = &[
-    PreviewFunction {
-        feature: PreviewFeature::CollectionZip,
-        name: "coll.zip",
-    },
-    PreviewFunction {
-        feature: PreviewFeature::CollectionHas,
-        name: "coll.hasanyof",
-    },
-    PreviewFunction {
-        feature: PreviewFeature::CollectionHas,
-        name: "coll.hasallof",
-    },
-    PreviewFunction {
-        feature: PreviewFeature::CollectionHas,
-        name: "coll.hasnoneof",
-    },
-    PreviewFunction {
-        feature: PreviewFeature::GqlStddevAliases,
-        name: "stddev_samp",
-    },
-    PreviewFunction {
-        feature: PreviewFeature::GqlStddevAliases,
-        name: "stddev_pop",
-    },
-];
+/// when its function ships in a reference release (the registry row then
+/// becomes default surface) or when its scenario is re-pinned. It is empty
+/// while every approved name has shipped.
+const PREVIEW_FUNCTIONS: &[PreviewFunction] = &[];
 
 /// The gated name's row, if `name` is preview-gated (case-insensitive, like
 /// every function-call match; the unadvertised lowering internals are never
@@ -322,13 +308,6 @@ fn gated_function(name: &str) -> Option<&'static PreviewFunction> {
     PREVIEW_FUNCTIONS
         .iter()
         .find(|gated| gated.name.eq_ignore_ascii_case(name))
-}
-
-/// The preview feature gating function `name` (ADR-0497 §4): `Some(feature)`
-/// when the name is one of [`PREVIEW_FUNCTIONS`], `None` for every
-/// default-dialect built-in. This is the admission side of the table.
-pub(crate) fn function_preview_feature(name: &str) -> Option<PreviewFeature> {
-    gated_function(name).map(|gated| gated.feature)
 }
 
 /// Whether `name` passes the preview-name gate under `preview` (ADR-0497
@@ -344,14 +323,32 @@ pub fn function_passes_name_gate(name: &str, preview: PreviewFeatures) -> bool {
     }
 }
 
+/// Whether `expr`'s subtree calls a preview-gated name `preview` leaves
+/// closed — the one deferral the static type rules take ahead of their
+/// own verdicts, so the admission gate's `UnknownFunction` answers first
+/// (subqueries stay opaque: their bodies are the gate's own walk).
+pub(crate) fn contains_closed_gated_call(expr: &Expr, preview: PreviewFeatures) -> bool {
+    contains_call_matching(
+        expr,
+        |name| !function_passes_name_gate(name, preview),
+        SubqueryDescent::Opaque,
+    )
+}
+
 /// The function-name admission gate (ADR-0497 §4): every call in the
 /// statement tree whose name is preview-gated is rejected with the ordinary
 /// [`UnknownFunction`](ErrorKind::UnknownFunction) rejection unless `preview`
 /// enables its feature. The statement's parsed spellings are what the gate
-/// reads, so the lowering's name rewrites (`stddev_samp` ->
+/// reads, so the lowering's name rewrites (`stdev_samp` ->
 /// `stDev`, `trim(LEADING ...)` -> `trim_leading`) cannot smuggle a gated
 /// name past it; the aggregate alias table therefore needs no gate of its
 /// own.
+///
+/// A call whose name is no registered function at all
+/// ([`is_known_function`]) is rejected the same way, at the call's span:
+/// the planner's binder keeps the same check as a backstop, but its IR
+/// carries no span, so this is the layer that can locate the error
+/// (ADR-0800).
 ///
 /// The disabled form is deliberately not [`preview_feature_disabled_text`]'s
 /// authored "set RELATE_PREVIEW" error: a name that must not exist
@@ -365,13 +362,20 @@ pub(crate) fn validate_function_admission(
         stmt,
         &mut |_| Ok(()),
         &mut |_| Ok(()),
-        &mut |expr| match expr {
-            Expr::FunctionCall(call) => match call.name.with_str(function_preview_feature) {
-                Some(feature) if !preview.enabled(feature) => {
-                    Err(call.name.with_str(unknown_function_error))
+        &mut |expr| match &expr.kind {
+            ExprKind::FunctionCall(call) => {
+                let rejected = call
+                    .name
+                    .with_str(|n| !function_passes_name_gate(n, preview) || !is_known_function(n));
+                if rejected {
+                    Err(call
+                        .name
+                        .with_str(unknown_function_error)
+                        .located(expr.span))
+                } else {
+                    Ok(())
                 }
-                _ => Ok(()),
-            },
+            }
             _ => Ok(()),
         },
     )
@@ -380,7 +384,8 @@ pub(crate) fn validate_function_admission(
 /// True when `name` (any casing) is a function the engine accepts: every
 /// advertised built-in (`KNOWN_FUNCTIONS`, which includes the aggregate
 /// names and their CIP-128 aliases) plus the unadvertised lowered-internal
-/// names (`UNADVERTISED_FUNCTIONS`). This is the single known-function
+/// names (`UNADVERTISED_FUNCTIONS`). The advertised grammar-form rows
+/// (`SYNTAX_FORM_FUNCTIONS`) are not callable names, so they are not here. This is the single known-function
 /// registry the planner binds against, so `SHOW FUNCTIONS` can no longer
 /// advertise a name the binder rejects.
 ///
@@ -391,6 +396,8 @@ pub fn is_known_function(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     KNOWN_FUNCTIONS.contains(&lower.as_str())
         || UNADVERTISED_FUNCTIONS.contains(&lower.as_str())
+        // The composite-only selectors' names: one predicate, relate-core's.
+        || relate_core::is_graph_selector_function_name(&lower)
         // The clock-access spellings are vocabulary, not separate builtins:
         // their one source of truth is the temporal clock module.
         || relate_core::temporal::clock_access(&lower).is_some()
@@ -478,125 +485,74 @@ mod tests {
         ] {
             assert!(KNOWN_FUNCTIONS.contains(&canonical), "{canonical} lost");
         }
-        // The two additions.
-        for added in ["tobooleanlist", "allreduce"] {
-            assert!(is_known_function(added), "{added} must be callable");
-            assert!(KNOWN_FUNCTIONS.contains(&added), "{added} is unadvertised");
+        // The two additions: `toBooleanList` is a callable row,
+        // `allReduce` an advertised grammar form.
+        assert!(KNOWN_FUNCTIONS.contains(&"tobooleanlist"));
+        assert!(is_known_function("tobooleanlist"));
+        assert!(SYNTAX_FORM_FUNCTIONS.contains(&"allreduce"));
+    }
+
+    /// The grammar-form rows never bind as a plain call, in any casing,
+    /// and no name sits in both tables.
+    #[test]
+    fn grammar_form_rows_are_not_callable_names() {
+        for name in SYNTAX_FORM_FUNCTIONS {
+            assert!(!KNOWN_FUNCTIONS.contains(name), "{name} is in both tables");
+            assert!(!is_known_function(name), "{name} binds as a plain call");
+            assert!(!is_known_function(&name.to_ascii_uppercase()), "{name}");
         }
     }
 
+    /// The collection functions the reference release 2026.11 ships are
+    /// default surface: registry names, owned by no preview feature, listed
+    /// under any preview set. The name-gate table is empty while every
+    /// approved name has shipped, so no name is withheld.
     #[test]
-    fn every_gated_name_is_a_registry_name_with_one_owner() {
-        let all = every_name_gate();
-        for gated in PREVIEW_FUNCTIONS {
+    fn the_shipped_collection_functions_are_default_surface() {
+        assert!(PREVIEW_FUNCTIONS.is_empty());
+        assert_eq!(gated_function_names().count(), 0);
+        for name in [
+            "coll.zip",
+            "coll.hasanyof",
+            "coll.hasallof",
+            "coll.hasnoneof",
+        ] {
+            assert!(KNOWN_FUNCTIONS.contains(&name), "{name}");
+            assert!(is_known_function(name), "{name}");
+            assert!(gated_function(name).is_none(), "{name}");
             assert!(
-                KNOWN_FUNCTIONS.contains(&gated.name),
-                "{} is gated but not in the registry, so an admitted call \
-                 would still be rejected by the binder",
-                gated.name
-            );
-            assert_eq!(
-                function_preview_feature(gated.name),
-                Some(gated.feature),
-                "{}",
-                gated.name
-            );
-            // Matching is case-insensitive, like every function call.
-            assert_eq!(
-                function_preview_feature(&gated.name.to_ascii_uppercase()),
-                Some(gated.feature),
-                "{}",
-                gated.name
-            );
-            // The listing side reads the same row: never listed while the
-            // flag is off, listed while on.
-            assert!(
-                !function_passes_name_gate(gated.name, PreviewFeatures::none()),
-                "{} must not be listed without its opt-in",
-                gated.name
-            );
-            assert!(
-                function_passes_name_gate(gated.name, all),
-                "{} must be listed with its opt-in",
-                gated.name
+                function_passes_name_gate(name, PreviewFeatures::none()),
+                "{name} must be listed with no opt-in"
             );
         }
-        // The gated set is exactly the three features' six names: a
-        // registry row added or dropped without the matching table change
-        // fails here.
-        assert_eq!(PREVIEW_FUNCTIONS.len(), 6);
-        let derived: Vec<&str> = gated_function_names().collect();
-        let table: Vec<&str> = PREVIEW_FUNCTIONS.iter().map(|gated| gated.name).collect();
-        assert_eq!(derived, table, "the accessor must expose every gated name");
-        assert_eq!(function_preview_feature("coll.sort"), None);
-        assert_eq!(function_preview_feature("stdev_samp"), None);
-        assert_eq!(function_preview_feature("db.labels"), None);
-        // A default-dialect name is registry surface and passes the name
-        // gate under any preview set: the gate only ever withholds gated
-        // names.
-        assert!(KNOWN_FUNCTIONS.contains(&"coll.sort"));
-        assert!(function_passes_name_gate(
-            "coll.sort",
-            PreviewFeatures::none()
-        ));
+        assert!(gated_function("stdev_samp").is_none());
+        assert!(gated_function("stddev_samp").is_none());
+        assert!(gated_function("stddev_pop").is_none());
+        assert!(gated_function("db.labels").is_none());
     }
 
-    /// The admission gate: a gated name is an ordinary unknown function
-    /// while its flag is off — at every nesting depth — and binds once the
-    /// flag is on. One case table, so a newly gated name is added once and
-    /// both sides of the gate are proven for it.
+    /// The admission gate admits every call while the table is empty — at
+    /// every nesting depth — so the shipped collection functions and the
+    /// GQL standard-deviation spellings bind with no opt-in.
     #[test]
-    fn gated_names_are_unknown_functions_until_their_flag_is_enabled() {
-        let disabled = PreviewFeatures::none();
-        let enabled = every_name_gate();
-        // (query, admitted with every name-gate on, rejected without them)
-        let cases = [
-            ("RETURN coll.zip([1], [2])", true, true),
-            ("RETURN coll.hasAnyOf([1], [1])", true, true),
-            ("RETURN coll.hasAllOf([1], [1])", true, true),
-            ("RETURN coll.hasNoneOf([1], [2])", true, true),
-            ("RETURN stddev_samp(1.0)", true, true),
-            ("RETURN stddev_pop(1.0)", true, true),
-            (
-                "CALL { RETURN coll.zip([1], [2]) AS z } RETURN z",
-                true,
-                true,
-            ),
-            (
-                "RETURN EXISTS { RETURN stddev_samp(1.0) AS s } AS e",
-                true,
-                true,
-            ),
-            // Not gated at all: `coll.sort` is CIP-222 default surface in
-            // every dialect.
-            ("RETURN coll.sort([2, 1])", true, false),
-        ];
-        for (query, admitted_when_enabled, rejected_when_disabled) in cases {
+    fn the_admission_gate_admits_every_call_while_the_table_is_empty() {
+        for query in [
+            "RETURN coll.zip([1], [2])",
+            "RETURN coll.hasAnyOf([1], [1])",
+            "RETURN coll.hasAllOf([1], [1])",
+            "RETURN coll.hasNoneOf([1], [2])",
+            "CALL { RETURN coll.zip([1], [2]) AS z } RETURN z",
+            "RETURN EXISTS { RETURN coll.zip([1], [2]) AS z } AS e",
+            "RETURN coll.sort([2, 1])",
+            "RETURN stddev_samp(1.0)",
+            "RETURN stddev_pop(1.0)",
+            "RETURN EXISTS { RETURN stddev_samp(1.0) AS s } AS e",
+        ] {
             let stmt = relate_parser::parse(query).expect("the statement parses");
-            let disabled_result = validate_function_admission(&stmt, disabled);
-            if rejected_when_disabled {
-                let error = disabled_result
-                    .expect_err(&format!("{query} must be rejected without the opt-in"))
-                    .to_string();
-                assert!(error.starts_with("UnknownFunction: "), "{query}: {error}");
-            } else {
-                assert!(
-                    disabled_result.is_ok(),
-                    "{query} must not be gated without the opt-in"
-                );
-            }
-            let enabled_result = validate_function_admission(&stmt, enabled);
-            if admitted_when_enabled {
-                assert!(
-                    enabled_result.is_ok(),
-                    "{query} must be admitted with its opt-in"
-                );
-            } else {
-                assert!(
-                    enabled_result.is_err(),
-                    "{query} must stay rejected with the name gates on"
-                );
-            }
+            assert!(
+                validate_function_admission(&stmt, PreviewFeatures::none()).is_ok(),
+                "{query} must be admitted with no opt-in"
+            );
         }
     }
 
@@ -616,5 +572,34 @@ mod tests {
             "KNOWN_FUNCTIONS entries must be lowercase (the validator lowercases \
              the call name before lookup); unreachable entries: {offenders:?}"
         );
+    }
+
+    /// An unregistered function name is rejected at the call's span with the
+    /// pinned text and class, in a nested subquery as well as at the top.
+    #[test]
+    fn an_unregistered_function_is_rejected_at_its_call() {
+        for (query, start) in [
+            ("RETURN nonexistentFn(1)", 7),
+            ("RETURN 1 AS a, nonexistentfn(2) AS b", 15),
+            ("CALL { RETURN nonexistentFn(1) AS z } RETURN z", 14),
+        ] {
+            let stmt = relate_parser::parse(query).expect("the statement parses");
+            let error =
+                validate_function_admission(&stmt, PreviewFeatures::none()).expect_err(query);
+            assert_eq!(error.kind(), ErrorKind::UnknownFunction, "{query}");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "UnknownFunction: unknown function {}()",
+                    query[start..].split('(').next().unwrap()
+                ),
+                "{query}"
+            );
+            assert_eq!(
+                error.span().map(|s| s.start()),
+                Some(start as u32),
+                "{query}"
+            );
+        }
     }
 }

@@ -29,7 +29,7 @@ use std::io::{self, Write};
 // keep one import path.
 pub use crate::admission::{
     drain_reader, read_admitted_request, AdmissionError, AdmissionOutcome, Cors, DrainPlan,
-    ReadLimits, Rejection, FAILED_AUTH_DELAY, REJECT_DRAIN_TIMEOUT,
+    ReadLimits, Rejection, RejectionWire, FAILED_AUTH_DELAY, REJECT_DRAIN_TIMEOUT,
 };
 
 // The accept loop and admission defaults (ADR-0238, ADR-0451) live in
@@ -118,10 +118,8 @@ impl RequestHead {
 /// vendor family, consulted at every parse and emit site.
 pub(crate) const APPLICATION_JSON: &str = "application/json";
 
-/// The Query API v2 media type family's root: responses answer the bare
-/// `application/vnd.neo4j.query`, requests carry a versioned member
-/// (`.v1.2`, `.v1.0+jsonl`) — the bare spelling is a fail-closed 400 as a
-/// request Content-Type (ADR-0425).
+/// The Query API v2 media type family's root, also the legacy v1.0
+/// request alias (ADR-0425).
 pub(crate) const VND_NEO4J_QUERY: &str = "application/vnd.neo4j.query";
 
 /// A media-type header value normalized the one way every consumer needs
@@ -131,19 +129,18 @@ pub(crate) fn lowercased_media_type(value: &str) -> String {
     RequestHead::media_token(value).to_ascii_lowercase()
 }
 
-/// Whether a (lowercased) media-type token is a **versioned** member of
-/// the `application/vnd.neo4j.query` family (`.v1.2`, `.v1.0+jsonl`, …) —
-/// the request spelling real servers accept (ADR-0425). The one
-/// classifier both consumers consult: the request dialect's family arm
-/// and the Accept negotiation (which additionally matches the bare root —
-/// responses answer the bare type, requests never carry it). It lives
+/// Whether a (lowercased) media-type token belongs to the
+/// `application/vnd.neo4j.query` family — the bare root (the legacy
+/// v1.0 alias, ADR-0425) or a versioned member (`.v1.2`,
+/// `.v1.0+jsonl`, …). The one classifier both consumers consult: the
+/// request dialect's family arm and the Accept negotiation. It lives
 /// beside [`RequestHead::media_token`], the strip every one of those
 /// consumers already imports, so the media-type vocabulary has one home
 /// neither the request nor the response module owns.
-pub(crate) fn is_versioned_query_family(media_type: &str) -> bool {
+pub(crate) fn is_query_family(media_type: &str) -> bool {
     media_type
         .strip_prefix(VND_NEO4J_QUERY)
-        .is_some_and(|rest| rest.starts_with(".v"))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(".v"))
 }
 
 /// One fully-read request: the [`RequestHead`] plus the body bytes

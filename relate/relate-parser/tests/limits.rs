@@ -6,6 +6,8 @@
 //! larger, so ~500 recursion levels overflow the default 2 MiB test-thread
 //! stack before the guard can fire.
 
+#![forbid(unsafe_code)]
+
 use relate_parser::parser::{parse_expression_str, MAX_NESTING_DEPTH, MAX_QUERY_BYTES};
 use relate_parser::{parse, parse_graph_type_body, Clause, PatternElement};
 use relate_test_support::run_with_big_stack;
@@ -581,13 +583,19 @@ fn test_parse_oversized_hop_and_path_bounds_are_errors() {
     let PatternElement::Relationship(rp) = &m.pattern[0].elements[1] else {
         panic!("expected relationship");
     };
-    assert_eq!(rp.min_hops, Some(2));
-    assert_eq!(rp.max_hops, Some(5));
+    assert!(matches!(
+        rp.length,
+        relate_parser::RelLength::VarLen {
+            min: 2,
+            max: Some(5),
+            ..
+        }
+    ));
 }
 
 #[test]
 fn test_parse_default_value_expression_hits_depth_limit() {
-    // ADR-0079: the CIP-262 `DEFAULT ON COMMIT <value expression>` clause
+    // ADR-0079: the `DEFAULT ON COMMIT <value expression>` clause
     // reuses the ordinary expression parser, so it joins the existing
     // depth-guarded expression recursion family -- no new family of its
     // own. A crafted deeply nested default value is a clean typed error

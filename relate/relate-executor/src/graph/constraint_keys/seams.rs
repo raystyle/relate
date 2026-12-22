@@ -12,9 +12,10 @@
 use relate_core::{NodeId, RelId};
 
 use super::super::{live_version, Graph};
-use super::{ConstraintKeyIndex, ConstraintKeyScope, EntityId};
+use super::{ConstraintKeyIndex, ConstraintKeyScope};
 #[cfg(test)]
 use super::{KeySpec, KeyTuple};
+use crate::graph::EntityId;
 use crate::store::{LiveNode, LiveRel};
 
 /// One node edit's constraint-key hand-off. A seam asks the map's scope one
@@ -29,7 +30,10 @@ pub(in crate::graph) enum TrackedNodeEdit {
     /// The edit can change a constrained tuple; `before` is the committed
     /// view captured before the edit landed (`None` = the entity did not
     /// exist then).
-    Tracked { before: Option<LiveNode> },
+    Tracked {
+        id: NodeId,
+        before: Option<LiveNode>,
+    },
 }
 
 /// The relationship twin of [`TrackedNodeEdit`].
@@ -39,7 +43,7 @@ pub(in crate::graph) enum TrackedRelEdit {
     /// The edit can change a constrained tuple; `before` is the committed
     /// view captured before the edit landed (`None` = the entity did not
     /// exist then).
-    Tracked { before: Option<LiveRel> },
+    Tracked { id: RelId, before: Option<LiveRel> },
 }
 
 impl Graph {
@@ -55,6 +59,7 @@ impl Graph {
             return TrackedNodeEdit::Untracked;
         }
         TrackedNodeEdit::Tracked {
+            id,
             before: self.live_node_snapshot(id),
         }
     }
@@ -69,6 +74,7 @@ impl Graph {
             return TrackedRelEdit::Untracked;
         }
         TrackedRelEdit::Tracked {
+            id,
             before: self.live_rel_snapshot(id),
         }
     }
@@ -79,7 +85,7 @@ impl Graph {
     /// original lock order (interner shard read, then map lock — never the
     /// reverse).
     pub(in crate::graph) fn tracked_node_key_edit(&self, id: NodeId, key: &str) -> TrackedNodeEdit {
-        let kid = self.interner.get_id(key);
+        let kid = self.interner.key_id(key);
         self.tracked_node_edit(id, |scope| {
             kid.is_some_and(|kid| scope.touches_node_key(kid))
         })
@@ -87,7 +93,7 @@ impl Graph {
 
     /// The relationship twin of [`Graph::tracked_node_key_edit`].
     pub(in crate::graph) fn tracked_rel_key_edit(&self, id: RelId, key: &str) -> TrackedRelEdit {
-        let kid = self.interner.get_id(key);
+        let kid = self.interner.key_id(key);
         self.tracked_rel_edit(id, |scope| {
             kid.is_some_and(|kid| scope.touches_rel_key(kid))
         })
@@ -96,26 +102,23 @@ impl Graph {
 
 impl Graph {
     /// Finish a tracked node edit whose new live view is in hand: the token
-    /// carries no graph, so the receiver binds it by construction.
+    /// carries no graph, so the receiver binds it by construction, and it
+    /// carries the entity id it was opened for, so it can only be completed
+    /// for that entity (a token finished for another entity would charge the
+    /// wrong before-image).
     pub(in crate::graph) fn finish_node_edit(
         &self,
         edit: TrackedNodeEdit,
-        id: NodeId,
         after: Option<&LiveNode>,
     ) {
-        if let TrackedNodeEdit::Tracked { before } = edit {
+        if let TrackedNodeEdit::Tracked { id, before } = edit {
             self.constraint_keys_node(id, before.as_ref(), after);
         }
     }
 
     /// The relationship twin of [`Graph::finish_node_edit`].
-    pub(in crate::graph) fn finish_rel_edit(
-        &self,
-        edit: TrackedRelEdit,
-        id: RelId,
-        after: Option<&LiveRel>,
-    ) {
-        if let TrackedRelEdit::Tracked { before } = edit {
+    pub(in crate::graph) fn finish_rel_edit(&self, edit: TrackedRelEdit, after: Option<&LiveRel>) {
+        if let TrackedRelEdit::Tracked { id, before } = edit {
             self.constraint_keys_rel(id, before.as_ref(), after);
         }
     }
@@ -225,8 +228,8 @@ impl Graph {
             let entity = EntityId::Node(id);
             let mut delta = 0i64;
             for kc in index.constraints.values_mut() {
-                let from = before.and_then(|node| kc.spec.live_node_tuple(node));
-                let to = after.and_then(|node| kc.spec.live_node_tuple(node));
+                let from = before.and_then(|node| kc.spec.live_node_tuple(&self.interner, node));
+                let to = after.and_then(|node| kc.spec.live_node_tuple(&self.interner, node));
                 delta += ConstraintKeyIndex::transition(kc, entity, from, to);
             }
             delta
@@ -243,8 +246,8 @@ impl Graph {
             let entity = EntityId::Rel(id);
             let mut delta = 0i64;
             for kc in index.constraints.values_mut() {
-                let from = before.and_then(|rel| kc.spec.live_rel_tuple(&self.interner, rel));
-                let to = after.and_then(|rel| kc.spec.live_rel_tuple(&self.interner, rel));
+                let from = before.and_then(|rel| kc.spec.live_rel_tuple(rel));
+                let to = after.and_then(|rel| kc.spec.live_rel_tuple(rel));
                 delta += ConstraintKeyIndex::transition(kc, entity, from, to);
             }
             delta

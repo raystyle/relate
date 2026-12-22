@@ -1,0 +1,31 @@
+name: Release witness scan
+description: >-
+  Unpack the archives under a directory of built artifacts and prove no file
+  carries the unchecked-invariants witness (ADR-0983), failing when a
+  required artifact group is absent or nothing is there to scan. The caller
+  has checked out the repository and set up Rust (the scan runs the xtask).
+
+inputs:
+  dir:
+    description: Directory of built or downloaded artifacts, relative to the workspace
+    required: true
+  required-groups:
+    description: >-
+      Space-separated shell globs relative to dir; each must match at least
+      one entry. Empty requires none (an empty dir still fails).
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Scan the artifacts for the witness
+      shell: bash
+      env:
+        WITNESS_DIR: ${{ inputs.dir }}
+        WITNESS_GROUPS: ${{ inputs.required-groups }}
+      run: |
+        set -euo pipefail
+        # Word splitting is the point: the groups are a space-separated list.
+        # shellcheck disable=SC2086
+        scripts/witness_scan.sh "$WITNESS_DIR" $WITNESS_GROUPS

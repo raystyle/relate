@@ -319,6 +319,22 @@ fn parse_rejects_http_flags_on_an_mcp_listener_only_serve() {
 
 #[cfg(all(feature = "mcp", feature = "http"))]
 #[test]
+fn parse_rejects_tools_without_mcp_surface() {
+    let err = parse_serve_args(&args(&[
+        "--database",
+        ":memory:",
+        "--http",
+        "7474",
+        "--tools",
+        "list",
+    ]))
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("--tools") && err.contains("--mcp"), "{err}");
+}
+
+#[cfg(all(feature = "mcp", feature = "http"))]
+#[test]
 fn parse_rejects_the_tx_limits_on_a_stdio_only_serve() {
     // ADR-0435 §4's knobs configure the HTTP listener's transaction
     // registry; a stdio-only run has no HTTP surface, so each is a loud
@@ -369,4 +385,27 @@ fn listener_flag_spellings_spell_the_compiled_surfaces() {
     // SURFACE_FLAGS' order.
     #[cfg(all(feature = "http", feature = "mcp", feature = "bolt"))]
     assert_eq!(spellings, ["--http PORT", "--mcp PORT", "--bolt"]);
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn parse_scopes_the_mcp_result_cap_flags_to_an_mcp_run() {
+    // ADR-0880: the cap shapes the MCP tools' results, so either MCP
+    // transport makes the flags valid and a run without MCP rejects them.
+    for flag in ["--max-rows", "--max-output-bytes"] {
+        for transport in ["stdio", "0"] {
+            assert!(
+                parse_serve_args(&args(&["--database", "db", "--mcp", transport, flag, "5"]))
+                    .is_ok(),
+                "{flag} with --mcp {transport}"
+            );
+        }
+        #[cfg(feature = "http")]
+        {
+            let err = parse_serve_args(&args(&["--database", "db", "--http", "0", flag, "5"]))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(flag) && err.contains("--mcp"), "{flag}: {err}");
+        }
+    }
 }

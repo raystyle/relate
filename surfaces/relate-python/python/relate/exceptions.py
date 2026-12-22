@@ -49,12 +49,16 @@ ENGINE_ERROR_ATTRS = (
     "retryable",
 )
 
+# Where a located error points in its statement (ADR-0824): ``None`` unless
+# the engine raised the error at a source position.
+POSITION_ERROR_ATTRS = ("line", "column", "offset")
+
 # The native error-fact vocabulary: the attribute names the native module
 # attaches to every ``RelateNativeError`` and the DB-API mapping in
 # connection.py carries over unchanged — the binding vocabulary
-# (``kind``/``tck_class``) plus the engine facts above. One source:
-# ``Error``'s class defaults are derived from it below.
-NATIVE_ERROR_ATTRS = ("kind", "tck_class") + ENGINE_ERROR_ATTRS
+# (``kind``/``tck_class``), the engine facts above and the position. One
+# source: ``Error``'s class defaults are derived from it below.
+NATIVE_ERROR_ATTRS = ("kind", "tck_class") + ENGINE_ERROR_ATTRS + POSITION_ERROR_ATTRS
 
 
 class Error(Exception):
@@ -75,10 +79,16 @@ class Error(Exception):
             unless the engine classified the error.
         retryable: Whether retrying the transaction can succeed —
             ``None`` unless the engine classified the error.
+        line: The 1-based line the engine rejected the statement at
+            (ADR-0824) — ``None`` unless the error is located.
+        column: The 1-based character column of that position — ``None``
+            unless the error is located.
+        offset: The byte offset of that position in the statement —
+            ``None`` unless the error is located.
     """
 
 
-# The six error facts default to ``None`` on ``Error`` (and every
+# The nine error facts default to ``None`` on ``Error`` (and every
 # subclass), so an error the Python layer raised itself still exposes
 # them. Derived from ``NATIVE_ERROR_ATTRS`` — the one vocabulary source:
 # connection.py's native-error mapping reads the same tuple, never a
@@ -147,25 +157,44 @@ _KIND_TO_EXCEPTION = {
     "DataError": DataError,
     "MergeReadOwnWrites": ProgrammingError,
     # Binding-level: using a connection on a thread other than the one that
-    # opened it (DB-API threadsafety = 1, GH #352 / LABS-700), and operating
-    # on a closed one — the two misuse refusals.
+    # opened it (DB-API threadsafety = 1, GH #352 / LABS-700), operating
+    # on a closed one, and a method that does not apply to the handle's
+    # shape (`reset` on a bundle-bytes open, ADR-0835) — the misuse
+    # refusals.
     "WrongThread": ProgrammingError,
     "ConnectionClosed": ProgrammingError,
+    # ADR-0890: a bad `create=` keyword value at the open boundary — a
+    # caller misuse the native layer refuses before the engine opens.
+    "ProgrammingError": ProgrammingError,
+    "NotSupported": NotSupportedError,
     # ProcedureError class -> calling an unknown/misused procedure is a
     # programming error.
     "ProcedureError": ProgrammingError,
     "ProcedureNotFound": ProgrammingError,
+    # The statement deadline (ADR-0692): the query ran past its budget.
+    "StatementTimeout": OperationalError,
+    # REL8-93: a store held by another opener (the single-writer lease,
+    # ADR-0136) is operational, never a programming error — the kind-level
+    # row pins what the class fallback already answered.
+    "StorageError": OperationalError,
+    # ADR-0890: the two create-mode refusals — a ``create="must_exist"``
+    # open of a store that is not there, and a ``create="must_not_exist"``
+    # open (or a clone/snapshot/restore) onto one that is. Operational,
+    # the same DB-API exception ``StorageError`` raises: a missing or
+    # occupied store is a runtime condition, not a programming error.
+    "StoreNotFound": OperationalError,
+    "StoreAlreadyExists": OperationalError,
     # EntityNotFound class -> a runtime/operational condition.
     "EntityNotFound": OperationalError,
     "DeletedEntityAccess": OperationalError,
-    # Fixed-namespace errors (ADR-0116 / ADR-0117 / ADR-0229). Selecting an
-    # unknown namespace, any statement routed to the not-queryable
-    # `system_ontologies` namespace (the kind scan recovers its
-    # `SemanticError` class token), or writing to a read-only database is
-    # operational; an unsupported administration command is not supported;
+    # Fixed-namespace errors (ADR-0116 / ADR-0117). Selecting an unknown
+    # namespace or writing to a read-only database is operational; an unsupported administration command is not supported;
     # changing the namespace with an open transaction is operational.
     "DatabaseNotFound": OperationalError,
     "WriteOnReadOnlyAccessDatabase": OperationalError,
+    # A write under READ access mode (ADR-0742): operational — the mode is
+    # the connection's configuration, not the statement's shape.
+    "AccessMode": OperationalError,
     "UnsupportedAdministrationCommand": NotSupportedError,
     "TransactionError": OperationalError,
 }

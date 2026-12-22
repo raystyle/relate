@@ -1,25 +1,39 @@
-//! Wide-column shard schema derivation (ADR-0534). A part's promoted
-//! columns come from its newly encoded rows: a key present on at least
-//! [`promotes`]'s share of them, with one consistent flat type, becomes a
-//! column; every other key stays in the residual tagged-JSON column.
-//! Columns carried by a previous part the unit copies rows from are added
-//! by the copy path, not here — copied rows are re-read, never re-derived.
+//! Wide-column shard schema decision (ADR-0534, ADR-0864). A kind's promoted
+//! columns come from its global property counts: a key present on at least
+//! [`PROMOTE_UP`] of the kind's rows (or, when the store's previous parts
+//! already promoted it, [`PROMOTE_DOWN`] of them), with one consistent flat
+//! type, becomes a column; every other key stays in the residual tagged-JSON
+//! column. Columns carried by a previous part the unit copies rows from are
+//! added by the copy path, not here — copied rows are re-read, never
+//! re-derived.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use arrow::array::{
-    Array, ArrayRef, BooleanArray, BooleanBuilder, Float64Array, Float64Builder, Int64Array,
-    Int64Builder, ListBuilder, StringArray, StringBuilder,
-};
+use arrow::array::{Array, BooleanArray, Float64Array, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
-use relate_core::{Error, Node, PropertyMap, Relationship, Result, Value};
+use relate_core::{Error, PropertyMap, Result, Value};
+use relate_engine_api::{GlobalCounts, KeyShape, ValueShape};
 
 use crate::snapshot::Kind;
 
-/// The flat value shapes a promoted column can carry (ADR-0534). Every
-/// other `Value` variant has no flat column shape and always stays in the
+mod batch;
+mod vector;
+pub(crate) use batch::{
+    adapt_copied_batch, max_copied_batch_rows, node_wide_batch, rel_wide_batch,
+};
+pub(in crate::codec::parquet) use vector::tune_vector_writer_properties;
+pub(super) use vector::{declared_vector_bytes, valid_dim};
+pub(crate) use vector::{VectorColumn, MAX_PROMOTED_VECTOR_ROW_BYTES};
+
+pub(crate) const MAX_VECTOR_DECODE_BATCH_BYTES: u64 =
+    (super::DECODE_BATCH_ROWS as u64) * MAX_PROMOTED_VECTOR_ROW_BYTES;
+
+use vector::VectorValues;
+
+/// The value shapes a promoted column can carry (ADR-0534, extended with
+/// fixed-size vector columns). Every other `Value` variant stays in the
 /// residual column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ColumnType {
@@ -27,90 +41,128 @@ pub(crate) enum ColumnType {
     Int,
     Float,
     Str,
+    Vector(VectorColumn),
 }
 
 impl ColumnType {
-    /// The one `Value`-to-column mapping. `None` = no flat column shape:
-    /// either a complex value (list, map, temporal, …) or `Null`, which
-    /// callers treat as absent rather than residual.
-    fn of_value(value: &Value) -> Option<Self> {
-        match value {
-            Value::Bool(_) => Some(Self::Bool),
-            Value::Int(_) => Some(Self::Int),
-            Value::Float(_) => Some(Self::Float),
-            Value::String(_) => Some(Self::Str),
-            _ => None,
+    /// The column a counted value shape names (ADR-0864): the scalar shapes
+    /// directly, a vector shape when its kind, family and dimension make a
+    /// column; `None` for the residual shape.
+    pub(crate) fn of_shape(shape: ValueShape) -> Option<Self> {
+        match shape {
+            ValueShape::Bool => Some(Self::Bool),
+            ValueShape::Int => Some(Self::Int),
+            ValueShape::Float => Some(Self::Float),
+            ValueShape::Str => Some(Self::Str),
+            ValueShape::Vector { coord, family, dim } => {
+                VectorColumn::new(coord, family, dim).map(Self::Vector)
+            }
+            ValueShape::Other => None,
         }
     }
 }
 
-/// Whether `present` out of `rows` meets the promotion share — at least
-/// half (ADR-0534). The one spelling of the threshold.
-fn promotes(present: u64, rows: u64) -> bool {
-    rows > 0 && present * 2 >= rows
+/// The share of a kind's rows a key must be present on to be promoted
+/// (ADR-0534, ADR-0864): at least one half.
+const PROMOTE_UP: (u64, u64) = (1, 2);
+
+/// The share a key the store's previous parts already promoted must stay
+/// above to keep its column (ADR-0864): at least one quarter. Below
+/// [`PROMOTE_UP`], so a key near the boundary does not flip with each
+/// checkpoint.
+const PROMOTE_DOWN: (u64, u64) = (1, 4);
+
+/// Whether `present` out of `rows` meets `share` — the one spelling of the
+/// threshold test.
+fn meets(present: u64, rows: u64, (num, den): (u64, u64)) -> bool {
+    rows > 0 && u128::from(present) * u128::from(den) >= u128::from(rows) * u128::from(num)
 }
 
-/// One key's presence and type agreement over a part's encoded rows: the
-/// three states of a key's flat type — none seen yet, one consistent
-/// type, or unpromotable (two flat types, or a non-flat value).
-#[derive(Default)]
-struct KeyStat {
-    present: u64,
-    ty: KeyTy,
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum KeyTy {
-    #[default]
-    Unseen,
-    Flat(ColumnType),
-    Mixed,
-}
-
-/// The promoted `(key, type)` columns of the rows `props_of` yields, in
-/// key order (a deterministic schema). `props_of` returns each visible
-/// row's properties by id; an id with no visible row is skipped and does
-/// not count toward the denominator.
-pub(super) fn derive_columns(
-    ids: &[i64],
-    mut props_of: impl FnMut(i64) -> Option<Arc<PropertyMap>>,
+/// The promoted `(key, type)` columns a kind's `counts` choose, most
+/// deserving first (ADR-0864): a key `previous` parts already promoted with
+/// the same type stays while it meets [`PROMOTE_DOWN`], any other key needs
+/// [`PROMOTE_UP`]; previously promoted keys come first, then the highest
+/// presence, ties by key — so the writer's column cap and vector budget cut
+/// the tail, never a stable column. A key over [`MAX_PROMOTED_KEY_BYTES`], a
+/// mixed key and a key with a residual value stay out.
+pub(crate) fn decide_columns(
+    counts: &GlobalCounts,
+    previous: &[(String, ColumnType)],
 ) -> Vec<(String, ColumnType)> {
-    let mut rows = 0u64;
-    let mut stats: BTreeMap<String, KeyStat> = BTreeMap::new();
-    for &id in ids {
-        let Some(props) = props_of(id) else {
+    let mut chosen: Vec<Chosen<'_>> = Vec::new();
+    for (key, key_counts) in &counts.keys {
+        if !promotable_key(key) {
+            continue;
+        }
+        let KeyShape::Flat(shape) = key_counts.shape() else {
             continue;
         };
-        rows += 1;
-        for (key, value) in props.iter() {
-            // Null is the column's own absent value: it neither counts
-            // toward presence nor blocks promotion of the typed rows.
-            if matches!(value, Value::Null) {
-                continue;
-            }
-            let stat = stats.entry(key.clone()).or_default();
-            stat.present += 1;
-            stat.ty = match (stat.ty, ColumnType::of_value(value)) {
-                (KeyTy::Unseen, Some(ty)) => KeyTy::Flat(ty),
-                (KeyTy::Flat(ty), Some(seen)) if ty == seen => KeyTy::Flat(ty),
-                (KeyTy::Mixed, _) | (_, None) | (KeyTy::Flat(_), Some(_)) => KeyTy::Mixed,
-            };
+        let Some(ty) = ColumnType::of_shape(shape) else {
+            continue;
+        };
+        let present = key_counts.non_null();
+        let kept = previous
+            .iter()
+            .any(|(held, held_ty)| held == key && *held_ty == ty);
+        let share = if kept { PROMOTE_DOWN } else { PROMOTE_UP };
+        if meets(present, counts.rows, share) {
+            chosen.push(Chosen {
+                kept,
+                present,
+                key,
+                ty,
+            });
         }
     }
-    stats
+    // Kept first, then most present, then key order (`keys` is sorted and
+    // the sort is stable).
+    chosen.sort_by(|a, b| b.kept.cmp(&a.kept).then(b.present.cmp(&a.present)));
+    chosen
         .into_iter()
-        .filter_map(|(key, stat)| match stat.ty {
-            // A key over the byte bound stays in the residual column: its
-            // name would repeat through the file's metadata
-            // ([`MAX_PROMOTED_KEY_BYTES`]).
-            KeyTy::Flat(ty)
-                if promotes(stat.present, rows) && key.len() <= MAX_PROMOTED_KEY_BYTES =>
-            {
-                Some((key, ty))
-            }
-            _ => None,
-        })
+        .map(|chosen| (chosen.key.clone(), chosen.ty))
         .collect()
+}
+
+/// One key [`decide_columns`] promotes, with what its order reads.
+struct Chosen<'k> {
+    /// The store's previous parts already promote it with this type.
+    kept: bool,
+    /// The rows holding a value of it.
+    present: u64,
+    key: &'k String,
+    ty: ColumnType,
+}
+
+/// The counts of the rows `props_of` yields by one fold over them — the
+/// walk route (ADR-0864) for a graph that keeps no counters. `props_of`
+/// returns each visible row's properties by id; an id with no visible row is
+/// skipped and does not count toward the denominator.
+pub(crate) fn count_rows(
+    ids: &[i64],
+    mut props_of: impl FnMut(i64) -> Option<Arc<PropertyMap>>,
+) -> GlobalCounts {
+    let mut counts = GlobalCounts::default();
+    for &id in ids {
+        if let Some(props) = props_of(id) {
+            counts.observe_row(props.iter());
+        }
+    }
+    counts
+}
+
+/// The promoted columns of the rows `props_of` yields, in key order, as a
+/// fresh store (no previous parts, no carried columns) writes them: the walk
+/// route end to end, through the column cap and vector budget.
+#[cfg(test)]
+pub(super) fn derive_columns(
+    ids: &[i64],
+    props_of: impl FnMut(i64) -> Option<Arc<PropertyMap>>,
+) -> Vec<(String, ColumnType)> {
+    merge_columns(
+        &[],
+        decide_columns(&count_rows(ids, props_of), &[]),
+        MIN_COLUMN_CAP,
+    )
 }
 
 /// Prefix every promoted column name carries, so a property key can never
@@ -119,11 +171,19 @@ pub(super) fn derive_columns(
 /// representable (ADR-0534).
 pub(super) const COLUMN_PREFIX: &str = "p_";
 
-/// The most promoted columns one part carries (ADR-0534). A part's leaf
-/// columns are its kind's reserved leaves plus at most this many plus the
-/// residual, which keeps the ADR-0086 page envelope a bounded, plannable
-/// row count; keys beyond the cap stay residual.
-pub(crate) const MAX_PROMOTED_COLUMNS: usize = 32;
+/// The fewest new promoted columns a part may take (ADR-0534): the cap the
+/// writer always had, now the floor of the derived cap
+/// ([`Kind::column_cap`](crate::snapshot::Kind)).
+pub(crate) const MIN_COLUMN_CAP: usize = 32;
+
+/// The most promoted columns any part carries (ADR-0864): the derived cap's
+/// ceiling and the reader's bound. A part's leaf columns are its kind's
+/// reserved leaves plus its promoted columns plus the residual, which keeps
+/// the ADR-0086 page envelope a bounded, plannable row count; keys beyond
+/// the cap stay residual. A part written under the old fixed cap of 32 is
+/// within it, and a part over 32 columns is refused by a reader that still
+/// holds the old bound.
+pub(crate) const COLUMN_CEILING: usize = 512;
 
 /// The most bytes a promoted column's key carries (ADR-0534). A key's
 /// bytes become the column's name and repeat in every row group's
@@ -134,52 +194,137 @@ pub(crate) const MAX_PROMOTED_COLUMNS: usize = 32;
 /// is refused on read.
 pub(crate) const MAX_PROMOTED_KEY_BYTES: usize = 64 * 1024;
 
+/// Whether `key` may name a promoted column at all: the one spelling of the
+/// [`MAX_PROMOTED_KEY_BYTES`] bound, read by the writer's decision and the
+/// reader's field check alike.
+fn promotable_key(key: &str) -> bool {
+    key.len() <= MAX_PROMOTED_KEY_BYTES
+}
+
+/// The most bytes the names of one part's promoted columns carry together
+/// (ADR-0864). The names repeat in the schema and in every row group's column
+/// metadata, so with the column cap up to 512 the per-key bound alone no
+/// longer keeps a one-row file's footer — which cannot be halved — inside the
+/// metadata bound. The total is the old worst case, 32 keys of the largest
+/// size: new promotions stop at it, carried columns are never dropped for it.
+pub(crate) const MAX_PROMOTED_KEY_TOTAL_BYTES: usize = 32 * MAX_PROMOTED_KEY_BYTES;
+
+/// The decoded in-memory bytes of `ty` on each row (0 for non-vector columns).
+fn vector_row_bytes(ty: ColumnType) -> u64 {
+    match ty {
+        ColumnType::Vector(v) => v.decoded_bytes(),
+        _ => 0,
+    }
+}
+
+/// Sum the decoded bytes per row across all promoted vector columns in `columns`.
+pub(crate) fn sum_vector_row_bytes(columns: &[(String, ColumnType)]) -> u64 {
+    columns
+        .iter()
+        .map(|(_, ty)| vector_row_bytes(*ty))
+        .fold(0u64, |acc, b| acc.saturating_add(b))
+}
+
+/// Accumulator bounding newly promoted columns to the part's `cap` and
+/// newly promoted vector bytes to [`MAX_PROMOTED_VECTOR_ROW_BYTES`] (ADR-0086,
+/// ADR-0534, ADR-0864). Carried columns are mandatory and exempt from the
+/// cap, which limits new promotions only: a store that grew past the size a
+/// cap was derived for never drops a column.
+struct PromotedColumns {
+    columns: BTreeMap<String, ColumnType>,
+    vector_row_bytes: u64,
+    /// The bytes of the column names held so far, against
+    /// [`MAX_PROMOTED_KEY_TOTAL_BYTES`].
+    key_bytes: usize,
+    cap: usize,
+}
+
+impl PromotedColumns {
+    fn from_carried(carried: &[(String, ColumnType)], cap: usize) -> Self {
+        assert!(
+            carried.len() <= COLUMN_CEILING,
+            "a carried column set over the ceiling breaks the page envelope's row bound"
+        );
+        Self {
+            columns: carried.iter().cloned().collect(),
+            vector_row_bytes: sum_vector_row_bytes(carried),
+            key_bytes: carried.iter().map(|(key, _)| key.len()).sum(),
+            cap,
+        }
+    }
+
+    fn try_insert(&mut self, key: String, ty: ColumnType) {
+        if self.columns.len() >= self.cap || self.columns.contains_key(&key) {
+            return;
+        }
+        if self.key_bytes + key.len() > MAX_PROMOTED_KEY_TOTAL_BYTES {
+            return;
+        }
+        if let ColumnType::Vector(v) = ty {
+            let Some(next) = self
+                .vector_row_bytes
+                .checked_add(v.decoded_bytes())
+                .filter(|&n| n <= MAX_PROMOTED_VECTOR_ROW_BYTES)
+            else {
+                return;
+            };
+            self.vector_row_bytes = next;
+        }
+        self.key_bytes += key.len();
+        self.columns.insert(key, ty);
+    }
+
+    fn into_vec(self) -> Vec<(String, ColumnType)> {
+        self.columns.into_iter().collect()
+    }
+}
+
 /// One part's columns: the previous parts' carried columns — a copied row
-/// keeps its values only through them — plus the keys the part's encoded
-/// rows promote and the carried set does not already hold, at most
-/// [`MAX_PROMOTED_COLUMNS`] together, in key order. A carried key meeting
-/// new values of another type keeps its column: those values take the
-/// residual column per row, the copied rows keep theirs.
-pub(super) fn merge_columns(
+/// keeps its values only through them — plus the kind's decided columns
+/// ([`decide_columns`], most deserving first) the carried set does not
+/// already hold, at most `cap` together (carried columns beyond it stay). A
+/// carried key meeting new values of another type keeps its column: those
+/// values take the residual column per row, the copied rows keep theirs.
+pub(crate) fn merge_columns(
     carried: &[(String, ColumnType)],
     derived: Vec<(String, ColumnType)>,
+    cap: usize,
 ) -> Vec<(String, ColumnType)> {
     // Carried keys are mandatory: a copied row's values live only in
     // their columns. They are all kept — the caller never merges a
-    // carried set over the cap, the invariant MAX_PROMOTED_COLUMNS exists
-    // to keep enforceable — and derived keys fill what is left, in key
-    // order.
-    assert!(
-        carried.len() <= MAX_PROMOTED_COLUMNS,
-        "a carried column set over the cap breaks the page envelope's row bound"
-    );
-    let held: BTreeSet<&str> = carried.iter().map(|(key, _)| key.as_str()).collect();
-    let mut merged: Vec<(String, ColumnType)> = carried.to_vec();
+    // carried set over the column ceiling, the invariant COLUMN_CEILING
+    // exists to keep enforceable (ADR-0086) — and derived keys fill what is
+    // left within the column and vector row budget, in the order given.
+    let mut promoted = PromotedColumns::from_carried(carried, cap);
     for (key, ty) in derived {
-        if merged.len() < MAX_PROMOTED_COLUMNS && !held.contains(key.as_str()) {
-            merged.push((key, ty));
-        }
+        promoted.try_insert(key, ty);
     }
-    merged.sort_by(|a, b| a.0.cmp(&b.0));
-    merged
+    promoted.into_vec()
 }
 
 impl ColumnType {
-    /// The Arrow type this column is written as.
-    fn data_type(self) -> DataType {
+    /// The Arrow `Field` this column is written as (nullable, with vector
+    /// metadata where `self` is [`Self::Vector`]).
+    fn field(self, name: String) -> Field {
         match self {
-            Self::Bool => DataType::Boolean,
-            Self::Int => DataType::Int64,
-            Self::Float => DataType::Float64,
-            Self::Str => DataType::Utf8,
+            Self::Bool => Field::new(name, DataType::Boolean, true),
+            Self::Int => Field::new(name, DataType::Int64, true),
+            Self::Float => Field::new(name, DataType::Float64, true),
+            Self::Str => Field::new(name, DataType::Utf8, true),
+            Self::Vector(v) => v.field(name),
         }
     }
 
-    /// The inverse of [`Self::data_type`]: the flat type a column of
-    /// `data_type` carries, `None` for anything that is not a promoted
-    /// column shape.
-    fn of_data_type(data_type: &DataType) -> Option<Self> {
-        match data_type {
+    /// The inverse of [`Self::field`]: the promoted column type a `field`
+    /// carries, `None` for anything that is not a promoted column shape.
+    fn of_field(field: &Field) -> Option<Self> {
+        if let Some(vec_col) = VectorColumn::of_field(field) {
+            return Some(Self::Vector(vec_col));
+        }
+        if !field.metadata().is_empty() {
+            return None;
+        }
+        match field.data_type() {
             DataType::Boolean => Some(Self::Bool),
             DataType::Int64 => Some(Self::Int),
             DataType::Float64 => Some(Self::Float),
@@ -187,6 +332,16 @@ impl ColumnType {
             _ => None,
         }
     }
+}
+
+/// Helper extracting a promoted column's property key and type from an Arrow `Field`.
+fn promoted_field(field: &Field) -> Option<(&str, ColumnType)> {
+    let key = field.name().strip_prefix(COLUMN_PREFIX)?;
+    if !promotable_key(key) {
+        return None;
+    }
+    let ty = ColumnType::of_field(field)?;
+    Some((key, ty))
 }
 
 /// The wide schema of one part: the kind's fixed columns, the promoted
@@ -211,11 +366,7 @@ pub(super) fn wide_schema(kind: Kind, columns: &[(String, ColumnType)]) -> Arc<S
         ],
     };
     for (key, ty) in columns {
-        fields.push(Field::new(
-            format!("{COLUMN_PREFIX}{key}"),
-            ty.data_type(),
-            true,
-        ));
+        fields.push(ty.field(format!("{COLUMN_PREFIX}{key}")));
     }
     fields.push(Field::new("properties", DataType::Utf8, true));
     Arc::new(Schema::new(fields))
@@ -257,156 +408,34 @@ pub(super) fn recover_columns(kind: Kind, schema: &Schema) -> Option<Vec<(String
     if residual[0] != *residual_of {
         return None;
     }
-    // The writer's bounds, held on read too (ADR-0086): a part over
-    // either is malformed, never a wider one to admit.
-    if middle.len() > MAX_PROMOTED_COLUMNS {
+    // The writer's bounds, held on read too (ADR-0086): a part declaring
+    // columns over COLUMN_CEILING or keys over MAX_PROMOTED_KEY_BYTES
+    // is malformed (never a valid shard to admit), bounding decoded child
+    // allocations ahead of Arrow's page and batch readers.
+    if middle.len() > COLUMN_CEILING {
         return None;
     }
     let mut columns: Vec<(String, ColumnType)> = Vec::with_capacity(middle.len());
     let mut seen = BTreeSet::new();
     for field in middle {
-        // An empty key is representable — its column is the bare prefix —
-        // because `SET n += $map` can set one and the checkpoint must
-        // re-open.
-        let key = field.name().strip_prefix(COLUMN_PREFIX)?;
-        if key.len() > MAX_PROMOTED_KEY_BYTES {
-            return None;
-        }
+        let (key, ty) = promoted_field(field)?;
         if !seen.insert(key.to_string()) {
             return None;
         }
-        let ty = ColumnType::of_data_type(field.data_type())?;
         columns.push((key.to_string(), ty));
     }
     Some(columns)
 }
 
-/// Adapt a copied batch into the target part's schema (ADR-0534): a
-/// column the source holds by name carries its rows over — a copied row
-/// keeps its values, its promoted columns and its residual text alike —
-/// and a target column the source lacks arrives null, the
-/// carried-forward slots of rows the source part never held. A same-named
-/// column of another type, or a source column the target lacks, is a
-/// typed refusal: the copy path re-reads a value, never re-derives it.
-pub(super) fn adapt_copied_batch(batch: &RecordBatch, schema: &Schema) -> Result<RecordBatch> {
-    let mut columns = Vec::with_capacity(schema.fields().len());
-    for field in schema.fields() {
-        let column = match batch.column_by_name(field.name()) {
-            Some(column) if column.data_type() == field.data_type() => Arc::clone(column),
-            // Only a promoted column may be absent from the source — the
-            // carried-forward slots of rows the source part never held; a
-            // missing reserved or residual column would null the row's
-            // identity or its unpromoted values, and is the same typed
-            // refusal as a type mismatch (`ShardRules::open` keeps it
-            // unreachable for a valid part).
-            None if field.name().strip_prefix(COLUMN_PREFIX).is_some() => {
-                arrow::array::new_null_array(field.data_type(), batch.num_rows())
-            }
-            _ => {
-                return Err(Error::storage(format!(
-                    "copied column {} does not match the part's column",
-                    field.name()
-                )))
-            }
-        };
-        columns.push(column);
-    }
-    // A source column the part's schema lacks has nowhere to carry over —
-    // its values live only in that column — so the copy refuses it instead
-    // of dropping it: in the wide path the carried set covers every copy
-    // source, and a legacy target holds no promoted columns at all.
-    if let Some(stray) = batch
-        .schema()
+/// Decoded row bytes across all promoted vector columns in `target` absent from `source`.
+pub(crate) fn missing_promoted_vector_row_bytes(source: &Schema, target: &Schema) -> u64 {
+    target
         .fields()
         .iter()
-        .find(|field| schema.field_with_name(field.name()).is_err())
-    {
-        return Err(Error::storage(format!(
-            "copied column {} is not in the part's column set",
-            stray.name()
-        )));
-    }
-    RecordBatch::try_new(Arc::new(schema.clone()), columns)
-        .map_err(|e| Error::storage(e.to_string()))
-}
-
-/// One promoted column's builder: the append-and-finish half of the
-/// `ColumnType` mapping, so the write path never matches on the type twice.
-enum ColumnBuilder {
-    Bool(BooleanBuilder),
-    Int(Int64Builder),
-    Float(Float64Builder),
-    Str(StringBuilder),
-}
-
-impl ColumnBuilder {
-    fn new(ty: ColumnType, rows: usize) -> Self {
-        match ty {
-            ColumnType::Bool => Self::Bool(BooleanBuilder::with_capacity(rows)),
-            ColumnType::Int => Self::Int(Int64Builder::with_capacity(rows)),
-            ColumnType::Float => Self::Float(Float64Builder::with_capacity(rows)),
-            ColumnType::Str => Self::Str(StringBuilder::with_capacity(rows, rows * 16)),
-        }
-    }
-
-    /// A null slot for the row, the one spelling of the four-arm null
-    /// append.
-    fn append_null(&mut self) {
-        match self {
-            Self::Bool(b) => b.append_null(),
-            Self::Int(b) => b.append_null(),
-            Self::Float(b) => b.append_null(),
-            Self::Str(b) => b.append_null(),
-        }
-    }
-
-    /// Append `value`'s slot for a row and report whether the column
-    /// carries the key: a null for an absent (or null) property, the
-    /// value itself when it matches the column's type, and — a value of
-    /// another shape — a null slot with the value left for the residual
-    /// column. A carried column can meet new data of another type
-    /// (ADR-0534); the residual column is where such a value belongs,
-    /// never a coercion.
-    fn append(&mut self, value: Option<&Value>) -> bool {
-        let Some(value) = value.filter(|value| !matches!(value, Value::Null)) else {
-            self.append_null();
-            return true;
-        };
-        let carried = match (&mut *self, value) {
-            (Self::Bool(b), Value::Bool(v)) => {
-                b.append_value(*v);
-                true
-            }
-            (Self::Int(b), Value::Int(v)) => {
-                b.append_value(*v);
-                true
-            }
-            (Self::Float(b), Value::Float(v)) => {
-                b.append_value(*v);
-                true
-            }
-            (Self::Str(b), Value::String(v)) => {
-                b.append_value(v.as_ref());
-                true
-            }
-            // Not the column's type: the value takes the residual column.
-            _ => false,
-        };
-        if !carried {
-            // Not the column's type: the value takes the residual column.
-            self.append_null();
-        }
-        carried
-    }
-
-    fn finish(self) -> ArrayRef {
-        match self {
-            Self::Bool(mut b) => Arc::new(b.finish()),
-            Self::Int(mut b) => Arc::new(b.finish()),
-            Self::Float(mut b) => Arc::new(b.finish()),
-            Self::Str(mut b) => Arc::new(b.finish()),
-        }
-    }
+        .filter(|field| source.index_of(field.name()).is_err())
+        .filter_map(|field| promoted_field(field))
+        .map(|(_, ty)| vector_row_bytes(ty))
+        .fold(0u64, |acc, b| acc.saturating_add(b))
 }
 
 /// One promoted column's decoded values (ADR-0534): the read-side half of
@@ -418,6 +447,7 @@ pub(super) enum ColumnValues<'a> {
     Int(&'a Int64Array),
     Float(&'a Float64Array),
     Str(&'a StringArray),
+    Vector(VectorValues<'a>),
 }
 
 impl<'a> ColumnValues<'a> {
@@ -430,16 +460,20 @@ impl<'a> ColumnValues<'a> {
             ColumnType::Int => Self::Int(column.as_any().downcast_ref().ok_or_else(wrong)?),
             ColumnType::Float => Self::Float(column.as_any().downcast_ref().ok_or_else(wrong)?),
             ColumnType::Str => Self::Str(column.as_any().downcast_ref().ok_or_else(wrong)?),
+            ColumnType::Vector(v) => Self::Vector(VectorValues::column(batch, index, v)?),
         })
     }
 
-    /// Row `i`'s value, or `None` for its null slot.
-    pub(super) fn value(&self, i: usize) -> Option<Value> {
+    /// Row `i`'s value, or `None` for its null slot. Fallible because a
+    /// promoted vector column validates every decoded coordinate against
+    /// [`Value::try_vector`] (rejecting crafted non-finite floats).
+    pub(super) fn value(&self, i: usize) -> Result<Option<Value>> {
         match self {
-            Self::Bool(a) => (!a.is_null(i)).then(|| Value::Bool(a.value(i))),
-            Self::Int(a) => (!a.is_null(i)).then(|| Value::Int(a.value(i))),
-            Self::Float(a) => (!a.is_null(i)).then(|| Value::Float(a.value(i))),
-            Self::Str(a) => (!a.is_null(i)).then(|| Value::String(a.value(i).into())),
+            Self::Bool(a) => Ok((!a.is_null(i)).then(|| Value::Bool(a.value(i)))),
+            Self::Int(a) => Ok((!a.is_null(i)).then(|| Value::Int(a.value(i)))),
+            Self::Float(a) => Ok((!a.is_null(i)).then(|| Value::Float(a.value(i)))),
+            Self::Str(a) => Ok((!a.is_null(i)).then(|| Value::String(a.value(i).into()))),
+            Self::Vector(v) => v.value(i),
         }
     }
 
@@ -451,14 +485,17 @@ impl<'a> ColumnValues<'a> {
             Self::Int(a) => !a.is_null(i),
             Self::Float(a) => !a.is_null(i),
             Self::Str(a) => !a.is_null(i),
+            Self::Vector(v) => v.carries(i),
         }
     }
 
     /// Row `i`'s decoded value bytes, for the ADR-0086 row envelope: the
-    /// flat shapes are fixed-width beside `Str`, which carries its text.
+    /// flat shapes are fixed-width beside `Str`, which carries its text,
+    /// and `Vector`, which carries its packed coordinate slice.
     pub(super) fn bytes(&self, i: usize) -> u64 {
         match self {
             Self::Str(a) if !a.is_null(i) => a.value(i).len() as u64,
+            Self::Vector(v) => v.row_bytes(),
             Self::Str(_) | Self::Bool(_) | Self::Int(_) | Self::Float(_) => 8,
         }
     }
@@ -473,151 +510,14 @@ pub(super) fn overlay_values(
     properties: &mut BTreeMap<String, Value>,
     columns: &[(String, ColumnType)],
     i: usize,
-) {
-    for (j, (key, _)) in columns.iter().enumerate() {
-        if let Some(value) = values[j].value(i) {
+) -> Result<()> {
+    debug_assert_eq!(columns.len(), values.len());
+    for ((key, _), val) in columns.iter().zip(values) {
+        if let Some(value) = val.value(i)? {
             properties.insert(key.clone(), value);
         }
     }
-}
-
-/// The residual tagged-JSON text of one row: the row's properties minus
-/// the keys its columns speak for — `placed` holds a column's key when the
-/// column took the value, held it null, or the row does not hold the key
-/// at all — in the same representation the legacy column holds
-/// (ADR-0534). `None` when nothing is left, which is the common case: no
-/// per-row map, no per-row serialization.
-fn residual_json(props: &PropertyMap, placed: &[&str]) -> Result<Option<String>> {
-    // The legacy shape — no column took a value — is the whole map,
-    // serialized exactly as the legacy encoder did, bytes included, and
-    // without copying it per row.
-    if placed.is_empty() {
-        return serde_json::to_string(props)
-            .map(Some)
-            .map_err(|e| Error::storage(e.to_string()));
-    }
-    // One pass: the keys the row's columns speak for leave, everything
-    // else stays, in the legacy column's representation. `None` — no
-    // per-row map, no serialization — when a column took a value and
-    // nothing is left.
-    let mut rest = PropertyMap::new();
-    for (key, value) in props.iter() {
-        if !placed.contains(&key.as_str()) {
-            rest.insert(key.clone(), value.clone());
-        }
-    }
-    if rest.is_empty() {
-        return Ok(None);
-    }
-    serde_json::to_string(&rest)
-        .map(Some)
-        .map_err(|e| Error::storage(e.to_string()))
-}
-
-/// The label-list builder both kinds share: one row per node, its labels
-/// in stored order.
-fn labels_column(nodes: &[Node]) -> ArrayRef {
-    let mut list = ListBuilder::new(StringBuilder::new());
-    for node in nodes {
-        for label in node.labels.iter() {
-            list.values().append_value(label);
-        }
-        list.append(true);
-    }
-    Arc::new(list.finish())
-}
-
-/// The shared row loop of the wide batch builders (ADR-0534): one
-/// builder per column, each row's value into its column or — a value of
-/// another shape — the residual text, and the residual column itself.
-fn place_columns<'p>(
-    columns: &[(String, ColumnType)],
-    rows: impl ExactSizeIterator<Item = &'p PropertyMap>,
-) -> Result<(Vec<ColumnBuilder>, Vec<Option<String>>)> {
-    let mut builders: Vec<ColumnBuilder> = columns
-        .iter()
-        .map(|(_, ty)| ColumnBuilder::new(*ty, rows.len()))
-        .collect();
-    let mut residual = Vec::with_capacity(rows.len());
-    // One reusable buffer for every row's placed keys — at most the column
-    // cap of them, where a linear scan beats building a set per row.
-    let mut placed = Vec::with_capacity(columns.len());
-    for props in rows {
-        // A value the row's column cannot carry — a carried column meeting
-        // new data of another type — stays in the residual text, its slot
-        // null; the key is `placed` only when the column took the value.
-        placed.clear();
-        for ((key, _), builder) in columns.iter().zip(builders.iter_mut()) {
-            if builder.append(props.get(key)) {
-                placed.push(key.as_str());
-            }
-        }
-        residual.push(residual_json(props, &placed)?);
-    }
-    Ok((builders, residual))
-}
-
-/// One node row group's batch under `columns` (ADR-0534): the reserved
-/// head, the placed columns, the residual tail.
-pub(super) fn node_wide_batch(
-    columns: &[(String, ColumnType)],
-    nodes: &[Node],
-) -> Result<RecordBatch> {
-    wide_batch(
-        Kind::Node,
-        columns,
-        vec![
-            Arc::new(Int64Array::from(
-                nodes.iter().map(|n| n.id).collect::<Vec<_>>(),
-            )),
-            labels_column(nodes),
-        ],
-        nodes.iter().map(|node| node.properties.as_ref()),
-    )
-}
-
-/// One relationship row group's batch under `columns` (ADR-0534).
-pub(super) fn rel_wide_batch(
-    columns: &[(String, ColumnType)],
-    rels: &[Relationship],
-) -> Result<RecordBatch> {
-    wide_batch(
-        Kind::Rel,
-        columns,
-        vec![
-            Arc::new(Int64Array::from(
-                rels.iter().map(|r| r.id).collect::<Vec<_>>(),
-            )),
-            Arc::new(Int64Array::from(
-                rels.iter().map(|r| r.start).collect::<Vec<_>>(),
-            )),
-            Arc::new(Int64Array::from(
-                rels.iter().map(|r| r.end).collect::<Vec<_>>(),
-            )),
-            Arc::new(StringArray::from(
-                rels.iter().map(|r| r.rel_type.as_str()).collect::<Vec<_>>(),
-            )),
-        ],
-        rels.iter().map(|rel| rel.properties.as_ref()),
-    )
-}
-
-/// The shared tail of the wide batch builders (ADR-0534): each row's
-/// values placed under `columns` beside the kind's reserved `head`
-/// arrays, the residual text column last, one batch under the kind's
-/// wide schema.
-fn wide_batch<'p>(
-    kind: Kind,
-    columns: &[(String, ColumnType)],
-    head: Vec<ArrayRef>,
-    rows: impl ExactSizeIterator<Item = &'p PropertyMap>,
-) -> Result<RecordBatch> {
-    let (builders, residual) = place_columns(columns, rows)?;
-    let mut arrays = head;
-    arrays.extend(builders.into_iter().map(ColumnBuilder::finish));
-    arrays.push(Arc::new(StringArray::from(residual)));
-    RecordBatch::try_new(wide_schema(kind, columns), arrays)
-        .map_err(|e| Error::storage(e.to_string()))
+    Ok(())
 }
 
 #[cfg(test)]

@@ -44,7 +44,12 @@ export LC_ALL=C.UTF-8
 #   - the tarball is the ADR-0431 §2 artifact; its extension.json
 #     must name the same name/version the tag carries, and its
 #     protocol string (the MCP revision, ADR-0447) becomes the index
-#     row's `protocol` — all assets of one release must agree.
+#     row's `protocol` — all assets of one release must agree. Its
+#     optional boolean `hidden` (the manifest's own flag, default
+#     false when the key is absent) becomes the package row's
+#     `hidden` — all assets of one release must agree, a `hidden`
+#     that is not a boolean aborts the publish, and the row takes
+#     the newest published version's value.
 #
 # Run this AFTER the extension release's assets are complete (the
 # workflow chains it from create-release with `needs`).
@@ -159,7 +164,7 @@ while IFS= read -r tag; do
   fi
 
   : > "${TMP_DIR}/asset-rows.jsonl"
-  manifest_protocol=""
+  : > "${TMP_DIR}/manifest-rows.jsonl"
   while IFS= read -r asset; do
     [ -n "$asset" ] || continue
     # The channel's own index files ride the extension release as assets
@@ -197,16 +202,17 @@ while IFS= read -r tag; do
       echo "::error::asset '${asset}' on release '${tag}' does not carry a readable extension.json; refusing to publish extensions.json"
       exit 1
     fi
-    # One read of the three fields the index needs from the manifest,
+    # One read of the four fields the index needs from the manifest,
     # fail-closed on any shape but the package manifest's (a name, a
-    # version and a protocol string): the convention names carry no
-    # spaces, so the single line round-trips.
-    if ! manifest_fields="$(jq -r 'if ((.name | type) == "string") and ((.version | type) == "string") and ((.protocol | type) == "string") then "\(.name) \(.version) \(.protocol)" else empty end' <<<"$manifest")" \
+    # version and a protocol string, and a `hidden` that is a boolean
+    # or absent — absent is the schema's default, false): the
+    # convention names carry no spaces, so the single line round-trips.
+    if ! manifest_fields="$(jq -r 'if ((.name | type) == "string") and ((.version | type) == "string") and ((.protocol | type) == "string") and ((if has("hidden") then .hidden else false end) | type) == "boolean" then "\(.name) \(.version) \(.protocol) \(if has("hidden") then .hidden else false end)" else empty end' <<<"$manifest")" \
       || [ -z "${manifest_fields}" ]; then
-      echo "::error::asset '${asset}' on release '${tag}' carries a manifest that is not the package manifest shape (name, version, protocol); refusing to publish extensions.json"
+      echo "::error::asset '${asset}' on release '${tag}' carries a manifest that is not the package manifest shape (name, version, protocol strings; hidden a boolean when present); refusing to publish extensions.json"
       exit 1
     fi
-    read -r m_name m_version m_protocol <<<"${manifest_fields}"
+    read -r m_name m_version m_protocol m_hidden <<<"${manifest_fields}"
     if [ "$m_name" != "$pkg_name" ] || [ "$m_version" != "$pkg_version" ]; then
       echo "::error::asset '${asset}' on release '${tag}' carries a manifest naming '${m_name}' ${m_version}, not the release's '${pkg_name}' ${pkg_version}; refusing to publish extensions.json"
       exit 1
@@ -215,11 +221,8 @@ while IFS= read -r tag; do
       echo "::error::asset '${asset}' on release '${tag}' carries a manifest whose protocol is empty; refusing to publish extensions.json"
       exit 1
     fi
-    if [ -n "$manifest_protocol" ] && [ "$m_protocol" != "$manifest_protocol" ]; then
-      echo "::error::the assets of release '${tag}' disagree on the manifest protocol (${manifest_protocol} vs ${m_protocol}); refusing to publish extensions.json"
-      exit 1
-    fi
-    manifest_protocol="$m_protocol"
+    jq -c -n --arg protocol "$m_protocol" --argjson hidden "$m_hidden" \
+      '{protocol: $protocol, hidden: $hidden}' >> "${TMP_DIR}/manifest-rows.jsonl"
 
     jq -c -n \
       --arg os "$a_os" \
@@ -231,12 +234,27 @@ while IFS= read -r tag; do
       >> "${TMP_DIR}/asset-rows.jsonl"
   done < "${TMP_DIR}/assets.txt"
 
+  if [ ! -s "${TMP_DIR}/asset-rows.jsonl" ]; then
+    echo "::error::release '${tag}' carries no platform tarball (only the channel's own index files); refusing to publish extensions.json"
+    exit 1
+  fi
+  # Every asset of one release must agree on each manifest field the
+  # row carries: one assertion over the per-asset rows, so the agreed
+  # value is read from the rows, never held in a sentinel variable.
+  for field in protocol hidden; do
+    distinct="$(jq -s --arg f "$field" '[.[][$f]] | unique | length' "${TMP_DIR}/manifest-rows.jsonl")"
+    if [ "$distinct" -ne 1 ]; then
+      values="$(jq -s -r --arg f "$field" '[.[][$f]] | unique | map(tostring) | join(" vs ")' "${TMP_DIR}/manifest-rows.jsonl")"
+      echo "::error::the assets of release '${tag}' disagree on the manifest ${field} (${values}); refusing to publish extensions.json"
+      exit 1
+    fi
+  done
   jq -c -n \
     --arg name "$pkg_name" \
     --arg version "$pkg_version" \
-    --arg protocol "$manifest_protocol" \
+    --slurpfile manifests "${TMP_DIR}/manifest-rows.jsonl" \
     --slurpfile assets "${TMP_DIR}/asset-rows.jsonl" \
-    '{name: $name, version: $version, protocol: $protocol, assets: $assets}' \
+    '{name: $name, version: $version, protocol: $manifests[0].protocol, hidden: $manifests[0].hidden, assets: $assets}' \
     >> "${TMP_DIR}/package-releases.jsonl"
 done < "${TMP_DIR}/published-tags.txt"
 
@@ -244,8 +262,8 @@ done < "${TMP_DIR}/published-tags.txt"
 # Packages sorted by name; versions newest first (the publisher
 # contract the default install relies on: versions[0] is the
 # newest); assets in the platform table's order. `hidden` is
-# spelled explicitly (the schema's default, one policy for every
-# generated row).
+# spelled explicitly on every row: the newest version's manifest
+# value (step 2 read it, the schema's default false when absent).
 jq -n \
   --arg generated_at "${generated_at}" \
   --slurpfile releases "${TMP_DIR}/package-releases.jsonl" \
@@ -256,19 +274,21 @@ jq -n \
       [$releases[]]
       | sort_by(.name)
       | group_by(.name)
-      | map({
-          name: .[0].name,
-          hidden: false,
-          versions: (
-            sort_by(.version | split(".") | map(tonumber))
-            | reverse
-            | map({
-                version: .version,
-                protocol: .protocol,
-                assets: (.assets | sort_by(.os, .arch))
-              })
-          )
-        })
+      | map(
+          sort_by(.version | split(".") | map(tonumber)) as $ascending
+          | {
+              name: .[0].name,
+              hidden: ($ascending | last | .hidden),
+              versions: (
+                $ascending
+                | reverse
+                | map({
+                    version: .version,
+                    protocol: .protocol,
+                    assets: (.assets | sort_by(.os, .arch))
+                  })
+              )
+            })
     )
   }' > "${TMP_DIR}/extensions.json"
 
@@ -281,6 +301,7 @@ jq -n \
 if ! jq -e '
   all(.packages[];
       (.name | test("^[a-z0-9][a-z0-9-]*$"))
+      and (.hidden | type) == "boolean"
       and (.versions | length >= 1)
       and all(.versions[];
           (.protocol | type) == "string"

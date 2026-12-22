@@ -1,0 +1,113 @@
+name: Unchecked invariants
+
+# The weekly test lane for the switchable invariant checks (ADR-0983
+# section 8, docs/testing/invariant-checks.md): build the tests with the
+# checks compiled out, run them under a per-test timeout, and compare the
+# failing set with the committed by-design list
+# (scripts/unchecked-invariants-expected-failures.txt). A failure outside
+# the list is reliance on a check, a listed test that stops failing breaks
+# the shrink-only list, a timeout is a check acting as a loop bound.
+#
+# Weekly and on dispatch, never per PR, never a merge gate: a cold build in
+# its own target directory, outside every shared cache key (the cache step
+# is off, so it neither restores nor saves one). The whole recipe is
+# scripts/unchecked-invariants-lane.sh; run it locally the same way.
+# Manual dispatch runs it on any ref: `gh workflow run unchecked-invariants.yml --ref <branch>`.
+on:
+  schedule:
+    # Sundays 02:20 UTC.
+    - cron: "20 2 * * 0"
+  workflow_dispatch:
+
+concurrency:
+  group: unchecked-invariants-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DO_NOT_TRACK: "1"
+  # The pinned cargo-nextest release is fetched through the API with the
+  # job token (scripts/install-nextest.sh).
+  GITHUB_TOKEN: ${{ github.token }}
+
+jobs:
+  unchecked:
+    name: Tests with the invariant checks switched off
+    runs-on: linux-4-core-x86
+    # Checkout and the nextest release download are the only token uses.
+    permissions:
+      contents: read
+    # Measured on this runner from main: run 50938923753 took 24 min wall
+    # and run 50954065436 22.6 min (tests ~430-450 s of it), so 45 min is
+    # ~1.9x the slower run. The script's own budgets (2400 s per build
+    # step, 1500 s of tests) bound each phase, so a hang surfaces as a
+    # named failure first.
+    timeout-minutes: 45
+    steps:
+      - name: Patch CVE-2026-111943 (eMudhra CA compromise)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --only-upgrade -y ca-certificates
+          sudo update-ca-certificates --fresh
+          # Post-condition (remediation assurance): the compromised root
+          # must be absent from the rebuilt store -- an on-path attacker
+          # replaying validly-signed metadata could otherwise make the
+          # upgrade a silent no-op behind a green check. A fixed runner
+          # image satisfies this too, so it never false-fails the lane.
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
+            echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
+            exit 1
+          fi
+          dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # cache: false is the point: the unchecked build is cold and in its own
+      # target directory, so it can never poison the per-PR keys.
+      - uses: ./.github/actions/setup-rust-ci
+        with:
+          free-disk: "false"
+          cache: "false"
+
+      - name: Install cargo-nextest
+        run: bash scripts/install-nextest.sh
+
+      # Default build (witness control), unchecked build, witness assertion,
+      # test run, outcome diff: one script, one exit status.
+      - name: Build, run and diff the unchecked tests
+        # Explicit shell: it adds pipefail, so tee cannot swallow the lane's
+        # exit status.
+        shell: bash
+        run: bash scripts/unchecked-invariants-lane.sh 2>&1 | tee unchecked-lane.log
+
+      - name: Report (step summary)
+        if: always()
+        run: |
+          if [ -f unchecked-lane.log ]; then
+            {
+              echo '### Unchecked invariants lane'
+              echo '```'
+              sed -n '/^== outcome diff/,$p' unchecked-lane.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::no lane log to report"
+          fi
+
+      - name: Upload the JUnit file and the lane log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: unchecked-invariants
+          path: |
+            unchecked-lane.log
+            target/nextest/unchecked/junit.xml
+            target/unchecked-invariants/nextest/unchecked/junit.xml
+          if-no-files-found: warn

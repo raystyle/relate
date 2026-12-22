@@ -16,8 +16,19 @@
 //! executor's catalog-row construction, which is what bare-`SHOW` result
 //! column order exposes.
 
+use relate_model::HasSpan;
 use relate_names::SmallName;
 use relate_parser::{Clause, Expr, PageStage, YieldList, YieldMode};
+
+/// One column table followed by another: the merge every `full_*_columns()`
+/// builder delegates to.
+fn merged_columns(first: &[&str], second: &[&str]) -> Vec<String> {
+    first
+        .iter()
+        .chain(second.iter())
+        .map(|s| s.to_string())
+        .collect()
+}
 
 /// `SHOW FUNCTIONS`'s default (bare, no-`YIELD`) columns -- CIP-157
 /// `show-functions-deprecatedby.feature` [7]/[9] confirm bare `SHOW
@@ -44,11 +55,7 @@ pub const NON_DEFAULT_FUNCTION_COLUMNS: &[&str] = &[
 ];
 
 pub fn full_function_columns() -> Vec<String> {
-    DEFAULT_FUNCTION_COLUMNS
-        .iter()
-        .chain(NON_DEFAULT_FUNCTION_COLUMNS.iter())
-        .map(|s| s.to_string())
-        .collect()
+    merged_columns(DEFAULT_FUNCTION_COLUMNS, NON_DEFAULT_FUNCTION_COLUMNS)
 }
 
 /// `SHOW CONSTRAINTS`'s default (bare, no-`YIELD`) columns -- CIP-46's
@@ -77,11 +84,7 @@ pub const NON_DEFAULT_CONSTRAINT_COLUMNS: &[&str] =
     &["classification", "options", "createStatement"];
 
 pub fn full_constraint_columns() -> Vec<String> {
-    DEFAULT_CONSTRAINT_COLUMNS
-        .iter()
-        .chain(NON_DEFAULT_CONSTRAINT_COLUMNS.iter())
-        .map(|s| s.to_string())
-        .collect()
+    merged_columns(DEFAULT_CONSTRAINT_COLUMNS, NON_DEFAULT_CONSTRAINT_COLUMNS)
 }
 
 /// `SHOW INDEXES`'s default (bare, no-`YIELD`) columns -- CIP-46's
@@ -118,11 +121,7 @@ pub const NON_DEFAULT_INDEX_COLUMNS: &[&str] = &[
 ];
 
 pub fn full_index_columns() -> Vec<String> {
-    DEFAULT_INDEX_COLUMNS
-        .iter()
-        .chain(NON_DEFAULT_INDEX_COLUMNS.iter())
-        .map(|s| s.to_string())
-        .collect()
+    merged_columns(DEFAULT_INDEX_COLUMNS, NON_DEFAULT_INDEX_COLUMNS)
 }
 
 /// `SHOW DATABASES`'s columns that are visible to a bare (no-`YIELD`)
@@ -146,24 +145,31 @@ pub const DEFAULT_DATABASE_COLUMNS: &[&str] = &[
 ];
 
 /// CIP-42's four new columns, all documented `Default column = n` -- only
-/// reachable via an explicit `YIELD`/`YIELD *`, never a bare clause (CIP-42
-/// show-databases-new-columns.feature S13). CIP-170 adds a fifth,
+/// reachable via an explicit `YIELD`/`YIELD *`, never a bare clause
+/// (show-databases-new-columns.feature). CIP-170 adds a fifth,
 /// `defaultLanguage` ("The defaultLanguage column is not shown by
-/// default", 03/[1]), which belongs in the same non-default bucket.
+/// default", 03/[1]), which belongs in the same non-default bucket. Neo4j's
+/// verbose set adds the two id columns (`databaseID`, `serverID`) and the
+/// polled status columns (`lastCommittedTxn`, `replicationLag`, and the
+/// primaries/secondaries counts), all `YIELD`-only as well.
 pub const NON_DEFAULT_DATABASE_COLUMNS: &[&str] = &[
+    "databaseID",
+    "serverID",
     "creationTime",
     "lastStartTime",
     "lastStopTime",
     "store",
+    "lastCommittedTxn",
+    "replicationLag",
+    "currentPrimariesCount",
+    "currentSecondariesCount",
+    "requestedPrimariesCount",
+    "requestedSecondariesCount",
     "defaultLanguage",
 ];
 
 pub fn full_database_columns() -> Vec<String> {
-    DEFAULT_DATABASE_COLUMNS
-        .iter()
-        .chain(NON_DEFAULT_DATABASE_COLUMNS.iter())
-        .map(|s| s.to_string())
-        .collect()
+    merged_columns(DEFAULT_DATABASE_COLUMNS, NON_DEFAULT_DATABASE_COLUMNS)
 }
 
 /// `SHOW PROCEDURES`'s default (bare, no-`YIELD`) columns -- CIP-157
@@ -190,11 +196,7 @@ pub const NON_DEFAULT_PROCEDURE_COLUMNS: &[&str] = &[
 ];
 
 pub fn full_procedure_columns() -> Vec<String> {
-    DEFAULT_PROCEDURE_COLUMNS
-        .iter()
-        .chain(NON_DEFAULT_PROCEDURE_COLUMNS.iter())
-        .map(|s| s.to_string())
-        .collect()
+    merged_columns(DEFAULT_PROCEDURE_COLUMNS, NON_DEFAULT_PROCEDURE_COLUMNS)
 }
 
 /// `SHOW SETTINGS`'s default (bare, no-`YIELD`) columns: live Neo4j
@@ -214,11 +216,7 @@ pub const NON_DEFAULT_SETTING_COLUMNS: &[&str] = &[
 ];
 
 pub fn full_setting_columns() -> Vec<String> {
-    DEFAULT_SETTING_COLUMNS
-        .iter()
-        .chain(NON_DEFAULT_SETTING_COLUMNS.iter())
-        .map(|s| s.to_string())
-        .collect()
+    merged_columns(DEFAULT_SETTING_COLUMNS, NON_DEFAULT_SETTING_COLUMNS)
 }
 
 /// `SHOW GRAPH TYPE <name>`: a fixed `name`/`body` column pair (CIP-180; no
@@ -227,13 +225,72 @@ pub fn full_setting_columns() -> Vec<String> {
 pub const GRAPH_TYPE_COLUMNS: &[&str] = &["name", "body"];
 
 /// `SHOW CURRENT GRAPH TYPE`'s columns: a fixed single `specification`
-/// column (CIP-184), or -- under CIP-257's `AS GRAPH` extension -- the
+/// column (CIP-184), or -- under the `AS GRAPH` extension -- the
 /// fixed `nodes`/`relationships` pair instead.
 pub const CURRENT_GRAPH_TYPE_COLUMNS: &[&str] = &["specification"];
 pub const CURRENT_GRAPH_TYPE_AS_GRAPH_COLUMNS: &[&str] = &["nodes", "relationships"];
 
-/// `SHOW TRANSACTION[S]`'s columns (no default-vs-full split).
-pub const DEFAULT_TRANSACTION_COLUMNS: &[&str] = &["transactionId", "currentQuery", "database"];
+/// `SHOW TRANSACTION[S]`'s default columns: the seven a bare `SHOW
+/// TRANSACTIONS` renders (a `YIELD *` row carries all forty, see
+/// [`full_transaction_columns`]).
+pub const DEFAULT_TRANSACTION_COLUMNS: &[&str] = &[
+    "transactionId",
+    "currentQuery",
+    "database",
+    "username",
+    "status",
+    "connectionId",
+    "clientAddress",
+];
+
+/// `SHOW TRANSACTION[S]`'s non-default columns: the server-observability
+/// names live carries on a `YIELD` or `YIELD *` row beyond the seven
+/// defaults. The self row fills the ones the engine has state for and
+/// carries the rest as Null (`exec/catalog_show/transactions.rs`).
+pub const NON_DEFAULT_TRANSACTION_COLUMNS: &[&str] = &[
+    "activeLockCount",
+    "allocatedDirectBytes",
+    "cpuTime",
+    "currentQueryActiveLockCount",
+    "currentQueryAllocatedBytes",
+    "currentQueryCpuTime",
+    "currentQueryElapsedTime",
+    "currentQueryId",
+    "currentQueryIdleTime",
+    "currentQueryPageFaults",
+    "currentQueryPageHits",
+    "currentQueryProgress",
+    "currentQueryStartTime",
+    "currentQueryStatus",
+    "currentQueryWaitTime",
+    "elapsedTime",
+    "estimatedUsedHeapMemory",
+    "idleTime",
+    "indexes",
+    "initializationStackTrace",
+    "metaData",
+    "outerTransactionId",
+    "pageFaults",
+    "pageHits",
+    "parameters",
+    "planner",
+    "protocol",
+    "requestUri",
+    "resourceInformation",
+    "runtime",
+    "startTime",
+    "statusDetails",
+    "waitTime",
+];
+
+/// `SHOW TRANSACTION[S]`'s `YIELD *` columns: the defaults and the
+/// non-default names together, alphabetical as live orders them -- the one
+/// set the command both renders and accepts in `YIELD`.
+pub fn full_transaction_columns() -> Vec<String> {
+    let mut columns = merged_columns(DEFAULT_TRANSACTION_COLUMNS, NON_DEFAULT_TRANSACTION_COLUMNS);
+    columns.sort_unstable();
+    columns
+}
 
 /// `TERMINATE TRANSACTION[S]`'s columns (no default-vs-full split).
 pub const TERMINATE_TRANSACTION_COLUMNS: &[&str] = &["transactionId", "username", "message"];
@@ -243,6 +300,7 @@ pub const TERMINATE_TRANSACTION_COLUMNS: &[&str] = &["transactionId", "username"
 /// metadata rows need Null pre-fill, and its default/full column tables.
 /// One descriptor per command, from the one exhaustive [`catalog_info`]
 /// match, so the command vocabulary is listed exactly once.
+#[expect(clippy::struct_excessive_bools, reason = "predates the lint")]
 pub struct CatalogInfo<'a> {
     /// The command's user-facing label, used by diagnostics.
     pub command: &'static str,
@@ -255,9 +313,9 @@ pub struct CatalogInfo<'a> {
     pub where_expr: Option<&'a Expr>,
     pub stages: &'a [PageStage],
     pub prefill: bool,
-    /// Whether the front-end SHOW validator owns this command's YIELD/WHERE
-    /// check (the seven pre-existing families; the CIP-68 additions keep
-    /// their prior behavior).
+    /// Whether the front-end SHOW validator owns this command's YIELD-name
+    /// and WHERE-scope check. Set wherever live rejects an unknown `YIELD`
+    /// name; the commands that keep their own error ordering leave it unset.
     pub validate_columns: bool,
     /// Whether the command belongs to the CIP-123/242/253 composability
     /// family. The two graph-type commands do not: they carry their own
@@ -328,12 +386,7 @@ pub fn catalog_info(clause: &Clause) -> Option<CatalogInfo<'_>> {
                 yields: $yields,
                 // Optional so only the commands carrying arguments spell
                 // them; every other entry stays empty.
-                arguments: {
-                    #[allow(unused_mut)]
-                    let mut arguments: Vec<&Expr> = Vec::new();
-                    $(arguments.extend($arguments);)?
-                    arguments
-                },
+                arguments: std::iter::empty::<&Expr>()$(.chain($arguments))?.collect(),
                 where_expr: $where,
                 stages: $stages,
                 prefill: $prefill,
@@ -468,14 +521,13 @@ pub fn catalog_info(clause: &Clause) -> Option<CatalogInfo<'_>> {
             where_expr: c.where_expr.as_ref(),
             stages: &c.stages,
             prefill: false,
-            validate_columns: false,
+            // Live rejects an unknown YIELD column here (`YIELD nope` is a
+            // 42001 SyntaxError), so the check runs.
+            validate_columns: true,
             composable: true,
             graph_schema_catalog: false,
             defaults: DEFAULT_TRANSACTION_COLUMNS,
-            full: DEFAULT_TRANSACTION_COLUMNS
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
+            full: full_transaction_columns(),
             arguments: c.ids.iter(),
         ),
         Clause::TerminateTransactions(c) => info!(
@@ -484,7 +536,10 @@ pub fn catalog_info(clause: &Clause) -> Option<CatalogInfo<'_>> {
             where_expr: None,
             stages: &[],
             prefill: false,
-            validate_columns: false,
+            // Live rejects an unknown YIELD column here too (`YIELD nope` is
+            // a SyntaxError), and this command's full set is exactly the
+            // three columns it can report.
+            validate_columns: true,
             composable: true,
             graph_schema_catalog: false,
             defaults: TERMINATE_TRANSACTION_COLUMNS,
@@ -545,7 +600,7 @@ pub fn catalog_info(clause: &Clause) -> Option<CatalogInfo<'_>> {
         | Clause::CallSubquery(_)
         | Clause::CallProcedure(_)
         | Clause::Use(_)
-        | Clause::Finish
+        | Clause::Finish(_)
         | Clause::StandaloneOrderBy(_)
         | Clause::Conditional(_) => None,
     }
@@ -569,6 +624,15 @@ pub fn full_catalog_columns(clause: &Clause) -> Vec<String> {
 /// [`catalog_info`] classification.
 pub fn is_catalog_clause(clause: &Clause) -> bool {
     catalog_info(clause).is_some()
+}
+
+/// Whether the clause is one of the two per-database graph-schema catalogs
+/// (`SHOW INDEXES`/`SHOW CONSTRAINTS`): the commands that belong to an
+/// individual graph database rather than the `system` database. The one
+/// home of that two-command classification — the front-end rule and the
+/// planner's IR adapter both read it.
+pub fn is_graph_schema_catalog(clause: &Clause) -> bool {
+    catalog_info(clause).is_some_and(|info| info.graph_schema_catalog)
 }
 
 /// The one `AS GRAPH`-sensitive column-table selection: the fixed
@@ -604,6 +668,37 @@ pub(crate) fn catalog_output_names(clause: &Clause) -> impl ExactSizeIterator<It
     catalog_output_columns(clause)
         .into_iter()
         .map(|column| SmallName::from_name(&column))
+}
+
+/// Explicit `YIELD` items of a catalog clause as `(effective_name, output_span)`
+/// pairs, or `None` when the clause has no named `YIELD` list.
+pub(crate) fn catalog_named_yield_spans(
+    clause: &Clause,
+) -> Option<Vec<(SmallName, Option<relate_model::Span>)>> {
+    let YieldList::Named(items) = catalog_info(clause)?.yields else {
+        return None;
+    };
+    Some(
+        items
+            .iter()
+            .map(|item| (item.effective_name(), item.output_span()))
+            .collect(),
+    )
+}
+
+/// Each projected column of a catalog clause paired with the source span where
+/// it was named (its `YIELD` item's output span for `YieldMode::Named`, else
+/// the clause's own span).
+pub(crate) fn catalog_output_columns_with_spans(
+    clause: &Clause,
+) -> Vec<(SmallName, Option<relate_model::Span>)> {
+    if let Some(named) = catalog_named_yield_spans(clause) {
+        return named;
+    }
+    let at = clause.span();
+    catalog_output_names(clause)
+        .map(|name| (name, at))
+        .collect()
 }
 
 #[cfg(test)]
@@ -715,6 +810,24 @@ mod tests {
             for d in defaults {
                 assert!(full.iter().any(|c| c == d), "full set lost default {d}");
             }
+        }
+    }
+
+    /// `SHOW TRANSACTIONS` renders the seven defaults bare and all forty
+    /// columns, alphabetical, on `YIELD *`; the two tables stay disjoint so
+    /// no name is both default and non-default.
+    #[test]
+    fn show_transactions_star_carries_every_column_alphabetically() {
+        let show_transactions = clause("SHOW TRANSACTIONS");
+        let info = catalog_info(&show_transactions).expect("a catalog command");
+        assert_eq!(info.full_columns, full_transaction_columns());
+        assert_eq!(info.full_columns.len(), 40);
+        assert!(info.full_columns.is_sorted());
+        for name in NON_DEFAULT_TRANSACTION_COLUMNS {
+            assert!(
+                !DEFAULT_TRANSACTION_COLUMNS.contains(name),
+                "{name} is both default and non-default"
+            );
         }
     }
 }

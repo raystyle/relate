@@ -5,6 +5,9 @@ edition = "2021"
 publish = false
 license.workspace = true
 
+[lints]
+workspace = true
+
 [lib]
 crate-type = ["staticlib", "cdylib", "rlib"]
 
@@ -13,10 +16,23 @@ default = []
 # Measurement-only pass-through for the experimental snapshot codec.
 rkyv-codec = ["relate/rkyv-codec"]
 
+[dev-dependencies]
+# The one workspace home of the process-wide preview-opt-in test fixture
+# (ADR-0378); no features — the preview module is un-gated.
+relate-test-support = { workspace = true }
+# The ADR-0257 caps and the syntax error code the C ABI input-cap table pins.
+relate-parser = { workspace = true }
+relate-error = { workspace = true }
+# Scratch stores for the locked-open tests.
+tempfile = { workspace = true }
+
 [dependencies]
 chrono = { workspace = true }
 relate = { workspace = true, features = ["parquet"] }
 relate-model = { workspace = true }
 relate-core = { workspace = true }
+# The installed folder codec extensions, registered as the process's codec
+# provider at the first path open (ADR-0834).
+relate-codec-host = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

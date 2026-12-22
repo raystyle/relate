@@ -8,13 +8,14 @@ use std::collections::BTreeMap;
 
 use relate_catalog::{ConstraintDef, IndexDef};
 use relate_core::Value;
+use relate_model::EntityKind;
 use serde::{Deserialize, Serialize};
 
 use super::RedoOp;
 
 /// The DDL index kind carried by [`IndexDetailSpec`]: a
 /// serde-serializable mirror of `relate_parser::IndexKind`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum IndexKindSpec {
     Range,
     Point,
@@ -98,6 +99,24 @@ impl IndexKindSpec {
         matches!(self, IndexKindSpec::Lookup)
     }
 
+    /// The `(bare property, kind)` pair one legacy `IndexDef.property`
+    /// encoding holds, with the RANGE-by-history default applied — the
+    /// detail-less arm of [`Self::resolve`], spelled once for the kind
+    /// readers that want both halves of the one decode (the cold
+    /// store-info projection's index rows). The RANGE default covers
+    /// exactly the encoding's two no-kind shapes: the bare pre-encoding
+    /// form (`name`, written before kinds existed — RANGE by history, the
+    /// only kind that era stored) and an unparseable kind segment
+    /// (`name#NOTAKIND#idx`, pinned to no kind by the redo decoder's own
+    /// tests). The second cannot occur in a store this engine wrote —
+    /// [`legacy_property_encoding`] only ever embeds a valid
+    /// [`IndexKindSpec`] — so the default never fabricates a kind over a
+    /// reachable row.
+    pub fn from_legacy_property(property: &str) -> (&str, Self) {
+        let (property, kind) = split_legacy_property_encoding(property);
+        (property, kind.unwrap_or(Self::Range))
+    }
+
     /// The kind of one index row, resolved once — the detail's kind when the
     /// detail join hits, else the legacy `{props}#{KIND}#{name}` encoding's
     /// kind for a detail-less legacy WAL/checkpoint row (`catalog_create_index`
@@ -105,19 +124,13 @@ impl IndexKindSpec {
     /// resolution every kind reader consults — the kind filter, the row's
     /// type/provider columns and LOOKUP nulling, the createStatement's own
     /// `detail.kind`, and the planner-IR diagnostic table's `type` cell.
-    /// The RANGE default covers exactly the encoding's two no-kind shapes:
-    /// the bare pre-encoding form (`name`, written before kinds existed —
-    /// RANGE by history, the only kind that era stored) and an unparseable
-    /// kind segment (`name#NOTAKIND#idx`, pinned to no kind by the redo
-    /// decoder's own tests). The second cannot occur in a store this engine
-    /// wrote — [`legacy_property_encoding`] only ever embeds a valid
-    /// [`IndexKindSpec`] — so the default never fabricates a kind over a
-    /// reachable row.
+    /// The detail-less tail is [`Self::from_legacy_property`]'s kind half,
+    /// where the RANGE-by-history default and its two no-kind shapes are
+    /// spelled once.
     pub fn resolve(detail: Option<&IndexDetailSpec>, legacy_property: &str) -> Self {
         detail
             .map(|detail| detail.kind)
-            .or_else(|| split_legacy_property_encoding(legacy_property).1)
-            .unwrap_or(IndexKindSpec::Range)
+            .unwrap_or_else(|| Self::from_legacy_property(legacy_property).1)
     }
 }
 
@@ -251,6 +264,48 @@ pub fn legacy_property_encoding(property: &str, kind: IndexKindSpec, name: &str)
     format!("{property}#{}#{name}", kind.display_name())
 }
 
+/// The backing pair an index-backed constraint owns under its own name:
+/// the catalog index row (the legacy-encoded first property, so a
+/// constraint's backing index and a user index on the same pair coexist
+/// as distinct rows) and the theater detail that materializes the row's
+/// seek postings. `None` for every kind that owns no backing index. The
+/// pair's one construction — the `CREATE CONSTRAINT` path and the
+/// derived-migration install both build it here, so the backing rule
+/// lives beside its encoding. The composite detail carries the
+/// constraint's full property list (CIP-11/46/62), so an equality seek
+/// on any constrained property is served; only the legacy row stays
+/// first-property-only.
+///
+/// # Errors
+///
+/// [`relate_core::Error::storage`] for an index-backed definition whose
+/// property list is empty — a malformed backing row no encoder can
+/// spell, never a silent default.
+pub fn constraint_backing_pair(
+    def: &relate_catalog::ConstraintDef,
+) -> relate_core::Result<Option<(relate_catalog::IndexDef, IndexDetailSpec)>> {
+    if !def.is_index_backed() {
+        return Ok(None);
+    }
+    let property = def.properties.first().ok_or_else(|| {
+        relate_core::Error::storage("index-backed constraint has no property for its backing index")
+    })?;
+    Ok(Some((
+        relate_catalog::IndexDef {
+            name: def.name.clone(),
+            label: def.label.clone(),
+            property: legacy_property_encoding(property, IndexKindSpec::Range, &def.name),
+        },
+        IndexDetailSpec {
+            kind: IndexKindSpec::Range,
+            relationship: def.relationship,
+            labels: vec![def.label.clone()],
+            properties: def.properties.clone(),
+            with_properties: Vec::new(),
+        },
+    )))
+}
+
 /// Decode a legacy `IndexDef.property` string into its property-name
 /// list: the comma-join head of [`split_legacy_property_encoding`]
 /// split back into names (a bare single property name is its own
@@ -266,6 +321,15 @@ pub fn legacy_property_names(property: &str) -> Vec<String> {
         .collect()
 }
 
+/// The (label, property) pair a catalog row holds, judged through the
+/// legacy encoding's one decoder — the one spelling of "this row
+/// indexes that pair", consulted by the by-schema probe, the DDL
+/// conflict gate's legacy-duplicate arm, and the committed schema's
+/// held-row retirement.
+pub fn holds_index_pair(row: &IndexDef, label: &str, property: &str) -> bool {
+    row.label == label && split_legacy_property_encoding(&row.property).0 == property
+}
+
 /// One index's typed facts as every reader resolves them, through the fixed
 /// precedence the `SHOW INDEXES` row and the `00NA0` note share: the index's
 /// [`IndexDetailSpec`], then the owning constraint (a constraint-backed
@@ -273,11 +337,15 @@ pub fn legacy_property_names(property: &str) -> Vec<String> {
 /// chain, so a new detail field lands in every rendering at once.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexFacts {
+    /// The index's (or owning constraint's) catalog name — the one spelling
+    /// every name-bearing reader of the resolved facts reports, so a reader
+    /// never re-joins `named_indexes` to recover it.
+    pub name: String,
     pub kind: IndexKindSpec,
     pub relationship: bool,
     pub labels: Vec<String>,
     pub properties: Vec<String>,
-    /// CIP-235 `WITH [...]` single-stage-filtering properties (VECTOR).
+    /// `WITH [...]` single-stage-filtering properties (VECTOR).
     pub with_properties: Vec<String>,
 }
 
@@ -293,32 +361,38 @@ impl IndexFacts {
         backing: Option<&ConstraintDef>,
     ) -> Self {
         let kind = IndexKindSpec::resolve(detail, &index.property);
-        let relationship = detail.is_some_and(|detail| detail.relationship)
-            || backing.is_some_and(|constraint| constraint.relationship);
-        if let Some(detail) = detail {
-            return Self {
-                kind,
-                relationship,
-                labels: detail.labels.clone(),
-                properties: detail.properties.clone(),
-                with_properties: detail.with_properties.clone(),
-            };
-        }
-        if let Some(constraint) = backing {
-            return Self {
-                kind,
-                relationship,
-                labels: vec![constraint.label.clone()],
-                properties: constraint.properties.clone(),
-                with_properties: Vec::new(),
-            };
-        }
+        // The one selected source answers every field — the detail, else
+        // the owning constraint, else the legacy row's encoding — so one
+        // fact never mixes two sources' answers.
+        let (relationship, labels, properties, with_properties) = if let Some(detail) = detail {
+            (
+                detail.relationship,
+                detail.labels.clone(),
+                detail.properties.clone(),
+                detail.with_properties.clone(),
+            )
+        } else if let Some(constraint) = backing {
+            (
+                constraint.relationship,
+                vec![constraint.label.clone()],
+                constraint.properties.clone(),
+                Vec::new(),
+            )
+        } else {
+            (
+                false,
+                vec![index.label.clone()],
+                legacy_property_names(&index.property),
+                Vec::new(),
+            )
+        };
         Self {
+            name: index.name.clone(),
             kind,
             relationship,
-            labels: vec![index.label.clone()],
-            properties: legacy_property_names(&index.property),
-            with_properties: Vec::new(),
+            labels,
+            properties,
+            with_properties,
         }
     }
 }
@@ -373,48 +447,56 @@ pub struct IndexDetailSpec {
     pub labels: Vec<String>,
     #[serde(default)]
     pub properties: Vec<String>,
-    /// CIP-235 `WITH [...]` single-stage-filtering properties (VECTOR).
+    /// `WITH [...]` single-stage-filtering properties (VECTOR).
     #[serde(default)]
     pub with_properties: Vec<String>,
 }
 
 impl IndexDetailSpec {
+    /// The entity kind this index covers — the one derivation of the
+    /// `relationship` flag, consulted by every scan, filter preparation,
+    /// and procedure classification that needs it; no caller re-spells
+    /// the flag's decoding beside it.
+    pub fn entity_kind(&self) -> EntityKind {
+        EntityKind::from_relationship_flag(self.relationship)
+    }
+
     /// Node `(label, property)` pairs this detail materializes and charges.
     /// Relationship indexes, multi-label indexes, and kinds other than
-    /// single-property TEXT or POINT, or RANGE, contribute nothing.
+    /// single-property TEXT, POINT or VECTOR, or RANGE, contribute nothing.
+    /// VECTOR's pair is the one its lazily built cache slots (the packed
+    /// matrix and the binary companion) are keyed on, so the drop path
+    /// retires them with the index (ADR-0705, ADR-0424).
     pub fn covered_pairs(&self) -> Vec<(&str, &str, IndexKindSpec)> {
-        if self.relationship || self.labels.len() != 1 || self.properties.is_empty() {
+        if self.relationship || self.labels.len() != 1 {
             return Vec::new();
         }
         let label = self.labels[0].as_str();
+        // Exhaustive over the kind vocabulary: a new kind is a compile error
+        // here rather than a silent fall into "covers nothing".
         match self.kind {
-            IndexKindSpec::Text | IndexKindSpec::Point if self.properties.len() == 1 => {
-                vec![(label, self.properties[0].as_str(), self.kind)]
+            IndexKindSpec::Text | IndexKindSpec::Point | IndexKindSpec::Vector => {
+                match self.properties.as_slice() {
+                    [property] => vec![(label, property.as_str(), self.kind)],
+                    _ => Vec::new(),
+                }
             }
             IndexKindSpec::Range => self
                 .properties
                 .iter()
                 .map(|property| (label, property.as_str(), IndexKindSpec::Range))
                 .collect(),
-            _ => Vec::new(),
+            IndexKindSpec::Fulltext | IndexKindSpec::Lookup => Vec::new(),
         }
     }
 
-    /// The node `(label, property)` pairs this index serves an equality seek
-    /// on. Derived from [`Self::covered_pairs`] so the entity, label-count
-    /// and kind gates live once: only a single-label node RANGE index
-    /// contributes, and it contributes **every** covered property — the
-    /// executor materializes and seeks each component of a composite index,
-    /// so leading-only coverage would under-report it. A relationship index
-    /// never yields a node pair, and a property name is never split on a
-    /// comma.
-    pub fn range_seek_pairs(&self) -> Vec<(&str, &str)> {
-        self.covered_pairs()
-            .into_iter()
-            .filter_map(|(label, property, kind)| {
-                (kind == IndexKindSpec::Range).then_some((label, property))
-            })
-            .collect()
+    /// A single-label node RANGE index's label and its ordered properties: a
+    /// composite index stays one index, not several single-property ones.
+    /// Every gate is [`Self::covered_pairs`]'s (a relationship or multi-label
+    /// index has no group; the kind is the first covered pair's).
+    pub fn range_seek_group(&self) -> Option<(&str, &[String])> {
+        let (label, _, kind) = self.covered_pairs().into_iter().next()?;
+        (kind == IndexKindSpec::Range).then_some((label, self.properties.as_slice()))
     }
 }
 

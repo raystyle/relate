@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 
 use crate::parse_error::ParseError;
 
-use crate::extensions::registry::RegistryError;
+use relate_codec_host::registry::RegistryError;
 
 use templates::{Language, PackageFile, Role};
 

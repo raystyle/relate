@@ -103,6 +103,43 @@ func plaintextSmoke(ctx context.Context) error {
 		return fmt.Errorf("ServerInfo.Agent %q does not start with %q", agent, agentPrefix)
 	}
 	fmt.Printf("plaintext smoke: RETURN 1 ran, agent %q\n", agent)
+	return statusesSmoke(ctx, driver)
+}
+
+// statusesSmoke pins the ending summary's notifications (ADR-0363) and the
+// `statuses` list beside them (ADR-0941) through the driver's summary: the
+// legacy list keeps its entry, and the GQL status objects carry the
+// engine's specific status for it, led by the result status.
+func statusesSmoke(ctx context.Context, driver neo4j.DriverWithContext) error {
+	// The cartesian trigger needs both labels known to the catalog, or the
+	// unknown-label warnings join the list.
+	if _, err := neo4j.ExecuteQuery(ctx, driver, "MERGE (:Person) MERGE (:City)", nil,
+		neo4j.EagerResultTransformer); err != nil {
+		return fmt.Errorf("seeding the labels: %w", err)
+	}
+	result, err := neo4j.ExecuteQuery(ctx, driver,
+		"EXPLAIN MATCH (a:Person), (b:City) RETURN a, b", nil, neo4j.EagerResultTransformer)
+	if err != nil {
+		return fmt.Errorf("ExecuteQuery EXPLAIN: %w", err)
+	}
+	const cartesian = "Neo.ClientNotification.Statement.CartesianProduct"
+	legacy := result.Summary.Notifications()
+	if len(legacy) != 1 || legacy[0].Code() != cartesian {
+		return fmt.Errorf("expected the one cartesian notification, got %v", legacy)
+	}
+	statuses := result.Summary.GqlStatusObjects()
+	if len(statuses) != 2 || statuses[0].GqlStatus() != "00001" ||
+		statuses[1].GqlStatus() != "03N90" || !statuses[1].IsNotification() {
+		return fmt.Errorf("expected the omitted result then the cartesian status, got %v", statuses)
+	}
+	plain, err := neo4j.ExecuteQuery(ctx, driver, "RETURN 1 AS n", nil, neo4j.EagerResultTransformer)
+	if err != nil {
+		return fmt.Errorf("ExecuteQuery RETURN 1: %w", err)
+	}
+	if got := plain.Summary.GqlStatusObjects(); len(got) != 1 || got[0].GqlStatus() != "00000" {
+		return fmt.Errorf("a statement without notifications must report only success, got %v", got)
+	}
+	fmt.Println("statuses smoke: the cartesian notification carries its GQL status")
 	return nil
 }
 

@@ -1,8 +1,19 @@
 //! LABS-264 / ADR-0210: `CALL { … } IN TRANSACTIONS` — the legacy
 //! importing-WITH form, concluding-subquery results, OF N ROWS batch
 //! boundaries, per-batch commits (a failed batch leaves earlier batches
-//! committed), WAL durability of batches, and the LABS-263 cross-product
-//! CREATE repro completing with bounded memory under batching.
+//! committed), WAL durability of batches, the LABS-263 cross-product
+//! CREATE repro completing with bounded memory under batching, and the
+//! LABS-1584 gap-4 cross-part property visibility (a NEXT part reading
+//! the properties the statement's own batches committed).
+//!
+//! ADR-0669's batch pass (one clause-engine pass per batch instead of one
+//! nested invocation per row) has its own end-to-end file now:
+//! `call_in_transactions_batch_pass.rs` (split from here as this file
+//! approached the 1000-line bar).
+//!
+//! ADR-0681's observability — the body's operators as the `CallSubquery`
+//! node's plan children and PROFILE's batch facts on the operator — is
+//! covered in the sibling `call_in_transactions_profile.rs`.
 
 mod common;
 
@@ -10,7 +21,9 @@ use std::collections::BTreeSet;
 
 use relate::Value;
 
-use common::{connection, err_text, params, scalar};
+use common::fixtures::connection;
+use common::rows::{err_text, first_column, scalar};
+use common::values::{params, string};
 
 /// The standard importing-WITH form of a batched write: previously
 /// rejected with `VariableAlreadyBound` (LABS-264 probe).
@@ -40,6 +53,103 @@ fn with_import_reexport_is_still_rejected() {
         error.contains("already declared in outer scope"),
         "unexpected error: {error}"
     );
+}
+
+/// A `CALL { … } IN TRANSACTIONS` in a `NEXT` part that follows a writing
+/// part is refused (REL8-2180, 42I25): the chained statement's parts are
+/// one statement, so the writing part precedes the batched part exactly
+/// like a write clause does. The engine ran the statement before; both
+/// the `ON ERROR CONTINUE` spelling and the bare one are refused, and the
+/// refusal is compile-time — the writing part never executes.
+#[test]
+fn a_writing_part_refuses_call_in_transactions_in_a_next_part() {
+    let mut c = connection();
+    for cypher in [
+        "CREATE (n:Start) WITH n RETURN n \
+         NEXT CALL (n) { CREATE (:Made) } IN TRANSACTIONS ON ERROR CONTINUE \
+         RETURN count(*) AS c",
+        "CREATE (n:Start) RETURN n \
+         NEXT CALL (n) { CREATE (:Made) } IN TRANSACTIONS \
+         RETURN count(*) AS c",
+    ] {
+        let error = err_text(c.query(cypher));
+        assert!(
+            error.contains("WriteBeforeCallInTransactions"),
+            "{cypher}: unexpected error: {error}"
+        );
+    }
+    assert_eq!(
+        scalar(&mut c, "MATCH (n) RETURN count(n)"),
+        Value::Int(0),
+        "the refused statement's writing part never ran"
+    );
+}
+
+#[test]
+fn write_before_call_in_transactions_names_clause_remedy_and_position() {
+    let mut c = connection();
+    let single_line = "CREATE (:Seed {v: 0}) WITH 1 AS one \
+                       CALL () { MATCH (s:Seed) SET s.v = s.v + 1 } IN TRANSACTIONS OF 1 ROW";
+    let err = c.query(single_line).unwrap_err();
+    let text = err.to_string();
+    assert_eq!(
+        text,
+        "syntax error: WriteBeforeCallInTransactions: CREATE writes before CALL { ... } IN TRANSACTIONS: \
+         run it as a separate statement first, or move it inside the subquery"
+    );
+    let info = relate::error_info(&err);
+    assert_eq!(info.neo4j_code, "Neo.ClientError.Statement.SyntaxError");
+    assert_eq!(info.stage, relate::ErrorStage::Compile);
+    let pos = err
+        .position()
+        .expect("write clause carries resolved position");
+    assert_eq!((pos.line, pos.column, pos.offset), (1, 1, 0));
+
+    let multi_line = "MATCH (s:Seed)\nSET s.ready = true\nWITH s\n\
+                      CALL (s) { SET s.v = s.v + 1 } IN TRANSACTIONS OF 1 ROW";
+    let err = c.query(multi_line).unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("SET writes before CALL { ... } IN TRANSACTIONS"));
+    let pos = err
+        .position()
+        .expect("line-2 write carries resolved position");
+    assert_eq!(pos.line, 2);
+    assert_eq!(pos.column, 1);
+    assert_eq!(pos.offset, multi_line.find("SET s.ready").unwrap());
+    assert_eq!(pos.source_line, "SET s.ready = true");
+
+    let wire = relate::execute_wire(&mut c, multi_line, None);
+    assert!(wire["error"]
+        .as_str()
+        .is_some_and(|m| m.contains("WriteBeforeCallInTransactions: SET")));
+    assert_eq!(wire["line"], 2);
+    assert_eq!(wire["column"], 1);
+    assert_eq!(wire["offset"], multi_line.find("SET s.ready").unwrap());
+}
+
+#[test]
+fn write_procedure_before_call_in_transactions_is_located() {
+    let opts = relate::OpenOptions {
+        preview: relate::PreviewFeatures::parse("ontology").features(),
+        ..relate::OpenOptions::default()
+    };
+    let db = relate::Database::open_with(":memory:", opts).unwrap();
+    let mut c = db.connect().unwrap();
+    let cypher = "WITH 1 AS x\nCALL db.ontology.drop()\nCALL () { CREATE (:N) } IN TRANSACTIONS";
+    let err = c.query(cypher).unwrap_err();
+    assert!(
+        err.to_string().contains(
+            "WriteBeforeCallInTransactions: CALL writes before CALL { ... } IN TRANSACTIONS"
+        ),
+        "unexpected error: {err}"
+    );
+    let pos = err
+        .position()
+        .expect("CALL write carries resolved position");
+    assert_eq!(pos.line, 2);
+    assert_eq!(pos.column, 1);
+    assert_eq!(pos.source_line, "CALL db.ontology.drop()");
 }
 
 /// A concluding `CALL { … } IN TRANSACTIONS` whose body has a terminal
@@ -242,6 +352,126 @@ fn cross_product_create_completes_batched() {
     }
 }
 
+/// LABS-1584 gap 4: property reads in a `NEXT` part return the values the
+/// statement's own `IN TRANSACTIONS` batches committed. The plan resolved
+/// the property key as never-interned (`Absent`, ADR-0541), the batch
+/// commits intern it mid-statement (ADR-0210), and the later part must
+/// read the committed values, not the nulls the stale token answered.
+/// Live Neo4j answers zi = 1, 2, 3.
+#[test]
+fn next_part_reads_properties_committed_by_earlier_batches() {
+    let mut c = connection();
+    let result = c
+        .query(
+            "UNWIND [1, 2, 3] AS i \
+             CALL (i) { CREATE (z:Z {i: i}) } IN TRANSACTIONS OF 1 ROW \
+             RETURN count(*) AS _ \
+             NEXT \
+             MATCH (z:Z) RETURN z.i AS zi, properties(z) AS props ORDER BY zi",
+        )
+        .unwrap();
+    assert_eq!(
+        result.header.columns,
+        vec!["zi".to_string(), "props".to_string()]
+    );
+    assert_eq!(
+        first_column(&result),
+        vec![Value::Int(1), Value::Int(2), Value::Int(3)]
+    );
+    for row in &result.rows {
+        let Value::Map(props) = &row[1] else {
+            panic!("properties(z) is not a map: {:?}", row[1]);
+        };
+        assert_eq!(
+            props.get("i"),
+            Some(&row[0]),
+            "z.i and properties(z) disagree on the row: {row:?}"
+        );
+    }
+}
+
+/// The same statement with the property key interned before planning (a
+/// prior statement wrote it): the plan's token is an `Id`, and the NEXT
+/// part reads the batch-committed values through it — the fixed path and
+/// the always-working path agree.
+#[test]
+fn next_part_reads_properties_with_the_key_interned_before_planning() {
+    let mut c = connection();
+    c.query("CREATE (:Z {i: 0})").unwrap();
+    c.query("MATCH (z:Z {i: 0}) DELETE z").unwrap();
+    let result = c
+        .query(
+            "UNWIND [1, 2, 3] AS i \
+             CALL (i) { CREATE (z:Z {i: i}) } IN TRANSACTIONS OF 1 ROW \
+             RETURN count(*) AS _ \
+             NEXT \
+             MATCH (z:Z) RETURN z.i AS zi ORDER BY zi",
+        )
+        .unwrap();
+    assert_eq!(
+        first_column(&result),
+        vec![Value::Int(1), Value::Int(2), Value::Int(3)]
+    );
+}
+
+/// The MERGE … SET variant of the gap report: every batch merges the one
+/// `Z` node the first batch committed and sets its property, and the NEXT
+/// part reads the final value.
+#[test]
+fn next_part_reads_properties_set_by_merge_in_batches() {
+    let mut c = connection();
+    let result = c
+        .query(
+            "UNWIND [1, 2, 3] AS i \
+             CALL (i) { MERGE (z:Z) SET z.i = i } IN TRANSACTIONS OF 1 ROW \
+             RETURN count(*) AS _ \
+             NEXT \
+             MATCH (z:Z) RETURN z.i AS zi ORDER BY zi",
+        )
+        .unwrap();
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(first_column(&result), vec![Value::Int(3)]);
+}
+
+/// The ON ERROR BREAK variant of the gap report: the batches before the
+/// failing one stay committed, and the NEXT part reads their properties.
+#[test]
+fn next_part_after_on_error_break_reads_committed_batch_properties() {
+    let mut c = connection();
+    let result = c
+        .query(
+            "UNWIND [1, 2, 3] AS i \
+             CALL (i) { \
+                 WHEN i = 3 THEN { CREATE (:X {e: 1/0}) } \
+                 ELSE { CREATE (z:Z {i: i}) } \
+             } IN TRANSACTIONS OF 1 ROW ON ERROR BREAK \
+             RETURN count(*) AS _ \
+             NEXT \
+             MATCH (z:Z) RETURN z.i AS zi ORDER BY zi",
+        )
+        .unwrap();
+    assert_eq!(first_column(&result), vec![Value::Int(1), Value::Int(2)]);
+}
+
+/// The gap report's control: the part after `NEXT` run as its own
+/// statement plans fresh, resolves the now-interned key to an id, and
+/// stays correct.
+#[test]
+fn the_after_next_part_as_its_own_statement_stays_correct() {
+    let mut c = connection();
+    c.query(
+        "UNWIND [1, 2, 3] AS i \
+         CALL (i) { CREATE (z:Z {i: i}) } IN TRANSACTIONS OF 1 ROW \
+         RETURN count(*) AS _",
+    )
+    .unwrap();
+    let result = c.query("MATCH (z:Z) RETURN z.i AS zi ORDER BY zi").unwrap();
+    assert_eq!(
+        first_column(&result),
+        vec![Value::Int(1), Value::Int(2), Value::Int(3)]
+    );
+}
+
 /// Peak-RSS sampler: polls `ps` on a helper thread until stopped. Returns
 /// (baseline, peak) in bytes, or None where `ps` is unavailable. Test
 /// budgets stay generous; the sampler exists to catch runaway growth,
@@ -330,6 +560,50 @@ fn unwind_call_importing_form_bulk_create_commits_per_batch() {
     assert_eq!(rels, Value::Int(6));
 }
 
+/// A page stops the consumed rows, not the transactions (ADR-0660): a
+/// `LIMIT` smaller than the input count ends the rows there, but every
+/// `CALL { … } IN TRANSACTIONS` batch still runs — the materializing form
+/// ran them all, and the streamed form must too. The skipped batches'
+/// output rows are discarded, never their writes.
+#[test]
+fn a_page_stops_the_rows_not_the_transactions() {
+    let mut c = connection();
+    let result = c
+        .query(
+            "UNWIND range(1, 2500) AS x \
+             CALL (x) { CREATE (:N {i: x}) } IN TRANSACTIONS OF 1000 ROWS \
+             RETURN x LIMIT 1",
+        )
+        .unwrap();
+    assert_eq!(result.rows.len(), 1, "the page is one row");
+    assert_eq!(
+        scalar(&mut c, "MATCH (n:N) RETURN count(n)"),
+        Value::Int(2500),
+        "every batch ran; the page stopped only the rows"
+    );
+}
+
+/// The empty page is the same contract at its limit: `LIMIT 0` answers no
+/// rows but still runs every transaction — the completing stream is
+/// stopped, not dropped, so no durable write is silently lost.
+#[test]
+fn a_limit_zero_page_still_runs_the_transactions() {
+    let mut c = connection();
+    let result = c
+        .query(
+            "UNWIND range(1, 2500) AS x \
+             CALL (x) { CREATE (:N {i: x}) } IN TRANSACTIONS OF 1000 ROWS \
+             RETURN x LIMIT 0",
+        )
+        .unwrap();
+    assert_eq!(result.rows.len(), 0, "the page answers no rows");
+    assert_eq!(
+        scalar(&mut c, "MATCH (n:N) RETURN count(n)"),
+        Value::Int(2500),
+        "every batch ran; an empty page stops only the rows"
+    );
+}
+
 /// A failed batch under `ON ERROR CONTINUE` reports the **imported**
 /// bindings: `RETURN i AS k` still answers `k = i` on the failed row, while
 /// `j` — bound inside the rolled-back batch — reads null. The batch's
@@ -383,11 +657,13 @@ fn failed_batch_reads_the_final_stage_projection_of_a_next_chain() {
     );
 }
 
-/// LABS-712: the runtime concurrency value is type-checked only. CIP-34
-/// (neo4j-verified scenarios 17-19) gives a parameter `0` the default
-/// concurrency and a negative value a default-derived one — only the
-/// literal forms are rejected, at plan time — so the executor must not
+/// LABS-712: the runtime concurrency value is type-checked only. Live
+/// gives a parameter `0` the default concurrency and a negative value a
+/// default-derived one — only the literal forms are rejected, at plan
+/// time — so the executor must not
 /// require a positive runtime value here the way the batch size does.
+/// Type-only also means no float coercion: a FLOAT parameter, whole or
+/// not, is the integer TypeError.
 #[test]
 fn parameter_concurrency_is_type_checked_only() {
     let mut c = connection();
@@ -405,5 +681,101 @@ fn parameter_concurrency_is_type_checked_only() {
     assert!(
         error.contains("concurrency must be an integer"),
         "unexpected error: {error}"
+    );
+    for value in [1.5, 2.0] {
+        let error = err_text(c.query_with_params(query, params(&[("c", Value::Float(value))])));
+        assert!(
+            error.contains("concurrency must be an integer"),
+            "float concurrency {value:?} must be rejected, got: {error}"
+        );
+    }
+}
+
+/// REL8-2179: a FLOAT batch size is a range rejection at run time, never a
+/// conversion — live's 22N03 for the parameter reads "Expected 'value' to
+/// be of type INTEGER and in the range 1 to 9223372036854775807 but found
+/// 1.0", the same rejection as -1. The whole `1.0`
+/// used to slip through the runtime coercion as the truncated integer 1;
+/// both spellings now fail the statement before any batch commits.
+#[test]
+fn float_batch_size_is_rejected_before_any_batch_commits() {
+    let query = |spelling: &str| {
+        format!("UNWIND range(0, 100) AS x CALL () {{ CREATE (:A) }} {spelling} OF $batchSize ROWS")
+    };
+    for spelling in ["IN TRANSACTIONS", "IN CONCURRENT TRANSACTIONS"] {
+        let mut c = connection();
+        let error = err_text(c.query_with_params(
+            &query(spelling),
+            params(&[("batchSize", Value::Float(1.0))]),
+        ));
+        assert!(
+            error.contains("NumberOutOfRange"),
+            "spelling {spelling}, unexpected error: {error}"
+        );
+        assert_eq!(
+            scalar(&mut c, "MATCH (a:A) RETURN count(a)"),
+            Value::Int(0),
+            "spelling {spelling}: no batch may commit"
+        );
+    }
+}
+
+/// LABS-1588: a unit conditional subquery in transactions keeps one status
+/// row per outer row, committed iterations included. `ON ERROR` decides
+/// what the failing batch and the rest report.
+#[test]
+fn unit_conditional_in_transactions_reports_every_iteration() {
+    let query = |mode: &str| {
+        format!(
+            "UNWIND [1, 2, 3] AS i \
+             CALL (i) {{ \
+               WHEN i = 3 THEN {{ CREATE (:X {{e: 1/0}}) }} \
+               ELSE {{ MERGE (z:Z) SET z.i = i }} \
+             }} IN TRANSACTIONS OF 1 ROW ON ERROR {mode} REPORT STATUS AS s \
+             RETURN i, s.committed AS committed, s.errorMessage AS err"
+        )
+    };
+    let committed = |i: i64| vec![Value::Int(i), Value::Bool(true), Value::Null];
+    let failed = vec![Value::Int(3), Value::Bool(false), string("/ by zero")];
+    for mode in ["BREAK", "CONTINUE"] {
+        let result = connection().query(&query(mode)).unwrap();
+        assert_eq!(
+            result.rows,
+            vec![committed(1), committed(2), failed.clone()],
+            "ON ERROR {mode}"
+        );
+    }
+}
+
+/// A failure in the middle: BREAK reports the never-started rest, CONTINUE
+/// keeps going.
+#[test]
+fn unit_conditional_in_transactions_break_vs_continue() {
+    let query = |mode: &str| {
+        format!(
+            "UNWIND [1, 2, 3] AS i \
+             CALL (i) {{ \
+               WHEN i = 2 THEN {{ CREATE (:X {{e: 1/0}}) }} \
+               ELSE {{ CREATE (:Y) }} \
+             }} IN TRANSACTIONS OF 1 ROW ON ERROR {mode} REPORT STATUS AS s \
+             RETURN i, s.committed AS committed, s.started AS started"
+        )
+    };
+    let row = |i: i64, committed: bool, started: bool| {
+        vec![Value::Int(i), Value::Bool(committed), Value::Bool(started)]
+    };
+    let cont = connection().query(&query("CONTINUE")).unwrap();
+    assert_eq!(
+        cont.rows,
+        vec![row(1, true, true), row(2, false, true), row(3, true, true)]
+    );
+    let brk = connection().query(&query("BREAK")).unwrap();
+    assert_eq!(
+        brk.rows,
+        vec![
+            row(1, true, true),
+            row(2, false, true),
+            row(3, false, false)
+        ]
     );
 }

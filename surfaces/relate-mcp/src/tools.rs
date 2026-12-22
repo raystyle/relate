@@ -15,33 +15,30 @@
 //! against a host-owned connection ([`Tools`]) — one implementation per
 //! tool, one gate per access class, one set of pinned refusal texts.
 //!
-//! Results keep each surface's own contract (the product server returns the
-//! canonical wire envelope, the extension mount the importer-shaped counters
-//! and rows): the tool *body* is shared, the rendering is the surface's.
-//!
-//! `read_cypher` and `write_cypher` return the JSON-serialized **wire
-//! envelope** (`{"columns": […], "columnTypes": […], "rows": [{"column":
-//! value, …}], "stats": {…}, "notifications": […], "elapsed_ms": <f64>,
-//! "parse_ms": <f64>, "plan_ms": <f64>, "execute_ms": <f64>, "plan":
-//! {…}|null, "error": null}`) with the engine-stamped per-column types
-//! (ADR-0224), the engine-reported statement elapsed (ADR-0221) and its
-//! PARSE / PLAN / EXECUTE phase split (ADR-0491), the classification
-//! `EXPLAIN`'s plan-time notifications (ADR-0363) and its structured plan
-//! (LABS-418, ADR-0381); `get_schema` returns the serialized **schema
-//! map** (see [`crate::schema`]).
+//! Results keep each surface's own contract (the product server renders the
+//! canonical wire envelope and schema map in [`crate::product`]; the extension
+//! mount renders importer-shaped counters and rows): the tool *body* is
+//! shared, the rendering is the surface's.
+
+mod args;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
-use relate::{Connection, Database, QueryResult, QueryType, Value};
+use relate::{Connection, QueryResult, QueryType, Value};
 use serde_json::{Map, Value as Json};
 
-use relate_wire::mcp::{self, Mount};
+pub(crate) use args::{
+    call_object_parts, optional_integer_arg, optional_parsed_arg, optional_positive_usize_arg,
+    optional_string_arg, optional_string_arg_capped, parse_timeout_seconds,
+};
+pub use args::{call_parts, optional_string_array_arg, required_string_arg};
+use args::{member_or_empty, optional_array_arg, required_array_arg};
+use relate_wire::mcp;
 pub use relate_wire::mcp::{
     BATCH_CYPHER, GET_SCHEMA, READ_CYPHER, READ_ONLY_REJECTION, REPORT_OUTPUT,
     SCHEMA_ONLY_REJECTION, UPDATE_SCHEMA, WRITE_CYPHER, WRITE_ONLY_REJECTION,
 };
-
-use crate::server::McpServer;
 
 /// The per-call limits one tool run admits — the wire kit's published caps,
 /// enforced here so both surfaces refuse the same payloads: one statement's
@@ -124,9 +121,30 @@ pub enum ToolError {
 }
 
 impl ToolError {
-    /// The JSON-RPC error code a surface that answers refusals as JSON-RPC
-    /// errors uses — every tool refusal is the caller's payload or statement,
-    /// never a protocol fault (JSON-RPC `Invalid params`).
+    /// Canonical constructor for [`Self::InvalidParams`] across payload
+    /// extractors and tool bodies.
+    pub(crate) fn invalid_params(detail: impl Into<String>) -> Self {
+        Self::InvalidParams {
+            detail: detail.into(),
+        }
+    }
+
+    /// Canonical constructor for [`Self::UnknownTool`] across product dispatch
+    /// and ontology tool lookup.
+    pub(crate) fn unknown_tool(name: impl Into<String>) -> Self {
+        Self::UnknownTool { name: name.into() }
+    }
+
+    /// Canonical constructor for [`Self::Engine`] across engine, schema, and
+    /// serialization failures.
+    pub(crate) fn engine(detail: impl std::fmt::Display) -> Self {
+        Self::Engine {
+            detail: detail.to_string(),
+        }
+    }
+
+    /// The JSON-RPC error code used when answering tool refusals as JSON-RPC
+    /// errors (`INVALID_PARAMS`).
     pub fn code(&self) -> i64 {
         mcp::INVALID_PARAMS
     }
@@ -156,15 +174,15 @@ impl std::fmt::Display for ToolError {
 }
 
 /// One executed cypher statement and the classification plan that admitted
-/// it: `explained` is the `EXPLAIN` result the gate read, so a surface that
-/// renders plan metadata (the product server's envelope) has it without a
-/// second plan.
+/// it: `classified` is the `Connection::classify` result the gate read, so
+/// a surface that renders plan metadata (the product server's envelope)
+/// has it without a second plan.
 #[derive(Debug)]
 pub struct QueryOutcome {
     /// The executed statement's result.
     pub result: QueryResult,
-    /// The classification `EXPLAIN`'s result.
-    pub explained: QueryResult,
+    /// The classification result.
+    pub classified: QueryResult,
 }
 
 /// What one tool call produced, before the surface renders it. The query
@@ -180,61 +198,11 @@ pub enum ToolOutcome {
     Batch(Vec<QueryResult>),
 }
 
-/// A payload-shape refusal from the wire kit's object read — the one text
-/// wrap, so every member extraction names its own member and answers in
-/// the tool layer's vocabulary.
-fn invalid_params(detail: String) -> ToolError {
-    ToolError::InvalidParams { detail }
-}
-
-/// The canonical empty JSON object — the one static the optional-object
-/// reads fold absence into, so absent and empty answer alike wherever a
-/// map-shaped member is optional.
-static EMPTY_OBJECT: std::sync::LazyLock<Map<String, Json>> = std::sync::LazyLock::new(Map::new);
-
-/// One tool call's shape: the object a `tools/call` carries its arguments
-/// in.
-fn arguments_of(arguments: &Json) -> Result<&Map<String, Json>, ToolError> {
-    // The borrow is the point: a tools/call's arguments (parameters.rows
-    // included, up to the row cap) are read, never cloned, on their way
-    // through the caps — the one owned copy is the engine parameter map
-    // the tool build makes. The null case answers the canonical empty map
-    // so every caller keeps one reference type.
-    mcp::object_member("arguments", Some(arguments))
-        .map_err(invalid_params)
-        .map(|arguments| arguments.unwrap_or(&EMPTY_OBJECT))
-}
-
-/// The tool name and arguments object of one `tools/call` params value —
-/// the one extraction both surfaces run before they dispatch.
-pub fn call_parts(params: Option<&Json>) -> Result<(&str, &Json), ToolError> {
-    // Both halves borrowed: the name is matched on and the arguments read
-    // by the dispatch — neither surface needs an owned copy of the
-    // payload. An absent arguments object answers a static null so the
-    // callers keep one reference type; an absent params object folds into
-    // the one name guard — an empty map has no "name" either, so absence
-    // and empty answer the same refusal.
-    static NULL_ARGUMENTS: Json = Json::Null;
-    let params = mcp::object_member("params", params)
-        .map_err(invalid_params)?
-        .unwrap_or(&EMPTY_OBJECT);
-    let Some(name) = params.get("name").and_then(Json::as_str) else {
-        return Err(ToolError::InvalidParams {
-            detail: "missing string \"name\"".to_string(),
-        });
-    };
-    let arguments = params.get("arguments").unwrap_or(&NULL_ARGUMENTS);
-    Ok((name, arguments))
-}
-
 /// Whether `name` is a tool that writes — read from the one tool table, so a
 /// caller that must frame writes in a transaction asks the vocabulary
 /// instead of re-spelling names.
 pub fn writes(name: &str) -> bool {
-    mcp::TOOL_TABLE
-        .iter()
-        .find(|spec| spec.name == name)
-        .is_some_and(|spec| !spec.read_only)
+    mcp::tool_spec(name).is_some_and(|spec| !spec.hints().read_only)
 }
 
 /// Which access a tool call runs under — the one gating (ADR-0447 §3): a
@@ -242,23 +210,66 @@ pub fn writes(name: &str) -> bool {
 /// refused too), a write refuses a pure read and admits every writing type
 /// schema included, and a DDL call admits only schema statements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Gate {
+pub(crate) enum Gate {
     Read,
     Write,
     Schema,
 }
 
 impl Gate {
-    /// The one access decision, exhaustive over the gate and the plan's
-    /// query type.
-    fn check(self, query_type: QueryType) -> Result<(), ToolError> {
-        match (self, query_type) {
-            (Gate::Read, QueryType::Read) => Ok(()),
-            (Gate::Read, _) => Err(ToolError::ReadOnly),
-            (Gate::Write, QueryType::Read) => Err(ToolError::WriteOnly),
-            (Gate::Write, _) => Ok(()),
-            (Gate::Schema, QueryType::Schema) => Ok(()),
-            (Gate::Schema, _) => Err(ToolError::SchemaOnly),
+    /// Derive a tool's Cypher execution gate from its wire [`mcp::ToolHints`]
+    /// — the single read-only-hint → `Gate` mapping shared by `product::dispatch`,
+    /// `Tools::read_cypher` / `write_cypher`, and ontology catalog execution.
+    pub(crate) const fn for_tool_hints(hints: mcp::ToolHints) -> Self {
+        if hints.read_only {
+            Self::Read
+        } else {
+            Self::Write
+        }
+    }
+
+    /// Require that a tool's declared gate matches this expected gate,
+    /// returning this gate's pinned refusal on mismatch.
+    pub(crate) fn require(self, actual: Self) -> Result<(), ToolError> {
+        if actual == self {
+            Ok(())
+        } else {
+            Err(self.refusal())
+        }
+    }
+
+    /// The refusal answered when a statement fails this gate.
+    fn refusal(self) -> ToolError {
+        match self {
+            Self::Read => ToolError::ReadOnly,
+            Self::Write => ToolError::WriteOnly,
+            Self::Schema => ToolError::SchemaOnly,
+        }
+    }
+
+    /// The one access decision, exhaustive over the gate, the plan's query
+    /// type and its write route. `queryType` follows Neo4j (`r` for a dead
+    /// write and a read-only `LOAD CSV`, ADR-0937); the write route is the
+    /// engine's conservative classification, so a read refuses anything
+    /// write-routed and a write admits it.
+    fn check(self, classified: &QueryResult) -> Result<(), ToolError> {
+        let query_type = classified.header.query_type;
+        let write_routed = classified.is_write_routed();
+        let allowed = match self {
+            Self::Read => matches!(query_type, QueryType::Read) && !write_routed,
+            Self::Write => {
+                write_routed
+                    || matches!(
+                        query_type,
+                        QueryType::Write | QueryType::ReadWrite | QueryType::Schema
+                    )
+            }
+            Self::Schema => matches!(query_type, QueryType::Schema),
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(self.refusal())
         }
     }
 }
@@ -268,20 +279,60 @@ impl Gate {
 pub struct Tools<'a> {
     conn: &'a mut Connection,
     limits: Limits,
+    /// The statement deadline policy (ADR-0692): no bound unless the host
+    /// sets one through [`Self::with_timeout`].
+    timeout: relate::TimeoutPolicy,
 }
 
 impl<'a> Tools<'a> {
     /// The tool bodies over `conn`, under `limits`.
     pub fn new(conn: &'a mut Connection, limits: Limits) -> Self {
-        Self { conn, limits }
+        Self {
+            conn,
+            limits,
+            timeout: relate::TimeoutPolicy::default(),
+        }
+    }
+
+    /// The same tool bodies under the statement deadline `timeout`
+    /// (ADR-0692): each call's budget is its `timeout_seconds` argument,
+    /// else the policy default, under the policy ceiling.
+    pub fn with_timeout(mut self, timeout: relate::TimeoutPolicy) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Hand the engine a resolved call budget (ADR-0692): `request` is the
+    /// optional per-call `timeout_seconds` duration, resolved against
+    /// `self.timeout`.
+    pub(crate) fn arm_timeout(&mut self, request: Option<Duration>) {
+        self.conn.set_statement_limit(self.timeout.resolve(request));
+    }
+
+    /// Borrow the timeout-armed connection directly for schema introspection
+    /// reads (`get_schema`).
+    pub(crate) fn connection(&mut self) -> &mut Connection {
+        self.conn
+    }
+
+    /// Hand the engine this call's budget (ADR-0692): the optional
+    /// `timeout_seconds` argument resolved against the policy.
+    fn apply_timeout(&mut self, arguments: &Map<String, Json>) -> Result<(), ToolError> {
+        self.arm_timeout(parse_timeout_seconds(arguments)?);
+        Ok(())
     }
 
     /// Dispatch one call by name — the extension mount's entry point, whose
     /// tool set is a subset of the table. `get_schema` needs the store
-    /// handle rather than a connection ([`get_schema_json`]) and
+    /// handle rather than a connection (served in [`crate::product`]) and
     /// `report_output` is the extension mount's own lifecycle call, so
     /// neither is dispatched here.
-    pub fn call(&mut self, name: &str, arguments: &Json) -> Result<ToolOutcome, ToolError> {
+    pub fn call(
+        &mut self,
+        name: &str,
+        arguments: &Map<String, Json>,
+    ) -> Result<ToolOutcome, ToolError> {
+        self.apply_timeout(arguments)?;
         match name {
             mcp::WRITE_CYPHER => self
                 .write_cypher(arguments)
@@ -291,33 +342,54 @@ impl<'a> Tools<'a> {
                 .map(|outcome| ToolOutcome::Query(Box::new(outcome))),
             mcp::UPDATE_SCHEMA => self.update_schema(arguments).map(ToolOutcome::Created),
             mcp::BATCH_CYPHER => self.batch_cypher(arguments).map(ToolOutcome::Batch),
-            other => Err(ToolError::UnknownTool {
-                name: other.to_string(),
-            }),
+            other => Err(ToolError::unknown_tool(other)),
         }
+    }
+
+    /// Execute one Cypher tool call (`read_cypher` / `write_cypher`) under
+    /// `gate` on a connection whose statement deadline is already armed.
+    pub(crate) fn run_cypher(
+        &mut self,
+        arguments: &Map<String, Json>,
+        gate: Gate,
+    ) -> Result<QueryOutcome, ToolError> {
+        let (statement, params) = self.cypher_call(arguments)?;
+        self.run(statement, params, gate)
     }
 
     /// `write_cypher`: one writing statement with its parameters (a `rows`
     /// array feeds `$rows`). A pure read is refused — the write tool is for
     /// writes on both surfaces.
-    pub fn write_cypher(&mut self, arguments: &Json) -> Result<QueryOutcome, ToolError> {
-        let (statement, params) = self.cypher_call(arguments)?;
-        self.run(statement, params, Gate::Write)
+    pub fn write_cypher(
+        &mut self,
+        arguments: &Map<String, Json>,
+    ) -> Result<QueryOutcome, ToolError> {
+        self.run_cypher(
+            arguments,
+            Gate::for_tool_hints(mcp::ProductTool::WriteCypher.hints()),
+        )
     }
 
     /// `read_cypher`: one read-only statement. A writing or schema statement
     /// is refused with the reference server's pinned text.
-    pub fn read_cypher(&mut self, arguments: &Json) -> Result<QueryOutcome, ToolError> {
-        let (statement, params) = self.cypher_call(arguments)?;
-        self.run(statement, params, Gate::Read)
+    pub fn read_cypher(
+        &mut self,
+        arguments: &Map<String, Json>,
+    ) -> Result<QueryOutcome, ToolError> {
+        self.run_cypher(
+            arguments,
+            Gate::for_tool_hints(mcp::ProductTool::ReadCypher.hints()),
+        )
     }
 
     /// `update_schema`: one DDL statement. Returns the schema object names it
     /// created — the `SHOW INDEXES` / `SHOW CONSTRAINTS` name difference
     /// across the call. A data write or a read is refused before it touches
     /// the graph.
-    pub fn update_schema(&mut self, arguments: &Json) -> Result<Vec<String>, ToolError> {
-        let arguments = arguments_of(arguments)?;
+    pub fn update_schema(
+        &mut self,
+        arguments: &Map<String, Json>,
+    ) -> Result<Vec<String>, ToolError> {
         let statement = self.statement(arguments)?;
         self.gate(statement, BTreeMap::new(), Gate::Schema)?;
         let before = self.schema_names()?;
@@ -330,18 +402,11 @@ impl<'a> Tools<'a> {
     /// transaction around them is the caller's framing (the extension
     /// mount's commit policy; the product server runs them as it receives
     /// them).
-    pub fn batch_cypher(&mut self, arguments: &Json) -> Result<Vec<QueryResult>, ToolError> {
-        let arguments = arguments_of(arguments)?;
-        let Some(statements) = arguments.get("statements") else {
-            return Err(ToolError::InvalidParams {
-                detail: "missing array \"statements\"".to_string(),
-            });
-        };
-        let Some(statements) = statements.as_array() else {
-            return Err(ToolError::InvalidParams {
-                detail: "\"statements\" must be an array".to_string(),
-            });
-        };
+    pub fn batch_cypher(
+        &mut self,
+        arguments: &Map<String, Json>,
+    ) -> Result<Vec<QueryResult>, ToolError> {
+        let statements = required_array_arg(arguments, mcp::ARG_STATEMENTS)?;
         if statements.len() > self.limits.max_statements {
             return Err(ToolError::TooManyStatements {
                 count: statements.len(),
@@ -353,17 +418,16 @@ impl<'a> Tools<'a> {
         let mut prepared = Vec::with_capacity(statements.len());
         for (index, item) in statements.iter().enumerate() {
             let Some(item) = item.as_object() else {
-                return Err(ToolError::InvalidParams {
-                    detail: format!("statements[{index}] must be an object"),
-                });
+                return Err(ToolError::invalid_params(format!(
+                    "statements[{index}] must be an object"
+                )));
             };
-            let statement = self.statement(item)?.to_string();
-            let parameters = self.parameters(item)?;
-            prepared.push((statement, params_map(parameters)?));
+            let (statement, params) = self.cypher_call(item)?;
+            prepared.push((statement, params));
         }
         let mut results = Vec::with_capacity(prepared.len());
         for (statement, params) in prepared {
-            results.push(self.run(&statement, params, Gate::Write)?.result);
+            results.push(self.run(statement, params, Gate::Write)?.result);
         }
         Ok(results)
     }
@@ -372,55 +436,58 @@ impl<'a> Tools<'a> {
     /// arguments, caps applied.
     fn cypher_call<'v>(
         &self,
-        arguments: &'v Json,
+        arguments: &'v Map<String, Json>,
     ) -> Result<(&'v str, BTreeMap<String, Value>), ToolError> {
-        let arguments = arguments_of(arguments)?;
         let statement = self.statement(arguments)?;
         let parameters = self.parameters(arguments)?;
         Ok((statement, params_map(parameters)?))
     }
 
-    /// The one gated execution: classify through `EXPLAIN` (bound with the
-    /// call's own parameters, so the plan is exactly the run's), apply the
-    /// gate, then run.
-    fn run(
+    /// The one gated execution: classify the statement as sent (bound
+    /// with the call's own parameters, so the plan is exactly the run's),
+    /// apply the gate, then run.
+    pub(crate) fn run(
         &mut self,
         statement: &str,
         params: BTreeMap<String, Value>,
         gate: Gate,
     ) -> Result<QueryOutcome, ToolError> {
-        let explained = self.gate(statement, params.clone(), gate)?;
-        let result = self
-            .conn
-            .query_with_params(statement, params)
-            .map_err(|e| engine_error(&e))?;
-        Ok(QueryOutcome { result, explained })
+        let classified = self.gate(statement, params.clone(), gate)?;
+        // A read runs armed read-only: were the classification ever to
+        // drift, the engine's access mode still refuses a mutation.
+        let result = if gate == Gate::Read {
+            self.conn
+                .with_read_only(|conn| conn.query_with_params(statement, params))
+        } else {
+            self.conn.query_with_params(statement, params)
+        }
+        .map_err(|e| engine_error(&e))?;
+        Ok(QueryOutcome { result, classified })
     }
 
     /// The plan-derived query type (ADR-0162) of `statement`, gated by
-    /// `gate` — the classification `EXPLAIN` gives without running the
-    /// statement.
+    /// `gate` — classified on the statement as sent
+    /// (`Connection::classify`, ADR-0773), never executed, so a syntax error quotes
+    /// the caller's own text with the caller's own caret column, and a
+    /// `PROFILE`-prefixed write is refused as the write it wraps instead
+    /// of failing to parse behind a wrapped `EXPLAIN`.
     fn gate(
         &mut self,
         statement: &str,
         params: BTreeMap<String, Value>,
         gate: Gate,
     ) -> Result<QueryResult, ToolError> {
-        let explained = self
+        let classified = self
             .conn
-            .query_with_params(&format!("EXPLAIN {statement}"), params)
+            .classify(statement, params)
             .map_err(|e| engine_error(&e))?;
-        gate.check(explained.header.query_type)?;
-        Ok(explained)
+        gate.check(&classified)?;
+        Ok(classified)
     }
 
     /// The `statement` argument, cap-checked before it reaches the engine.
     fn statement<'v>(&self, arguments: &'v Map<String, Json>) -> Result<&'v str, ToolError> {
-        let Some(statement) = arguments.get("statement").and_then(Json::as_str) else {
-            return Err(ToolError::InvalidParams {
-                detail: "missing string \"statement\"".to_string(),
-            });
-        };
+        let statement = required_string_arg(arguments, mcp::ARG_STATEMENT)?;
         if statement.len() as u64 > self.limits.max_statement_bytes {
             return Err(ToolError::StatementTooLarge {
                 limit: self.limits.max_statement_bytes,
@@ -440,18 +507,10 @@ impl<'a> Tools<'a> {
         // The caps run on the BORROWED object: an oversized or malformed
         // payload is refused before the engine's own copy is built, so a
         // too-large rows array never doubles the request's memory on its
-        // way to the refusal. Absence answers the canonical empty object.
-        let Some(parameters) = mcp::object_member("parameters", arguments.get("parameters"))
-            .map_err(invalid_params)?
-        else {
-            return Ok(&EMPTY_OBJECT);
-        };
-        if let Some(rows) = parameters.get("rows") {
-            let Some(rows) = rows.as_array() else {
-                return Err(ToolError::InvalidParams {
-                    detail: "\"parameters.rows\" must be an array".to_string(),
-                });
-            };
+        // way to the refusal. Absence (or null) folds to `EMPTY_OBJECT`.
+        let parameters = member_or_empty(arguments, mcp::ARG_PARAMETERS)?;
+        let rows_label = format!("{}.{}", mcp::ARG_PARAMETERS, mcp::ARG_ROWS);
+        if let Some(rows) = optional_array_arg(parameters, mcp::ARG_ROWS, &rows_label)? {
             if rows.len() > self.limits.max_rows {
                 return Err(ToolError::TooManyRows {
                     count: rows.len(),
@@ -471,14 +530,14 @@ impl<'a> Tools<'a> {
             let result = self.conn.query(statement).map_err(|e| engine_error(&e))?;
             for row in &result.rows {
                 let Some(cell) = row.first() else {
-                    return Err(ToolError::Engine {
-                        detail: format!("{statement} returned an empty row"),
-                    });
+                    return Err(ToolError::engine(format!(
+                        "{statement} returned an empty row"
+                    )));
                 };
                 let Value::String(name) = cell else {
-                    return Err(ToolError::Engine {
-                        detail: format!("{statement} returned a non-string name: {cell:?}"),
-                    });
+                    return Err(ToolError::engine(format!(
+                        "{statement} returned a non-string name: {cell:?}"
+                    )));
                 };
                 names.insert(name.to_string());
             }
@@ -493,9 +552,7 @@ impl<'a> Tools<'a> {
 /// storage path never reaches an MCP host), the caller-facing classes
 /// verbatim so a caller sees exactly what failed.
 fn engine_error(error: &relate::Error) -> ToolError {
-    ToolError::Engine {
-        detail: relate::client_message(error).into_owned(),
-    }
+    ToolError::engine(crate::errors::engine_error_text(error))
 }
 
 impl From<relate::Error> for ToolError {
@@ -512,224 +569,8 @@ impl From<relate::Error> for ToolError {
 /// the statement's own constructors). A `rows` array becomes the `$rows`
 /// list.
 fn params_map(parameters: &Map<String, Json>) -> Result<BTreeMap<String, Value>, ToolError> {
-    relate::params_from_map(parameters).map_err(|detail| ToolError::InvalidParams {
-        detail: format!("parameters: {detail}"),
-    })
-}
-
-// ---------------------------------------------------------------------
-// `get_schema`: the schema map, read from the store itself
-// ---------------------------------------------------------------------
-
-/// `get_schema`'s result: the serialized schema map (see [`crate::schema`]).
-/// `sample_size` bounds the per-label scan (`None` scans the whole graph).
-/// A serialization failure is a tool error, never a silent empty schema.
-pub fn get_schema_json(db: &Database, sample_size: Option<u64>) -> Result<String, ToolError> {
-    let schema =
-        crate::schema::collect_schema(db, sample_size).map_err(|detail| ToolError::Engine {
-            detail: detail.to_string(),
-        })?;
-    serde_json::to_string(&schema).map_err(|error| ToolError::Engine {
-        detail: error.to_string(),
-    })
-}
-
-/// The `get_schema` call's `sample_size` argument, resolved against the
-/// server's configured default: absent or null takes the default, a number
-/// is converted at the wire edge (`-1` = the whole graph), anything else is
-/// the pinned refusal.
-fn sample_size_argument(
-    arguments: &Json,
-    configured: Option<u64>,
-) -> Result<Option<u64>, ToolError> {
-    let arguments = arguments_of(arguments)?;
-    match arguments.get("sample_size") {
-        None | Some(Json::Null) => Ok(configured),
-        Some(Json::Number(n)) => {
-            crate::server::sample_size_at_edge(n.as_i64().ok_or_else(|| {
-                ToolError::InvalidParams {
-                    detail: "\"sample_size\" must be an integer".to_string(),
-                }
-            })?)
-            .map_err(|detail| ToolError::InvalidParams { detail })
-        }
-        Some(_) => Err(ToolError::InvalidParams {
-            detail: "\"sample_size\" must be an integer".to_string(),
-        }),
-    }
-}
-
-// ---------------------------------------------------------------------
-// The product server's face
-// ---------------------------------------------------------------------
-
-/// The `tools/list` result: the wire kit's product-mount rows, each name
-/// carrying the server's namespace prefix, with the writing tools hidden
-/// when the server runs read-only. The table, the schemas and the
-/// annotations are the kit's; only the prefix and the gate are this
-/// surface's policy.
-pub fn tool_specs(server: &McpServer) -> Json {
-    let read_only = server.read_only();
-    mcp::tools_list(
-        mcp::tools_for(Mount::Product).filter(|spec| !read_only || spec.read_only),
-        &server.namespace_prefix(),
-    )
-}
-
-/// Which cypher tool a server call runs under, and the response shape that
-/// admitted access builds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Access {
-    Read,
-    Write,
-}
-
-/// The result shape an admitted access builds.
-enum ResponseShape {
-    /// Row objects under `rows` (`read_cypher`).
-    Rows,
-    /// Empty rows; the mutation counters ride `stats` (`write_cypher`).
-    Counters,
-}
-
-impl Access {
-    /// The tool this access calls — the one name↔access mapping.
-    fn tool(self) -> &'static str {
-        match self {
-            Self::Read => READ_CYPHER,
-            Self::Write => WRITE_CYPHER,
-        }
-    }
-
-    /// The response shape the access builds.
-    fn shape(self) -> ResponseShape {
-        match self {
-            Self::Read => ResponseShape::Rows,
-            Self::Write => ResponseShape::Counters,
-        }
-    }
-}
-
-impl ResponseShape {
-    /// The tool envelope for `outcome`, shaped by the access that admitted
-    /// it. `explained` is the classification EXPLAIN's result: its
-    /// notifications are the one list the response carries (ADR-0363
-    /// decision 10), and its plan tree is the statement's structured plan
-    /// (LABS-418, ADR-0381) — the executed result carries no plan of its own.
-    fn envelope(self, outcome: &QueryOutcome) -> Result<String, ToolError> {
-        let rows = match self {
-            ResponseShape::Rows => {
-                let rows = relate::query_result_to_cypher_rows(&outcome.result);
-                relate_model::wire::rows_for_result(&outcome.result.header.columns, &rows)
-            }
-            ResponseShape::Counters => Vec::new(),
-        };
-        result_envelope_json(&outcome.result, &outcome.explained, rows)
-    }
-}
-
-/// Execute one `tools/call`: returns the tool's text content on success or
-/// the tool-error text (surfaced as `isError: true`) on failure. Unknown or
-/// disabled tool names are tool errors too.
-pub fn call_tool(server: &McpServer, name: &str, arguments: &Json) -> Result<String, String> {
-    let prefix = server.namespace_prefix();
-    let Some(base) = name.strip_prefix(&prefix) else {
-        return Err(unknown_tool(name));
-    };
-    match base {
-        GET_SCHEMA => {
-            let sample_size = sample_size_argument(arguments, server.schema_sample_size())
-                .map_err(tool_error_text)?;
-            get_schema_json(server.database(), sample_size).map_err(tool_error_text)
-        }
-        READ_CYPHER => call_cypher(server, arguments, Access::Read),
-        WRITE_CYPHER if !server.read_only() => call_cypher(server, arguments, Access::Write),
-        _ => Err(unknown_tool(name)),
-    }
-}
-
-/// One cypher tool call over the shared tool bodies: the access names the
-/// tool, the body classifies, gates and runs it, and the shape renders the
-/// envelope.
-fn call_cypher(server: &McpServer, arguments: &Json, access: Access) -> Result<String, String> {
-    let mut conn = server
-        .database()
-        .connect()
-        // Framed here, exactly once: `engine_error_text` hands back the
-        // bare client-safe message and this route owns the `Error: `
-        // convention its other failure paths already spell.
-        .map_err(|err| format!("Error: {}", crate::errors::engine_error_text(&err)))?;
-    let mut tools = Tools::new(&mut conn, Limits::shipped());
-    let outcome = tools
-        .call(access.tool(), arguments)
-        .map_err(tool_error_text)?;
-    let ToolOutcome::Query(outcome) = outcome else {
-        // The dispatch above only names the two cypher tools, whose outcome
-        // is a query: any other shape would be a dispatch bug, and the text
-        // says so instead of rendering an empty result.
-        return Err(format!(
-            "Error: '{}' produced no statement result",
-            access.tool()
-        ));
-    };
-    access.shape().envelope(&outcome).map_err(tool_error_text)
-}
-
-/// An unknown tool's text — the pinned [`ToolError::UnknownTool`] wording.
-fn unknown_tool(name: &str) -> String {
-    ToolError::UnknownTool {
-        name: name.to_string(),
-    }
-    .to_string()
-}
-
-/// A tool refusal as the product server's tool-error text: the engine's
-/// failure keeps the server's `Error: ` convention, every other refusal is
-/// the shared vocabulary verbatim.
-fn tool_error_text(error: ToolError) -> String {
-    match error {
-        ToolError::Engine { detail } => format!("Error: {detail}"),
-        other => other.to_string(),
-    }
-}
-
-/// The shared tool-result envelope: the canonical wire envelope
-/// (`columns` / `columnTypes` / `rows` / `stats` / `notifications` /
-/// `elapsed_ms` / `error`), so the MCP surface carries the same result
-/// metadata as the CLI, FFI and the other surfaces, plus the statement's
-/// ADR-0491 phase split (`parse_ms` / `plan_ms` / `execute_ms`) beside
-/// `elapsed_ms`. `notifications` is the classification EXPLAIN's list
-/// (ADR-0363 decision 10), not the executed statement's. A serialization
-/// failure is a tool error, never a silent empty result.
-fn result_envelope_json(
-    result: &QueryResult,
-    explained: &QueryResult,
-    rows: Vec<Json>,
-) -> Result<String, ToolError> {
-    let stats = relate::query_stats_to_wire(&result.stats);
-    // ADR-0491: the phase split rides the canonical builder beside
-    // `elapsed_ms`, re-sourced from the EXECUTED result's own accessors
-    // (not the classification EXPLAIN's) through the one Duration→ms
-    // conversion behind each — the one projection
-    // (`relate::timing_stamp_ms`) every envelope-building surface
-    // calls, so the split keys have one emission point.
-    let timings = relate::timing_stamp_ms(result);
-    // The structured plan document (LABS-418, ADR-0381) rides the tool
-    // result as `plan` — the classification EXPLAIN's tree, so an agent
-    // reads the plan structurally, never as text it must parse. The
-    // canonical builder owns the key.
-    let envelope = relate_model::wire::response_envelope(
-        &result.header.columns,
-        &result.header.column_types,
-        rows,
-        relate_model::wire::stats_to_wire_json(&stats),
-        explained.notifications(),
-        timings,
-        relate::plan_wire_json(explained),
-    );
-    serde_json::to_string(&envelope).map_err(|error| ToolError::Engine {
-        detail: error.to_string(),
-    })
+    relate::params_from_map(parameters)
+        .map_err(|detail| ToolError::invalid_params(format!("parameters: {detail}")))
 }
 
 #[cfg(test)]

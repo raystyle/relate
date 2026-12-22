@@ -7,6 +7,8 @@
 //! The server threads run until the test process exits (`serve` diverges by
 //! design); every listener binds an ephemeral loopback port.
 
+#![forbid(unsafe_code)]
+
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;

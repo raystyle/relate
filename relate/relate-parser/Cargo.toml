@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 description = "Cypher lexer, parser, and AST for the Relate graph database"
 
+[lints]
+workspace = true
+
 [dependencies]
 relate-model = { workspace = true }
 # ADR-0509 §4: the AST's name fields carry SmallName (stage 1); one edge on
@@ -13,6 +16,7 @@ relate-model = { workspace = true }
 relate-names = { workspace = true }
 
 [dev-dependencies]
+kla = { workspace = true }
 relate-test-support = { workspace = true }
 # Drift guard for the generated Unicode tables (ADR-0182). Dev-only: the
 # canonical SHA-256 replaces the hand-rolled test helper and is never compiled

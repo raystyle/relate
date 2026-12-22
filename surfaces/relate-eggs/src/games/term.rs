@@ -63,7 +63,7 @@ pub(crate) fn terminal_size(min: (u16, u16)) -> Result<(u16, u16), Refusal> {
         return Err(Refusal::NotATerminal);
     }
     let have = crossterm::terminal::size().map_err(|e| Refusal::Io(e.to_string()))?;
-    if have.0 < min.0 || have.1 < min.1 {
+    if !fits(have, min) {
         return Err(Refusal::TooSmall { need: min, have });
     }
     Ok(have)
@@ -119,11 +119,22 @@ fn is_interrupt(ev: &KeyEvent) -> bool {
         && matches!(ev.code, KeyCode::Char('c') | KeyCode::Char('C'))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Redraw {
+    Clean,
+    Frame,
+    FullClear,
+}
+
+fn fits(size: (u16, u16), min: (u16, u16)) -> bool {
+    size.0 >= min.0 && size.1 >= min.1
+}
+
 /// One frame as a single write: home, each row cleared to its end, the rest
-/// of the screen cleared. `clear_all` wipes the screen first (after resize).
-fn frame_bytes(lines: &[String], rows: u16, clear_all: bool) -> String {
+/// of the screen cleared. [`Redraw::FullClear`] wipes the screen first (after resize).
+fn frame_bytes(lines: &[String], rows: u16, redraw: Redraw) -> String {
     let mut buf = String::new();
-    if clear_all {
+    if redraw == Redraw::FullClear {
         buf.push_str("\x1b[2J");
     }
     buf.push_str("\x1b[H");
@@ -145,50 +156,73 @@ fn too_small_lines(min: (u16, u16)) -> Vec<String> {
     )]
 }
 
+fn render_if_needed(
+    out: &mut dyn Write,
+    game: &dyn Game,
+    size: (u16, u16),
+    redraw: Redraw,
+) -> std::io::Result<()> {
+    if redraw == Redraw::Clean {
+        return Ok(());
+    }
+    let min = game.min_size();
+    let lines = if fits(size, min) {
+        game.render()
+    } else {
+        too_small_lines(min)
+    };
+    out.write_all(frame_bytes(&lines, size.1, redraw).as_bytes())?;
+    out.flush()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyOutcome {
+    Quit,
+    Consumed,
+    Ignored,
+}
+
+fn handle_key_event(k: KeyEvent, game: &mut dyn Game) -> KeyOutcome {
+    if !matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+        return KeyOutcome::Ignored;
+    }
+    if is_interrupt(&k) {
+        return KeyOutcome::Quit;
+    }
+    let Some(key) = map_key(k) else {
+        return KeyOutcome::Ignored;
+    };
+    match game.key(key) {
+        Flow::Quit => KeyOutcome::Quit,
+        Flow::Continue => KeyOutcome::Consumed,
+    }
+}
+
 fn run_loop(out: &mut dyn Write, game: &mut dyn Game) -> std::io::Result<()> {
-    let (mut cols, mut rows) = crossterm::terminal::size()?;
-    let mut clear_all = true;
-    let mut dirty = true;
+    let mut size = crossterm::terminal::size()?;
+    let mut redraw = Redraw::FullClear;
     let mut next = Instant::now() + game.interval();
     loop {
-        let min = game.min_size();
-        let small = cols < min.0 || rows < min.1;
-        if dirty {
-            let lines = if small {
-                too_small_lines(min)
-            } else {
-                game.render()
-            };
-            out.write_all(frame_bytes(&lines, rows, clear_all).as_bytes())?;
-            out.flush()?;
-            clear_all = false;
-            dirty = false;
-        }
+        render_if_needed(out, game, size, redraw)?;
+        redraw = Redraw::Clean;
         if event::poll(next.saturating_duration_since(Instant::now()))? {
             match event::read()? {
-                Event::Key(k) if matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
-                    if is_interrupt(&k) {
-                        return Ok(());
-                    }
-                    if let Some(key) = map_key(k) {
-                        if game.key(key) == Flow::Quit {
-                            return Ok(());
-                        }
-                        dirty = true;
-                    }
-                }
+                Event::Key(k) => match handle_key_event(k, game) {
+                    KeyOutcome::Quit => return Ok(()),
+                    KeyOutcome::Consumed => redraw = redraw.max(Redraw::Frame),
+                    KeyOutcome::Ignored => {}
+                },
                 Event::Resize(c, r) => {
-                    (cols, rows) = (c, r);
-                    clear_all = true;
-                    dirty = true;
+                    size = (c, r);
+                    redraw = Redraw::FullClear;
                 }
                 _ => {}
             }
         }
         if Instant::now() >= next {
-            if !small {
+            if fits(size, game.min_size()) {
                 game.tick();
-                dirty = true;
+                redraw = redraw.max(Redraw::Frame);
             }
             next = Instant::now() + game.interval();
         }
@@ -250,16 +284,114 @@ mod tests {
     #[test]
     fn frames_home_clear_and_stay_within_the_rows() {
         let lines: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
-        let f = frame_bytes(&lines, 2, false);
+        let f = frame_bytes(&lines, 2, Redraw::Frame);
         assert!(f.starts_with("\x1b[H"));
         assert!(f.contains('a') && f.contains('b') && !f.contains('c'));
         assert!(f.ends_with("\x1b[J"));
-        assert!(frame_bytes(&lines, 3, true).starts_with("\x1b[2J"));
+        assert!(frame_bytes(&lines, 3, Redraw::FullClear).starts_with("\x1b[2J"));
     }
 
     #[test]
     fn fit_cuts_by_characters() {
         assert_eq!(fit("héllo", 3), "hél");
         assert_eq!(fit("ab", 5), "ab");
+    }
+
+    struct StubGame {
+        min: (u16, u16),
+        keys: Vec<Key>,
+    }
+
+    impl Game for StubGame {
+        fn min_size(&self) -> (u16, u16) {
+            self.min
+        }
+
+        fn interval(&self) -> Duration {
+            Duration::from_millis(50)
+        }
+
+        fn tick(&mut self) {}
+
+        fn key(&mut self, key: Key) -> Flow {
+            self.keys.push(key);
+            if key == Key::Char('q') {
+                Flow::Quit
+            } else {
+                Flow::Continue
+            }
+        }
+
+        fn render(&self) -> Vec<String> {
+            vec!["frame".to_string()]
+        }
+    }
+
+    #[test]
+    fn redraw_ordering_preserves_full_clear_until_rendered() {
+        assert_eq!(Redraw::Clean.max(Redraw::Frame), Redraw::Frame);
+        assert_eq!(Redraw::Frame.max(Redraw::Frame), Redraw::Frame);
+        assert_eq!(Redraw::FullClear.max(Redraw::Frame), Redraw::FullClear);
+        assert!(Redraw::Clean < Redraw::Frame && Redraw::Frame < Redraw::FullClear);
+    }
+
+    #[test]
+    fn render_if_needed_honors_clean_frame_and_full_clear() {
+        let game = StubGame {
+            min: (10, 5),
+            keys: Vec::new(),
+        };
+        let mut out = Vec::new();
+        render_if_needed(&mut out, &game, (20, 10), Redraw::Clean).expect("clean");
+        assert!(out.is_empty());
+
+        render_if_needed(&mut out, &game, (20, 10), Redraw::Frame).expect("frame");
+        let frame = String::from_utf8(out.clone()).expect("utf8");
+        assert!(frame.starts_with("\x1b[H") && frame.contains("frame"));
+
+        out.clear();
+        render_if_needed(&mut out, &game, (5, 10), Redraw::FullClear).expect("full clear");
+        let small = String::from_utf8(out).expect("utf8");
+        assert!(small.starts_with("\x1b[2J") && small.contains("window too small"));
+    }
+
+    #[test]
+    fn handle_key_event_reports_consumed_ignored_and_quit() {
+        let mut game = StubGame {
+            min: (10, 5),
+            keys: Vec::new(),
+        };
+
+        assert_eq!(
+            handle_key_event(press(KeyCode::Up), &mut game),
+            KeyOutcome::Consumed
+        );
+        assert_eq!(
+            handle_key_event(press(KeyCode::Down), &mut game),
+            KeyOutcome::Consumed
+        );
+        assert_eq!(game.keys, vec![Key::Up, Key::Down]);
+
+        assert_eq!(
+            handle_key_event(press(KeyCode::F(1)), &mut game),
+            KeyOutcome::Ignored
+        );
+
+        let mut release = press(KeyCode::Up);
+        release.kind = KeyEventKind::Release;
+        assert_eq!(handle_key_event(release, &mut game), KeyOutcome::Ignored);
+
+        assert_eq!(
+            handle_key_event(
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &mut game,
+            ),
+            KeyOutcome::Quit
+        );
+
+        assert_eq!(
+            handle_key_event(press(KeyCode::Char('q')), &mut game),
+            KeyOutcome::Quit
+        );
     }
 }

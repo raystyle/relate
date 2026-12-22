@@ -1,17 +1,24 @@
 //! DISTINCT and row-limit caps for MATCH expansion.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 
 use relate_core::{Result, Value};
-use relate_ir::{Clause, Direction, Expr, OrderItem, PathPattern, Projection};
-use relate_names::SmallName;
+use relate_ir::{
+    BindingKinds, Clause, Direction, Expr, NodePattern, OrderItem, PathPattern, Projection,
+    RelPattern,
+};
+use relate_names::{NamedToken, RelTypeId, SmallName};
 
 use crate::distinct_set::DistinctSet;
-use crate::eval::{eval, is_agg_expr, var_prop};
+use crate::eval::{eval, is_agg_expr, page_bounds_are_row_invariant, row_stable, var_prop};
 use crate::overlay::ExecGraph;
+use crate::pattern_walk::{node_candidates_capped, Capped};
 use crate::row::Row;
 
-use super::order::skip_limit_count;
+use super::order::resolve_page_bounds;
+use super::order::window_capacity;
+use super::scope::is_shadowed_by_projection;
 use super::sink::SinkProjection;
 
 /// Stop MATCH once `RETURN/WITH DISTINCT … LIMIT n` has enough distinct keys.
@@ -19,7 +26,6 @@ use super::sink::SinkProjection;
 pub(crate) struct DistinctLimitCap<'a> {
     items: &'a [Projection],
     params: &'a BTreeMap<String, Value>,
-    cypher_version: Option<u32>,
     seen: DistinctSet,
     want: usize,
 }
@@ -37,7 +43,7 @@ impl DistinctLimitCap<'_> {
         // `DistinctSet::insert_row` alone.
         let mut vals = Vec::with_capacity(self.items.len());
         for p in self.items {
-            vals.push(eval(graph, row, &p.expr, self.params, self.cypher_version)?);
+            vals.push(eval(graph, row, &p.expr, self.params)?);
         }
         self.seen.insert_row(&vals)?;
         Ok(())
@@ -114,27 +120,49 @@ impl ReturnWithSuffix<'_> {
             .any(|p| matches!(p.expr, Expr::Star) || is_agg_expr(&p.expr))
     }
 
+    /// Whether the suffix's clause outputs one row per matched row — the
+    /// per-match caps' shared fact: no explicit GROUP BY (grouped rows,
+    /// CIP-236), no following WHERE (its filter re-filters rows the walk
+    /// would have to produce whole), and no `*` or aggregate item
+    /// (grouped output again). [`Self::pages_one_row_per_match`] and
+    /// [`distinct_limit_cap`] both read this; each keeps only its own
+    /// `DISTINCT` polarity and its own `ORDER BY`/`SKIP` gates.
+    fn one_row_per_match(&self) -> bool {
+        self.group_by.is_none() && self.where_clause.is_none() && !self.star_or_aggregate()
+    }
+
+    /// Whether the suffix pages one match per row without deduplication:
+    /// `!self.distinct && self.one_row_per_match()`. Both [`row_limit_want`]
+    /// and [`eager_page_suffix`] share this static predicate; each adds only
+    /// its own `ORDER BY`, `LIMIT`, or row-invariance gates.
+    fn pages_one_row_per_match(&self) -> bool {
+        !self.distinct && self.one_row_per_match()
+    }
+
+    fn row_invariant_limit_page(&self) -> bool {
+        self.limit.is_some() && page_bounds_are_row_invariant(self.skip, self.limit)
+    }
+
     /// The row count the suffix's `SKIP s LIMIT n` truncates the clause's
     /// output to (`s + n`): the want both row-limit caps share. `None`
-    /// when the suffix carries no `LIMIT` or the add overflows.
-    /// `distinct_limit_cap` reaches this only after declining any `SKIP`,
-    /// so its want there is the bare `LIMIT` count.
+    /// when the suffix carries no `LIMIT`, either bound is not row-invariant
+    /// (a `rand()` bound resolved ahead of the projection would be evaluated
+    /// twice and could keep fewer rows than the projection's own resolution
+    /// pages), or the add overflows. Both bounds resolve through the one
+    /// paging spelling ([`resolve_page_bounds`]; a missing `SKIP` defaults to
+    /// 0), so the cap's bound errors are the projection's own.
+    /// `distinct_limit_cap` reaches this only after declining any `SKIP`, so
+    /// its want there is the bare `LIMIT` count.
     pub(crate) fn skip_limit_want(
         &self,
         graph: &ExecGraph<'_>,
         params: &BTreeMap<String, Value>,
-        cypher_version: Option<u32>,
     ) -> Result<Option<usize>> {
-        let Some(lim) = self.limit else {
+        if !self.row_invariant_limit_page() {
             return Ok(None);
-        };
-        let empty = Row::new();
-        let skip_n = match self.skip {
-            Some(e) => skip_limit_count(&eval(graph, &empty, e, params, cypher_version)?)?,
-            None => 0,
-        };
-        let limit_n = skip_limit_count(&eval(graph, &empty, lim, params, cypher_version)?)?;
-        Ok(skip_n.checked_add(limit_n))
+        }
+        let bounds = resolve_page_bounds(graph, params, self.skip, self.limit)?;
+        Ok(window_capacity(bounds.skip, bounds.limit))
     }
 }
 
@@ -142,7 +170,6 @@ pub(crate) fn distinct_limit_cap<'a>(
     suffix: &'a [Clause],
     graph: &ExecGraph<'_>,
     params: &'a BTreeMap<String, Value>,
-    cypher_version: Option<u32>,
 ) -> Result<Option<DistinctLimitCap<'a>>> {
     let Some(clause) = suffix.first() else {
         return Ok(None);
@@ -151,21 +178,19 @@ pub(crate) fn distinct_limit_cap<'a>(
         return Ok(None);
     };
     if !s.distinct
-        || s.group_by.is_some()
+        || !s.one_row_per_match()
         || !s.order.is_empty()
         || s.skip.is_some()
-        || s.where_clause.is_some()
-        || s.star_or_aggregate()
+        || !s.items.iter().all(|p| row_stable(&p.expr))
     {
         return Ok(None);
     }
-    let Some(want) = s.skip_limit_want(graph, params, cypher_version)? else {
+    let Some(want) = s.skip_limit_want(graph, params)? else {
         return Ok(None);
     };
     Ok(Some(DistinctLimitCap {
         items: s.items,
         params,
-        cypher_version,
         seen: DistinctSet::default(),
         want,
     }))
@@ -249,7 +274,8 @@ pub(crate) fn order_rel_ts_desc_var<'a>(
         return None;
     }
     if let Some(v) = rel_var_of_ts(&item.expr) {
-        return Some(v);
+        let shadowed = v.with_str(|name| is_shadowed_by_projection(items, name));
+        return (!shadowed).then_some(v);
     }
     if let Expr::Variable(name) = &item.expr {
         for (i, p) in items.iter().enumerate() {
@@ -261,19 +287,136 @@ pub(crate) fn order_rel_ts_desc_var<'a>(
     None
 }
 
-pub(crate) fn ordered_expand_pattern(patterns: &[PathPattern], rel_var: &SmallName) -> bool {
-    if patterns.len() != 1 {
-        return false;
+pub(crate) fn ordered_expand_pattern<'a>(
+    patterns: &'a [PathPattern],
+    rel_var: &SmallName,
+) -> Option<(&'a NodePattern, &'a RelPattern, &'a NamedToken<RelTypeId>)> {
+    let [p] = patterns else {
+        return None;
+    };
+    let [rp] = p.rels.as_slice() else {
+        return None;
+    };
+    let [ty] = rp.types.as_slice() else {
+        return None;
+    };
+    if rp.quantification.is_var_length()
+        || rp.direction == Direction::Both
+        || rp.variable.as_ref() != Some(rel_var)
+    {
+        return None;
     }
-    let p = &patterns[0];
-    if p.rels.len() != 1 {
-        return false;
+    Some((&p.nodes[0], rp, ty))
+}
+
+/// Live-data admission for [`ordered_limit_cap`] (REL8-3593 / GitHub #1996):
+/// 1. Exactly one entering row resolving to exactly one expansion anchor (via
+///    the canonical capped probe at cap = 1, never materializing a full label
+///    bucket) — two locally `ts`-DESC adjacency lists do not form one globally
+///    ordered stream.
+/// 2. Every hop in that anchor's typed adjacency (delta + sealed) carries an
+///    integer `ts` — a FLOAT/STRING/DATETIME/missing `ts` is stored as
+///    `Hop::ts == None` at the head of `cmp_ts_desc`, which does not match
+///    Cypher's `ORDER BY r.ts DESC` order.
+fn ordered_stream_upholds(
+    graph: &ExecGraph<'_>,
+    start_np: &NodePattern,
+    rp: &RelPattern,
+    ty: &NamedToken<RelTypeId>,
+    params: &BTreeMap<String, Value>,
+    entering: &[Row],
+) -> Result<bool> {
+    let [row] = entering else {
+        return Ok(false);
+    };
+    let Some(Capped::Within(anchors)) =
+        node_candidates_capped(graph, start_np, row, params, &[], 1)?
+    else {
+        return Ok(false);
+    };
+    let [anchor] = anchors.as_slice() else {
+        return Ok(false);
+    };
+    let Some(type_id) = ty.0.with_str(|name| graph.base().rel_type_id(name)) else {
+        return Ok(true);
+    };
+    Ok(graph
+        .base()
+        .adj_all_ts_present(*anchor, rp.direction, type_id))
+}
+
+/// The rows a one-row-per-match `SKIP s LIMIT n` keeps of its input
+/// (`s + n`), typed so an empty page is never a `0` sentinel: the row-limit
+/// caps halt only on [`PageWant::Keep`]; a streaming run's collector keeps
+/// that many rows, and its terminal counts a [`PageWant::Zero`] page's
+/// rows without keeping any.
+#[derive(Clone, Copy)]
+pub(crate) enum PageWant {
+    /// No eager page applies: the suffix has no `LIMIT`, `SKIP + LIMIT`
+    /// overflows, or the clause is declined by shape (not one-row-per-match,
+    /// `DISTINCT`, `ORDER BY`, or non-row-invariant bounds). Every caller
+    /// keeps all rows / arms no cap.
+    NoPage,
+    /// The leading rows the page keeps.
+    Keep(NonZeroUsize),
+    /// A `LIMIT 0` page: no row is kept.
+    Zero,
+}
+
+impl PageWant {
+    fn of(want: Option<usize>) -> Self {
+        match want {
+            None => PageWant::NoPage,
+            Some(want) => NonZeroUsize::new(want).map_or(PageWant::Zero, PageWant::Keep),
+        }
     }
-    let rp = &p.rels[0];
-    !rp.var_length
-        && rp.types.len() == 1
-        && rp.direction != Direction::Both
-        && rp.variable.as_ref() == Some(rel_var)
+}
+
+/// The want-to-counter tail both row-limit caps share
+/// (`ordered_limit_cap`'s and `plain_limit_cap`'s): only a non-empty page
+/// arms a counter (`LIMIT 0` has nothing to halt on).
+fn cap_for(want: PageWant) -> Option<RowLimitCap> {
+    match want {
+        PageWant::Keep(want) => Some(RowLimitCap {
+            want: want.get(),
+            produced: 0,
+        }),
+        PageWant::NoPage | PageWant::Zero => None,
+    }
+}
+
+/// The decline vocabulary both row-limit caps share:
+/// [`ReturnWithSuffix::pages_one_row_per_match`] (no `DISTINCT`, no explicit
+/// `GROUP BY`, no following `WHERE`, no `*` or aggregate), then the want both
+/// resolve through [`ReturnWithSuffix::skip_limit_want`]. Each cap function
+/// keeps only its own gates on top of this one plumbing and turns the want
+/// into its counter through [`cap_for`].
+fn row_limit_want(
+    suffix: &ReturnWithSuffix<'_>,
+    graph: &ExecGraph<'_>,
+    params: &BTreeMap<String, Value>,
+) -> Result<PageWant> {
+    if !suffix.pages_one_row_per_match() {
+        return Ok(PageWant::NoPage);
+    }
+    Ok(PageWant::of(suffix.skip_limit_want(graph, params)?))
+}
+
+/// Whether every constraint across `patterns` and every expression in `items`
+/// is proven raise-free over the matched element bindings and `params`.
+///
+/// An ordered LIMIT cap stops traversal early once `LIMIT` rows are produced.
+/// If any dropped row would have raised during pattern filtering or projection
+/// evaluation (e.g. division by zero or invalid property access), stopping early
+/// would silently swallow an error the un-capped query must raise (REL8-3860).
+fn ordered_walk_cannot_fail(
+    patterns: &[PathPattern],
+    items: &[Projection],
+    params: &BTreeMap<String, Value>,
+) -> bool {
+    let kinds = BindingKinds::from_patterns(patterns);
+    kinds.patterns_cannot_raise_with_params(patterns, params)
+        && kinds.projection_cannot_raise(items, params)
 }
 
 pub(crate) fn ordered_limit_cap(
@@ -281,10 +424,9 @@ pub(crate) fn ordered_limit_cap(
     patterns: &[PathPattern],
     graph: &ExecGraph<'_>,
     params: &BTreeMap<String, Value>,
-    cypher_version: Option<u32>,
-    input_rows: usize,
+    entering: Option<&[Row]>,
 ) -> Result<Option<RowLimitCap>> {
-    if input_rows != 1 || graph.has_write_overlay() {
+    if !graph.sees_exact_base_stats() {
         return Ok(None);
     }
     let Some(clause) = suffix.first() else {
@@ -293,22 +435,21 @@ pub(crate) fn ordered_limit_cap(
     let Some(s) = return_with_suffix(clause) else {
         return Ok(None);
     };
-    if s.distinct || s.group_by.is_some() || s.where_clause.is_some() || s.star_or_aggregate() {
-        return Ok(None);
-    }
     let Some(rel_var) = order_rel_ts_desc_var(s.order, s.items) else {
         return Ok(None);
     };
-    if !ordered_expand_pattern(patterns, rel_var) {
-        return Ok(None);
-    }
-    let Some(want) = s.skip_limit_want(graph, params, cypher_version)? else {
+    let Some((start_np, rp, ty)) = ordered_expand_pattern(patterns, rel_var) else {
         return Ok(None);
     };
-    if want == 0 {
+    if !ordered_walk_cannot_fail(patterns, s.items, params) {
         return Ok(None);
     }
-    Ok(Some(RowLimitCap { want, produced: 0 }))
+    if let Some(rows) = entering {
+        if !ordered_stream_upholds(graph, start_np, rp, ty, params, rows)? {
+            return Ok(None);
+        }
+    }
+    Ok(cap_for(row_limit_want(&s, graph, params)?))
 }
 
 /// Stop MATCH once an un-ordered `RETURN/WITH … [SKIP s] LIMIT n` has
@@ -322,38 +463,62 @@ pub(crate) fn ordered_limit_cap(
 /// the walk's sink filters ahead of the count, so the counter moves only
 /// on rows the eager build would keep and the halt still lands on the
 /// eager prefix — the walk stops building rider rows the projection
-/// would drop. Declines
-/// DISTINCT (the distinct cap owns that shape), any `ORDER BY` (ordered
-/// truncation is `ordered_limit_cap`'s shape — the top rows of a sort are
-/// not the walk's prefix), an explicit GROUP BY (grouped output is not
-/// one row per match), a following WHERE, `*`, and aggregate items.
+/// would drop. This cap's own gate is the empty `ORDER BY` (ordered
+/// truncation is `ordered_limit_cap`'s shape — the top rows of a sort
+/// are not the walk's prefix); every other decline is the shared
+/// [`row_limit_want`], the want-to-counter tail the shared [`cap_for`].
 fn plain_limit_cap(
     suffix: &[Clause],
     graph: &ExecGraph<'_>,
     params: &BTreeMap<String, Value>,
-    cypher_version: Option<u32>,
 ) -> Result<Option<RowLimitCap>> {
-    let Some(clause) = suffix.first() else {
-        return Ok(None);
+    let want = match plain_limit_suffix(suffix) {
+        Some(s) => row_limit_want(&s, graph, params)?,
+        None => PageWant::NoPage,
     };
-    let Some(s) = return_with_suffix(clause) else {
-        return Ok(None);
-    };
-    if s.distinct
-        || s.group_by.is_some()
-        || !s.order.is_empty()
-        || s.where_clause.is_some()
-        || s.star_or_aggregate()
-    {
-        return Ok(None);
+    Ok(cap_for(want))
+}
+
+/// The one parse of an un-ordered `RETURN/WITH … [SKIP s] LIMIT n` suffix
+/// that [`plain_limit_cap`] and [`page_want`] share: the first clause as a
+/// `RETURN`/`WITH` with no `ORDER BY`.
+fn plain_limit_suffix(suffix: &[Clause]) -> Option<ReturnWithSuffix<'_>> {
+    let s = return_with_suffix(suffix.first()?)?;
+    s.order.is_empty().then_some(s)
+}
+
+/// The suffix whose eager page a streaming run's terminal may take in the
+/// clause's place: an un-ordered `LIMIT` page matching
+/// [`ReturnWithSuffix::pages_one_row_per_match`] whose bounds every row
+/// resolves alike — a `rand()` bound resolved ahead of the projection
+/// could keep fewer rows than the projection's own resolution pages.
+fn eager_page_suffix(suffix: &[Clause]) -> Option<ReturnWithSuffix<'_>> {
+    plain_limit_suffix(suffix)
+        .filter(|s| s.pages_one_row_per_match() && s.row_invariant_limit_page())
+}
+
+/// Static admission check for [`page_want`], read before any page bounds are
+/// evaluated: `true` when `suffix[0]` is an un-ordered, one-row-per-match
+/// `LIMIT` clause with row-invariant bounds. At runtime [`page_want`] may
+/// still return [`PageWant::NoPage`] if `SKIP + LIMIT` overflows.
+pub(crate) fn has_eager_page(suffix: &[Clause]) -> bool {
+    eager_page_suffix(suffix).is_some()
+}
+
+/// The leading rows the eager page of `suffix[0]` keeps of its input, for
+/// a consumer that stops on the count itself instead of through a walk's
+/// cap: a streaming run's collector before that clause keeps those rows
+/// and drops the rest. [`PageWant::NoPage`] when the suffix has no such
+/// page ([`has_eager_page`]) or its `SKIP + LIMIT` overflows.
+pub(crate) fn page_want(
+    suffix: &[Clause],
+    graph: &ExecGraph<'_>,
+    params: &BTreeMap<String, Value>,
+) -> Result<PageWant> {
+    match eager_page_suffix(suffix) {
+        Some(s) => Ok(PageWant::of(s.skip_limit_want(graph, params)?)),
+        None => Ok(PageWant::NoPage),
     }
-    let Some(want) = s.skip_limit_want(graph, params, cypher_version)? else {
-        return Ok(None);
-    };
-    if want == 0 {
-        return Ok(None);
-    }
-    Ok(Some(RowLimitCap { want, produced: 0 }))
 }
 
 /// The one fact the clause filter's placement rides: `true` when the
@@ -383,24 +548,27 @@ pub(crate) fn sink_filters_clause(
 /// walk-order-equals-sort-order contract (ADR-0035) and the distinct
 /// cap's key count have not been verified over a filtered walk, so a
 /// `WHERE` declines both.
+///
+/// `entering` is `Some(rows)` at execution time (`match_arm.rs`) so
+/// [`ordered_limit_cap`] verifies the live single-anchor and integer-`ts`
+/// invariants before arming; `None` is used only by the conservative
+/// pre-execution stage probe (`match_chain.rs`) before entering rows exist.
 pub(crate) fn match_limit_cap<'a>(
     suffix: &'a [Clause],
     patterns: &[PathPattern],
     where_clause: Option<&Expr>,
     graph: &ExecGraph<'_>,
     params: &'a BTreeMap<String, Value>,
-    cypher_version: Option<u32>,
-    input_rows: usize,
+    entering: Option<&[Row]>,
 ) -> Result<Option<MatchCap<'a>>> {
     if where_clause.is_some() {
-        return Ok(plain_limit_cap(suffix, graph, params, cypher_version)?.map(MatchCap::Plain));
+        return Ok(plain_limit_cap(suffix, graph, params)?.map(MatchCap::Plain));
     }
-    if let Some(o) = ordered_limit_cap(suffix, patterns, graph, params, cypher_version, input_rows)?
-    {
+    if let Some(o) = ordered_limit_cap(suffix, patterns, graph, params, entering)? {
         return Ok(Some(MatchCap::Ordered(o)));
     }
-    if let Some(p) = plain_limit_cap(suffix, graph, params, cypher_version)? {
+    if let Some(p) = plain_limit_cap(suffix, graph, params)? {
         return Ok(Some(MatchCap::Plain(p)));
     }
-    Ok(distinct_limit_cap(suffix, graph, params, cypher_version)?.map(MatchCap::Distinct))
+    Ok(distinct_limit_cap(suffix, graph, params)?.map(MatchCap::Distinct))
 }

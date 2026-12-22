@@ -1,9 +1,21 @@
+---
+type: adr
+area: engine
+date: 2026-09-22
+deciders: CypherLite maintainers
+name: 0257-query-input-limits
+status: accepted
+tags:
+  - security
+title: "Query input limits: max query-text size and max nesting depth"
+REFERENCES:
+  - "[[adr/0042-graph-memory-limit]]"
+  - "[[adr/0046-cypherlite-parser-memorydb-runtime]]"
+---
+
 # 0257. Query input limits: max query-text size and max nesting depth
 
-- **Status**: Proposed
 - **Renumbered**: from 0079 (shared-number cleanup)
-- **Date**: 2026-09-22
-- **Deciders**: CypherLite maintainers
 
 ## Context
 
@@ -23,11 +35,11 @@ query text. Two failure modes were verified in a security review
   stack-overflow abort kills the host process; it cannot be surfaced
   as a recoverable error.
 
-ADR-0042 caps stored-graph growth at commit time. It does not bound
+[ADR-0042](./0042-graph-memory-limit.md) caps stored-graph growth at commit time. It does not bound
 query input: the amplification and recursion above happen before any
-graph data is written, so ADR-0042 never engages.
+graph data is written, so [ADR-0042](./0042-graph-memory-limit.md) never engages.
 
-All query paths — `cypherlite-front` (ADR-0046), the TCK harness, the
+All query paths — `cypherlite-front` ([ADR-0046](./0046-cypherlite-parser-memorydb-runtime.md)), the TCK harness, the
 engine, and Bolt — funnel through a single choke point,
 `cypherlite_parser::parse` (`crates/cypherlite-parser/src/parser.rs`).
 A size cap there covers every entry point with one check.
@@ -66,7 +78,7 @@ surfaces so that generators of Cypher know the contract.
 
 ## Alternatives considered
 
-- **No limits; rely on the ADR-0042 memory limit.** Rejected. ADR-0042
+- **No limits; rely on the [ADR-0042](./0042-graph-memory-limit.md) memory limit.** Rejected. [ADR-0042](./0042-graph-memory-limit.md)
   caps stored-graph growth at commit; it never engages for parse-time
   token amplification or recursion, both of which happen before any
   commit.
@@ -100,3 +112,44 @@ surfaces so that generators of Cypher know the contract.
   battery (including the depth guards) now runs before the scope
   validators, so a query that is invalid under both may report a
   different first error than before.
+
+## Later references
+
+Implementation note. Every condition this decision set is now met, and the
+decision stands as written:
+
+- Both limits are enforced and refused with typed errors: query text above
+  4 194 304 bytes, and nesting deeper than 500.
+- Tests exercise exactly the limit and the limit plus one through the
+  database for every nesting construct (nested `EXISTS`, `COUNT` and
+  `COLLECT` subqueries, `DEFINE` and `COMBINE`, the expression and
+  structural nestings), with the accepted statement executing and returning
+  its value, not only parsing. They run in the debug and the release lanes
+  (the release stack lane runs the nesting rows), and the surface suites
+  repeat the boundary over Bolt and HTTP.
+- Both values are documented in the public spec of every surface: the Rust
+  API, C ABI, CLI, Python, Bolt, HTTP, MCP and WASM specs, and the
+  JavaScript, Java, Go, Swift and .NET client specs.
+- A nested-subquery planning cost that grew exponentially with depth was
+  found while exercising the limit at its maximum; the fix walks each
+  nested body once, and the limit now executes at its maximum depth in
+  well under a second.
+
+Pull requests: #2273 (boundary tests for every declared cap), #2275 and
+#2287 (limits in the surface and client specs), #2276 (the planning fix),
+#2286 (the nesting rows execute at the limit).
+
+Still open and tracked separately, none changing this decision: the WASM
+boundary test, the MCP, CLI and C ABI boundary tests, and whether HTTP
+should answer an oversized statement with a 413 rather than a 400.
+
+A later decision lowers the documented nesting limit on one surface:
+[ADR-0982](./0982-wasm-host-stack-budget.md) records an interim host-stack
+budget for the WASM build, because its call stack is the host's and smaller
+than the native worker's. On WASM the accepted depth is therefore about 240
+expression levels and about 87 statement-body levels (and proportional mixes),
+not 500, and the refusal is the same typed syntax error with a message that
+names the host stack budget. The figures for the WASM surface are the ones in
+that record and in the WASM spec; the 500-level limit above still holds for
+every other surface.
+

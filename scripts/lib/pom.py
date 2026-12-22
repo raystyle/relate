@@ -6,80 +6,59 @@ approach it replaces anchored on the file's layout — the optional
 <name> element — rather than the version element itself, and could not
 distinguish "wrong value" from "anchor missed").
 
-The pom carries a default xmlns, so elements parse with a namespace; match
-local names and never assume the prefix. Direct children of <project> only
-— dependency and plugin versions live deeper and are never touched.
+The shared machine (scripts/lib/version_element.py) carries the access
+discipline; this module carries only the pom's spec. The pom's own facts:
+it parses with a default xmlns, so the root and the version element are
+matched by local name — never assuming the prefix — and the project's
+<version> is a direct child of <project> — dependency and plugin versions
+live deeper and are never touched. A blank element is as absent as a
+missing one.
 
-Usage:
-  pom.py get <pom>          print /project/version; exit 1 when absent
-  pom.py set <pom> <version>
-
-`set` locates the element through the parse, then rewrites only that one
-line by exact match (2-space indent, the old value) so comments, attribute
-style, and every other byte of the file survive untouched — ElementTree
-serialization would drop the pom's comments.
+Usage: `pom.py get <pom>` and `pom.py set <pom> <version>` — the verbs,
+their arguments, and what each exits with are the CLI's own `--help`.
 """
 
 from __future__ import annotations
 
-import re
 import sys
 import xml.etree.ElementTree as ET
 
-
-def _local(tag: str) -> str:
-    return tag.rsplit("}", 1)[-1]
+from version_element import Refusal, VersionDocument, local_name, main
 
 
-def _project_version_element(root: ET.Element) -> ET.Element | None:
-    if _local(root.tag) != "project":
-        raise SystemExit(f"pom.py: root element is <{ _local(root.tag) }>, not <project>")
-    for child in root:
-        if _local(child.tag) == "version":
-            return child
-    return None
+def _check_root(tag: str) -> None:
+    """Refuse any root whose local name is not <project>."""
+    if local_name(tag) != "project":
+        raise Refusal(f"root element is <{local_name(tag)}>, not <project>")
 
 
-def main(argv):
-    usage = "usage: pom.py get <pom> | pom.py set <pom> <version>"
-    # Read the verb behind an arity guard so the one usage check below can
-    # test it without indexing past the end of argv.
-    verb = argv[1] if len(argv) > 1 else None
-    if not (
-        (verb == "get" and len(argv) == 3)
-        or (verb == "set" and len(argv) == 4)
-    ):
-        raise SystemExit(usage)
-    pom = argv[2]
-    try:
-        root = ET.parse(pom).getroot()
-    except ET.ParseError as exc:
-        print(f"pom.py: {pom} is not well-formed XML: {exc}", file=sys.stderr)
-        return 1
-    element = _project_version_element(root)
-    if element is None or (element.text or "").strip() == "":
-        print(f"pom.py: {pom} has no project <version> entry", file=sys.stderr)
-        return 1
-    old = element.text.strip()
+def _select(root: ET.Element, element: str) -> str:
+    """The project's own <version> text.
 
-    if verb == "get":
-        print(old)
-        return 0
+    The `{*}` path matches the element by local name in any namespace.
+    A second project-level <version> is not a refusal — the first match in
+    document order is the pom's own long-standing policy. A blank element
+    is as absent as a missing one, so both raise the one absence refusal.
+    """
+    matches = root.findall(f"{{*}}{element}")
+    value = (matches[0].text or "").strip() if matches else ""
+    if not value:
+        raise Refusal("no project <version> entry")
+    return value
 
-    new = argv[3]
-    # Rewrite the one line the parse identified: the project-level
-    # <version> sits at 2-space indent, so an exact 2-space + old-value
-    # match cannot hit a dependency's deeper-indented version line.
-    pattern = re.compile(r"^(  )<version>" + re.escape(old) + r"</version>$")
-    lines = open(pom).read().split("\n")
-    for i, line in enumerate(lines):
-        if pattern.match(line):
-            lines[i] = f"  <version>{new}</version>"
-            open(pom, "w").write("\n".join(lines))
-            return 0
-    print(f"pom.py: {pom}: no 2-space <version>{old}</version> line to rewrite", file=sys.stderr)
-    return 1
+
+POM = VersionDocument(
+    label="pom.py",
+    description="Read or rewrite the Maven pom's project <version>.",
+    file_metavar="POM",
+    get_help="print /project/version; exit 1 when absent",
+    set_help="rewrite /project/version to VERSION",
+    check_root=_check_root,
+    element="version",
+    indent=2,
+    select=_select,
+)
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    sys.exit(main(POM))

@@ -60,7 +60,7 @@ pub fn composite_only_graph_function(attempted: &str) -> Error {
 /// spelling is shared by the planner's `USE`-target resolver and its
 /// expression checker. `attempted` is the call as written
 /// (`graph.byElementId()`).
-pub fn graph_selector_arity_error(attempted: &str, expected: usize, got: usize) -> Error {
+pub(crate) fn graph_selector_arity_error(attempted: &str, expected: usize, got: usize) -> Error {
     Error::syntax(format!(
         "{}: {attempted} expects {expected} argument(s), got {got}",
         ErrorKind::InvalidNumberOfArguments.as_str()
@@ -74,7 +74,7 @@ pub fn graph_selector_arity_error(attempted: &str, expected: usize, got: usize) 
 /// `USE`-target resolver and the expression checker) call this, and a
 /// correct arity is a no-op (the composite-database refusal is theirs).
 pub fn check_graph_selector_arity(attempted: &str, name: &str, got: usize) -> Result<(), Error> {
-    match crate::graph_selector_arity(name) {
+    match crate::namespace::graph_selector_arity(name) {
         Some(expected) if got != expected => {
             Err(graph_selector_arity_error(attempted, expected, got))
         }
@@ -142,6 +142,53 @@ pub fn clauses_not_allowed_on_system_database(clauses: &str) -> Error {
     ))
 }
 
+/// `SHOW CURRENT GRAPH TYPE` composed with another command on the `system`
+/// database: it describes one graph's type, which `system` has none of, so
+/// it runs there alone. Live corpus `CombineMultipleCommands` ("Should fail
+/// to show current graph type together with other commands on system
+/// database") pins GQLSTATUS 42001 in the syntax class; the typed kind
+/// carries the `NotAllowedOnSystemDatabase` composition token.
+pub fn graph_type_composed_on_system_database() -> Error {
+    not_allowed_on_system_database(
+        "SHOW CURRENT GRAPH TYPE describes a graph and cannot be composed with \
+         other commands on the system database",
+    )
+}
+
+/// The one plan-gate construction of the `NotAllowedOnSystemDatabase`
+/// composition rejection: a syntax error of the `InvalidClauseComposition`
+/// kind carrying [`not_allowed_on_system_database_text`].
+fn not_allowed_on_system_database(reason: &str) -> Error {
+    Error::syntax(format!(
+        "{}: {}",
+        ErrorKind::InvalidClauseComposition.as_str(),
+        not_allowed_on_system_database_text(reason)
+    ))
+}
+
+/// Why the per-database schema catalogs (`SHOW INDEXES`/`SHOW CONSTRAINTS`)
+/// are refused on the `system` database: the one reason text, shared by the
+/// front end's `USE system` rule and the plan gate's `system`-session rule.
+pub const SCHEMA_CATALOG_ON_SYSTEM_REASON: &str = "SHOW INDEXES and SHOW CONSTRAINTS are \
+     per-database catalogs and are not available on the system database";
+
+/// `SHOW INDEXES`/`SHOW CONSTRAINTS` on a `system`-routed statement whose
+/// routing is the session rather than a `USE` clause (a live Neo4j rejects
+/// them there too, "not allowed on a system database"): the same
+/// `NotAllowedOnSystemDatabase` composition rejection the front end raises
+/// for `USE system`, one class and text for both routings.
+pub fn schema_catalog_on_system_database() -> Error {
+    not_allowed_on_system_database(SCHEMA_CATALOG_ON_SYSTEM_REASON)
+}
+
+/// The `NotAllowedOnSystemDatabase: {reason}` composition-family text — the
+/// one spelling of the token, shared by the front end's pre-plan rejection
+/// (`relate_front`'s schema-catalog rule, an `InvalidClauseComposition`
+/// `EngineError`) and the plan gate's [`graph_type_composed_on_system_database`].
+pub fn not_allowed_on_system_database_text(reason: &str) -> String {
+    format!("NotAllowedOnSystemDatabase: {reason}")
+}
+
 /// ADR-0116 §2, amended 2026-11-04: a `USE` clause targeting a non-system
 /// namespace on a statement headed by a database-administration command —
 /// CE's auto-routing rejection (GQLSTATUS 42N79,
@@ -161,30 +208,58 @@ pub fn use_clause_with_administration_command() -> Error {
     ))
 }
 
-/// ADR-0229 §1/§2: every statement routed to the `system_ontologies`
-/// namespace other than the ADR-0116 §2 database-administration commands —
-/// reads included, `EXPLAIN`/`PROFILE`-wrapped included (GQLSTATUS 42N17,
-/// the family of [`unsupported_system_clauses`]). Authored text, not
-/// CE-pinned: live Neo4j CE 2026.09 allows reads on the namespace, so the
-/// fixture (`testdata/ce-errors/neo4j-ce.json`) carries no case for it and
-/// this wording is the source of truth (ADR-0229 Consequences).
-pub fn system_ontologies_not_queryable() -> Error {
+/// ADR-0590: a database-administration command composed with anything but
+/// its own `YIELD` and a trailing `RETURN`, on a statement not routed to
+/// `system` — CE's `NotSystemDatabaseError` (GQLSTATUS 51N28,
+/// `Neo.ClientError.Statement.NotSystemDatabaseError`). Live raises it
+/// whether the command heads the statement or follows other clauses (live
+/// 2026.10.1, verified for `SHOW DATABASES`), and the spec harness pins the
+/// composed-off-system scenarios to it.
+pub fn administration_command_needs_system_database(command: &str) -> Error {
     Error::semantic(format!(
-        "{}: This database is not queryable. Use the db.ontology.* procedures on the user database 'neo4j' instead.",
-        TckErrorClass::SemanticError.as_str()
+        "{}: This is an administration command and it should be executed \
+         against the system database: {command}",
+        ErrorKind::SystemDatabaseRequired.as_str()
     ))
 }
 
 /// ADR-0116 §4/§9: any write in a read-only database (GQLSTATUS 42N18),
 /// the recorded CE text for read-only databases. CE appends "on this Neo4j
 /// instance." to the wording quoted in the ADR
-/// (`testdata/ce-errors/neo4j-ce.json` `read_only_write`). The
-/// `system_ontologies` gate no longer uses this text
-/// ([`system_ontologies_not_queryable`] replaced it, ADR-0229 §2).
+/// (`testdata/ce-errors/neo4j-ce.json` `read_only_write`).
 pub fn read_only_write() -> Error {
     Error::semantic(format!(
         "{}: No write operations are allowed on this database. The database is in read-only mode on this Neo4j instance.",
         ErrorKind::WriteOnReadOnlyAccessDatabase.as_str()
+    ))
+}
+
+/// ADR-0742: a statement whose plan holds a mutation operator (the
+/// write-attempt fact, `plan_mutates_store` — stated once in the
+/// engine's `access_mode_gate_error`), run under a connection armed
+/// READ access mode. Refused at the plan gate, before any work is done,
+/// with the code drivers branch on for `execute_read` misuse
+/// (`Neo.ClientError.Statement.AccessMode`, GQLSTATUS 42N02); the
+/// wording is the message shape Neo4j sends drivers, `database` naming
+/// the namespace the statement was routed to.
+pub fn write_in_read_access_mode(database: &str) -> Error {
+    Error::semantic(format!(
+        "{}: Writing in read access mode not allowed. Attempted write to {database}",
+        ErrorKind::AccessMode.as_str()
+    ))
+}
+
+/// ADR-0649: `db.ontology.set`/`drop` (procedure or API) on a store
+/// whose ontology document comes from the vault's committed ontology
+/// file — the file is the document's source, so the swap is refused;
+/// edit the file and reopen. The write-policy twin of
+/// [`read_only_write`]: a statement-level semantic rejection, never a
+/// storage failure.
+pub fn committed_ontology_immutable() -> Error {
+    Error::semantic(format!(
+        "{}: the store's ontology document comes from the committed ontology file \
+         (ADR-0649); edit the file and reopen",
+        ErrorKind::CommittedOntologyImmutable.as_str()
     ))
 }
 
@@ -208,7 +283,7 @@ pub fn database_does_not_exist(name: &str) -> Error {
     graph_not_found(name)
 }
 
-/// ADR-0121 §2 as amended by ADR-0227 §1 (CIP-287): the `db.ontology.*`
+/// ADR-0121 §2 as amended by ADR-0227 §1: the `db.ontology.*`
 /// procedures act on the session/`USE`-target database, which must be
 /// `neo4j`. Raised at the facade's target-namespace check when a statement
 /// calling one of them resolves to another namespace and no earlier
@@ -220,15 +295,23 @@ pub fn ontology_neo4j_only() -> Error {
     ))
 }
 
-/// ADR-0121 §3: `db.ontology.set`/`db.ontology.drop` run only in implicit
-/// (auto-commit) transactions. The wording follows Neo4j's error for
-/// `CALL { … } IN TRANSACTIONS`; `procedure` is the called name
-/// (`db.ontology.set` or `db.ontology.drop`).
-pub fn ontology_implicit_transaction_only(procedure: &str) -> Error {
+/// ADR-0121 §3 as amended by ADR-0667: an ontology write (`set`, `drop`,
+/// `apply`) is a schema update, so it may not run in a transaction that
+/// has already performed data updates.
+pub fn ontology_schema_after_data() -> Error {
     Error::semantic(format!(
-        "{}: '{procedure}' can only be executed in an implicit transaction, \
-         but tried to execute in an explicit transaction.",
-        TckErrorClass::SemanticError.as_str()
+        "{}: Cannot perform schema updates in a transaction that has performed data updates",
+        ErrorKind::TransactionError.as_str()
+    ))
+}
+
+/// ADR-0121 §3 as amended by ADR-0667: a data update may not run in a
+/// transaction that has already performed an ontology write (`set`,
+/// `drop`, `apply`) — the write is a schema update.
+pub fn ontology_data_after_schema() -> Error {
+    Error::semantic(format!(
+        "{}: Cannot perform data updates in a transaction that has performed schema updates",
+        ErrorKind::TransactionError.as_str()
     ))
 }
 
@@ -243,6 +326,39 @@ pub fn call_in_transactions_implicit_only() -> Error {
         "{}: A query with 'CALL {{ ... }} IN TRANSACTIONS' can only be executed \
          in an implicit transaction, but tried to execute in an explicit transaction.",
         ErrorKind::TransactionError.as_str()
+    ))
+}
+
+/// `CALL db.checkpoint()` anywhere but as the whole statement (ADR-0839):
+/// the rows of a larger query could not wait for the checkpoint. Authored
+/// text, a procedure-call refusal.
+pub fn checkpoint_standalone_only() -> Error {
+    Error::semantic(format!(
+        "{}: db.checkpoint can only be called as a standalone statement",
+        ErrorKind::ProcedureError.as_str()
+    ))
+}
+
+/// `CALL db.checkpoint()` inside an explicit transaction (ADR-0839): a
+/// checkpoint cannot publish an uncommitted overlay. Authored text.
+pub fn checkpoint_in_transaction() -> Error {
+    Error::semantic(format!(
+        "{}: db.checkpoint cannot run in an explicit transaction",
+        ErrorKind::ProcedureError.as_str()
+    ))
+}
+
+/// `TERMINATE TRANSACTIONS` with an id argument that names no transaction at
+/// all — the empty list, literal or parameter — instead of succeeding with
+/// zero rows (GQLSTATUS 22N06, "required input missing"). Live CE 2026.10.1
+/// raises it; a NULL id is not this case (it is one absent id and gets a
+/// row). Authored text from that probe, not CE-pinned: the fixture
+/// (`testdata/ce-errors/neo4j-ce.json`) carries no `TERMINATE TRANSACTIONS`
+/// case, so this wording is the source of truth.
+pub fn missing_transaction_id() -> Error {
+    Error::semantic(format!(
+        "{}: Missing transaction id to terminate, the transaction id can be found using `SHOW TRANSACTIONS`.",
+        TckErrorClass::SemanticError.as_str()
     ))
 }
 
@@ -263,9 +379,40 @@ pub fn namespace_change_in_transaction() -> Error {
     ))
 }
 
+/// The one admitted `OPTIONS` key's spelling.
+pub const KEY_INDEX_CONFIG: &str = "indexConfig";
+
+/// The admitted `OPTIONS` keys, one allowlist the front end's
+/// compile-time key check and the executor's resolution read (REL8-1843:
+/// live 2026.10.1 rejects a non-admitted key at compile time; the check
+/// precedes any value evaluation, so an absent parameter in a value slot
+/// cannot pre-empt it).
+pub const ADMITTED_OPTION_KEYS: &[&str] = &[KEY_INDEX_CONFIG];
+
+/// Live's rejection text for a non-admitted `OPTIONS` key: name the key
+/// and the admitted spelling(s), rendered from [`ADMITTED_OPTION_KEYS`]
+/// so the text and the allowlist cannot drift.
+pub fn rejected_option_key_message(key: &str) -> String {
+    let expected = ADMITTED_OPTION_KEYS
+        .iter()
+        .map(|admitted| format!("'{admitted}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("Invalid input '{key}' for 'OPTIONS'. Expected {expected}.")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `Display` suffix assertion both class checks share.
+    fn assert_display_ends_with(error: &Error, expected_suffix: &str) {
+        let display = error.to_string();
+        assert!(
+            display.ends_with(expected_suffix),
+            "Display {display:?} does not end with {expected_suffix:?}"
+        );
+    }
 
     /// Every formatter returns a `Semantic` error whose `Display` ends with
     /// `"<Kind>: <CE text>"` (the variant prefix is `"semantic error: "`).
@@ -274,11 +421,7 @@ mod tests {
             matches!(error, Error::Semantic(_)),
             "expected Error::Semantic, got {error:?}"
         );
-        let display = error.to_string();
-        assert!(
-            display.ends_with(expected_suffix),
-            "Display {display:?} does not end with {expected_suffix:?}"
-        );
+        assert_display_ends_with(error, expected_suffix);
     }
 
     /// A formatter whose CE class is Statement.SyntaxError (42NA5's
@@ -289,11 +432,7 @@ mod tests {
             matches!(error, Error::Syntax(_)),
             "expected Error::Syntax, got {error:?}"
         );
-        let display = error.to_string();
-        assert!(
-            display.ends_with(expected_suffix),
-            "Display {display:?} does not end with {expected_suffix:?}"
-        );
+        assert_display_ends_with(error, expected_suffix);
     }
 
     #[test]
@@ -302,6 +441,33 @@ mod tests {
             &unsupported_administration_command("CREATE DATABASE foo"),
             "UnsupportedAdministrationCommand: Unsupported administration command: CREATE DATABASE foo",
         );
+    }
+
+    /// The missing-transaction-id text carries the class-level
+    /// `SemanticError` token, the same shape every other class-level CE text
+    /// here has.
+    #[test]
+    fn missing_transaction_id_is_the_22n06_text() {
+        assert_ce_text(
+            &missing_transaction_id(),
+            "SemanticError: Missing transaction id to terminate, the transaction id can be \
+             found using `SHOW TRANSACTIONS`.",
+        );
+    }
+
+    /// ADR-0590's 51N28 formatter names the command it refused, in CE's own
+    /// wording.
+    #[test]
+    fn administration_command_needs_system_database_names_the_command() {
+        for command in ["SHOW DATABASES", "ALTER DATABASE"] {
+            assert_ce_text(
+                &administration_command_needs_system_database(command),
+                &format!(
+                    "SystemDatabaseRequired: This is an administration command and \
+                     it should be executed against the system database: {command}"
+                ),
+            );
+        }
     }
 
     /// The unknown-graph pair returns the typed variant (ADR-0307) with the
@@ -399,6 +565,24 @@ mod tests {
         );
     }
 
+    /// The graph-type composition rejection: a `Syntax` error (the class the
+    /// live corpus pins for 42001) carrying the typed composition kind and
+    /// the `NotAllowedOnSystemDatabase` token.
+    #[test]
+    fn graph_type_composed_on_system_database_is_a_syntax_error() {
+        let error = graph_type_composed_on_system_database();
+        assert!(
+            matches!(error, Error::Syntax(_)),
+            "expected Error::Syntax, got {error:?}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("InvalidClauseComposition: NotAllowedOnSystemDatabase"),
+            "{error}"
+        );
+    }
+
     /// The 42N79 auto-routing rejection: a `Syntax` error (CE's
     /// `Neo.ClientError.Statement.SyntaxError`) whose payload carries the
     /// typed kind token.
@@ -428,14 +612,13 @@ mod tests {
         );
     }
 
-    /// The authored 42N17-family text of ADR-0229 §2, pinned exactly: the
-    /// engine renders `semantic error: SemanticError: This database is not
-    /// queryable. …`.
+    /// ADR-0742's refusal names the routed database in Neo4j's message
+    /// shape, under its own class token.
     #[test]
-    fn system_ontologies_not_queryable_text_is_stable() {
+    fn write_in_read_access_mode_names_the_database() {
         assert_ce_text(
-            &system_ontologies_not_queryable(),
-            "SemanticError: This database is not queryable. Use the db.ontology.* procedures on the user database 'neo4j' instead.",
+            &write_in_read_access_mode("neo4j"),
+            "AccessMode: Writing in read access mode not allowed. Attempted write to neo4j",
         );
     }
 
@@ -460,12 +643,12 @@ mod tests {
             "SemanticError: Ontologies can only be stored for the user database 'neo4j'.",
         );
         assert_ce_text(
-            &ontology_implicit_transaction_only("db.ontology.set"),
-            "SemanticError: 'db.ontology.set' can only be executed in an implicit transaction, but tried to execute in an explicit transaction.",
+            &ontology_schema_after_data(),
+            "TransactionError: Cannot perform schema updates in a transaction that has performed data updates",
         );
         assert_ce_text(
-            &ontology_implicit_transaction_only("db.ontology.drop"),
-            "SemanticError: 'db.ontology.drop' can only be executed in an implicit transaction, but tried to execute in an explicit transaction.",
+            &ontology_data_after_schema(),
+            "TransactionError: Cannot perform data updates in a transaction that has performed schema updates",
         );
         assert_ce_text(
             &cross_database_write(),

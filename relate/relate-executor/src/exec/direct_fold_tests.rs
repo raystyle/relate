@@ -4,7 +4,8 @@ use super::*;
 use crate::graph::Graph;
 use relate_core::NodeId;
 use relate_ir::Expr;
-use relate_names::NamedToken;
+use relate_names::RelTypeId;
+use relate_names::{NamedToken, PropKeyId};
 
 fn q11_graph() -> Graph {
     let g = Graph::default();
@@ -88,7 +89,7 @@ fn assert_q11(result: &QueryResult) {
 struct OrgSeed;
 
 impl relate_planner::PatternStats for OrgSeed {
-    fn label_rows(&self, (label, _): &NamedToken) -> Option<u64> {
+    fn label_rows(&self, (label, _): &NamedToken<relate_names::LabelId>) -> Option<u64> {
         match label {
             label if label == "Organisation" => Some(1),
             label if label == "Person" => Some(1_000),
@@ -96,20 +97,25 @@ impl relate_planner::PatternStats for OrgSeed {
         }
     }
 
-    fn equality_rows(&self, _: &NamedToken, _: &NamedToken, _: &Expr) -> Option<u64> {
+    fn equality_rows(
+        &self,
+        _: &NamedToken<relate_names::LabelId>,
+        _: &NamedToken<PropKeyId>,
+        _: &Expr,
+    ) -> Option<u64> {
         None
     }
 
     fn contains_rows(
         &self,
-        _: &NamedToken,
-        _: &NamedToken,
+        _: &NamedToken<relate_names::LabelId>,
+        _: &NamedToken<PropKeyId>,
         _: &Expr,
     ) -> Option<relate_planner::ContainsCount> {
         None
     }
 
-    fn rel_type_rows(&self, _: &NamedToken) -> Option<u64> {
+    fn rel_type_rows(&self, _: &NamedToken<RelTypeId>) -> Option<u64> {
         None
     }
 }
@@ -161,7 +167,7 @@ fn direct_fold_counts_distinct_employees_from_organisation() {
 }
 
 #[test]
-fn both_end_predicate_stays_on_the_scratch_fold() {
+fn both_end_predicate_engages_morsel_slot_pred() {
     let g = Graph::default();
     g.begin_write().unwrap();
     let matching = g
@@ -207,7 +213,7 @@ fn both_end_predicate_stays_on_the_scratch_fold() {
          RETURN o.name AS name, count(*) AS n";
     let _ = take_path_fold_bindings();
     let folded = exec_cypher(&g, query);
-    assert_eq!(take_path_fold_bindings(), 0);
+    assert_eq!(take_path_fold_bindings(), 1);
     let grouped = exec_cypher(&g, &format!("{query} GROUP BY o.name"));
     let mut folded_rows = folded.rows.clone();
     let mut grouped_rows = grouped.rows.clone();

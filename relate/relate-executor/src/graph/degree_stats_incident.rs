@@ -7,9 +7,11 @@
 //! carve-off) before the family's maps outgrew one file.
 
 use relate_core::NodeId;
+use relate_names::RelTypeId;
 
 use super::count_state::CountDelta;
-use super::{Graph, LabelCache};
+use super::rebuild::LabelCache;
+use super::Graph;
 
 /// One rel incident to a node, in the one record shape every
 /// label-mutation path sees it (LABS-515): the apply walk
@@ -17,18 +19,18 @@ use super::{Graph, LabelCache};
 /// incident pricing ([`Graph::estimate_stats_entry_growth`]) consult
 /// the same stream. The record owns the mutation's orientation — the
 /// mutated node's labels stand on the rel's start side when the node is
-/// the rel's start ([`IncidentRel::ordered`],
-/// [`IncidentRel::pair_key`]) — so every consumer consults it instead
-/// of re-deriving the side.
+/// the rel's start ([`IncidentRel::ordered`]) — so every consumer
+/// consults it instead of re-deriving the side.
+#[derive(Clone, Copy)]
 pub(super) struct IncidentRel {
     /// The mutated node's side of the rel. Private (the LABS-515
     /// boundary closure: the producers set it through the constructors,
     /// the cross-file consumers read it through [`IncidentRel::is_out`]
-    /// / [`IncidentRel::pair_key`], the in-file folds through
+    /// / [`IncidentRel::ordered`], the in-file folds through
     /// [`IncidentRel::ordered`] — one spelling per fact, compiler-held.
     side: Side,
     /// The rel's type id.
-    pub(super) type_id: u32,
+    pub(super) type_id: RelTypeId,
     /// The far endpoint — the mutated node itself for a self-loop.
     pub(super) far: NodeId,
 }
@@ -46,7 +48,7 @@ enum Side {
 impl IncidentRel {
     /// The record for a rel the mutated node STARTS — the
     /// out-adjacency side; `far` is the rel's end.
-    pub(super) fn outgoing(type_id: u32, far: NodeId) -> Self {
+    pub(super) fn outgoing(type_id: RelTypeId, far: NodeId) -> Self {
         Self {
             side: Side::Out,
             type_id,
@@ -56,7 +58,7 @@ impl IncidentRel {
 
     /// The record for a rel that ENDS at the mutated node — the
     /// in-adjacency side; `far` is the rel's start.
-    pub(super) fn incoming(type_id: u32, far: NodeId) -> Self {
+    pub(super) fn incoming(type_id: RelTypeId, far: NodeId) -> Self {
         Self {
             side: Side::In,
             type_id,
@@ -75,37 +77,33 @@ impl IncidentRel {
     /// Order one mutated-node value and one far-endpoint value by the
     /// rel's own direction — the one orientation primitive every
     /// consumer consults: the out side keeps the mutated node's value
-    /// on the start end, the in side puts the far value there.
-    /// [`IncidentRel::pair_key`] and the apply folds are defined over
-    /// it.
-    fn ordered<A>(&self, mine: A, far: A) -> (A, A) {
+    /// on the start end, the in side puts the far value there. The
+    /// apply folds and the admission estimate's incident pricing are
+    /// defined over it.
+    pub(super) fn ordered<'a>(
+        &self,
+        mine: &'a [relate_names::LabelId],
+        far: &'a [relate_names::LabelId],
+    ) -> (&'a [relate_names::LabelId], &'a [relate_names::LabelId]) {
         match self.side {
             Side::Out => (mine, far),
             Side::In => (far, mine),
         }
     }
 
-    /// The (start, type, end) pair key for one mutated-node label
-    /// `mine` against one far-endpoint label `far` — the pair keys
-    /// follow the rel's own direction (the estimate's key-at-a-time
-    /// shape).
-    pub(super) fn pair_key(&self, mine: u32, far: u32) -> (u32, u32, u32) {
-        let (s, e) = self.ordered(mine, far);
-        (s, self.type_id, e)
-    }
-
-    /// The self-loop charge sets of one record (apply's pass 2): the
+    /// The self-loop charge sets of one record — the apply's pass 2 and
+    /// the admission estimate's incident pricing both consult it: the
     /// side's own set is selected here and the pair ordered through
     /// [`IncidentRel::ordered`], so the call site consults one accessor
     /// instead of re-deriving the side beside it. The charging policy —
     /// which set rides which side, the diagonal charged once — is
     /// [`Graph::self_loop_charge_sets`]'s, stated there once.
-    fn self_loop_sets<'a>(
+    pub(super) fn self_loop_sets<'a>(
         &self,
-        mine: &'a [u32],
-        own_out: &'a [u32],
-        own_in: &'a [u32],
-    ) -> (&'a [u32], &'a [u32]) {
+        mine: &'a [relate_names::LabelId],
+        own_out: &'a [relate_names::LabelId],
+        own_in: &'a [relate_names::LabelId],
+    ) -> (&'a [relate_names::LabelId], &'a [relate_names::LabelId]) {
         let own = match self.side {
             Side::Out => own_out,
             Side::In => own_in,
@@ -146,37 +144,32 @@ impl Graph {
         // folded chunk's hops live only in the sealed tier, and the read
         // ts drops the sealed positions a tombstone hides.
         let ts = self.read_ts();
-        for (map, sealed, side) in [
-            (&self.out_adj, &self.sealed_out, Side::Out),
-            (&self.in_adj, &self.sealed_in, Side::In),
-        ] {
-            let Some(adj) = map.get(&node) else {
-                continue;
-            };
-            let region = sealed.get(&node);
-            // The type slots name the chunks; each chunk's hops are
-            // walked through the merged reader, never `chunks` directly.
-            for (type_id, _) in &adj.chunks {
-                adj.for_each_hop_of(region.as_deref(), *type_id, ts, |hop| {
-                    let Some((start, end, live_type)) = self.rel_live_identity(hop.id) else {
-                        return;
-                    };
-                    // One dispatch on the walked side: the near end
-                    // feeds the live-identity guard, the record carries
-                    // the side — the out adjacency means the node
-                    // starts the rel (far its end), the in adjacency
-                    // means the node ends it (far its start).
-                    let (near, record) = match side {
-                        Side::Out => (start, IncidentRel::outgoing(*type_id, end)),
-                        Side::In => (end, IncidentRel::incoming(*type_id, start)),
-                    };
-                    // The live-identity match the doc above states.
-                    if near != node || live_type != *type_id {
-                        return;
-                    }
-                    incidents.push(record);
-                });
-            }
+        for (adj_side, side) in [(self.out_side(), Side::Out), (self.in_side(), Side::In)] {
+            adj_side.with_adj(node, |adj, region| {
+                // The type slots name the chunks; each chunk's hops are
+                // walked through the merged reader, never `chunks` directly.
+                for chunk in &adj.chunks {
+                    adj.for_each_hop_of(region, chunk.type_id, ts, |hop| {
+                        let Some((start, end, live_type)) = self.rel_live_identity(hop.id) else {
+                            return;
+                        };
+                        // One dispatch on the walked side: the near end
+                        // feeds the live-identity guard, the record carries
+                        // the side — the out adjacency means the node
+                        // starts the rel (far its end), the in adjacency
+                        // means the node ends it (far its start).
+                        let (near, record) = match side {
+                            Side::Out => (start, IncidentRel::outgoing(chunk.type_id, end)),
+                            Side::In => (end, IncidentRel::incoming(chunk.type_id, start)),
+                        };
+                        // The live-identity match the doc above states.
+                        if near != node || live_type != chunk.type_id {
+                            return;
+                        }
+                        incidents.push(record);
+                    });
+                }
+            });
         }
         incidents
     }
@@ -209,7 +202,7 @@ impl Graph {
     pub(super) fn apply_incident_pair_counts(
         &self,
         node: NodeId,
-        mutated_labels: &[u32],
+        mutated_labels: &[relate_names::LabelId],
         delta: CountDelta,
     ) {
         if mutated_labels.is_empty() {
@@ -248,7 +241,7 @@ impl Graph {
         // The count bundle's one guard and the charge after it drops —
         // the bump seams' shared scaffold (LABS-851).
         self.bump_counts(|stats| {
-            let pairs = &mut stats.pair_counts;
+            let pairs = &mut stats.rel.pair_counts;
             let mut charge = 0i64;
             // Pass 1 — the far-node rels: the pair the stats hold is
             // (start, type, end) in the rel's own direction — the
@@ -268,6 +261,15 @@ impl Graph {
             for inc in &self_loops {
                 let (start_set, end_set) = inc.self_loop_sets(mutated_labels, &own_out, &own_in);
                 charge += Self::charge_pair_cross(pairs, start_set, inc.type_id, end_set, delta);
+            }
+            for inc in far_incidents.iter().chain(&self_loops) {
+                Self::bump_side_label_counts(
+                    &mut stats.rel,
+                    inc.type_id,
+                    inc.is_out(),
+                    mutated_labels,
+                    delta,
+                );
             }
             charge
         });
@@ -289,7 +291,10 @@ impl Graph {
     ///   counted the diagonal twice on add, and the plain live set on
     ///   both sides never drained it on remove — the pair counts
     ///   diverged from the scan either way).
-    fn self_loop_charge_sets(live: &[u32], mutated_labels: &[u32]) -> (Vec<u32>, Vec<u32>) {
+    fn self_loop_charge_sets(
+        live: &[relate_names::LabelId],
+        mutated_labels: &[relate_names::LabelId],
+    ) -> (Vec<relate_names::LabelId>, Vec<relate_names::LabelId>) {
         let mut own_out = live.to_vec();
         for &m in mutated_labels {
             if !own_out.contains(&m) {

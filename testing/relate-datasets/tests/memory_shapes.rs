@@ -13,6 +13,12 @@ use relate_datasets::shapes::{
 // Property slots use `size_of::<Value>()`. `Node`, `Relationship`, and
 // `Path` live behind `Arc`, so that slot is 32 bytes smaller than when
 // those payloads were inline in the enum.
+// ADR-0904: `Value` boxes its `Temporal` and `Point` variants and is 32
+// bytes, not 48, so every property slot is 16 bytes smaller: flat -16,000
+// (1,000 nodes), ring and fanout -32,384 (1,000 nodes and 1,000 relationship
+// records over a 1,024-slot id vector), dense ring -145,440 and mid-degree
+// -1,490,688 (the relationship record is 16 bytes smaller over each
+// reserved slot).
 // The stub label cache is charged once per distinct label-id list.
 // The rel-bearing shapes' bytes include the (label, rel-type) degree
 // histograms' accounting term (+288 at Small scale, LABS-351) and the
@@ -28,18 +34,63 @@ use relate_datasets::shapes::{
 // the array reserves the next power of two, so flat (1,000 nodes, no
 // relationships) drops another 22,080. Relationship shapes also drop the
 // relationship and adjacency map slots.
-const BASE: u64 = 258;
-const RING: u64 = 575_636;
-const FANOUT: u64 = 519_750;
-const FLAT: u64 = 222_540;
-const DENSE_RING: u64 = 2_256_838;
+// ADR-0599: the adjacency floor's 16-byte hop and the sealed tier's
+// exact-size pricing move the rel-bearing shapes down — ring -16,000,
+// fanout -16,160, dense ring -128,000, mid-degree -1,796,096; the
+// relationship-free shapes are untouched.
+// ADR-0589: each distinct label set adds one entry to the label-set map
+// (148 bytes for a one-label set): flat and ring carry one set, fanout two.
+// ADR-0617: the dense span arrays reserve the smaller of the 1.5 ladder
+// and the doubling. The Small shapes' 1,000-span arrays sit on the
+// doubling's own rung (1,024), so their pins stand; dense ring's
+// relationship span (8,008) passes the ladder's 8,090 rung below the
+// doubling's 8,192, so it drops 14,688.
+// ADR-0900: a live node stores a 4-byte label-set id instead of a label Vec
+// (24-byte header + 8-byte heap leave the node account, -24,148 on flat); the
+// label-set table's seeded empty set and its interner charge add 176 to base.
+// ADR-0909: a node's properties are one packed, key-sorted byte record, not
+// a vector of keys and `Value` slots, so every shape with 1,000 nodes is
+// 65,640 bytes smaller than under ADR-0900 alone (flat, ring, fanout, dense
+// ring and mid-degree alike); the relationship-free base is untouched.
+const BASE: u64 = 434;
+// REL8-280: every delta chunk's header carries the 8-byte stability
+// baseline, so each unsealed (node, type, direction) chunk charges 40 B —
+// ring and dense ring +16,000 (2,000 out+in chunks), fanout +8,000.
+// REL8-2251: each (label, rel-type) histogram entry now carries both out
+// and in histograms, max degrees, and exact 2nd moments (HISTOGRAM_ENTRY_BYTES
+// 288 -> 504, +216 per entry) and incoming endpoints mint their own
+// (end-label, rel-type) entry — ring, dense ring, and mid-degree +216 (1 entry
+// each), fanout +720 (2 entries × 504 vs 1 × 288).
+// ADR-1007: `LiveRel` drops `Payload::Triple` and redundant `type_name: Arc<str>`,
+// shrinking each MVCC relationship slot from 128 B to 56 B (-72 B/slot):
+// ring and fanout -73,728 (1,024 slots), dense ring -582,480 (8,090 slots),
+// mid-degree -6,636,096 (92,168 slots). Relationship-free shapes are untouched.
+const RING: u64 = 380_100;
+const FANOUT: u64 = 316_762;
+const FLAT: u64 = 116_900;
+const DENSE_RING: u64 = 1_312_806;
+/// One label set like ring and dense ring (ADR-0589's +148), one node
+/// label count entry, and the same per-relationship terms as dense ring
+/// at 91,552 relationships — the straddling ladder's smaller group
+/// (1,456 hops over 16 nodes, average 91, REL8-280). The adjacency is
+/// the dominant term: 91 average hops on both endpoints of every node.
+const MID_DEGREE: u64 = 12_954_294;
 /// Flat, one attribute, one range index on `id`. `1,000 × 62` on top of [`FLAT`].
-const FLAT_RANGE: u64 = 284_540;
+const FLAT_RANGE: u64 = 178_900;
 /// Flat, one attribute, plus one text, one point, and one range index.
 /// The text term is 14 width-3 postings on `abcdefghijklmnop` (ADR-0207).
 /// The index term is unchanged by the id vector, so this is the previous
-/// pin minus flat's 22,080.
-const FLAT_INDEXED: u64 = 688_674;
+/// pin minus flat's 22,080. ADR-0904 moves it a further -24,000: three
+/// property slots are 48,000 smaller, the boxed point payload adds 24,000.
+/// ADR-0929 moves it a further -36,000: a 3-property node (id, text, point)
+/// is built exact at 108 B instead of 144 B (one dead slot of 36 B on the
+/// power-of-two ladder), 1,000 nodes. The 2-property range-only shape sits
+/// on the ladder already, so [`FLAT_RANGE`] is unchanged.
+/// ADR-0909 moves it a further -169,640: the 3-property node is one record,
+/// not a vector of 3 keys and 3 slots (-104,000 beyond the -65,640 every
+/// 1,000-node shape drops), and the same drop takes [`FLAT_RANGE`] to
+/// 178,900.
+const FLAT_INDEXED: u64 = 435_034;
 
 fn apply(
     db: &Database,
@@ -100,21 +151,22 @@ fn small_shapes_pin_logical_bytes() {
     let fanout = load(GraphShape::Fanout);
     let ring = load(GraphShape::Ring);
     let dense = load(GraphShape::DenseRing);
+    let mid = load(GraphShape::MidDegree);
     assert_eq!(
-        (base, flat, fanout, ring, dense),
-        (BASE, FLAT, FANOUT, RING, DENSE_RING),
-        "measured base={base} flat={flat} fanout={fanout} ring={ring} dense={dense}"
+        (base, flat, fanout, ring, dense, mid),
+        (BASE, FLAT, FANOUT, RING, DENSE_RING, MID_DEGREE),
+        "measured base={base} flat={flat} fanout={fanout} ring={ring} dense={dense} mid={mid}"
     );
 }
 
-/// A second integer property is 12 payload bytes plus the property-vector
-/// growth from `reserved(1)` to `reserved(2)`: 4 more key bytes and one
-/// more value slot (`size_of::<Value>()`). The new key `a1` is interned once.
+/// A second integer property adds one key id, one tag, one offset entry and
+/// a one-byte varint payload to the node's record: 5 bytes a node (ADR-0909).
+/// The new key `a1` is interned once.
 #[test]
 fn a_second_attribute_grows_the_property_vectors() {
     let one = load(GraphShape::Ring);
     let two = load_with(GraphShape::Ring, IndexCounts::NONE, 2);
-    assert_eq!(two - one, 64 * 1_000 + 66);
+    assert_eq!(two - one, 5 * 1_000 + 2);
 }
 
 /// A range index on `id` adds one posting per node. Text and point add

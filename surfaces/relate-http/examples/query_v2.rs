@@ -2,6 +2,8 @@
 //! Query API v2 endpoint on an ephemeral port against an in-memory store and
 //! run one write and one parameterized read through a raw HTTP client.
 
+#![forbid(unsafe_code)]
+
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;

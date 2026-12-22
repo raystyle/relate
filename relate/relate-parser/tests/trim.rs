@@ -3,7 +3,9 @@
 //! the complexity regression guard for deeply nested trim calls. Public
 //! parser API only.
 
-use relate_parser::{parse, Clause, Expr};
+#![forbid(unsafe_code)]
+
+use relate_parser::{parse, Clause, ExprKind};
 use relate_test_support::run_with_big_stack;
 
 fn parse_deeply_nested_trim() -> std::time::Duration {
@@ -23,8 +25,8 @@ fn parse_deeply_nested_trim() -> std::time::Duration {
     let Clause::Return(r) = &stmt.clauses[0] else {
         panic!("expected return");
     };
-    match &r.items[0].expr {
-        Expr::FunctionCall(fc) => {
+    match &r.items[0].expr.kind {
+        ExprKind::FunctionCall(fc) => {
             assert_eq!(fc.name, "trim");
             assert_eq!(fc.args.len(), 1);
         }
@@ -62,12 +64,12 @@ fn test_parse_trim_variable_named_like_spec_word() {
         let Clause::Return(r) = &stmt.clauses[0] else {
             panic!("expected return for trim({name})");
         };
-        match &r.items[0].expr {
-            Expr::FunctionCall(fc) => {
+        match &r.items[0].expr.kind {
+            ExprKind::FunctionCall(fc) => {
                 assert_eq!(fc.name, "trim", "trim({name})");
                 assert_eq!(fc.args.len(), 1, "trim({name})");
                 assert!(
-                    matches!(&fc.args[0], Expr::Variable(v) if v == name),
+                    matches!(&fc.args[0].kind, ExprKind::Variable(v) if v == name),
                     "trim({name}) arg should be Variable({name}), got {:?}",
                     fc.args[0]
                 );
@@ -81,12 +83,12 @@ fn test_parse_trim_variable_named_like_spec_word() {
     let Clause::Return(r) = &stmt.clauses[0] else {
         panic!("expected return");
     };
-    match &r.items[0].expr {
-        Expr::FunctionCall(fc) => {
+    match &r.items[0].expr.kind {
+        ExprKind::FunctionCall(fc) => {
             assert_eq!(fc.name, "trim");
             assert_eq!(fc.args.len(), 1);
             assert!(
-                matches!(&fc.args[0], Expr::Binary(b) if b.op == "-"),
+                matches!(&fc.args[0].kind, ExprKind::Binary(b) if b.op == "-"),
                 "trim(both - 1) arg should be a subtraction, got {:?}",
                 fc.args[0]
             );

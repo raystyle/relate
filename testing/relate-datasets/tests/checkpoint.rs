@@ -53,3 +53,17 @@ fn fraud_checkpoint_memory_uri_has_in_process_files() {
         "in-process store still has snapshot objects"
     );
 }
+
+#[test]
+fn fraud_checkpoint_audit_passes_on_a_persistent_store() {
+    // run() audits the live store and the reopened one against the counts
+    // taken before the checkpoint; Ok is the pass.
+    let dir = tempfile::tempdir().unwrap();
+    let report = run(&CheckpointConfig {
+        uri: dir.path().join("db").to_str().unwrap().to_string(),
+        reset: true,
+        ..CheckpointConfig::ci()
+    })
+    .expect("a faithful checkpoint passes its audit");
+    assert!(report.transfers > 0);
+}

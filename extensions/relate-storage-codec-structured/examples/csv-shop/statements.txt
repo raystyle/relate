@@ -1,0 +1,6 @@
+MATCH (c:Customer)-[:PLACED]->(o:Order) RETURN c.name, o.id, o.placed_on, o.total ORDER BY o.id
+
+MATCH (o:Order)-[i:CONTAINS]->(p:Product) RETURN o.id, p.title, i.qty ORDER BY o.id, p.title
+
+MATCH (p:Product {sku: 'p-2'}) SET p.price = 3.25
+WITH p MATCH (o:Order {id: '0013'}) CREATE (o)-[:CONTAINS {qty: 2}]->(p)

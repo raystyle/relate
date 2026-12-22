@@ -1,8 +1,18 @@
+---
+type: adr
+area: infra
+claim: e6fe1fb5f36c42014715ddbcc50a44b0dfad5b3c
+name: 0482-spec-harness-coverage-lane
+status: accepted
+tags:
+  - ci
+  - conformance
+title: The spec-harness coverage lane
+REFERENCES:
+  - "[[adr/0661-spec-harness-regression-gate]]"
+---
+
 # ADR-0482: The spec-harness coverage lane
-
-Status: Accepted
-
-Claim: e6fe1fb5f36c42014715ddbcc50a44b0dfad5b3c
 
 ## Context
 
@@ -167,3 +177,13 @@ since errored scenarios carry no category. The harness side runs one
 behave worker per core (harness PR #24), which the lane inherits
 automatically — its suite step already calls the report script with no
 arguments.
+
+A fourth follow-up reversed §4's reporting-only posture:
+[ADR-0661](./0661-spec-harness-regression-gate.md) adds the regression
+gate beside the unchanged report — the lane's job becomes a required
+status check, red when a scenario fails that the machine-written
+baseline in the harness repository does not already carry as failing.
+The traffic light, the bands, the comment and the report's exit-0
+contract all stand as written; the gate is a separate script and a
+separate verdict, and the lane's path filter moved inside the job so
+the required check still concludes for docs-only diffs.

@@ -10,7 +10,7 @@
 use super::super::identity::sync_marker_parent as sync_reset_dir;
 use super::super::identity::verify_reset_identity;
 use super::super::{LOCK_MARKER, RESET_INCOMPLETE};
-use super::{LockedResetDir, ResetPlan};
+use super::{verify_requested_root, LockedResetDir, ResetPlan, ResetPlanKind};
 use crate::vfs::host::host_rename_noreplace;
 use crate::vfs::NativeVfs;
 use relate_core::{Error, Result};
@@ -208,33 +208,127 @@ fn cleanup_failed_at(step: &str, path: &Path, error: impl std::fmt::Display) -> 
     format!("{step} {}: {error}", path.display())
 }
 
+enum ResetTransactionKind {
+    None {
+        _held_wal: Option<LockedResetDir>,
+    },
+    Root {
+        root: LockedResetDir,
+        contained_wal: Option<LockedResetDir>,
+        outcome: MoveOutcome,
+    },
+    Wal {
+        wal: LockedResetDir,
+        contained_root: Option<LockedResetDir>,
+        outcome: MoveOutcome,
+    },
+    WalThenRoot {
+        wal: LockedResetDir,
+        root: LockedResetDir,
+        marker: ResetMarker,
+        wal_outcome: MoveOutcome,
+        root_outcome: MoveOutcome,
+    },
+}
+
 pub(super) struct ResetTransaction {
-    plan: ResetPlan,
-    marker: Option<ResetMarker>,
-    wal: MoveOutcome,
-    root: MoveOutcome,
+    requested_root: PathBuf,
+    kind: ResetTransactionKind,
+}
+
+impl ResetTransactionKind {
+    fn marker(&self) -> Option<&ResetMarker> {
+        match self {
+            Self::WalThenRoot { marker, .. } => Some(marker),
+            Self::None { .. } | Self::Root { .. } | Self::Wal { .. } => None,
+        }
+    }
+
+    fn wal_restore_root_present(&self) -> bool {
+        matches!(
+            self,
+            Self::Wal {
+                contained_root: Some(_),
+                ..
+            }
+        )
+    }
+
+    fn rollback_moves(&self) -> Vec<(MoveKind, &LockedResetDir, &MoveOutcome)> {
+        match self {
+            Self::None { .. } => Vec::new(),
+            Self::Root { root, outcome, .. } => vec![(MoveKind::Root, root, outcome)],
+            Self::Wal { wal, outcome, .. } => vec![(MoveKind::Wal, wal, outcome)],
+            Self::WalThenRoot {
+                wal,
+                root,
+                wal_outcome,
+                root_outcome,
+                ..
+            } => vec![
+                (MoveKind::Root, root, root_outcome),
+                (MoveKind::Wal, wal, wal_outcome),
+            ],
+        }
+    }
 }
 
 impl ResetTransaction {
     pub(super) fn new(
-        mut plan: ResetPlan,
+        plan: ResetPlan,
         barrier: &mut impl FnMut(ResetStage, &Path) -> Result<()>,
     ) -> Result<Self> {
         plan.recheck_requested_root()?;
-        // When an external WAL cannot be rolled back, the old root must never
-        // open with a newly created WAL. The marker is created and synced before
-        // the WAL namespace moves and checked by every ordinary opener. Only
-        // the two-move plan needs it, and that plan always holds the root.
-        let marker = plan
-            .two_move_root()
-            .map(|root| create_reset_marker(&root.path, barrier))
-            .transpose()?;
+        let kind = match plan.kind {
+            ResetPlanKind::None { _held_wal } => ResetTransactionKind::None { _held_wal },
+            ResetPlanKind::Root {
+                root,
+                contained_wal,
+            } => ResetTransactionKind::Root {
+                root,
+                contained_wal,
+                outcome: MoveOutcome::NotMoved { reserved: None },
+            },
+            ResetPlanKind::Wal {
+                wal,
+                contained_root,
+            } => ResetTransactionKind::Wal {
+                wal,
+                contained_root,
+                outcome: MoveOutcome::NotMoved { reserved: None },
+            },
+            ResetPlanKind::WalThenRoot { wal, root } => {
+                let marker = create_reset_marker(&root.path, barrier)?;
+                ResetTransactionKind::WalThenRoot {
+                    wal,
+                    root,
+                    marker,
+                    wal_outcome: MoveOutcome::NotMoved { reserved: None },
+                    root_outcome: MoveOutcome::NotMoved { reserved: None },
+                }
+            }
+        };
         Ok(Self {
-            plan,
-            marker,
-            wal: MoveOutcome::NotMoved { reserved: None },
-            root: MoveOutcome::NotMoved { reserved: None },
+            requested_root: plan.requested_root,
+            kind,
         })
+    }
+
+    fn recheck_requested_root(&self) -> Result<()> {
+        let root = match &self.kind {
+            ResetTransactionKind::Root { root, .. }
+            | ResetTransactionKind::WalThenRoot { root, .. }
+            | ResetTransactionKind::Wal {
+                contained_root: Some(root),
+                ..
+            } => Some(root),
+            ResetTransactionKind::None { .. }
+            | ResetTransactionKind::Wal {
+                contained_root: None,
+                ..
+            } => None,
+        };
+        verify_requested_root(root, &self.requested_root)
     }
 
     pub(super) fn stage(
@@ -242,106 +336,119 @@ impl ResetTransaction {
         staged: &mut impl FnMut(MoveKind) -> Result<()>,
         barrier: &mut impl FnMut(ResetStage, &Path) -> Result<()>,
     ) -> std::result::Result<(), StageFailure> {
-        self.plan.recheck_requested_root()?;
-        // Stage the WAL first: for disjoint paths, once the root moves no
-        // new owner can ever attach the old WAL.
-        if let Some(wal) = self.plan.move_target(MoveKind::Wal) {
-            let wal_path = wal.path.clone();
-            stage_reset_move(
-                wal,
-                &wal_path,
-                MoveKind::Wal,
-                &mut self.wal,
-                staged,
-                barrier,
-            )?;
-        }
-        // A WAL tree contained in the root moves with the root rename; its
-        // lease would pin that rename on Windows. Released while the plan is
-        // still borrowable, before the root move takes its own borrow.
-        #[cfg(windows)]
-        self.plan.release_contained_wal_lease()?;
-        let requested_root = self.plan.requested_root.clone();
-        if let Some(root) = self.plan.move_target(MoveKind::Root) {
-            stage_reset_move(
+        self.recheck_requested_root()?;
+        let requested_root = self.requested_root.clone();
+        match &mut self.kind {
+            ResetTransactionKind::None { .. } => Ok(()),
+            ResetTransactionKind::Root {
                 root,
-                &requested_root,
-                MoveKind::Root,
-                &mut self.root,
-                staged,
-                barrier,
-            )?;
+                contained_wal,
+                outcome,
+            } => {
+                if let Some(wal) = contained_wal {
+                    wal.release_before_containing_rename();
+                }
+                stage_reset_move(
+                    root,
+                    &requested_root,
+                    MoveKind::Root,
+                    outcome,
+                    staged,
+                    barrier,
+                )
+            }
+            ResetTransactionKind::Wal { wal, outcome, .. } => {
+                let wal_path = wal.path.clone();
+                stage_reset_move(wal, &wal_path, MoveKind::Wal, outcome, staged, barrier)
+            }
+            ResetTransactionKind::WalThenRoot {
+                wal,
+                root,
+                wal_outcome,
+                root_outcome,
+                ..
+            } => {
+                let wal_path = wal.path.clone();
+                stage_reset_move(wal, &wal_path, MoveKind::Wal, wal_outcome, staged, barrier)?;
+                stage_reset_move(
+                    root,
+                    &requested_root,
+                    MoveKind::Root,
+                    root_outcome,
+                    staged,
+                    barrier,
+                )
+            }
         }
-        Ok(())
     }
 
     pub(super) fn rollback(self, failure: StageFailure) -> Error {
-        let marker = self.marker.as_ref();
-        let outcomes = [&self.root, &self.wal];
-        if let Some(kind) = failure.uncertain_barrier {
-            // A failed sync may have persisted either entry. Never reattach
-            // an old WAL based on an unproven namespace state.
-            let tombstones: Vec<_> = outcomes
-                .iter()
-                .filter_map(|state| state.tombstone())
-                .collect();
-            let mut err = reset_stranded_error(&failure.error, &tombstones, marker);
-            let current = match kind {
-                MoveKind::Wal => &self.wal,
-                MoveKind::Root => &self.root,
-            };
-            if let Some(reserved) = current.reserved() {
-                err = Error::storage(format!("{err}; reserved tombstone {}", reserved.display()));
-            }
-            return err;
+        if matches!(self.kind, ResetTransactionKind::None { .. }) {
+            return failure.error;
         }
-
+        let marker = self.kind.marker();
+        let moves = self.kind.rollback_moves();
+        if let Some(kind) = failure.uncertain_barrier {
+            let outcomes: Vec<_> = moves.iter().map(|(k, _, outcome)| (*k, *outcome)).collect();
+            return uncertain_barrier_error(&failure.error, &outcomes, kind, marker);
+        }
         let mut stranded = Vec::new();
         let mut cleanup_failed = Vec::new();
-        // Root-before-WAL: an absent old root (or a root whose restoration is
-        // not durable) cannot be trusted to own a restored old WAL.
-        let root_safe = match &self.plan.root {
-            Some(root) => restore_reset_move(
-                root,
-                &self.root,
-                RestoreAllowed::RootMove,
-                &mut stranded,
-                &mut cleanup_failed,
-            ),
-            // An unlocked plan never proved an old root at all — the same
-            // verdict the WAL-restore arm reaches for any restoration that
-            // is not proven durable.
-            None => false,
-        };
-        if let Some(wal) = &self.plan.wal {
-            restore_reset_move(
-                wal,
-                &self.wal,
-                RestoreAllowed::WalMove {
+        let mut root_safe = self.kind.wal_restore_root_present();
+        for (kind, dir, outcome) in moves {
+            let allowed = match kind {
+                MoveKind::Root => RestoreAllowed::RootMove,
+                MoveKind::Wal => RestoreAllowed::WalMove {
                     root_restored: root_safe,
                 },
-                &mut stranded,
-                &mut cleanup_failed,
-            );
+            };
+            let ok = restore_reset_move(dir, outcome, allowed, &mut stranded, &mut cleanup_failed);
+            if kind == MoveKind::Root {
+                root_safe = ok;
+            }
         }
-        // The marker is removed only once every restoration proved clean: it
-        // outlives any stranded data or failed cleanup, keeping the old root
-        // blocked until recovery.
-        if stranded.is_empty() && cleanup_failed.is_empty() {
-            if let Some(marker) = marker {
-                remove_reset_marker(marker, &mut cleanup_failed);
+        if let Some(m) = marker {
+            if stranded.is_empty() && cleanup_failed.is_empty() {
+                remove_reset_marker(m, &mut cleanup_failed);
             }
         }
         rollback_error(failure, stranded, cleanup_failed, marker)
     }
 
     pub(super) fn cleanup(self) -> Result<()> {
-        let Self {
-            plan, wal, root, ..
-        } = self;
-        // On Windows open lock handles can prevent removal of their tree.
-        drop(plan);
-        for outcome in [wal, root] {
+        let outcomes = match self.kind {
+            ResetTransactionKind::None { _held_wal } => {
+                drop(_held_wal);
+                Vec::new()
+            }
+            ResetTransactionKind::Root {
+                root,
+                contained_wal,
+                outcome,
+            } => {
+                drop((root, contained_wal));
+                vec![outcome]
+            }
+            ResetTransactionKind::Wal {
+                wal,
+                contained_root,
+                outcome,
+            } => {
+                drop((wal, contained_root));
+                vec![outcome]
+            }
+            ResetTransactionKind::WalThenRoot {
+                wal,
+                root,
+                wal_outcome,
+                root_outcome,
+                ..
+            } => {
+                drop((wal, root));
+                vec![wal_outcome, root_outcome]
+            }
+        };
+        for outcome in outcomes {
             if let MoveOutcome::Durable { tombstone } = outcome {
                 std::fs::remove_dir_all(&tombstone.container).map_err(|e| {
                     Error::io(format!(
@@ -353,6 +460,25 @@ impl ResetTransaction {
         }
         Ok(())
     }
+}
+
+fn uncertain_barrier_error(
+    error: &Error,
+    outcomes: &[(MoveKind, &MoveOutcome)],
+    failed_kind: MoveKind,
+    marker: Option<&ResetMarker>,
+) -> Error {
+    let tombstones: Vec<_> = outcomes
+        .iter()
+        .filter_map(|(_, state)| state.tombstone())
+        .collect();
+    let mut err = reset_stranded_error(error, &tombstones, marker);
+    if let Some((_, current)) = outcomes.iter().find(|(kind, _)| *kind == failed_kind) {
+        if let Some(reserved) = current.reserved() {
+            err = Error::storage(format!("{err}; reserved tombstone {}", reserved.display()));
+        }
+    }
+    err
 }
 
 /// Remove the reset-incomplete marker once every restoration proved
@@ -515,15 +641,9 @@ fn reset_stranded_error(
     ))
 }
 
-/// Re-verify a locked reset directory against the requested path: the
-/// identity must be unchanged and the lease must still name the marker.
 pub(super) fn verify_locked_reset_dir(dir: &LockedResetDir, requested: &Path) -> Result<()> {
     verify_reset_identity(requested, &dir.path, dir.identity)?;
-    let lease = dir
-        .lease
-        .as_ref()
-        .expect("reset lease is released only after its final identity check");
-    NativeVfs::check_identity(lease, &dir.path.join(LOCK_MARKER))
+    NativeVfs::check_identity(dir.held_lease()?, &dir.path.join(LOCK_MARKER))
 }
 
 /// The tombstone container's name mark: the `.<name>.reset-<hex>`
@@ -560,9 +680,10 @@ fn reset_tombstone(path: &Path) -> Result<ResetTombstone> {
     Err(Error::io("could not reserve a unique reset tombstone"))
 }
 
-/// The transaction's own tests (unix: the swap-attack and crash legs
-/// exercise rename/symlink semantics): a sibling file, keeping this
-/// module's production surface under the no-1k-line rule.
+#[cfg(test)]
+#[path = "transaction/model_check.rs"]
+mod model_check;
+
 #[cfg(all(test, unix))]
 #[path = "transaction/tests.rs"]
 mod transaction_tests;

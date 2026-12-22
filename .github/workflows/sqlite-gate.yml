@@ -1,0 +1,164 @@
+name: sqlite-gate
+
+# The side-by-side Relate-vs-SQLite performance lane (LABS-1354): builds
+# the engine wheel from the checked-out head and runs the Tracetoon-report
+# shapes against SQLite in-process, then reports the per-case ratio as a
+# traffic light in the job summary. It runs on every push to main, on a
+# manual dispatch, and on a PR only when the PR carries the `sqlite-gate`
+# label: the engine build takes about 12 minutes even with warm caches for
+# an 18-second measurement, so it is not a per-PR cost.
+#
+# Reporting, not gating — the spec-harness precedent (ADR-0482 §4). A
+# ratio above 1x never fails the build; only a run the report script
+# cannot read does. The point is a number on every PR that touches the
+# engine, so a change that moves the ratio is visible on the PR rather
+# than in a one-off local run on a host that happened to be quiet.
+#
+# Why CI at all: the gate is a timing measurement, and a developer box is
+# not a measurement host. A local attempt on 2026-11-13 ran at load 78
+# against the gate's own contamination bar of 4 and flagged 50 rows — the
+# gate refuses to call that a baseline, and it is right.
+on:
+  pull_request:
+    branches: [main]
+    types: [labeled, synchronize]
+    paths-ignore:
+      - "docs/**"
+      - "**.md"
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# contents: read only. There is no PR-comment step: the ratios ride the
+# job summary, so `pull-requests: write` would be an unused grant — and
+# this lane reads a private repo, so the narrower the token set the better.
+permissions:
+  contents: read
+
+concurrency:
+  group: sqlite-gate-${{ github.head_ref || github.ref }}${{ github.event.pull_request.draft && '-draft' || '' }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    name: SQLite gate (k-hop / co-change ratios)
+    # A PR runs the lane only while it carries the `sqlite-gate` label (and
+    # is not a draft). A dispatch or push run has no pull_request context
+    # and passes the guard.
+    if: ${{ github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'sqlite-gate')) }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # The lane's gate: without a read token the private checkout cannot
+      # succeed, so every step below is guarded on this rather than left to
+      # fail red. A warning, not an error — the lane is reporting-only and
+      # an unset token is a configuration state, not a broken build.
+      # Shell-inert probe; the value never reaches the log.
+      - id: token
+        env:
+          GATE_TOKEN: ${{ secrets.BENCHMARKS_READ_TOKEN }}
+        run: |
+          if [ -n "${GATE_TOKEN}" ]; then
+            echo "have=yes" >> "$GITHUB_OUTPUT"
+          else
+            echo "have=no" >> "$GITHUB_OUTPUT"
+            echo "::warning::BENCHMARKS_READ_TOKEN is not set — skipping the SQLite gate. Set a fine-grained PAT with Contents: Read on relatedb/relate-benchmarks-private to enable it."
+          fi
+
+      # The gate repo (private, same org). A read token is REQUIRED for
+      # the same reason spec-harness.yml documents: github.token is scoped
+      # to this repository, so a cross-repo checkout of a private repo
+      # fails with "Repository not found". Set BENCHMARKS_READ_TOKEN
+      # (fine-grained PAT, Contents: Read on the gate repo) or use a
+      # GitHub App token. Ref is main — the harness is current, the sha
+      # lands in the report.
+      - name: Check out the SQLite gate (relatedb/relate-benchmarks-private)
+        if: steps.token.outputs.have == 'yes'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: relatedb/relate-benchmarks-private
+          path: gate
+          ref: main
+          token: ${{ secrets.BENCHMARKS_READ_TOKEN || github.token }}
+          persist-credentials: false
+
+      # The same Rust preamble every ci.yml lane uses: the pinned toolchain,
+      # and mold. The gate builds the engine from a `git archive` export into
+      # its own target directory under gate/.../.cache, which rust-cache
+      # (workspace `target/`) cannot see, so this lane compiles cold on every
+      # run: a 12-19 minute build for a 30 s measurement. Caching that
+      # directory is a separate change.
+      - uses: ./.github/actions/setup-rust-ci
+        if: steps.token.outputs.have == 'yes'
+        with:
+          cache: "false"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        if: steps.token.outputs.have == 'yes'
+        with:
+          python-version: "3.12"
+
+      # The gate builds its own side environment with uv (Python 3.13,
+      # requirements.lock with hashes). uv is the gate's prerequisite, not
+      # the engine's. The pinned action, not `curl … | sh`: this lane
+      # already handles a private-repo token, so an unpinned remote script
+      # is one supply-chain surface it does not need.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: steps.token.outputs.have == 'yes'
+
+      # The gate's `--relate-src` default is `../relate` beside its own
+      # repo; here the engine checkout is the job's workspace root, so
+      # RELATE_SRC names it explicitly. `env` builds the wheel from that
+      # source (cargo + maturin) — the wheel installed in the side
+      # environment IS the engine under test.
+      - name: Build the engine wheel and the gate environment
+        if: steps.token.outputs.have == 'yes'
+        env:
+          RELATE_SRC: ${{ github.workspace }}
+          RELATE_TELEMETRY: "off"
+        run: ./run.sh env
+        working-directory: gate/benchmarks/sqlite-gate
+
+      # The ticket's own shapes, not all 71 cases: the k-hop reach and the
+      # co-change families are what LABS-1354 is about, and the full set is
+      # a 15-25 minute lane for numbers no PR needs. `--qids` takes ids or
+      # group names.
+      - name: Run the gate (k-hop and co-change cases)
+        if: steps.token.outputs.have == 'yes'
+        env:
+          RELATE_SRC: ${{ github.workspace }}
+          RELATE_TELEMETRY: "off"
+        run: ./run.sh probe --qids khop,cochange && ./run.sh bench --qids khop,cochange && ./run.sh report
+        working-directory: gate/benchmarks/sqlite-gate
+
+      - name: Job summary — the ratios
+        if: always() && steps.token.outputs.have == 'yes'
+        run: |
+          report=gate/benchmarks/sqlite-gate/REPORT.md
+          {
+            echo "## SQLite gate — Relate vs SQLite"
+            echo
+            echo "Per-case latency, in-process, on the gate's synthetic graphs."
+            echo "Ratio = Relate / SQLite; above 1x means Relate is slower."
+            echo "Reporting only — never a merge gate."
+            echo
+            if [ -f "$report" ]; then
+              # The per-case table, matched on its own header and printed to
+              # the first blank line. Not the README's cross-version headline
+              # table, which has a different shape — matching that one
+              # printed nothing at all (the bug this replaces).
+              awk '/^\| Case \| what \|/{f=1} f && /^$/{exit} f' "$report"
+            else
+              echo "_The gate produced no REPORT.md — see the job log._"
+            fi
+            echo
+            echo "### Reading this"
+            echo
+            echo "- **Host load.** A row is contaminated when the host's 1-minute load average passes the gate's bar, and a contaminated row is not a comparison. On a 4-vCPU runner the bar fires almost always — see LABS-1627."
+            echo "- **Across hosts.** These numbers are for run-to-run regression on this runner class. They are not comparable to the committed baseline, which was taken on an Apple M4 Max."
+            echo "- **Failures.** A \`‡\` marks a row that failed (timeout / memory / refused / parity mismatch) rather than one that is merely slow; the legend is in REPORT.md."
+            echo "- **Coverage.** Only the k-hop and co-change groups run here. The full gate is 71 cases."
+          } >> "$GITHUB_STEP_SUMMARY"

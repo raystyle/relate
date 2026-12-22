@@ -1,0 +1,1 @@
+# Known divergences on the pinned seeds, as template|operator|kind. A pinned-seed divergence not listed here fails the nightly.

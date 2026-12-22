@@ -168,8 +168,9 @@ READ_ONLY_CASES = {
 # so it is modeled here and emitted into the fixture, not re-derived by the
 # runner from case ids. `connect_namespace`: the Rust equivalent of CE's
 # session-scoped open is `connect_namespace(database)` itself failing.
-# `read_only_namespace`: run the statement on the read-only namespace
-# (`system_ontologies`, ADR-0116 §4) instead of `database`.
+# `read_only_namespace`: run the statement on a read-only namespace instead
+# of `database` — none is addressable since ADR-0830 (the read-only
+# `system_ontologies` is hidden), so the Rust runner skips these cases.
 HARNESS = {
     "database_does_not_exist": "connect_namespace",
     "read_only_write": "read_only_namespace",
@@ -284,12 +285,12 @@ ROOT_CAUSE_CODES = {
     },
     "read_only_call_subquery_return": {
         "gqlstatus": "42N71",
-        "note": "Captured 2026-09-30 on the read-only server (server.databases.read_only=neo4j): CE rejects a read-only top-level CALL { } at semantic-check time with 42N71 (a query may not conclude with CALL), before read-only enforcement runs. Relate classifies a top-level CALL { } as a write outright and fails 42N18 instead — the outcome matches (CE does not allow read-only top-level CALL { } on a read-only database either), only the code and layer differ. Relate's behavior is pinned by system_ontologies_rejects_top_level_call_subqueries_with_42n18 in relate/relate/tests/namespace.rs.",
+        "note": "Captured 2026-09-30 on the read-only server (server.databases.read_only=neo4j): CE rejects a read-only top-level CALL { } at semantic-check time with 42N71 (a query may not conclude with CALL), before read-only enforcement runs. Relate classifies a top-level CALL { } as a write outright and fails 42N18 instead — the outcome matches (CE does not allow read-only top-level CALL { } on a read-only database either), only the code and layer differ. Relate's behavior is pinned by system_ontologies_rejects_top_level_call_subqueries_with_42n18 in relate/relate/tests/integration/namespace.rs.",
         "source_url": "https://github.com/neo4j/neo4j/blob/2026.09/community/cypher/front-end/ast/src/main/scala/org/neo4j/cypher/internal/ast/semantics/SemanticError.scala",
     },
     "read_only_call_subquery_match": {
         "gqlstatus": "42N71",
-        "note": "Captured 2026-09-30 on the read-only server (server.databases.read_only=neo4j): CE rejects a read-only top-level CALL { } at semantic-check time with 42N71 (a query may not conclude with CALL), before read-only enforcement runs. Relate classifies a top-level CALL { } as a write outright and fails 42N18 instead — the outcome matches (CE does not allow read-only top-level CALL { } on a read-only database either), only the code and layer differ. Relate's behavior is pinned by system_ontologies_rejects_top_level_call_subqueries_with_42n18 in relate/relate/tests/namespace.rs.",
+        "note": "Captured 2026-09-30 on the read-only server (server.databases.read_only=neo4j): CE rejects a read-only top-level CALL { } at semantic-check time with 42N71 (a query may not conclude with CALL), before read-only enforcement runs. Relate classifies a top-level CALL { } as a write outright and fails 42N18 instead — the outcome matches (CE does not allow read-only top-level CALL { } on a read-only database either), only the code and layer differ. Relate's behavior is pinned by system_ontologies_rejects_top_level_call_subqueries_with_42n18 in relate/relate/tests/integration/namespace.rs.",
         "source_url": "https://github.com/neo4j/neo4j/blob/2026.09/community/cypher/front-end/ast/src/main/scala/org/neo4j/cypher/internal/ast/semantics/SemanticError.scala",
     },
     "read_only_call_subquery_create": {

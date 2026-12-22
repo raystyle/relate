@@ -1,0 +1,12 @@
+id = "B085"
+prs = [289]
+fix_sha = "33cbd16633fd84fb84df320d765558997151ba68"
+class = "RESOURCE-BOUND"
+components = ["relate-executor"]
+kind = "switch"
+base_sha = "ddaa520f288d26e4fe572915eb19dcd09c34c678"
+port_tier = 1
+witness = ["relate-executor::a_wildcard_term_over_the_part_cap_is_a_typed_syntax_error"]
+fix_tests = ["a_wildcard_term_over_the_part_cap_is_a_typed_syntax_error"]
+predicate_kind = "guard"
+status = "verified"

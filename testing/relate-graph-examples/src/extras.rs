@@ -318,4 +318,20 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn extras_classify_as_plain_runnable_statements() {
+        for dataset in crate::manifest::DATASETS {
+            for extra in for_dataset(dataset) {
+                let c = crate::adoc::classify(extra.line, extra.statement, false);
+                assert!(
+                    matches!(c.kind, crate::adoc::ClassifiedKind::Plain(_)),
+                    "{}:{}: {:?}",
+                    dataset.name,
+                    extra.line,
+                    c.kind
+                );
+            }
+        }
+    }
 }

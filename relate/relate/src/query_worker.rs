@@ -107,21 +107,107 @@ pub(crate) struct JobSlot {
     done: Condvar,
 }
 
-/// `job` is the caller's stack closure, erased to a thin pointer plus the
-/// function that invokes it. It is taken under `state` and called only by
-/// the worker, which the caller is waiting on.
+/// The worker slot's explicit lifecycle: a job exists only in `Pending`, a
+/// worker panic payload exists only in `Finished`, and taking the finished
+/// outcome transitions unconditionally back to `Idle` so a panic can never
+/// leak into the next call.
 #[cfg(not(target_arch = "wasm32"))]
-struct SlotState {
-    job: Option<ErasedJob>,
-    finished: bool,
-    panic: Option<Box<dyn std::any::Any + Send>>,
-    shutdown: bool,
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum SlotState<J = ErasedJob, P = Box<dyn std::any::Any + Send>> {
+    Idle,
+    Pending(J),
+    Running,
+    Finished(Option<P>),
+    Shutdown,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WorkerAction<J> {
+    Wait,
+    Run(J),
+    Stop,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SlotTransitionError;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<J, P> SlotState<J, P> {
+    pub(crate) fn publish(&mut self, job: J) -> std::result::Result<(), SlotTransitionError> {
+        match self {
+            Self::Idle => {
+                *self = Self::Pending(job);
+                Ok(())
+            }
+            Self::Pending(_) | Self::Running | Self::Finished(_) | Self::Shutdown => {
+                Err(SlotTransitionError)
+            }
+        }
+    }
+
+    pub(crate) fn worker_take(&mut self) -> WorkerAction<J> {
+        match std::mem::replace(self, Self::Idle) {
+            Self::Pending(job) => {
+                *self = Self::Running;
+                WorkerAction::Run(job)
+            }
+            Self::Shutdown => {
+                *self = Self::Shutdown;
+                WorkerAction::Stop
+            }
+            other @ (Self::Idle | Self::Running | Self::Finished(_)) => {
+                *self = other;
+                WorkerAction::Wait
+            }
+        }
+    }
+
+    pub(crate) fn complete(
+        &mut self,
+        panic: Option<P>,
+    ) -> std::result::Result<(), SlotTransitionError> {
+        match self {
+            Self::Running => {
+                *self = Self::Finished(panic);
+                Ok(())
+            }
+            Self::Idle | Self::Pending(_) | Self::Finished(_) | Self::Shutdown => {
+                Err(SlotTransitionError)
+            }
+        }
+    }
+
+    pub(crate) fn is_finished(&self) -> bool {
+        matches!(self, Self::Finished(_))
+    }
+
+    pub(crate) fn take_finished(&mut self) -> std::result::Result<Option<P>, SlotTransitionError> {
+        match std::mem::replace(self, Self::Idle) {
+            Self::Finished(panic) => Ok(panic),
+            other @ (Self::Idle | Self::Pending(_) | Self::Running | Self::Shutdown) => {
+                *self = other;
+                Err(SlotTransitionError)
+            }
+        }
+    }
+
+    pub(crate) fn shutdown(&mut self) -> std::result::Result<(), SlotTransitionError> {
+        match self {
+            Self::Idle | Self::Shutdown => {
+                *self = Self::Shutdown;
+                Ok(())
+            }
+            Self::Pending(_) | Self::Running | Self::Finished(_) => Err(SlotTransitionError),
+        }
+    }
 }
 
 /// A non-`'static` `FnMut` handed to the worker. The data pointer is the
 /// caller's stack closure; `invoke` is a monomorphized trampoline.
 #[cfg(not(target_arch = "wasm32"))]
-struct ErasedJob {
+pub(crate) struct ErasedJob {
     ptr: *mut (),
     invoke: unsafe fn(*mut ()),
 }
@@ -135,6 +221,10 @@ unsafe impl Send for ErasedJob {}
 #[cfg(not(target_arch = "wasm32"))]
 impl ErasedJob {
     fn new<F: FnMut()>(job: &mut F) -> Self {
+        #[expect(
+            clippy::undocumented_unsafe_blocks,
+            reason = "erased closure, see SAFETY"
+        )]
         unsafe fn invoke<F: FnMut()>(ptr: *mut ()) {
             unsafe { (*ptr.cast::<F>())() }
         }
@@ -146,6 +236,10 @@ impl ErasedJob {
 
     /// Safety: `ptr` must still be the closure passed to [`ErasedJob::new`],
     /// and this must not run after that closure is dropped.
+    #[expect(
+        clippy::undocumented_unsafe_blocks,
+        reason = "erased closure, see SAFETY"
+    )]
     unsafe fn call(self) {
         unsafe { (self.invoke)(self.ptr) }
     }
@@ -155,12 +249,7 @@ impl ErasedJob {
 impl QueryWorker {
     pub(crate) fn spawn() -> Result<Self> {
         let slot = Arc::new(JobSlot {
-            state: Mutex::new(SlotState {
-                job: None,
-                finished: false,
-                panic: None,
-                shutdown: false,
-            }),
+            state: Mutex::new(SlotState::Idle),
             work: Condvar::new(),
             done: Condvar::new(),
         });
@@ -184,10 +273,17 @@ impl QueryWorker {
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for QueryWorker {
     fn drop(&mut self) {
-        {
+        let shut_down = {
             let mut guard = lock_slot(&self.slot.state);
-            guard.shutdown = true;
-            self.slot.work.notify_one();
+            let ok = guard.shutdown().is_ok();
+            if ok {
+                self.slot.work.notify_one();
+            }
+            ok
+        };
+        if !shut_down {
+            eprintln!("relate: QueryWorker dropped while a job was active; skipping thread join");
+            return;
         }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
@@ -205,23 +301,24 @@ fn worker_loop(slot: Arc<JobSlot>) {
     loop {
         let job = {
             let mut guard = lock_slot(&slot.state);
-            while guard.job.is_none() && !guard.shutdown {
-                guard = slot.work.wait(guard).unwrap_or_else(|e| e.into_inner());
+            loop {
+                match guard.worker_take() {
+                    WorkerAction::Run(job) => break job,
+                    WorkerAction::Stop => return,
+                    WorkerAction::Wait => {
+                        guard = slot.work.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
             }
-            let Some(job) = guard.job.take() else {
-                break;
-            };
-            job
         };
         // Safety: the caller is blocked in `JobSlot::run_with_heartbeat`
-        // and keeps the closure alive until `finished` is set below. No
+        // and keeps the closure alive until `Finished` is set below. No
         // other thread publishes into this slot.
         let panicked = panic::catch_unwind(AssertUnwindSafe(|| unsafe { job.call() }));
         let mut guard = lock_slot(&slot.state);
-        if let Err(payload) = panicked {
-            guard.panic = Some(payload);
-        }
-        guard.finished = true;
+        guard
+            .complete(panicked.err())
+            .expect("worker slot must be running when job finishes");
         slot.done.notify_one();
     }
 }
@@ -229,14 +326,14 @@ fn worker_loop(slot: Arc<JobSlot>) {
 #[cfg(not(target_arch = "wasm32"))]
 impl JobSlot {
     /// Run `f` on the worker and wait for it (ADR-0312): publish the erased
-    /// job, wait for `finished` in [`JobSlot::wait`], then resume a tick
+    /// job, wait for `Finished` in [`JobSlot::wait`], then resume a tick
     /// panic or report a worker panic.
     ///
     /// A panic in the tick cannot unwind this frame while the worker still
     /// executes the erased job, whose raw pointer targets this frame's
     /// locals: `wait` stashes it and this frame keeps waiting until the job
     /// finishes, and only then is the panic resumed (ADR-0334). Without
-    /// that, a panicking tick would unwind before `finished` is set and
+    /// that, a panicking tick would unwind before `Finished` is set and
     /// leave the worker dereferencing a dangling stack pointer.
     pub(crate) fn run_with_heartbeat<T: Send>(
         &self,
@@ -252,24 +349,26 @@ impl JobSlot {
         let erased = ErasedJob::new(&mut job);
         let (mut guard, tick_panic) = {
             let mut guard = lock_slot(&self.state);
-            guard.job = Some(erased);
-            guard.finished = false;
+            guard
+                .publish(erased)
+                .expect("query worker slot must be idle before publishing a job");
             self.work.notify_one();
             self.wait(guard, heartbeat)
         };
+        let worker_panic = guard
+            .take_finished()
+            .expect("query worker wait returns only in Finished state");
+        drop(guard);
         if let Some(payload) = tick_panic {
             // The worker has finished and no longer touches this frame.
-            // Resume the caller's own panic now; a worker panic recorded
-            // alongside it is superseded by it and must not outlive this
-            // call as stale slot state.
-            guard.panic = None;
-            drop(guard);
+            // Resume the caller's own panic now; any worker panic already
+            // cleared above is superseded and cannot outlive this call.
+            drop(worker_panic);
             panic::resume_unwind(payload);
         }
-        if let Some(payload) = guard.panic.take() {
+        if let Some(payload) = worker_panic {
             return Err(panic_error("query worker thread panicked", &*payload));
         }
-        drop(guard);
         Ok(out.expect("query worker finished without a value"))
     }
 
@@ -297,7 +396,7 @@ impl JobSlot {
             Some(beat) => self.wait_ticked(guard, beat),
             None => (guard, None),
         };
-        while !guard.finished {
+        while !guard.is_finished() {
             guard = self.done.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
         (guard, tick_panic)
@@ -325,7 +424,7 @@ impl JobSlot {
     ) {
         let mut tick_panic: Option<Box<dyn std::any::Any + Send>> = None;
         let mut next_tick = next_deadline(&beat);
-        while !guard.finished {
+        while !guard.is_finished() {
             // A deadline `Instant` cannot represent (only an interval
             // that large reaches this) can never arrive: every later
             // `now` overflows too, so the tick cannot fire. Drop the
@@ -576,5 +675,38 @@ mod tests {
             err.to_string().contains("non-zero"),
             "unexpected message: {err}"
         );
+    }
+
+    #[test]
+    fn slot_state_rejects_illegal_transitions_and_clears_panic() {
+        let mut slot: super::SlotState<u8, &'static str> = super::SlotState::Idle;
+        assert_eq!(slot.worker_take(), super::WorkerAction::Wait);
+        assert!(slot.complete(None).is_err());
+        assert!(slot.take_finished().is_err());
+
+        slot.publish(1).unwrap();
+        assert!(slot.publish(2).is_err());
+        assert!(slot.shutdown().is_err());
+        assert_eq!(slot.worker_take(), super::WorkerAction::Run(1));
+
+        assert!(slot.publish(2).is_err());
+        assert_eq!(slot.worker_take(), super::WorkerAction::Wait);
+        assert!(slot.shutdown().is_err());
+
+        slot.complete(Some("boom")).unwrap();
+        assert!(slot.publish(2).is_err());
+        assert!(slot.complete(None).is_err());
+        assert_eq!(slot.worker_take(), super::WorkerAction::Wait);
+        assert_eq!(slot.take_finished().unwrap(), Some("boom"));
+        assert_eq!(slot, super::SlotState::Idle);
+
+        slot.publish(2).unwrap();
+        assert_eq!(slot.worker_take(), super::WorkerAction::Run(2));
+        slot.complete(None).unwrap();
+        assert_eq!(slot.take_finished().unwrap(), None);
+
+        slot.shutdown().unwrap();
+        assert!(slot.publish(3).is_err());
+        assert_eq!(slot.worker_take(), super::WorkerAction::Stop);
     }
 }

@@ -136,7 +136,7 @@ pub(crate) fn ensure_ukrailway(root: &Path, pin_table: &Path, download: bool) ->
             }
         } else if !download {
             return Err(format!(
-                "{} is not cached under {} (run `query-latency corpus --workload ukrailway` to \
+                "{} is not cached under {} (run `query-latency corpus ukrailway` to \
                  fetch it)",
                 pin.name,
                 root.display()
@@ -202,6 +202,27 @@ pub fn extract_tar(reader: impl Read, root: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The data cache flag, shared by every subcommand that reads the data
+/// set. The `RELATE_QUERY_LATENCY_DATA` fallback lives in
+/// [`data_root`], not the clap arg — a relocated cache via the env var
+/// is not a passed `--data`.
+#[derive(clap::Args, Debug)]
+pub struct DataArgs {
+    /// Data cache directory (default: $RELATE_QUERY_LATENCY_DATA,
+    /// else target/query-latency/data).
+    #[arg(long = "data")]
+    pub dir: Option<PathBuf>,
+}
+
+impl DataArgs {
+    /// The one default resolution of the data-cache directory: the
+    /// passed flag, else the env var, else the work-root default —
+    /// every `--data` reader resolves through here.
+    pub fn root(&self) -> PathBuf {
+        self.dir.clone().unwrap_or_else(data_root)
+    }
 }
 
 #[cfg(test)]

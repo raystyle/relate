@@ -1,57 +1,24 @@
 //! LABS-370 (v1): the count-only statistics short-circuit — the shape
 //! recognizer that answers a whole-population count from the maintained
-//! statistics instead of scanning its population. Declared beside
-//! `count_stats_tests`, its contract tests (ADR-0387).
+//! statistics instead of scanning its population. The pattern population
+//! helpers and the count grammar live in [`shortcut_common`](super::shortcut_common);
+//! this module owns the count-only recognizer and its answer. Declared
+//! beside `count_stats_tests`, its contract tests (ADR-0387).
 
-use std::collections::HashSet;
+use relate_core::Result;
+use relate_ir::{Clause, Direction, Projection};
 
-use relate_core::Value;
-use relate_ir::{
-    classify_aggregate, AggregateKind, Clause, Direction, Expr, MatchMode, Projection,
-};
-use relate_names::SmallName;
-
-use crate::graph::{CountProbe, QueryStats};
+use crate::graph::CountProbe;
 use crate::overlay::ExecGraph;
 use crate::row::Row;
 
-use super::{label_expr_ok, QueryResult};
-
-/// The population a pattern node's own shape can answer a whole-count
-/// for — the one classification both node arms share (LABS-851's
-/// structure round: one enumeration of the predicate-bearing
-/// `NodePattern` fields, not two that must stay in sync — round 3,
-/// F-1-3's enumeration lives here once, so a new predicate-bearing field
-/// lands here and both arms follow):
-///
-/// * [`Pop::Label`] — exactly one label, no properties, no inline WHERE,
-///   and a label expression the counts can mirror (a statically
-///   mirroring expression — the raw front-lowered shape — is accepted,
-///   round 4, F-4-1; a multi-label node needs label-set intersections
-///   the per-label counts cannot answer).
-/// * [`Pop::Any`] — no label and no label expression at all (a label
-///   expression on an unlabeled node is dynamic or degenerate; the
-///   whole-population count cannot mirror it) — the whole node
-///   population, the label-less nodes included.
-/// * [`Pop::No`] — anything else: the scan's filters own the answer.
-enum Pop<'a> {
-    Label(&'a SmallName),
-    Any,
-    No,
-}
-
-fn node_population(np: &relate_ir::NodePattern) -> Pop<'_> {
-    // The node-level predicate fields the counts never check, one
-    // spelling: no properties, no inline WHERE.
-    let plain = np.properties.is_none() && np.where_clause.is_none();
-    if np.labels.len() == 1 && plain && label_expr_ok(&np.label_expr, &np.labels) {
-        Pop::Label(&np.labels[0].0)
-    } else if np.labels.is_empty() && np.label_expr.is_none() && plain {
-        Pop::Any
-    } else {
-        Pop::No
-    }
-}
+use super::project::return_result;
+use super::scope::Scope;
+use super::shortcut_common::{
+    count_of, match_return_pattern, node_population, node_vars_unique, Count, Pop,
+};
+use super::QueryResult;
+use crate::exec::catalog::count_value;
 
 /// LABS-370 (v1): the count-only shape recognizer (LABS-425, the round-6
 /// decomposition of the round-1 F-1-4 finding — the recognizer, the
@@ -59,11 +26,10 @@ fn node_population(np: &relate_ir::NodePattern) -> Pop<'_> {
 /// 160-line function). Deliberately conservative — every shape it does
 /// not recognize returns `None` and the caller falls back to the clause
 /// loop's scan:
-/// exactly `[Match, Return]`; the MATCH is non-optional, the default
-/// match mode, one pattern, no WHERE, no search; the pattern carries no
-/// path-level predicate either (no path WHERE, mode or selector — round
-/// 3, F-1-3: every predicate-bearing field on the IR's pattern types is
-/// enumerated, none silently accepted); the pattern's nodes each answer
+/// exactly `[Match, Return]` (the `MATCH` half is
+/// [`match_return_pattern`](super::shortcut_common::match_return_pattern), the one
+/// plain-pattern gate every short-circuit recognizer starts from); the
+/// pattern's nodes each answer
 /// one population ([`node_population`]): exactly one plain label, or —
 /// LABS-851 — no label at all (the whole-population arms: the total
 /// node count, the per-type and total rel counts); its rel — when present — is
@@ -77,28 +43,15 @@ fn node_population(np: &relate_ir::NodePattern) -> Pop<'_> {
 /// equals `count(*)` when the pattern binds the variable on every row
 /// it emits — the binding check is recognition, so it lives here.
 fn recognize_count_shape(clauses: &[Clause]) -> Option<(CountProbe, &Projection)> {
-    if clauses.len() != 2 {
-        return None;
-    }
-    let (
-        Clause::Match {
-            optional: false,
-            match_mode: MatchMode::DifferentRelationships,
-            patterns,
-            where_clause: None,
-            search: None,
-            using_index: _,
-            using_join: _,
-        },
-        Clause::Return {
-            distinct: false,
-            group_by: None,
-            items,
-            order,
-            skip: None,
-            limit: None,
-        },
-    ) = (&clauses[0], &clauses[1])
+    let pattern = match_return_pattern(clauses)?;
+    let Clause::Return {
+        distinct: false,
+        group_by: None,
+        items,
+        order,
+        skip: None,
+        limit: None,
+    } = &clauses[1]
     else {
         return None;
     };
@@ -106,42 +59,13 @@ fn recognize_count_shape(clauses: &[Clause]) -> Option<(CountProbe, &Projection)
         return None;
     }
     let item = &items[0];
-    let counted_var: Option<&SmallName> = match &item.expr {
-        Expr::CountStar => None,
-        // The aggregate vocabulary's own classifier (ADR-0217): match
-        // the kind, not a re-derived name literal.
-        Expr::Function {
-            name,
-            distinct: false,
-            args,
-        } if name.with_str(classify_aggregate) == Some(AggregateKind::Count) && args.len() == 1 => {
-            match &args[0] {
-                Expr::Variable(v) => Some(v),
-                _ => return None,
-            }
-        }
-        _ => return None,
-    };
-    let [pattern] = &patterns[..] else {
-        return None;
-    };
-    // Round 3, F-1-3: the path-level predicate fields — a path WHERE, a
-    // mode (WALK/TRAIL/ACYCLIC/SIMPLE) or a selector (ANY/SHORTEST/...)
-    // changes which rows the scan emits; the counts cannot express them.
-    if pattern.where_clause.is_some() || pattern.mode.is_some() || pattern.selector.is_some() {
-        return None;
-    }
-    // Round 3, F-1-4: repeated node variables (a same-variable self-loop
-    // shape, `(a:A)-[:R]->(a:A)`) would answer from the (A,R,A) pair
-    // count, which includes distinct-endpoint rels the scan's
-    // same-variable shape excludes — decline when the variables repeat.
-    let mut node_vars: HashSet<&SmallName> = HashSet::new();
-    if pattern
-        .nodes
-        .iter()
-        .filter_map(|n| n.variable.as_ref())
-        .any(|v| !node_vars.insert(v))
-    {
+    // The one count grammar (ADR-0217: the vocabulary's own classifier
+    // via `count_of`, never a re-derived name literal): `count(*)`, or
+    // `count(var)` — every other expression is the scan's.
+    let counted_var = count_of(&item.expr)?;
+    // Round 3, F-1-4: repeated node variables decline (the pair count
+    // includes distinct-endpoint rels the same-variable shape excludes).
+    if !node_vars_unique(pattern) {
         return None;
     }
     let probe = if pattern.rels.is_empty() {
@@ -151,28 +75,14 @@ fn recognize_count_shape(clauses: &[Clause]) -> Option<(CountProbe, &Projection)
         let [node] = &pattern.nodes[..] else {
             return None;
         };
-        match node_population(node) {
-            // The exact per-label live count — the label index's rows are a
-            // plan-time upper bound (deleted ids stay until checkpoint GC),
-            // this map follows every mutation seam exactly.
-            Pop::Label(label) => Some(CountProbe::Label(label.to_string())),
-            // LABS-851: the whole node population, the label-less nodes
-            // included (the per-label map never sees them).
-            Pop::Any => Some(CountProbe::AllNodes),
-            Pop::No => None,
-        }
+        single_node_count_probe(node)
     } else if pattern.rels.len() == 1 && pattern.nodes.len() == 2 {
         let rp = &pattern.rels[0];
         // Round 3, F-1-3: the rel-side predicate fields — a dynamic or
         // non-mirroring type expression and an inline WHERE change the
         // scan's row set (a statically mirroring type expression is the
         // raw front-lowered shape and is accepted — round 4, F-4-2).
-        if rp.properties.is_some()
-            || !label_expr_ok(&rp.type_expr, &rp.types)
-            || rp.where_clause.is_some()
-            || rp.var_length
-            || rp.quantified
-        {
+        if !rp.is_plain_one_hop() {
             return None;
         }
         // The one direction fact, stated once for every endpoint arm:
@@ -226,7 +136,7 @@ fn recognize_count_shape(clauses: &[Clause]) -> Option<(CountProbe, &Projection)
     // `count(var)` is answerable only when the pattern binds the
     // variable on every row it emits — recognition, not answer: an
     // unbound variable's count rides the scan's expression semantics.
-    if let Some(v) = counted_var {
+    if let Count::Of(v) = counted_var {
         let bound = pattern
             .nodes
             .iter()
@@ -240,56 +150,63 @@ fn recognize_count_shape(clauses: &[Clause]) -> Option<(CountProbe, &Projection)
     Some((probe, item))
 }
 
+/// The canonical `Pop -> CountProbe` mapping for an unfiltered single node
+/// (either a single plain label or all live nodes).
+pub(super) fn population_count_probe(pop: Pop<'_>) -> Option<CountProbe> {
+    match pop {
+        Pop::Label(label) => Some(CountProbe::Label(label.to_string())),
+        Pop::Any => Some(CountProbe::AllNodes),
+        Pop::No => None,
+    }
+}
+
+fn single_node_count_probe(node: &relate_ir::NodePattern) -> Option<CountProbe> {
+    population_count_probe(node_population(node))
+}
+
+/// Read an exact base-store count under the stats lock window, returning
+/// `None` whenever an active write overlay makes base-store counts stale.
+pub(super) fn exact_stats_count(graph: &ExecGraph<'_>, probe: CountProbe) -> Option<u64> {
+    graph
+        .base()
+        .windowed_stats_count(|| graph.sees_exact_base_stats(), probe)
+}
+
 /// LABS-370 (v1): recognize the count-only shape and answer it from the
-/// statistics. The exactness and seed gates and the answer live here; the
-/// shape decline-ladder lives in [`recognize_count_shape`] (LABS-425,
-/// the round-6 decomposition of the round-1 F-1-4 finding). The boundary
-/// never fails — `Option` is the whole contract: `Some` = answered,
-/// `None` = decline to the clause loop's scan. The seed rows must be
-/// exactly one row with no bindings (round 3, F-1-3:
+/// statistics. The answer lives here; the exactness and seed gate is
+/// [`stats_view_serves`](super::stats_short_circuit::stats_view_serves),
+/// checked once by the short-circuit's owner; the shape decline-ladder
+/// lives in [`recognize_count_shape`] (LABS-425, the round-6 decomposition
+/// of the round-1 F-1-4 finding). The contract is two states plus the
+/// result boundary's error: `Ok(Some)` = answered, `Ok(None)` = decline to
+/// the clause loop's scan, `Err` = the shared result boundary failed. The
+/// seed rows must be exactly one row with no bindings (round 3, F-1-3:
 /// `run_clauses_mode` runs per part with the previous stage's rows — a
 /// NEXT/WHEN/ELSE body seeded with N rows must answer N × population, 0
 /// when N = 0, which the single-population read cannot express).
 pub(super) fn count_only_stats_result(
     graph: &ExecGraph<'_>,
     clauses: &[Clause],
-    seed_rows: &[Row],
-) -> Option<(Vec<Row>, QueryResult)> {
-    // The exactness precondition: the base stats are only exact for a view
-    // of the latest published state with no overlay — anything else
-    // (in-tx scratch, pinned snapshot, in-flight apply) declines to the
-    // scan, which reads its own writes (the overlay's predicate, ADR-0387
-    // follow-up). A check that passes here can go stale (a writer opens
-    // after it) — the windowed read below re-checks under the stats locks
-    // and closes that gap; a check that fails is stable (a finished
-    // writer advances `commit_ts`, so the pinned-equality never turns
-    // true again for this view).
-    if !graph.sees_exact_base_stats() {
-        return None;
-    }
-    // Round 3, F-1-3: the short-circuit answers a whole-population count —
-    // one unbound seed row, the statement's opening stage. Anything else
-    // (zero rows, N > 1 rows, or a bound row) is a seeded stage whose
-    // answer scales with the seeds — decline to the scan.
-    if seed_rows.len() != 1 || !seed_rows[0].is_empty() {
-        return None;
-    }
-    let (probe, item) = recognize_count_shape(clauses)?;
-    // Round 3, F-1-5: the consistency window — the exactness check and
-    // the count read under BOTH count-map locks (the pre-check above
-    // only filters; a writer that opens between it and here is closed by
-    // the under-lock re-check). The None≡0-by-exactness boundary lives
-    // inside the stats family (a drained entry leaves the map).
-    let count = graph
-        .base()
-        .windowed_stats_count(|| graph.sees_exact_base_stats(), probe)?;
-    let column = item.output_name(0);
-    // Round 3, F-1-18: the value is constructed once, shared by the row
-    // and the result.
-    let value = Value::Int(count as i64);
-    let row = Row::from([(column.clone(), value.clone())]);
-    Some((
-        vec![row],
-        QueryResult::intermediate(vec![column], vec![vec![value]], QueryStats::default()),
-    ))
+) -> Result<Option<QueryResult>> {
+    let Some((probe, item)) = recognize_count_shape(clauses) else {
+        return Ok(None);
+    };
+    let Some(count) = exact_stats_count(graph, probe) else {
+        return Ok(None);
+    };
+    // Round 3, F-1-18: the value is constructed once.
+    let value = count_value(count);
+    // The same result boundary the ladder's other two rungs finish
+    // through — columns, the strict cell move, the view's own stats.
+    // `return_result` moves each cell out of `rows`, leaving them drained,
+    // so only the built `QueryResult` leaves this function.
+    let mut rows = vec![Row::from([(item.output_name(0), value)])];
+    let result = return_result(
+        graph,
+        std::slice::from_ref(item),
+        clauses,
+        &mut rows,
+        Scope::None,
+    )?;
+    Ok(Some(result))
 }

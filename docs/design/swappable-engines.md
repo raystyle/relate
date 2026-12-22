@@ -8,7 +8,9 @@ the local write engine. This document explains how the two fit together,
 what crosses the boundary, and what a second engine has to supply.
 
 The decisions behind it are recorded in
-[ADR-0548](../adr/0548-query-engine-seam.md) (query engine) and
+[ADR-0548](../adr/0548-query-engine-seam.md) (query engine),
+[ADR-0777](../adr/0777-read-only-query-engine-base.md) (the read-only
+base of the query engine), and
 [ADR-0527](../adr/0527-write-engine-seam.md) (write engine).
 
 ## Why two engines
@@ -81,6 +83,9 @@ graph, and what recovery may put back:
 - `GraphImport` sets counters and the commit timestamp, loads nodes and
   relationships, installs indexes and constraints, applies replayed redo,
   and finishes the restore.
+- `CheckpointDirtyMarks` takes the ids changed since the previous take and
+  hands a failed dump's ids back. It extends `GraphExport`, so a codec's
+  read-only view over a frozen cut cannot clear or restore the live marks.
 
 Every snapshot codec takes `&dyn GraphImport`. The open and load
 functions are generic over `SnapshotGraph` (`GraphImport + Default`), so
@@ -89,26 +94,36 @@ any query engine be checkpointed by any write engine.
 
 ## The query engine
 
-`QueryEngine` is the facade-facing trait. It is deliberately coarse: one
-call per statement or per commit, never per row, so an engine's inner
-loop stays statically dispatched.
+The query seam is two traits. `QueryEngine` is the read-only base and
+`WritableQueryEngine` extends it. Both are deliberately coarse: one call
+per statement or per commit, never per row, so an engine's inner loop
+stays statically dispatched.
 
-- `Scratch`: the engine's private transaction state. For the in-memory
-  engine this is the write overlay, `RefCell<WriteScratch>`.
+`QueryEngine` is everything an engine that Relate never writes through
+needs:
+
 - `Output`: the result type. The in-memory engine returns its
   `QueryResult`, which the facade converts once.
-- `execute_read` and `execute_write` run a plan the facade has already
-  planned and admitted.
-- `take_redo` drains the redo a write produced.
-- `validate_redo_group` and `apply_redo` check and apply a committed
-  group in timestamp order.
-- `snapshot_pinned` and `gc_versions` let the facade coordinate reloads
-  and version cleanup.
+- `execute_read` runs a plan the facade has already planned and admitted.
 - `pattern_stats(params)` returns the planner's cost input for one
   statement. The planner is shared, so this is how it learns the cost of
   a layout it does not know.
 
-A query engine must also implement `GraphExport` and `GraphImport`.
+`WritableQueryEngine` adds what a write engine drives. It also requires
+`GraphExport` and `GraphImport`, which the write engine checkpoints and
+recovers through:
+
+- `Scratch`: the engine's private transaction state. For the in-memory
+  engine this is the write overlay, `RefCell<WriteScratch>`.
+- `execute_write` runs a write plan against that scratch, and `take_redo`
+  drains the redo it produced.
+- `validate_redo_group` and `apply_redo` check and apply a committed
+  group in timestamp order.
+- `snapshot_pinned` and `gc_versions` let the facade coordinate reloads
+  and version cleanup.
+
+A read-only engine implements the base alone. It has no export, import,
+scratch, or redo to supply.
 
 The in-memory engine wraps the existing `Graph`. It dereferences to the
 graph, so the facade's existing graph calls still compile. Its own
@@ -125,7 +140,7 @@ those sinks yet.
 - `commit(groups)` makes a list of redo groups durable and returns the
   `lsn` and `commit_ts` of each.
 - `checkpoint(graph, lsn, snapshot_ts)` publishes a snapshot taken
-  through `GraphImport`, covering the log through `lsn`.
+  through `CheckpointDirtyMarks`, covering the log through `lsn`.
 - `poll_follow(from_lsn)` returns records past a follower's cursor:
   `Idle`, `Records`, or `Gap`, which means reload from the snapshot.
 - `reload(graph)` reopens the log against a freshly loaded graph.
@@ -235,9 +250,10 @@ these gaps first:
 
 ## Adding an engine later
 
-A new query engine is its own crate that implements `QueryEngine`,
-`GraphExport`, and `GraphImport`, supplies `PatternStats`, and adds a
-`LiveQuery` variant and an engine id behind a cargo feature. A new write
+A new query engine is its own crate that implements `QueryEngine` and
+supplies `PatternStats`. An engine Relate also writes through implements
+`WritableQueryEngine`, `GraphExport`, and `GraphImport` as well. It adds
+a `LiveQuery` variant and an engine id behind a cargo feature. A new write
 engine is its own crate that implements `WriteEngine`, can reuse the
 `relate-storage` toolkit, and adds a `LiveWrite` variant and an id. The
 existing engines need no edits, and the new pair joins the engine-pair

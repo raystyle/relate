@@ -24,6 +24,8 @@ fn fraud_ci_scale_detects_planted_patterns() {
     let db = Database::open(":memory:").unwrap();
     let mut c = db.connect().unwrap();
     load_fraud(&mut c, &graph).expect("load fraud");
+    relate_datasets::loadtest::fraud::assert_fraud_invariants(&mut c)
+        .expect("fraud invariants after load");
 
     let fan = c
         .query_with_params(
@@ -106,6 +108,41 @@ fn fraud_ci_scale_detects_planted_patterns() {
         params([("id", Value::String(aid.into()))]),
     )
     .expect("reverse last out");
+}
+
+#[test]
+fn fraud_survives_reopen_and_satisfies_invariants() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("fraud.db").to_str().unwrap().to_string();
+    let cfg = FraudConfig::ci();
+    let graph = generate(&cfg);
+
+    // Initial load
+    {
+        let db = Database::open(&db_path).unwrap();
+        let mut c = db.connect().unwrap();
+        load_fraud(&mut c, &graph).expect("load fraud");
+        relate_datasets::loadtest::fraud::assert_fraud_invariants(&mut c)
+            .expect("fraud invariants after load");
+    }
+
+    // WAL reopen
+    {
+        let db = Database::open(&db_path).unwrap();
+        let mut c = db.connect().unwrap();
+        relate_datasets::loadtest::fraud::assert_fraud_invariants(&mut c)
+            .expect("fraud invariants after WAL reopen");
+        let cp = c.query("CALL db.checkpoint()").expect("checkpoint");
+        assert_eq!(cp.rows[0][0], Value::Bool(true));
+    }
+
+    // Checkpoint reopen
+    {
+        let db = Database::open(&db_path).unwrap();
+        let mut c = db.connect().unwrap();
+        relate_datasets::loadtest::fraud::assert_fraud_invariants(&mut c)
+            .expect("fraud invariants after checkpoint reopen");
+    }
 }
 
 #[test]

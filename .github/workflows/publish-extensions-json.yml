@@ -42,6 +42,18 @@ on:
         required: false
         type: string
         default: ""
+    # Both named secrets are declared here and passed explicitly by
+    # release-extensions.yml's publish-extensions-json job: a called
+    # workflow sees only the secrets its caller passes, never the
+    # ambient repository secrets. A manual dispatch reads them from the
+    # repository directly.
+    secrets:
+      RELEASE_SIGNING_PRIVATE_KEY:
+        description: "The release signing key (ADR-0115) that signs extensions.json under the relate-release SSHSIG namespace; required — an unsigned index is not publishable"
+        required: true
+      RELATE_WEB_DISPATCH_TOKEN:
+        description: "Token for the repository_dispatch poke to relatedb/relate-web; optional — unset degrades the poke to a logged skip"
+        required: false
   workflow_dispatch:
 
 permissions:
@@ -70,7 +82,13 @@ jobs:
           # replaying validly-signed metadata could otherwise make the
           # upgrade a silent no-op behind a green check. A fixed runner
           # image satisfies this too, so it never false-fails the lane.
-          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
             echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
             exit 1
           fi
@@ -79,16 +97,17 @@ jobs:
       # current script (a backfill dispatch runs from main as well), and
       # only the script directory is needed.
       - name: Checkout main (generator)
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           sparse-checkout: |
             .github/scripts
 
-      # RELEASE_SIGNING_PRIVATE_KEY rides the inherited secrets
-      # (release-extensions.yml calls with `secrets: inherit`) — the
-      # script writes it to a 0600 temp file and removes it, the
-      # create-release SHA256SUMS signing shape.
+      # RELEASE_SIGNING_PRIVATE_KEY arrives as a declared workflow_call
+      # secret, passed explicitly by release-extensions.yml's
+      # publish-extensions-json job — the script writes it to a 0600
+      # temp file and removes it, the create-release SHA256SUMS signing
+      # shape.
       - name: Generate and sign extensions.json
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

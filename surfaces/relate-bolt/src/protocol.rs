@@ -23,7 +23,7 @@ pub use crate::summary::routing_table;
 // cli_args (single source — no re-export shim).
 use crate::cli_args::{
     DEFAULT_HANDSHAKE_TIMEOUT_SECS, DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_MAX_CONNECTIONS,
-    DEFAULT_MAX_RESULT_BYTES, DEFAULT_QUERY_TIMEOUT_SECS,
+    DEFAULT_MAX_RESULT_BYTES,
 };
 
 /// Convert a seconds value into an optional duration: `0` disables the
@@ -41,9 +41,11 @@ pub struct ConnLimits {
     pub handshake_timeout: Option<Duration>,
     /// Bound on each blocking read. `None` disables it.
     pub idle_timeout: Option<Duration>,
-    /// Bound on one `RUN` query, cancelled through the engine's `CancelToken`
-    /// (ADR-0111). `None` leaves queries unbounded (the default).
-    pub query_timeout: Option<Duration>,
+    /// The statement deadline policy (ADR-0692): the default budget of a
+    /// `RUN`, and the optional ceiling over it and over a request's
+    /// `tx_timeout`. The engine enforces it through the `CancelToken`
+    /// (ADR-0111).
+    pub timeout: relate_core::deadline::TimeoutPolicy,
     /// Maximum logical bytes in one result. `0` disables the cap.
     pub max_result_bytes: u64,
     /// Maximum concurrent Bolt connections. `0` is unlimited (ADR-0333).
@@ -57,6 +59,12 @@ pub struct ConnLimits {
     /// non-zero; a zero value is rejected when the heartbeat is built
     /// (ADR-0334).
     pub keep_alive_interval: Duration,
+    /// Bound on how long a streamed result's statement waits for the next
+    /// PULL (ADR-0682): the worker holding the statement's engine state
+    /// stops it after this long without one, and the PULL that arrives
+    /// later answers FAILURE. `None` waits indefinitely. Defaults to the
+    /// idle read timeout; a library knob, not a CLI flag.
+    pub pull_idle_timeout: Option<Duration>,
 }
 
 impl Default for ConnLimits {
@@ -69,10 +77,11 @@ impl Default for ConnLimits {
         Self {
             handshake_timeout: secs_to_opt(DEFAULT_HANDSHAKE_TIMEOUT_SECS),
             idle_timeout: secs_to_opt(DEFAULT_IDLE_TIMEOUT_SECS),
-            query_timeout: secs_to_opt(DEFAULT_QUERY_TIMEOUT_SECS),
+            timeout: relate_core::deadline::TimeoutPolicy::SERVED,
             max_result_bytes: DEFAULT_MAX_RESULT_BYTES,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             keep_alive_interval: crate::keepalive::DEFAULT_KEEP_ALIVE_INTERVAL,
+            pull_idle_timeout: secs_to_opt(DEFAULT_IDLE_TIMEOUT_SECS),
         }
     }
 }
@@ -237,8 +246,9 @@ pub fn handle_conn<S: Read + Write + SocketTimeouts>(
             }
             Err(_) => break,
         };
-        if let Flow::Close = session.serve_batch(&mut stream, batch, &config)? {
-            break;
+        match session.serve_batch(&mut stream, batch, &config)? {
+            Flow::Continue(next) => session = next,
+            Flow::Close => break,
         }
     }
     Ok(())
@@ -355,6 +365,9 @@ fn negotiate_magic<S: Read + Write + SocketTimeouts>(
 }
 
 #[cfg(test)]
+#[path = "protocol_access_mode_tests.rs"]
+mod access_mode_tests;
+#[cfg(test)]
 #[path = "protocol_breach_tests.rs"]
 mod breach_tests;
 #[cfg(test)]
@@ -384,6 +397,12 @@ mod route_auth;
 #[cfg(test)]
 #[path = "protocol_runtime_error_tests.rs"]
 mod runtime_error_tests;
+#[cfg(test)]
+#[path = "protocol_statuses_tests.rs"]
+mod statuses_tests;
+#[cfg(test)]
+#[path = "protocol_stream_tests.rs"]
+mod stream_tests;
 #[cfg(test)]
 #[path = "protocol_summary_tests.rs"]
 mod summary_tests;

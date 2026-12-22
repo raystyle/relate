@@ -1,0 +1,28 @@
+diff --git a/relate/relate-executor/src/overlay/writes.rs b/relate/relate-executor/src/overlay/writes.rs
+index 5906640cd..3cb46c300 100644
+--- a/relate/relate-executor/src/overlay/writes.rs
++++ b/relate/relate-executor/src/overlay/writes.rs
+@@ -169,6 +169,13 @@ impl ExecGraph<'_> {
+             .map(str::to_string)
+             .collect();
+         let mut s = self.scratch_mut();
++        let bug_deltas = if relate_core::corpus_trigger!("B216", !fresh.is_empty())
++            && relate_core::corpus_on!("B216")
++        {
++            Some(self.label_deltas(&s, &fresh, LabelChange::Gain))
++        } else {
++            None
++        };
+         let created = s.batch.created_nodes.contains(&id);
+         let shift = CreatedShift::begin(&s, created, node_label_bytes(id));
+         let mut added = Vec::new();
+@@ -179,7 +186,8 @@ impl ExecGraph<'_> {
+         shift.finish(&mut s);
+         // Accounted from the applied set (`added`), like remove_labels: a
+         // missing or scratch-deleted node applies nothing and counts nothing.
+-        let (labels_added, labels_removed) = self.label_deltas(&s, &added, LabelChange::Gain);
++        let (labels_added, labels_removed) =
++            bug_deltas.unwrap_or_else(|| self.label_deltas(&s, &added, LabelChange::Gain));
+         s.net_label_stats(labels_added, labels_removed);
+         if !added.is_empty() {
+             s.batch.bump_live_labels(&added, 1);

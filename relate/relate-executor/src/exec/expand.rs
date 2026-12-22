@@ -2,8 +2,8 @@
 //! walks) for the classic `MATCH` path — the forward walker.
 //!
 //! The classic walker's terminal named-path binder lives in
-//! [`super::named_path`] (one caller, the walk's last-element arm
-//! below), and the LABS-161 first-hop relationship seek in
+//! [`super::named_path`] (one caller, the walk's last-element arm in
+//! `node_gate`), and the LABS-161 first-hop relationship seek in
 //! [`super::rel_seek`] — both extracted under LABS-805's round-2 split —
 //! so the exec layer's reads stay strictly downward (the clause driver →
 //! `one_path` → {`expand`, `gpm`}).
@@ -25,37 +25,41 @@ use relate_core::{
 use relate_ir::{Direction, NodePattern, PathPattern};
 
 use crate::ctx::ExecCtx;
+use crate::exec::order_basis::OrderBasis;
+use crate::exec::ordered_source::{ordered_start_source, StartSource};
 use crate::overlay::ExecGraph;
 use crate::pattern_walk::{
-    bind_pattern_node, node_candidates, rel_list_binding, Binding, PathRow, RelFilter, RelHop,
-    Selection, UsedRels, VarWalk, WalkLadder,
+    node_candidates_for_want, rel_list_binding, Binding, PathRow, RelFilter, RelHop, Selection,
+    UsedRels, VarWalk, WalkLadder,
 };
 use crate::row::Row;
 
-use super::candidates::node_ok;
 use super::far_probe::FarProbe;
-use super::named_path::bind_named_path;
 use super::pivot::{self, cheapest_start_expansion, choose_start, match_backward};
 use super::predicate_spec;
 use super::pushdown::Residual;
 use super::rel_seek::{first_rel_seek, RelSeek};
 use super::rider::BindingSink;
+use super::walk_plans::WalkPlans;
+
+mod node_gate;
+
+use node_gate::NodeGate;
 
 /// Per-path matching context shared by the node/relationship expansion
 /// recursion: graph view, the path pattern, parameters, residuals, the
-/// enclosing statement's CIP-150 `cypher_version`, the per-walk
-/// compiled scan predicates, the path's relationship-type filters, and
-/// the walk's precomputed binding-schema ladder.
+/// per-walk compiled scan predicates, the path's relationship-type
+/// filters, and the walk's precomputed binding-schema ladder.
 #[derive(Clone, Copy)]
 pub(crate) struct PathMatch<'a, 'data> {
     pub graph: &'a ExecGraph<'data>,
     pub path: &'a PathPattern,
     pub params: &'a BTreeMap<String, Value>,
-    pub cypher_version: Option<u32>,
     pub residual: &'a Residual<'a>,
     pub probe: &'a FarProbe,
     /// The scan-predicate specialization (predicate_spec.rs): compiled
-    /// once per row per path in `match_resolved_path`, gated by every
+    /// once per (pattern, entry schema) by the pattern's walk-plan memo
+    /// ([`super::walk_plans::WalkPlans`]), gated by every
     /// walk loop before a candidate pays the binding work.
     pub spec: &'a predicate_spec::WalkSpec,
     /// LABS-801: the path's relationship-type filters resolved once per
@@ -68,8 +72,9 @@ pub(crate) struct PathMatch<'a, 'data> {
     /// the walk seeks that rel instead of enumerating the adjacency.
     pub rel_seek: Option<RelId>,
     /// The walk's precomputed binding-schema ladder — built by
-    /// `match_resolved_path` once per walk, after the start selection
-    /// picked the arm and before the candidate loop it dispatches to.
+    /// the pattern's walk-plan memo ([`super::walk_plans::WalkPlans`]) once per
+    /// (entry schema, start arm), after the start selection picked the arm
+    /// and before the candidate loop it dispatches to.
     /// Total over every pattern shape: no walk keeps an insert path.
     pub ladder: &'a WalkLadder,
     /// The walk's hop/walk tallies (LABS-805): the admission funnels
@@ -103,7 +108,7 @@ fn check_prebound_entities(path: &PathPattern, row: &Row) -> Result<()> {
         }
     }
     for rel in &path.rels {
-        if rel.var_length {
+        if rel.quantification.is_var_length() {
             continue;
         }
         let Some(variable) = &rel.variable else {
@@ -140,10 +145,12 @@ fn entity_type_error(variable: &str, value: &Value, expected: &str) -> Error {
 /// nothing; `RelSeek::Decline` declines the seek and the adjacency scan
 /// runs), then
 /// the walk from node 0 into `sink`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn match_resolved_path(
     ctx: ExecCtx<'_>,
     path: &PathPattern,
     rel_filters: &[RelFilter],
+    plans: &WalkPlans,
     residual: &Residual<'_>,
     row: Row,
     used: UsedSet,
@@ -152,12 +159,7 @@ pub(crate) fn match_resolved_path(
     // The walk entry reads the layer's bundle (F-1-3): the graph, params,
     // and cypher version arrive as the one `ExecCtx`, not three loose
     // parameters beside it.
-    let ExecCtx {
-        graph,
-        params,
-        cypher_version,
-        ..
-    } = ctx;
+    let ExecCtx { graph, params, .. } = ctx;
     // Neo4j 2026's runtime entity-type check: a pattern variable already
     // bound to a non-null value that is not the entity its position demands
     // is 22N27 (22N01 for a map), not the silent no-match the classic
@@ -165,38 +167,41 @@ pub(crate) fn match_resolved_path(
     // candidate enumeration, so it fires even when the graph holds no
     // candidate for the other endpoint.
     check_prebound_entities(path, &row)?;
-    let probe = FarProbe::prepare(graph, path, &row, params, cypher_version, residual);
+    let probe = FarProbe::prepare(graph, path, &row, params, residual)?;
     if probe.blocks_path() {
         return Ok(());
     }
     // The used-set enters in its set form (the caller's pattern-chain
     // carrier) and walks in its arena form from here down.
     let used = UsedRels::from_set(&used);
-    // The per-walk scan-predicate specialization (predicate_spec.rs),
-    // compiled once per row per path and carried by the `PathMatch` every
-    // walk loop reads. The entry row's bindings are the compile's one
-    // row-dependent input: a variable the row already owns never takes a
-    // gate, so none of its conjuncts settle. The bound-name predicate is
-    // the row tier's one spelling ([`crate::row::row_bound`]); its borrow
-    // of the entry row ends with the compile, before the row moves into
-    // the walk.
-    let spec = {
-        let entry_bound = crate::row::row_bound(&row);
-        predicate_spec::WalkSpec::compile(graph, path, params, residual, &entry_bound)
-    };
+    if residual.conjuncts.is_empty()
+        && super::morsel_two_hop_intersect::try_walk_two_hop_csr_intersect(
+            ctx,
+            path,
+            rel_filters,
+            &row,
+            &used,
+            sink,
+        )?
+    {
+        return Ok(());
+    }
+    if super::rel_id_scan::try_walk_rel_id_scan(
+        ctx,
+        path,
+        rel_filters,
+        residual,
+        &row,
+        &used,
+        sink,
+    )? {
+        return Ok(());
+    }
     // LABS-801: the path's rel-type filters arrive resolved — the caller
     // (the clause's pattern loop) builds them once per pattern, not per
     // row; every hop below filters the adjacency by interned id.
     let seek = match rel_filters.first() {
-        Some(filter) => first_rel_seek(
-            graph,
-            path,
-            &filter.types,
-            &row,
-            params,
-            cypher_version,
-            residual,
-        ),
+        Some(filter) => first_rel_seek(graph, path, &filter.types, &row, params, residual),
         None => RelSeek::Decline,
     };
     // The live seek's two facts, decoded once from the one value: the
@@ -210,25 +215,37 @@ pub(crate) fn match_resolved_path(
         RelSeek::Gone => return Ok(()),
         RelSeek::Decline => (None, None),
     };
+    // The scan-predicate specialization (predicate_spec.rs), carried by
+    // the `PathMatch` every walk loop reads. Its one row-dependent input
+    // is which names the entry row already owns (a variable the row owns
+    // never takes a gate, so none of its conjuncts settle) — a fact of
+    // the entry *schema*, so the pattern's memo compiles it once per
+    // schema and every later driving row of the call reuses it.
+    let spec = plans.spec(graph, path, params, residual.conjuncts, &row);
     // The start selection — eligibility, the bound pivot, its estimate
     // gate, and the cheapest-start fallback — in one place
     // (exec/pivot.rs, beside the two selections it orchestrates):
     // `None` is the index-0 forward walk.
-    let selection = choose_start(graph, path, &row, params, residual.conjuncts, &seek);
-    // LABS-369: name the start this clause's walk chose — the fact an
-    // opaque `Expand` hid. Recorded per walk (the clause's FIRST walk
-    // wins, so a per-row-varying pivot reports its representative start)
-    // and read once at the clause's metric tick. The mapping lives
-    // beside the vocabulary it interprets, so this site records one
-    // value and the match below only picks the expansion.
-    super::record_walk_start(pivot::walk_start(selection.as_ref(), forced.is_some()));
+    let selection = choose_start(
+        graph,
+        path,
+        &row,
+        params,
+        residual.conjuncts,
+        &seek,
+        Some(plans),
+    );
+    // LABS-369: record the start this walk chose (the clause's first walk
+    // wins; `pivot::walk_start` owns the metric-vocabulary mapping).
+    super::record_walk_start(pivot::walk_start(selection.as_ref(), &seek));
     // The walk's binding-schema ladder — the schema the row holds after
-    // each bind, precomputed once per walk: after the start selection
-    // picked the arm (the arm decides the backward prefix's rungs),
-    // before the candidate loop the dispatch enters. The one ladder
-    // build (pattern_walk), the classic walker's node-named policy,
-    // total over every pattern shape — no insert path anywhere.
-    let ladder = WalkLadder::new(&row, path, selection.as_ref(), path.has_path_name());
+    // each bind, precomputed after the start selection picked the arm
+    // (the arm decides the backward prefix's rungs), before the candidate
+    // loop the dispatch enters. The one ladder build (pattern_walk), the
+    // classic walker's node-named policy, total over every pattern shape
+    // — no insert path anywhere. It reads the entry row's names and the
+    // arm only, so the pattern's memo builds it once per (schema, arm).
+    let ladder = plans.ladder(graph, path, &row, selection.as_ref());
     // The walk's per-edge counts tally here through the whole dispatch
     // and flush on drop at the walk's end (LABS-805).
     let tallies = super::WalkTallies::default();
@@ -238,7 +255,6 @@ pub(crate) fn match_resolved_path(
         graph,
         path,
         params,
-        cypher_version,
         residual,
         probe: &probe,
         rel_seek,
@@ -250,7 +266,7 @@ pub(crate) fn match_resolved_path(
     match selection {
         Some(Selection::Pivot((k, id))) => match_backward(&pm, k, k, id, row, used, sink),
         Some(Selection::Cheapest(k)) => cheapest_start_expansion(&pm, k, row, used, sink),
-        None => match_node(&pm, 0, row, used, forced, sink),
+        None => match_node(&pm, 0, row, used, forced, 0, sink),
     }
 }
 
@@ -309,7 +325,7 @@ pub(super) fn admit_far_node_at(
     // answers false (so the counted path never arms it) and admit answers
     // true — no coverage guard re-checks their fact here.
     // A variable-length walk has no one-hop bound, so the frontier is unbounded.
-    if rel.var_length {
+    if rel.quantification.is_var_length() {
         return var.with_str(|text| probe.admit(graph, text, usize::MAX));
     }
     if !var.with_str(|text| probe.needs_frontier(text)) {
@@ -324,97 +340,113 @@ pub(super) fn admit_far_node_at(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn match_node(
     pm: &PathMatch<'_, '_>,
     idx: usize,
     row: Row,
     used: UsedRels,
     forced: Option<NodeId>,
+    path_len: u32,
     sink: &mut dyn BindingSink,
 ) -> Result<()> {
     let PathMatch {
         graph,
         path,
         params,
-        cypher_version,
         residual,
         probe,
         ..
     } = *pm;
     let np = &path.nodes[idx];
-    let candidates = match forced {
-        Some(id) => match forced_candidate(np, probe, id) {
-            Some(ids) => ids,
-            None => return Ok(()),
-        },
-        None => node_candidates(graph, np, &row, params, cypher_version, residual.conjuncts)?,
+    let start_scan = idx == 0 && path.rels.is_empty();
+    let Some((mut source, window)) = resolve_start_source(
+        graph, np, &row, params, residual, probe, forced, start_scan, sink,
+    )?
+    else {
+        return Ok(());
     };
-    // The residual's ready conjuncts, derived once for the whole candidate
-    // loop (every candidate binds the same names before the residual
-    // runs), not re-derived per scanned node — with the gate-settled
-    // conjuncts already skipped (predicate_spec.rs: the gate evaluated
-    // them under the candidate's own read, so the re-run is redundant).
-    let ready = super::pushdown::ready_conjuncts(
-        residual,
-        &row,
-        np.variable.as_ref(),
-        pm.spec.settled_conjuncts(),
-    );
-    // The scan-predicate gate, hoisted out of the loop: a gated
-    // candidate's labels and predicates settle under one store read
-    // (predicate_spec.rs), which also covers `node_ok`'s label and
-    // visibility checks — the variable is unbound (no tombstone case)
-    // and the pattern carries no property map (the gate's eligibility).
-    let gate = pm.spec.gate_spec(np, &row);
-    // The bind rungs, resolved once for the whole candidate loop: the
-    // node's own bind and — on the last element — the finished row's
-    // path-name bind.
-    let node_rung = &pm.ladder.node[idx];
-    let complete_rung = &pm.ladder.complete;
-    for id in candidates {
-        graph.cancel_tick()?;
-        if sink.halted() {
+    // When a full window ends the loop: a walk at each bucket boundary
+    // (`window` is its property basis); an id-ordered window on every
+    // candidate of a chunked `NodeIdWalk` or a scan whose ids ascend strictly
+    // (checked, never assumed — an index seek or a bound start need not),
+    // since no later id enters the window. `window_basis` already proved the
+    // basis variable is this node's own.
+    let stop_at_bucket = matches!(source, StartSource::Walk(_));
+    let stop_at_candidate = match (&source, &window) {
+        (StartSource::NodeIdWalk(_), Some(OrderBasis::Id { .. })) => true,
+        (
+            StartSource::Ids(ids),
+            Some(OrderBasis::Id {
+                direction: crate::graph::Extremum::Min,
+                ..
+            }),
+        ) => ids.windows(2).all(|pair| pair[0] < pair[1]),
+        _ => false,
+    };
+    // The candidate pipeline, its once-per-loop derivations fixed
+    // before the loop (`NodeGate`).
+    let gate = NodeGate::new(pm, idx, &row, &used, path_len);
+    while let Some(chunk) = source.next_chunk(graph)? {
+        for id in chunk {
+            if stop_at_candidate && sink.scan_caps().order_saturated() {
+                return Ok(());
+            }
+            if gate.try_candidate(id, sink)? {
+                return Ok(());
+            }
+        }
+        if stop_at_bucket && sink.scan_caps().order_saturated() {
             break;
-        }
-        if !predicate_spec::candidate_ok(graph, gate, id)? {
-            continue;
-        }
-        if gate.is_none() && !node_ok(graph, id, np, &row, params, cypher_version)? {
-            continue;
-        }
-        let mut row2 = row.clone();
-        if !bind_pattern_node(
-            graph,
-            &mut row2,
-            np,
-            id,
-            idx,
-            path.has_path_name(),
-            node_rung,
-        ) {
-            continue;
-        }
-        if !super::pushdown::conjuncts_hold(graph, &row2, &ready, params, cypher_version)? {
-            continue;
-        }
-        if idx >= path.rels.len() {
-            bind_named_path(graph, path, &mut row2, complete_rung);
-            sink.offer(graph, row2, &used)?;
-            if sink.halted() {
-                return Ok(());
-            }
-        } else {
-            // LABS-448: the walk phase, through the one wrapper —
-            // inclusive of the nested phases the recursion performs.
-            crate::ctx::phase_walk(|| expand_rel(pm, idx, id, row2, used.clone(), sink))?;
-            if sink.halted() {
-                return Ok(());
-            }
         }
     }
     Ok(())
 }
 
+/// Resolve the start-node candidate stream for `match_node` (ADR-0853 /
+/// REL8-3014): ordered property walk, ordered node-id walk (with optional
+/// exactness-window `SKIP` jump), forced rel-seek anchor, or general candidate
+/// funnel. Returns `Ok(None)` when a forced anchor fails admission.
+#[allow(clippy::too_many_arguments)]
+fn resolve_start_source(
+    graph: &ExecGraph<'_>,
+    np: &NodePattern,
+    row: &Row,
+    params: &BTreeMap<String, Value>,
+    residual: &Residual<'_>,
+    probe: &FarProbe,
+    forced: Option<NodeId>,
+    start_scan: bool,
+    sink: &dyn BindingSink,
+) -> Result<Option<(StartSource, Option<OrderBasis>)>> {
+    let caps = sink.scan_caps();
+    let window = (start_scan && forced.is_none())
+        .then(|| sink.node_window_basis())
+        .flatten();
+    let source = if let Some(source) =
+        ordered_start_source(graph, np, row, params, residual, &caps, window.as_ref())?
+    {
+        source
+    } else if let Some(id) = forced {
+        match forced_candidate(np, probe, id) {
+            Some(ids) => StartSource::Ids(ids),
+            None => return Ok(None),
+        }
+    } else {
+        let plain_want = start_scan.then_some(caps.plain_want).flatten();
+        StartSource::Ids(node_candidates_for_want(
+            graph,
+            np,
+            row,
+            params,
+            residual.conjuncts,
+            plain_want,
+        )?)
+    };
+    Ok(Some((source, window)))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn expand_bound_rel_list(
     pm: &PathMatch<'_, '_>,
     rel_idx: usize,
@@ -422,13 +454,13 @@ fn expand_bound_rel_list(
     row: Row,
     used: UsedRels,
     ids: &[RelId],
+    path_len: u32,
     sink: &mut dyn BindingSink,
 ) -> Result<()> {
     let PathMatch {
         graph,
         path,
         params,
-        cypher_version,
         ..
     } = *pm;
     let rp = &path.rels[rel_idx];
@@ -456,7 +488,6 @@ fn expand_bound_rel_list(
                 graph,
                 row,
                 params,
-                cypher_version,
                 RelHop {
                     pattern: rp,
                     filter: &pm.rel_filters[rel_idx],
@@ -469,16 +500,28 @@ fn expand_bound_rel_list(
                 pm.tallies,
             )
         },
-        |row, used, current| match_node(pm, rel_idx + 1, row, used, Some(current), sink),
+        |row, used, current| {
+            match_node(
+                pm,
+                rel_idx + 1,
+                row,
+                used,
+                Some(current),
+                path_len + ids.len() as u32,
+                sink,
+            )
+        },
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn expand_rel(
     pm: &PathMatch<'_, '_>,
     rel_idx: usize,
     from: NodeId,
     row: Row,
     used: UsedRels,
+    path_len: u32,
     sink: &mut dyn BindingSink,
 ) -> Result<()> {
     let PathMatch { path, .. } = *pm;
@@ -492,49 +535,60 @@ fn expand_rel(
     if !admit_far_node(pm, rel_idx, from) {
         return Ok(());
     }
-    if rp.var_length {
-        // The one rel-list classification ([`rel_list_binding`],
-        // pattern_walk's list spelling of the walk vocabulary —
-        // LABS-811): a row-bound trail dispatches the exact-trail
-        // walk, a null or malformed binding — a list holding a
-        // non-relationship element — matches nothing (the
-        // `Mismatch` arm, the same rule as every other spelling),
-        // and an absent or nameless variable takes the free
-        // enumeration below. The classification this dispatch reads
-        // is the same one `bind_trail` reconciles the walked trail
-        // against, so the two sites cannot drift.
+    let (min_h, max_h) = crate::pattern_walk::hop_bounds(rp);
+    if rp.quantification.is_var_length() {
         match rel_list_binding(rp, &row) {
             Binding::Bound(ids) => {
-                return expand_bound_rel_list(pm, rel_idx, from, row, used, &ids, sink);
+                return expand_bound_rel_list(pm, rel_idx, from, row, used, &ids, path_len, sink);
             }
             Binding::Mismatch => return Ok(()),
             Binding::Unbound(_) | Binding::Anonymous => {}
         }
-    }
-    let (min_h, max_h) = crate::pattern_walk::hop_bounds(rp);
-    // LABS-161: resolve the forced first hop before entering the walk, so
-    // walk stays coordinate-free — the seeked rel goes through the same
-    // per-candidate step ([`walk_candidate`]) the enumeration applies per
-    // neighbor. A seek bypasses the adjacency's type filter, so
-    // `resolve_rel_seek` applied the pattern's static type filter once,
-    // at resolve time, in place of the enumeration's (LABS-801). A seek
-    // only exists for a fixed-length first rel (min_h = max_h = 1), so no
-    // zero-hop binding coexists with it.
-    if rel_idx == 0 {
-        if let Some(rid) = pm.rel_seek {
-            return walk_candidate(
-                pm,
-                rel_idx,
-                &row,
-                &used,
-                min_h,
-                max_h,
-                0,
-                &[],
-                from,
-                rid,
-                sink,
-            );
+    } else {
+        if rel_idx == 0 {
+            if let Some(rid) = pm.rel_seek {
+                return walk_candidate(
+                    pm,
+                    rel_idx,
+                    &row,
+                    &used,
+                    min_h,
+                    max_h,
+                    0,
+                    &[],
+                    from,
+                    rid,
+                    path_len,
+                    sink,
+                );
+            }
+        }
+        match crate::pattern_walk::binding(&path.nodes[rel_idx + 1], &row) {
+            crate::pattern_walk::Binding::Mismatch => return Ok(()),
+            crate::pattern_walk::Binding::Bound(target) => {
+                return super::expand_into::expand_into_hop(
+                    pm,
+                    rel_idx,
+                    from,
+                    target,
+                    rp.direction,
+                    row,
+                    used,
+                    &mut |row2, used2| {
+                        match_node(
+                            pm,
+                            rel_idx + 1,
+                            row2,
+                            used2,
+                            Some(target),
+                            path_len + 1,
+                            sink,
+                        )?;
+                        Ok(sink.halted())
+                    },
+                );
+            }
+            crate::pattern_walk::Binding::Unbound(_) | crate::pattern_walk::Binding::Anonymous => {}
         }
     }
     walk(
@@ -548,6 +602,7 @@ fn expand_rel(
             hops: 0,
             trail: Vec::new(),
         },
+        path_len,
         sink,
     )
 }
@@ -573,7 +628,6 @@ pub(super) fn hop_candidate(
     graph: &ExecGraph<'_>,
     row: &Row,
     params: &BTreeMap<String, Value>,
-    cypher_version: Option<u32>,
     hop: RelHop<'_>,
     traverse: Direction,
     used: &UsedRels,
@@ -583,16 +637,7 @@ pub(super) fn hop_candidate(
     tallies: &super::WalkTallies,
 ) -> Result<Option<NodeId>> {
     let next = crate::pattern_walk::admit_hop(
-        graph,
-        row,
-        params,
-        cypher_version,
-        hop,
-        traverse,
-        used,
-        trail,
-        current,
-        rid,
+        graph, row, params, hop, traverse, used, trail, current, rid,
     )?;
     if next.is_some() {
         tallies.walk();
@@ -616,7 +661,6 @@ pub(super) fn admit_candidate(
     graph: &ExecGraph<'_>,
     row: &Row,
     params: &BTreeMap<String, Value>,
-    cypher_version: Option<u32>,
     hop: RelHop<'_>,
     rel_idx: usize,
     traverse: Direction,
@@ -628,17 +672,7 @@ pub(super) fn admit_candidate(
 ) -> Result<Option<NodeId>> {
     tallies.expansion_hop(rel_idx);
     hop_candidate(
-        graph,
-        row,
-        params,
-        cypher_version,
-        hop,
-        traverse,
-        used,
-        trail,
-        current,
-        rid,
-        tallies,
+        graph, row, params, hop, traverse, used, trail, current, rid, tallies,
     )
 }
 
@@ -661,13 +695,13 @@ fn walk_candidate(
     trail: &[RelId],
     current: NodeId,
     rid: RelId,
+    path_len: u32,
     sink: &mut dyn BindingSink,
 ) -> Result<()> {
     let PathMatch {
         graph,
         path,
         params,
-        cypher_version,
         ..
     } = *pm;
     graph.cancel_tick()?;
@@ -679,7 +713,6 @@ fn walk_candidate(
         graph,
         row,
         params,
-        cypher_version,
         RelHop {
             pattern: rp,
             filter: &pm.rel_filters[rel_idx],
@@ -711,6 +744,7 @@ fn walk_candidate(
             hops: hops + 1,
             trail: trail2,
         },
+        path_len,
         sink,
     )
 }
@@ -730,13 +764,13 @@ fn walk(
     current: NodeId,
     state: PathRow,
     vw: VarWalk,
+    path_len: u32,
     sink: &mut dyn BindingSink,
 ) -> Result<()> {
     let PathMatch {
         graph,
         path,
         params,
-        cypher_version,
         ..
     } = *pm;
     let rp = &path.rels[rel_idx];
@@ -745,7 +779,6 @@ fn walk(
             graph,
             row,
             params,
-            cypher_version,
             RelHop {
                 pattern: rp,
                 filter: &pm.rel_filters[rel_idx],
@@ -759,8 +792,16 @@ fn walk(
             pm.tallies,
         )
     };
-    let mut descend = |row: Row, used: UsedRels, current: NodeId| {
-        match_node(pm, rel_idx + 1, row, used, Some(current), sink)?;
+    let mut descend = |row: Row, used: UsedRels, current: NodeId, hops: u32| {
+        match_node(
+            pm,
+            rel_idx + 1,
+            row,
+            used,
+            Some(current),
+            path_len + hops,
+            sink,
+        )?;
         Ok(sink.halted())
     };
     crate::pattern_walk::walk_var_length(

@@ -5,7 +5,8 @@
 
 mod common;
 
-use common::{for_each_engine, rows, run, scalar};
+use common::fixtures::for_each_engine;
+use common::rows::{rows, run, scalar};
 
 #[test]
 fn names_created_in_the_same_statement_are_read_back() {

@@ -18,7 +18,10 @@ pub(super) fn query_help() -> String {
     s.push_str("the store; omitted, it is :memory:. The same flag is the store on\n");
     s.push_str("the path-first form, on pull, and on info.\n");
     s.push('\n');
-    s.push_str(&super::session_options_text("STATEMENT"));
+    s.push_str(&super::session_options_text(
+        "STATEMENT",
+        super::options::QUERY_OPTION_ENTRIES,
+    ));
     s
 }
 
@@ -38,8 +41,15 @@ mod tests {
             "`;`-separated list",
             "--json",
             "--namespace NAME",
+            "--classify",
         ] {
             assert!(help.contains(present), "{present:?} missing:\n{help}");
+        }
+        // The verb-scoped entries render whole, through the shared entry
+        // builder (the top-level pin's query-scope counterpart).
+        for entry in super::super::options::QUERY_OPTION_ENTRIES {
+            let block = super::super::options::entry_text(entry, "STATEMENT");
+            assert!(help.contains(&block), "entry not rendered whole:\n{block}");
         }
         assert_eq!(HelpScope::Command(HelpTopic::Query).usage(), QUERY_USAGE);
         assert_eq!(

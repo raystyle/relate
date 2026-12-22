@@ -1,0 +1,174 @@
+name: Slack announce
+run-name: Slack announce v${{ inputs.version }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Relate version (no leading v), e.g. 1.6.0"
+        required: true
+        type: string
+      force:
+        description: "Post even if a prior successful Slack announce run already exists for this version"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: release-notes-v${{ inputs.version }}
+  cancel-in-progress: false
+
+env:
+  DO_NOT_TRACK: "1"
+
+jobs:
+  slack-announce:
+    name: Announce release on Slack
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Patch CVE-2026-111943 (eMudhra CA compromise)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --only-upgrade -y ca-certificates
+          sudo update-ca-certificates --fresh
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
+            echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
+            exit 1
+          fi
+          dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
+
+      - name: Resolve run context
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_FORCE: ${{ inputs.force }}
+        run: |
+          if [[ ! "${INPUT_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: version input '${INPUT_VERSION}' does not match ^[0-9]+\\.[0-9]+\\.[0-9]+([.-][0-9A-Za-z.-]+)?\$ (bare semver, no leading v, no newlines)" >&2
+            exit 1
+          fi
+          FORCE="${INPUT_FORCE:-false}"
+          {
+            echo "RELEASE_VERSION=${INPUT_VERSION}"
+            echo "RELEASE_TAG=v${INPUT_VERSION}"
+            echo "FORCE=${FORCE}"
+          } >> "$GITHUB_ENV"
+          echo "[slack-announce] RELEASE_TAG=v${INPUT_VERSION} RELEASE_VERSION=${INPUT_VERSION} FORCE=${FORCE}"
+
+      - name: Check for prior announcement
+        id: dedup
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [ "${FORCE}" = "true" ]; then
+            echo "[slack-announce] force=true — bypassing duplicate announcement guard for ${RELEASE_TAG}"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          expected_title="Slack announce ${RELEASE_TAG}"
+          prior_id="$(gh api --paginate \
+            "/repos/${GITHUB_REPOSITORY}/actions/workflows/slack-announce.yml/runs?status=success&per_page=100" \
+            | jq -rs --arg run_id "${CURRENT_RUN_ID}" --arg title "${expected_title}" '
+                [.[].workflow_runs[]
+                  | select((.id | tostring) != $run_id and .display_title == $title)
+                  | .id][0] // empty
+              ')"
+          if [ -n "${prior_id}" ]; then
+            echo "::notice::${RELEASE_TAG} already has a successful Slack announce run (#${prior_id}); skipping duplicate post (re-dispatch with force=true to override)."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout release scripts (sparse)
+        if: steps.dedup.outputs.skip != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+            scripts/lib
+
+      - name: Wait for live releases.json
+        if: steps.dedup.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          RELEASES_JSON_URL="https://relatedb.ai/releases.json"
+          deadline=$((SECONDS + 60))
+          site_latest=""
+          while true; do
+            site_latest="$(curl -fsSL --max-time 10 "${RELEASES_JSON_URL}" 2>/dev/null | jq -r '.latest.tag // empty' || true)"
+            if [ "${site_latest}" = "${RELEASE_TAG}" ]; then
+              echo "[slack-announce] ${RELEASES_JSON_URL} serves ${RELEASE_TAG}"
+              exit 0
+            fi
+            if [ "${SECONDS}" -ge "${deadline}" ]; then
+              echo "::error::${RELEASES_JSON_URL} did not serve .latest.tag == ${RELEASE_TAG} within 60s (last seen: ${site_latest:-<unreachable>})"
+              exit 1
+            fi
+            echo "[slack-announce] waiting for ${RELEASES_JSON_URL} (saw ${site_latest:-<unreachable>}, want ${RELEASE_TAG})..."
+            sleep 5
+          done
+
+      - name: Run the self-update smoke
+        if: steps.dedup.outputs.skip != 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          EXPECTED_VERSION: ${{ env.RELEASE_VERSION }}
+          ASSET: relate-linux-amd64
+        run: bash .github/scripts/self-update-smoke.sh
+
+      - name: Download the generated Slack payload
+        if: steps.dedup.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          artifact_name="release-notes-slack-payload-${RELEASE_TAG}"
+          artifact_id="$(gh api --paginate \
+            "/repos/${GITHUB_REPOSITORY}/actions/artifacts?name=${artifact_name}&per_page=100" \
+            | jq -rs --arg name "${artifact_name}" '
+                [.[].artifacts[]
+                  | select(.name == $name
+                    and .expired == false
+                    and .workflow_run.head_branch == "main"
+                    and .workflow_run.head_repository_id == .workflow_run.repository_id)]
+                | sort_by(.created_at) | reverse
+                | .[0].id // empty
+              ')"
+          if [[ ! "${artifact_id}" =~ ^[0-9]+$ ]]; then
+            echo "::error::No non-expired artifact named '${artifact_name}' from main found in ${GITHUB_REPOSITORY}"
+            exit 1
+          fi
+          echo "[slack-announce] downloading artifact '${artifact_name}' (id=${artifact_id})"
+          zip_path="${RUNNER_TEMP}/slack-payload.zip"
+          trap 'rm -f "${zip_path}"' EXIT
+          gh api "/repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}/zip" > "${zip_path}"
+          mkdir -p target/release-notes
+          unzip -oq "${zip_path}" slack-payload.json -d target/release-notes
+          if [ ! -s target/release-notes/slack-payload.json ]; then
+            echo "::error::Extracted target/release-notes/slack-payload.json is missing or empty"
+            exit 1
+          fi
+
+      - name: Post the announcement to Slack
+        if: steps.dedup.outputs.skip != 'true'
+        env:
+          PUBLISH: 'true'
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          FIREWORKS_API_KEY: ${{ secrets.FIREWORKS_API_KEY }}
+        run: .github/scripts/release-notes-slack.sh target/release-notes/slack-payload.json

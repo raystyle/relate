@@ -2,11 +2,13 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 
 use clap::Parser;
-use relate_datasets::harness::default_bolt_bin;
-use relate_datasets::memory_controls::harness::{default_store, run, CaseReport, Config};
+use relate_datasets::memory_controls::harness::{
+    default_store, run, CaseKind, CaseReport, CaseSelection, Config, WorkspaceFamily,
+};
 use relate_datasets::memory_controls::workload::{
     parse_index_mode, parse_ratio, parse_read_query, Controls, IndexMode, ReadQuery, WorkloadReport,
 };
+use relate_test_support::relate_bin_or_default;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -17,8 +19,8 @@ struct Args {
     /// Directory for this run. Each case uses a subdirectory.
     #[arg(long)]
     uri: Option<PathBuf>,
-    /// Path to the relate CLI (`serve`). Default: sibling of this
-    /// executable, then target/release/relate.
+    /// Path to the relate CLI (`serve`). Default: `RELATE_BIN`, then the sibling
+    /// of this executable, then target/release/relate.
     #[arg(long)]
     serve_bin: Option<PathBuf>,
     /// Report JSON path
@@ -124,14 +126,21 @@ fn print_rss(case: &CaseReport) {
     );
     line("    ├── Min", &format_mem(case.processing_rss_min_bytes));
     line("    └── Max", &format_mem(case.processing_rss_max_bytes));
-    if let (Some(logical_bytes), Some(retained), Some(per)) = (
-        case.peak_logical_bytes_held,
-        case.retained_rss_bytes,
-        case.rss_bytes_per_logical_byte,
-    ) {
-        line("Peak logical bytes held", &format_mem(logical_bytes));
-        line("Retained RSS", &format_mem(retained));
-        line("RSS bytes per logical byte", &format!("{per} B"));
+    if let CaseKind::Calibration {
+        peak_logical_bytes_held,
+        retained_rss_bytes,
+        rss_bytes_per_logical_byte,
+    } = case.kind
+    {
+        line(
+            "Peak logical bytes held",
+            &format_mem(peak_logical_bytes_held),
+        );
+        line("Retained RSS", &format_mem(retained_rss_bytes));
+        line(
+            "RSS bytes per logical byte",
+            &format!("{rss_bytes_per_logical_byte} B"),
+        );
     }
 }
 
@@ -143,14 +152,14 @@ fn print_case(case: &CaseReport) {
 }
 
 /// The observation whose ratio is the one the family gate stores.
-fn peak_ratio<'a>(
-    observations: &'a [relate_datasets::memory_controls::calibration::PeakCalibrationObservation],
-    family: &str,
+fn peak_ratio(
+    observations: &[relate_datasets::memory_controls::calibration::PeakCalibrationObservation],
+    scope: relate_datasets::memory_controls::calibration::Scope,
     cgroup: bool,
-) -> Option<&'a relate_datasets::memory_controls::calibration::PeakCalibrationObservation> {
+) -> Option<&relate_datasets::memory_controls::calibration::PeakCalibrationObservation> {
     observations
         .iter()
-        .filter(|row| family == "overall" || row.family == family)
+        .filter(|row| scope.covers(row))
         .filter(|row| !cgroup || row.cgroup_to_logical_ratio.is_some())
         .max_by(|left, right| {
             let left_ratio = if cgroup {
@@ -240,16 +249,37 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // The family filter resolves here, against the one table, so a bad
+    // `--calibration-family` name fails at startup regardless of which
+    // case runs.
+    let calibration_family = match args
+        .calibration_family
+        .as_deref()
+        .map(WorkspaceFamily::parse)
+        .transpose()
+    {
+        Ok(family) => family,
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
+    };
+    let selection = match CaseSelection::from_flags(args.skip_controls, args.case.as_deref()) {
+        Ok(selection) => selection,
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
+    };
     let cfg = Config {
-        serve_bin: args.serve_bin.clone().unwrap_or_else(default_bolt_bin),
+        serve_bin: args.serve_bin.clone().unwrap_or_else(relate_bin_or_default),
         store: args.uri.clone().unwrap_or_else(default_store),
         out: args.out.clone(),
         controls: controls.clone(),
-        skip_controls: args.skip_controls,
-        case: args.case.clone(),
+        selection,
         calibration_repeats: args.calibration_repeats,
         calibration_hold_ms: args.calibration_hold_ms,
-        calibration_family: args.calibration_family.clone(),
+        calibration_family,
     };
     println!(
         "scale {}  workers {}  ratio {}  index {:?}  ops {}  warmup {}",
@@ -297,7 +327,7 @@ fn main() {
                 println!("workspace memory calibration");
                 println!("Outcome  {} observations.", calibration.observations.len());
                 for summary in &calibration.summaries {
-                    let rss = peak_ratio(&calibration.observations, &summary.family, false);
+                    let rss = peak_ratio(&calibration.observations, summary.family, false);
                     let retained = rss
                         .map(|row| format_mem(row.rss_delta_bytes))
                         .unwrap_or_else(|| "-".into());
@@ -305,8 +335,7 @@ fn main() {
                         "  {} retained {retained}, ratio {:.3}x.",
                         summary.family, summary.max_rss_to_logical_ratio
                     );
-                    if let Some(row) = peak_ratio(&calibration.observations, &summary.family, true)
-                    {
+                    if let Some(row) = peak_ratio(&calibration.observations, summary.family, true) {
                         if let (Some(bytes), Some(ratio)) =
                             (row.cgroup_delta_bytes, row.cgroup_to_logical_ratio)
                         {

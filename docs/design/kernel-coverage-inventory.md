@@ -37,7 +37,7 @@ arm bypasses it, `dispatch.rs:295-314`). The fold tier below runs before any
 | Tier | Operator | Engages at | Serves |
 | --- | --- | --- | --- |
 | fold A | boolean-count exists fold | `exec/exists_probe.rs:333`, gate `boolean_count_span` `exists_probe.rs:238`, threshold `counted_existence` `:299` | one or more plain `MATCH` clauses + ungrouped `count(DISTINCT e) > 0 \| >= 1` |
-| fold B | walk-count | `exec/kernels/frontier_count.rs:54` | bounded `REPEATABLE ELEMENTS` under a plain `count`, unfiltered target, walk pool |
+| fold B | walk-count | `exec/kernels/frontier_count.rs:54` | bounded `REPEATABLE ELEMENTS` under a plain `count`, walk pool (a target filter counts the admitted arrivals) |
 | fold C | REPEATABLE decline | `dispatch.rs:725-736` | multi-hop `REPEATABLE ELEMENTS` falls to the ladder |
 | fold D | path agg fold | `exec/agg_fold/path.rs:635`, return gate `agg_fold/mod.rs:92`, shape gate `agg_fold/plan.rs:349` | one streamable pattern of 1–2 hops, or two 1-hop patterns sharing one node; ≥1 aggregate |
 | fold E | one-hop agg fold | `exec/agg_fold/one_hop.rs:170` | exactly one pattern, exactly one rel, key items within the hop |
@@ -202,7 +202,7 @@ in the quantified set.
 **Not in-repo: the traverse-bench / pokec query list.** No file enumerates
 it. What exists is a synthetic pokec-*shaped* fixture
 (`testing/relate-test-support/src/pokec.rs:54-75`) and three representative
-query classes in `relate/relate/tests/pokec_fixture.rs:28-53`. The 11-shape
+query classes in `relate/relate/tests/integration/pokec_fixture.rs:28-53`. The 11-shape
 table in LABS-1119 is therefore the only record of the bench's shapes, and
 **its per-query frequencies do not exist in this repository** — the 75%
 denominator for that corpus cannot be computed today (candidate 6).
@@ -303,7 +303,7 @@ and is a prediction, not a measurement.
 6. **Capture the pokec/traverse-bench query list in-repo.** Without it the
    75% target has no denominator for the corpus the ticket measures. Cheap;
    a prerequisite for any honest coverage claim.
-7. **Re-record the PathDB corpus at HEAD** (`corpus --seed-policy median`,
+7. **Re-record the PathDB corpus at HEAD** (`corpus pathdb --seed-policy median`,
    ADR-0479). Decides whether the 42 `kept` markers are stale. Cheap, and it
    is the only way to know what the frontier actually took.
 8. **Engagement observability** (LABS-1117). Coverage cannot be counted from

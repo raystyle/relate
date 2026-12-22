@@ -2,9 +2,11 @@
 //! exponential or quadratic must complete in near-linear time. Public
 //! parser API only.
 
+#![forbid(unsafe_code)]
+
 use relate_names::SmallName;
 use relate_parser::parser::MAX_QUERY_BYTES;
-use relate_parser::{parse, Clause, Expr, LabelExpr, PatternElement};
+use relate_parser::{parse, Clause, Expr, ExprKind, LabelExpr, PatternElement};
 use relate_test_support::run_with_big_stack;
 
 #[test]
@@ -44,7 +46,7 @@ fn test_pattern_comprehension_probe_nested_is_not_exponential() {
     };
     let mut cur = &r.items[0].expr;
     for level in 0..K {
-        let Expr::PatternComprehension(pc) = cur else {
+        let ExprKind::PatternComprehension(pc) = &cur.kind else {
             panic!("expected PatternComprehension at level {level}, got {cur:?}")
         };
         assert_eq!(
@@ -53,7 +55,7 @@ fn test_pattern_comprehension_probe_nested_is_not_exponential() {
             "level {level}"
         );
         assert!(
-            matches!(&pc.map_expr, Expr::Variable(v) if v == "v"),
+            matches!(&pc.map_expr.kind, ExprKind::Variable(v) if v == "v"),
             "level {level}"
         );
         assert_eq!(pc.pattern.elements.len(), 1, "level {level}");
@@ -66,9 +68,10 @@ fn test_pattern_comprehension_probe_nested_is_not_exponential() {
             "level {level}"
         );
         if level + 1 < K {
-            assert_eq!(node.properties.len(), 1, "level {level}");
-            assert_eq!(node.properties[0].0, "p", "level {level}");
-            cur = &node.properties[0].1;
+            let entries = node.properties.map_entries();
+            assert_eq!(entries.len(), 1, "level {level}");
+            assert_eq!(entries[0].0, "p", "level {level}");
+            cur = &entries[0].1;
         }
     }
 }
@@ -76,8 +79,8 @@ fn test_pattern_comprehension_probe_nested_is_not_exponential() {
 #[test]
 fn test_list_comprehension_nested_label_disjunction_probe_is_not_exponential() {
     // Adversarial nesting: k parenthesized `(a|...)` disjunction levels
-    // inside a comprehension WHERE. Before `label_or_pipe_is_ambiguous`
-    // was memoized per `|` position, each level's speculative probe
+    // inside a comprehension WHERE. Before the comprehension
+    // pipe probe was memoized per `|` position, each level's speculative probe
     // re-parsed (and re-probed) the whole nested term, giving 2^k
     // speculative parses (measured ~13 s at k=26 in release). At k=128
     // that path never terminates; with the memo the probe+re-parse work
@@ -91,12 +94,24 @@ fn test_list_comprehension_nested_label_disjunction_probe_is_not_exponential() {
     let query = format!("MATCH (n) RETURN [x IN [n] WHERE x:{label_expr} | x.name] AS filtered");
     let stmt = parse(&query).unwrap();
     match &stmt.clauses[1] {
-        Clause::Return(rc) => match &rc.items[0].expr {
-            Expr::ListComprehension(lc) => {
-                assert!(matches!(lc.where_expr.as_ref().unwrap(), Expr::HasLabel(_)));
+        Clause::Return(rc) => match &rc.items[0].expr.kind {
+            ExprKind::ListComprehension(lc) => {
+                assert!(matches!(
+                    lc.where_expr.as_ref().unwrap(),
+                    Expr {
+                        kind: ExprKind::HasLabel(_),
+                        ..
+                    }
+                ));
                 // The trailing `|` must still be the comprehension's map
                 // separator, not swallowed as a label disjunction.
-                assert!(matches!(lc.map_expr.as_ref().unwrap(), Expr::Property(_)));
+                assert!(matches!(
+                    lc.map_expr.as_ref().unwrap(),
+                    Expr {
+                        kind: ExprKind::Property(_),
+                        ..
+                    }
+                ));
             }
             other => panic!("expected ListComprehension, got {other:?}"),
         },
@@ -149,10 +164,10 @@ fn test_list_comprehension_wide_label_disjunction_fanout_is_subquadratic() {
     // level is an Or of WIDTH plain `a` labels plus the nested child,
     // and the trailing `|` remains the comprehension's map separator.
     match &stmt.clauses[1] {
-        Clause::Return(rc) => match &rc.items[0].expr {
-            Expr::ListComprehension(lc) => {
-                let mut expr = match lc.where_expr.as_ref().unwrap() {
-                    Expr::HasLabel(hl) => &hl.label_expr,
+        Clause::Return(rc) => match &rc.items[0].expr.kind {
+            ExprKind::ListComprehension(lc) => {
+                let mut expr = match &lc.where_expr.as_ref().unwrap().kind {
+                    ExprKind::HasLabel(hl) => &hl.label_expr,
                     other => panic!("expected HasLabel, got {other:?}"),
                 };
                 for level in 0..DEPTH {
@@ -171,7 +186,13 @@ fn test_list_comprehension_wide_label_disjunction_fanout_is_subquadratic() {
                     }
                 }
                 assert!(matches!(expr, LabelExpr::Label(l) if l == "a"));
-                assert!(matches!(lc.map_expr.as_ref().unwrap(), Expr::Property(_)));
+                assert!(matches!(
+                    lc.map_expr.as_ref().unwrap(),
+                    Expr {
+                        kind: ExprKind::Property(_),
+                        ..
+                    }
+                ));
             }
             other => panic!("expected ListComprehension, got {other:?}"),
         },
@@ -234,12 +255,12 @@ fn test_parse_long_property_chain_is_not_quadratic() {
     };
     let mut depth = 0usize;
     let mut cur = &r.items[0].expr;
-    while let Expr::Property(p) = cur {
+    while let ExprKind::Property(p) = &cur.kind {
         depth += 1;
         cur = &p.expr;
     }
     assert_eq!(depth, segments);
-    assert!(matches!(cur, Expr::Variable(v) if v == "a"));
+    assert!(matches!(&cur.kind, ExprKind::Variable(v) if v == "a"));
     // The AST is a 16k-deep nested Box chain; the test thread's stack is
     // too small for the recursive Drop, so leak it deliberately.
     std::mem::forget(stmt);
@@ -249,7 +270,7 @@ fn test_parse_long_property_chain_is_not_quadratic() {
 fn test_parse_long_namespace_call_chain_is_not_quadratic() {
     // Complexity regression guard: even with the incremental namespace
     // and memoized chain scan, `parse_postfix` used to materialize
-    // `Expr::Variable(ns.clone())` per segment of a dot-chain the scan
+    // `ExprKind::Variable(ns.clone())` per segment of a dot-chain the scan
     // had classified as ending in `(` — Θ(n²) clone traffic (release:
     // 640k segments ~5 s, clean 4x-per-doubling; a maximal 4 MiB query
     // ~50 s CPU, a parse-time DoS surviving the size cap). The
@@ -272,12 +293,250 @@ fn test_parse_long_namespace_call_chain_is_not_quadratic() {
     let Clause::Return(r) = &stmt.clauses[0] else {
         panic!("expected return");
     };
-    match &r.items[0].expr {
-        Expr::FunctionCall(fc) => {
+    match &r.items[0].expr.kind {
+        ExprKind::FunctionCall(fc) => {
             let expected_name = format!("a{}.f", ".a".repeat(segments));
             assert_eq!(fc.name.to_string(), expected_name);
             assert_eq!(fc.args.len(), 1);
         }
         other => panic!("expected FunctionCall, got {other:?}"),
     }
+}
+
+#[test]
+fn test_node_pattern_probe_nested_is_not_exponential() {
+    // Complexity regression guard (LABS-183's shape, for the
+    // `node_pattern_precedes_relationship` probe): a node pattern's
+    // inline WHERE can itself hold a pattern predicate, so nesting
+    // `(a{i} WHERE <predicate>)-[:R]->()` k levels deep makes the probe
+    // parse every deeper level and the committing parse re-parse it --
+    // 2^k parse cost on a sub-KB query without the per-position verdict
+    // memo (the same fix shape the `pattern_comprehension_probe_memo`
+    // above pins). With the memo each `(` position is probed once and
+    // the parse completes in milliseconds at any k.
+    const K: usize = 26;
+    let mut expr = String::from("(a)-[:R]->()");
+    for level in 1..K {
+        expr = format!("(a{level} WHERE {expr})-[:R]->()");
+    }
+    let query = format!("MATCH (n) WHERE {expr} RETURN n");
+    assert!(query.len() <= MAX_QUERY_BYTES);
+    let start = std::time::Instant::now();
+    let stmt = parse(&query).unwrap();
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(20),
+        "nested pattern-predicate parse took {elapsed:?} (exponential probing?)"
+    );
+    // AST spot-check: the top-level WHERE is the outermost pattern
+    // predicate, whose node pattern is `a{K-1}`; each node's inline WHERE
+    // holds the next level down, ending at the bare `(a)`.
+    let Clause::Match(m) = &stmt.clauses[0] else {
+        panic!("expected match");
+    };
+    let mut cur = m.where_expr.as_ref();
+    for level in (1..K).rev() {
+        let Some(Expr {
+            kind: ExprKind::PatternPredicate(pp),
+            ..
+        }) = cur
+        else {
+            panic!("expected PatternPredicate at level {level}, got {cur:?}")
+        };
+        let Some(PatternElement::Node(node)) = pp.pattern.elements.first() else {
+            panic!("expected a leading node pattern at level {level}")
+        };
+        assert_eq!(
+            node.variable,
+            Some(SmallName::from_name(&format!("a{level}")))
+        );
+        cur = node.where_expr.as_ref();
+    }
+    assert!(matches!(
+        cur,
+        Some(Expr {
+            kind: ExprKind::PatternPredicate(_),
+            ..
+        })
+    ));
+}
+
+#[test]
+fn test_nested_pattern_predicate_fanout_is_not_size_times_depth() {
+    // Complexity regression guard (the CI security round's shape): each
+    // nesting level of an inline-WHERE pattern predicate adds a 100-way OR
+    // fan-out, so the query carries ~K*F predicates while every gate's
+    // probe would descend its whole nested subtree -- O(size x depth)
+    // parse work (measured before the node-pattern tree cache: a 2.74 MB
+    // depth-450 query at ~51 s release, 30x the pre-probe mirror). The
+    // probe's tree cache makes the descent single-pass: the probe builds
+    // each position's tree once, every enclosing/committing parse moves
+    // it up. K=300, F=100 puts the uncached shape far past the budget
+    // below even in debug; the cached shape parses in well under a
+    // second.
+    const K: usize = 300;
+    const F: usize = 100;
+    run_with_big_stack(|| {
+        let (stmt, elapsed) = build_and_parse_fanout(K, F);
+        check_fanout(stmt, elapsed);
+    });
+}
+
+#[test]
+fn test_nested_comprehension_where_scans_stay_capped() {
+    // Complexity regression guard (the security round's size-x-depth
+    // memory shape): each nesting level of a comprehension WHERE once
+    // materialised a span-length depth vector, so K nested levels over a
+    // large flat tail allocated K x span u32 entries of uncharged parse
+    // memory (~2 GB on a 4 MiB query at the 500-deep nesting cap). The
+    // one-pass scan's walk cap bounds every level's vector to a fixed
+    // size, so the whole stack stays in single-digit megabytes; K=60
+    // levels, each entering its WHERE context over a ~5k-token span
+    // (well past the cap), parse in the same linear budget as one flat
+    // query.
+    const K: usize = 60;
+    const SPAN: usize = 5_000;
+    run_with_big_stack(|| {
+        let bulk = {
+            let mut list = String::from("[");
+            for i in 0..SPAN {
+                if i > 0 {
+                    list.push(',');
+                }
+                list.push_str(&(i % 9).to_string());
+            }
+            list.push(']');
+            list
+        };
+        let mut source = String::from("RETURN ");
+        let mut closers = String::new();
+        for level in 0..K {
+            // A real WHERE at every level: each nesting level enters the
+            // comprehension-WHERE context and materialises a (capped)
+            // scan over its span.
+            source.push_str(&format!("[x{level} IN {bulk} WHERE x{level} IN {bulk} | "));
+            closers.push(']');
+        }
+        source.push('0');
+        source.push_str(&closers);
+        let start = std::time::Instant::now();
+        let stmt = parse(&source).expect("the nested comprehension stack parses");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed.as_secs() < 20,
+            "the capped scans keep the nested stack linear: {elapsed:?}"
+        );
+        assert!(
+            !stmt.clauses.is_empty(),
+            "the statement carries its RETURN clause"
+        );
+    });
+}
+
+#[test]
+fn test_nested_separator_confirmations_are_memoized() {
+    // Complexity regression guard (the security round's exponential
+    // shape): every level's comprehension WHERE carries an ambiguous
+    // pipe whose separator confirmation re-parses the whole map
+    // expression — which is the next level's comprehension, pipes and
+    // all. Unmemoized, K nested levels parse 2^K times; the
+    // confirmation's ride on the probe-verdict memo (the LABS-183
+    // discipline) parses each position once, so K=25 (a 33-million-way
+    // blowup without the memo) parses in milliseconds.
+    const K: usize = 25;
+    run_with_big_stack(|| {
+        let mut source = String::from("RETURN ");
+        let mut closers = String::new();
+        for level in 0..K {
+            source.push_str(&format!("[x{level} IN [1] WHERE x{level}:A|B{level} | "));
+            closers.push(']');
+        }
+        source.push('0');
+        source.push_str(&closers);
+        let start = std::time::Instant::now();
+        let stmt = parse(&source).expect("the nested ambiguous-pipe stack parses");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed.as_secs() < 10,
+            "the memoized confirmations keep the nested stack linear: {elapsed:?}"
+        );
+        assert!(
+            !stmt.clauses.is_empty(),
+            "the statement carries its RETURN clause"
+        );
+    });
+}
+
+fn build_and_parse_fanout(k: usize, f: usize) -> (relate_parser::Statement, std::time::Duration) {
+    // The innermost chain link: `(aK)-[:R]->()`.
+    let mut expr = format!("(a{k})-[:R]->()");
+    for level in (0..k).rev() {
+        // The chain link plus F-1 simple siblings, all OR operands of
+        // this level's inline WHERE.
+        let mut level_expr = format!("(a{level} WHERE {expr}");
+        for sibling in 0..f {
+            level_expr.push_str(&format!(" OR (b{level}_{sibling})-[:R]->()"));
+        }
+        level_expr.push_str(")-[:R]->()");
+        expr = level_expr;
+    }
+    let query = format!("MATCH (r:L) WHERE {expr} RETURN r");
+    assert!(query.len() <= MAX_QUERY_BYTES, "{}", query.len());
+    let start = std::time::Instant::now();
+    let stmt = parse(&query).unwrap();
+    (stmt, start.elapsed())
+}
+
+fn check_fanout(stmt: relate_parser::Statement, elapsed: std::time::Duration) {
+    assert!(
+        elapsed < std::time::Duration::from_secs(20),
+        "nested fan-out pattern-predicate parse took {elapsed:?} (O(size x depth) probing?)"
+    );
+    let Clause::Match(m) = &stmt.clauses[0] else {
+        panic!("expected match");
+    };
+    assert!(matches!(
+        m.where_expr.as_ref(),
+        Some(Expr {
+            kind: ExprKind::PatternPredicate(_),
+            ..
+        })
+    ));
+}
+
+/// Stack-safety pin (ADR-0257): a flat, wide OR spine inside a node
+/// pattern's inline WHERE parses within the default 2 MiB test-worker
+/// stack — deliberately NOT under `run_with_big_stack`. The parse itself
+/// is iterative, and the speculation cache parks only O(1) verdicts (a
+/// parked node pattern is never cloned), so nothing on this path
+/// recurses per spine term. A parked-tree deep clone would recurse once
+/// per AST spine node (~1 KiB of stack per OR term) and abort at a few
+/// thousand terms on this stack; the 989 KB / 100k-term form exceeded
+/// even 96 MiB.
+#[test]
+fn wide_inline_where_spine_parses_within_the_default_stack() {
+    const TERMS: usize = 8_000;
+    let mut predicate = String::from("x0");
+    for i in 1..TERMS {
+        predicate.push_str(&format!(" OR x{i}"));
+    }
+    let query = format!("MATCH (n) WHERE (a WHERE {predicate})-[:R]->(c) RETURN n");
+    assert!(query.len() <= MAX_QUERY_BYTES, "{}", query.len());
+    let start = std::time::Instant::now();
+    let stmt = parse(&query).unwrap();
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(20),
+        "wide inline-WHERE spine took {elapsed:?}"
+    );
+    let Clause::Match(m) = &stmt.clauses[0] else {
+        panic!("expected match");
+    };
+    assert!(matches!(
+        m.where_expr.as_ref(),
+        Some(Expr {
+            kind: ExprKind::PatternPredicate(_),
+            ..
+        })
+    ));
 }

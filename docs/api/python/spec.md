@@ -13,10 +13,123 @@ conn.execute("RETURN 1 AS n")
 `relate::Database`. Pass `read_only=True` (`connect`, `Connection`, and
 `Database`) to load once and refuse writes and checkpoints (ADR-0136) — a
 missing store is an error; the default stays writable and creates a missing
-store at open. `close`,
-`reset`, `flush`, and dropping a read-only handle skip checkpoint.
+store at open. A read-only open is a frozen snapshot: it loads once and does not see commits a writer makes afterwards, and this client has no live (follow) mode — only the Rust engine and the CLI do. A long-lived reader reopens for a fresh view, or queries a `relate serve --read-only=live` process, which tails the writer's WAL. A native **directory** store admits one writer plus any
+number of `read_only=True` readers in other processes; a single-file
+**`.rl`** bundle admits one process at a time (ADR-0136), so a read-only open
+beside a live writer raises `OperationalError` (kind `StorageError`, message
+`storage locked: <path>`, not retryable; REL8-93) and succeeds
+only once the writer closes — use a directory store when a reader must run
+beside a long-lived writer. Pass `preview="name[,name]"` (`connect`, `Connection`, and
+`Database`; keyword-only) for the typed preview opt-in (ADR-0719) — the
+same grammar as `RELATE_PREVIEW`, unioned once at the open with the
+variable and the store-committed `relate.yaml` `preview:` list (for a
+`.rl` bundle, its in-band copy: a writable open imports a `relate.yaml`
+beside the bundle and renames it `relate.loaded.yaml`; `read_only=True`
+ignores it); an unknown preview feature name emits a warning on stderr and is
+ignored while valid names still take effect (ADR-0931), and the opt-in survives `reset()`. `SHOW SETTINGS` reports the resolved
+rows (`relate.preview.<name>`, enabled features only).
+
+Pass `create="if_missing" | "must_exist" | "must_not_exist"` (`connect`,
+`Connection`, and `Database`; keyword-only, default `"if_missing"`) for
+the create-mode choice (ADR-0890): `"must_exist"` never creates — a
+missing store raises `OperationalError` with `kind` `"StoreNotFound"`
+(never an empty store minted by the read), and a zero-length `.rl`
+file raises the invalid-store-file refusal (kind `StorageError`,
+message `not a Relate .rl bundle (missing magic MDBCLB01)`);
+`"must_not_exist"` creates only — an existing store raises
+`OperationalError` with `kind` `"StoreAlreadyExists"`, and of
+concurrent first opens exactly one wins. The read-only open treats
+`"must_exist"` like the default and refuses `"must_not_exist"` as a
+contradiction (`SemanticError`); `":memory:"` is never preexisting
+(`"must_exist"` raises `StoreNotFound`, `"must_not_exist"` succeeds).
+An unknown value is a `ProgrammingError`. The choice is the
+construction's alone: `reset()` reopens the store that now exists,
+with the default create mode. The `StoreAlreadyExists` kind is also what a
+`clone_from_bytes` onto an existing destination raises (ADR-0890
+decision 3: the kind token moves from `StorageError`, message text
+unchanged).
+`reset`, `flush`, and dropping a read-only handle skip checkpoint; `close()` takes the
+ADR-0646 close shape, so a writable open + close with nothing pending writes no byte.
+A write statement on a read-only connection raises `WriteOnReadOnlyAccessDatabase` at the
+statement, in auto-commit and inside an explicit transaction alike (the refusal fails that transaction: roll it back).
+
+A folder store that names its codec in `relate.yaml` (`folder.codec: lines`,
+or `{name: lines, version: '^1.2', sha256: '<64 hex digits>'}`; ADR-0834)
+opens with no codec argument: importing `relate` registers the folder codec
+extensions installed on the machine (`kind: codec` packages under
+`$XDG_CONFIG_HOME/relate/extensions/`, else `~/.config/relate/extensions/` —
+where `relate extension install` puts them; the directory is resolved once,
+at import, so a later change to the environment moves nothing) as the
+process's codec provider, and the open resolves the name the store declares, else the one
+its `.relate/` sidecar records. The store names a codec, it never supplies
+one: only an installed package runs. A codec no installed package declares
+raises `RelateNativeError` (`folder codec 'F' is not available`, kind
+`StorageError`); an installed package outside the store's pin — its version
+misses the requirement, or its executable's SHA-256 (checked before every
+spawn) is another — raises `folder codec 'F' does not match the store's pin:
+…`. Both refuse before the folder is touched. A broken installed extension
+of another kind never blocks an open. `markdown` is built in and needs no
+package.
 Empty directories honor `RELATE_SNAPSHOT_FORMAT`.
 See the user book [Python Library](../../reference/python-library.md).
+
+## Opening from `.rl` bundle bytes (ADR-0835)
+
+`relate.Database.open_bytes(data, namespace="neo4j", preview=None)` is the
+ephemeral grammar: `data` (`bytes` or `bytearray` — anything else is a
+`TypeError`) holds the exact contents of a `.rl` single-file bundle — a
+downloaded artifact, an HTTP response body, an attachment — opened in
+memory through the same container validation a `.rl` path open runs, with
+no host file, no lock and no filesystem touch. The snapshot loads and any
+in-bundle WAL past the checkpoint replays. The handle is read-only by
+construction: a write raises the engine's `WriteOnReadOnlyAccessDatabase`
+refusal (mapped to `OperationalError`), `flush` is a no-op, and there is
+no mode to ask for. The store's committed `relate.yaml` resolves in-band
+from the bytes alone; `preview` is the typed opt-in (ADR-0719), the same
+union as the path open. `reset()` raises `NotSupportedError` — the bytes
+are released once the load completes, so there is no source to reopen; the
+view itself stays usable after the refusal. The bytes are untrusted input
+treated exactly as a downloaded file's bytes: a malformed container
+raises the engine's storage error (`not a Relate .rl bundle`, `truncated
+.rl superblock` — kind `StorageError`), never an empty database.
+
+`relate.Database.clone_from_bytes(data, dest, to_snapshot_format=None)` is
+the durable-target grammar: the bytes open in memory as the clone's frozen
+source — read-only, WAL replayed, container and committed config
+validated — and publish through `clone`'s machinery. `dest` follows the
+clone contract: suffix-inferred format (`.rl` = bundle, anything else a
+directory), exclusive create (`destination already exists` on a taken
+path; a failure removes what it created), the source codec kept unless
+`to_snapshot_format` names another (an unknown name raises the engine's
+`unknown snapshot codec` storage error before the destination is
+created). `:memory:` is refused on `dest`. The clone opens nothing —
+open `dest` with `relate.connect(dest)` / `Database(dest)` for the
+writable store. A refused source never creates the destination, and the
+bytes never receive a host path.
+
+Example: [`examples/bundle_bytes.py`](examples/bundle_bytes.py).
+
+## Experimental storage preview (ADR-0703)
+
+The Vortex columnar property store (ADR-0665) is experimental: an
+alternative storage representation behind the engine's property-store
+seam — point reads and the equality and aggregate lookups route to it,
+writes publish through its delta overlay; answers, the Cypher dialect and
+the checkpoint format are unchanged. The binding has no per-open switch;
+set the environment spelling before the **first** open:
+
+```python
+import os
+os.environ["RELATE_PREVIEW"] = "vortex-store"
+```
+
+`RELATE_PREVIEW` is process-global and read once, so **every**
+`relate.connect` / `relate.Database` in that process attaches the store,
+not one open. It needs a build with the `vortex-store` cargo feature
+enabled (the default builds do not carry it); any opt-in on another build
+fails the open with `vortex property store is not compiled into this build
+(enable the "vortex-store" cargo feature)`, never silently ignored. A typed
+per-open opt-in is a recorded follow-up. See ADR-0703.
 
 ## Parameters (ADR-0219)
 
@@ -30,8 +143,8 @@ with string keys, referenced as `$name` in the query. Value conversion:
 | `datetime.datetime` / `date` / `time` / `timedelta` | the matching temporal value (`timedelta` normalizes hours into days itself: `timedelta(hours=36)` binds as `P1DT12H`) |
 | `relate.Duration` | `DURATION`, losslessly — months, days, seconds and nanoseconds as given (ADR-0502 §1) |
 | `relate.Vector` (as returned by a query) | `VECTOR`, unchanged |
-| `uuid.UUID` | `STRING`, canonical lowercase hyphenated form (CIP-246: UUIDs stay strings on this surface) |
-| `bytes`, `bytearray` (incl. the PEP 249 `Binary` constructor) | `LIST<INTEGER>` of byte values 0–255 — the lossless form on this surface (the engine's statement-scoped byte array, ADR-0327, is reached only through Bolt) |
+| `uuid.UUID` | the `UUID` kind, parsed from its canonical text (ADR-0747) — and results return `uuid.UUID` |
+| `bytes`, `bytearray` (incl. the PEP 249 `Binary` constructor) | the byte array (ADR-0915), storable as a node or relationship property; a Python `bytes` inside a list is refused as a property |
 | `list`, `tuple` | `LIST` (nested values convert recursively) |
 | `dict` | `MAP` — always; see points below |
 | `relate.Point` | `POINT` |
@@ -40,6 +153,8 @@ Points are explicit-only: a plain dict with `srid`/`x`/`y` (or
 `longitude`/`latitude`) keys is an ordinary `MAP`, never silently
 reinterpreted as a point. Build a point with `relate.Point(srid, x, y)`
 (the shape returned points already have) or in Cypher via `point($coords)`.
+Points compare by SRID and coordinates, and `hash()` agrees with `==` (`-0.0`
+and `0.0` hash alike), so a `Point` works as a dict key or set member.
 
 Returned maps keep the engine's key order: the converter walks the engine's
 ordered map and inserts into the Python `dict` in that order (dicts are
@@ -77,7 +192,9 @@ dict:
 A returned `Vector` binds back as a parameter unchanged. `Vector` has no
 Python constructor: build a new vector in Cypher, e.g.
 `vector($values, 3, FLOAT32)` — the engine's constructor owns coordinate
-validation (range, precision narrowing).
+validation (range, precision narrowing). Omitting the coordinate type,
+`vector($values, 3)`, stores the default FLOAT16 kind (ADR-0822) and rounds
+each coordinate at ingest.
 
 ### Returned temporal values
 
@@ -93,15 +210,16 @@ type whenever that type carries it losslessly:
 | `DURATION` | `relate.Duration`, always (see above) |
 
 Otherwise — sub-microsecond nanoseconds (stdlib temporals hold whole
-microseconds), or an IANA zone name (stdlib `datetime` holds a fixed offset
-only) — the value arrives as `relate.Temporal`:
+microseconds), or a named zone id, a tz-database region (`Europe/Berlin`, or a single-word name such as `Japan`) or a `UTC`/`GMT`-prefixed
+zone such as `UTC` (stdlib `datetime` holds a fixed offset only) — the
+value arrives as `relate.Temporal`:
 
 | Member | Meaning |
 | --- | --- |
 | `.text` | the engine's canonical ISO-8601 rendering, verbatim; also what `str()` returns |
 | `.kind` | the engine's kind name: `"datetime"`, `"localdatetime"` or `"time"` |
 | `.nanosecond` | sub-second nanoseconds, 0–999 999 999 |
-| `.zone_name` | the IANA zone name (e.g. `"Europe/Stockholm"`), or `None` |
+| `.zone_name` | the named-zone id (e.g. `"Europe/Stockholm"`, `"UTC"`), or `None` |
 | `.offset_seconds` | the UTC offset in seconds, or `None` for an offset-free value |
 | `.to_native()` | the stdlib value, floored to microseconds and (for a named zone) reduced to its offset — the lossy projection this type exists to avoid |
 
@@ -110,6 +228,20 @@ canonical text, which is the engine's own equality for these kinds (a named
 zone never equals the offset it denotes, while `Z` equals `+00:00` — both
 render `Z`). `Temporal` is a result type: to pass a temporal as a parameter,
 use the stdlib types above.
+
+**Leap seconds.** Python's `datetime` has no second 60, and the engine never
+produces one: `time('23:59:60')`, a `second: 60` component map and a
+`nanosecond` of 1 000 000 000 or more are all rejected, as Neo4j rejects them,
+so a result never carries a leap second. A value that did carry one (chrono's
+encoding: second 59 with a fraction of one second or more) would convert to
+its stdlib type clamped to `23:59:59.999999` when its nanoseconds are a whole
+number of microseconds; this guard is not reachable from a statement.
+
+A `DATE`, `LOCAL_DATETIME` or `DATETIME` whose year lies outside the stdlib's
+`1..=9999` (year 0, negative years, and far years such as `+10000-01-01`, up
+to the engine's ±999999999) arrives as a `str`: the engine's canonical
+ISO-8601 rendering, signed beyond four digits (`"+10000-01-01"`). One rule
+covers every such year, whether or not the engine's date library holds it.
 
 ```python
 import relate
@@ -130,7 +262,9 @@ Parameter-shape errors are DB-API-worded and arrive as
 must be a dict …" and a non-string key (at any nesting level) raises "…
 keys must be strings …" naming the offending Python type. An unconvertible
 value type is also a `ProgrammingError`; an out-of-range `int` is a
-`DataError`.
+`DataError`; a `str` containing a lone surrogate (e.g. from `os.fsdecode`
+on non-UTF-8 bytes) raises `UnicodeEncodeError`, whether passed as a
+value, map key, or parameter name.
 
 Every parameter a statement references must be in `params` (`None` is a
 valid value). A missing one fails the statement before it runs — it is
@@ -145,9 +279,9 @@ message `semantic error: ParameterMissing: Expected parameter(s): <names>`
 `relate.connect(database=":memory:", namespace="neo4j")` and
 `relate.Connection(database, namespace=...)` select the session namespace
 the connection's statements run in when they carry no `USE` clause:
-`"neo4j"` (default), `"system"` or `"system_ontologies"`, matched
-case-insensitively. Any other name fails with `OperationalError` whose message
-ends with `Graph not found: <name>` (ADR-0146).
+`"neo4j"` (default) or `"system"`, matched case-insensitively. Any other
+name fails with `OperationalError` whose message ends with `Graph not found:
+<name>` (ADR-0146).
 
 - `Connection.namespace` — read-only property returning the current session
   namespace.
@@ -156,8 +290,178 @@ ends with `Graph not found: <name>` (ADR-0146).
   `Cannot change the namespace while a transaction is open.`
   (`OperationalError`).
 
+## Memory charge (ADR-0042)
+
+- `Connection.memory_usage() -> MemoryUsage` — the engine's logical memory
+  charge, a `(used, limit)` named tuple of `int` bytes and `Optional[int]`.
+  `used` is the live graph plus index logical size across every namespace
+  (ADR-0042: a string or vector payload is a 16-byte header plus its
+  bytes, so a FLOAT32 vector of `d` coordinates is `16 + 4·d`, FLOAT16 is
+  `16 + 2·d`); it is the meter `RELATE_LOGICAL_GRAPH_SIZE_LIMIT` is enforced
+  on, not process RSS — it leaves out allocator slack, the transient load
+  peak and scan accelerators. `limit` is that configured cap, `None` when
+  unlimited.
+- A closed connection raises `ProgrammingError`; a poisoned or fenced store
+  raises `OperationalError`. The value is the same number as the Rust
+  `Database::memory_usage`.
+
+```python
+conn = relate.connect(":memory:")
+before = conn.memory_usage().used
+conn.execute("CREATE (:Doc {e: vector([1.0, 2.0, 3.0, 4.0], 4, FLOAT32)})")
+used, limit = conn.memory_usage()
+assert used > before and limit is None
+```
+
+## Cancel (ADR-0906)
+
+- `Connection.cancel()` — end the statement running on the connection at its
+  next poll. The one connection method callable from any thread: it takes no
+  connection lock and skips the thread-affinity check (every other method
+  still raises `ProgrammingError` off the opening thread). The cancelled
+  statement raises `OperationalError` with the message `query cancelled`; the
+  connection stays usable. A cancel with no statement running is dropped, not
+  queued, so a late cancel never aborts the next statement: a caller that must
+  be sure repeats it until the statement returns. A no-op after `close()`. In
+  an open transaction a cancelled statement fails the transaction
+  (`rollback()` ends it), as a timed-out one does. The engine releases the GIL
+  while a statement runs, so a second thread can call `cancel()` meanwhile.
+
+```python
+import threading, time
+done = threading.Event()
+def canceller():
+    while not done.is_set():
+        conn.cancel()
+        time.sleep(0.01)
+threading.Thread(target=canceller).start()
+try:
+    conn.cursor().execute("UNWIND range(1, 10000000000) AS x RETURN count(x)")
+except relate.OperationalError as e:
+    print(e)                       # query cancelled
+finally:
+    done.set()
+```
+
+## Statement timeout (ADR-0692)
+
+The budget bounds the whole statement, planning included: a statement still being parsed, bound or planned when the deadline passes (or a host cancel arrives) is stopped the same way and returns the same error, not only one that is executing (ADR-0979).
+
+- `Connection.statement_timeout` — the per-statement budget in seconds
+  (`float`, or `None`, the default: no bound — the embedded library applies
+  no default). Assigning `None` or `0` clears it; a negative or non-finite
+  value raises `ValueError`, a non-number `TypeError`.
+- A statement still running past its budget is cancelled and raises
+  `OperationalError` with the message `query timed out after <N>s`
+  (`<N>ms` when not a whole second); the exception's `kind` is
+  `StatementTimeout`. The connection stays usable. Inside
+  `CALL { … } IN TRANSACTIONS` the budget covers all batches: the in-flight
+  batch is rolled back, committed batches stay.
+
+```python
+conn = relate.connect(":memory:")
+conn.statement_timeout = 0.2
+try:
+    conn.cursor().execute("UNWIND range(1, 2000000000) AS x RETURN count(x)")
+except relate.OperationalError as e:
+    print(e)                       # query timed out after 200ms
+conn.statement_timeout = None      # clear; the connection is still usable
+```
+
 The parameter is named `namespace`, not `database`, because `database` already
 names the store path.
+
+## Read-only statements and transactions (ADR-0887)
+
+A host that runs stored, user-supplied Cypher on a writable connection arms
+the engine's read access mode ([ADR-0742](../../adr/0742-bolt-read-access-mode.md))
+for one statement or one transaction:
+
+- `Connection.execute(query, params=None, *, read_only=False)` and
+  `Cursor.execute(query, params=None, *, read_only=False)` — with
+  `read_only=True` the statement runs under the read access mode for this
+  call alone. The flag is keyword-only; the connection's own mode is
+  restored on every exit, so it cannot leak into the next statement.
+- `Connection.begin(*, read_only=False)` — opens a transaction now, in either
+  autocommit mode, until `commit()` / `rollback()` ends it. With
+  `read_only=True` every statement of the transaction runs under the read
+  access mode. A transaction already open raises `OperationalError`.
+- A statement that would change the graph or the catalog is refused at
+  admission, before any work is done, with `OperationalError` (message
+  `Writing in read access mode not allowed. Attempted write to <database>`;
+  the exception's `kind` is `AccessMode`; Neo4j code
+  `Neo.ClientError.Statement.AccessMode`, GQLSTATUS 42N02). Nothing is
+  written. The refusal inside a transaction fails it like any statement
+  error: `rollback()` ends it.
+- Coverage is the engine's plan gate, not a statement-text check: a writing
+  `CALL { … }` body, a schema statement, a writes-flagged built-in
+  (`db.createLabel`, the `db.ontology.*` writers) and `db.checkpoint` are
+  refused, and so is an `EXPLAIN` of a write; reads, a read-only
+  `CALL { … }`, `SHOW` and an `EXPLAIN` of a read run.
+- Arming narrows and never widens: on a handle opened `read_only=True` a
+  write is refused whether or not the statement is armed, and the flag has no
+  `False`-means-write form that could lift a mode.
+
+```python
+conn = relate.connect(":memory:")
+try:
+    conn.execute("CREATE (:Note {text: $t})", {"t": "x"}, read_only=True)
+except relate.OperationalError as e:
+    print(e.kind)                  # AccessMode — nothing was written
+conn.begin(read_only=True)
+assert conn.execute("MATCH (n:Note) RETURN count(n) AS n").fetchone()["n"] == 0
+conn.rollback()
+```
+
+Running untrusted stored queries is three knobs together: `read_only=True`
+(or a read-only transaction), a [statement timeout](#statement-timeout-adr-0692)
+(`Connection.statement_timeout`) and a row bound the host applies itself (a
+`LIMIT`, or how it consumes the cursor). The open-level `read_only=True`
+connection is a different guarantee: a separate snapshot handle that never
+writes.
+
+## Safety limits
+
+`relate.connect()` takes no limit keyword arguments. The engine's safety
+limits are read from the process environment when the connection opens, so
+set the variable **before** `relate.connect(...)`; a connection keeps the
+values it opened with, and a later change affects only connections opened
+after it.
+
+| Limit | Environment variable | Default | Value |
+| --- | --- | --- | --- |
+| Largest value one expression builds (`range`, `collect`, a comprehension, a materialized `UNWIND`) | `RELATE_EXPRESSION_MEMORY_LIMIT` | 256 MiB | bytes, `mb`/`mib`/`gb`/`gib` suffix, or `none`/`0` for no cap |
+| Largest explicit hop bound (`*1..N`, `{1,N}`) | `RELATE_MAX_TRAVERSAL_DEPTH` | 500 | 1 to 10000 |
+| Live graph + index bytes | `RELATE_LOGICAL_GRAPH_SIZE_LIMIT` | unlimited | bytes or size suffix |
+| Concurrent query workspace pool | `RELATE_CONCURRENT_LOGICAL_WORKSPACE_LIMIT` | admission off | bytes or size suffix |
+| Statement run time | `Connection.statement_timeout` (above) | none | seconds |
+
+A refusal from the engine names the CLI spelling of the knob
+(`--expression-memory-limit`, `--max-traversal-depth`); from Python, set the
+environment variable in the table instead. The refusals surface as
+`DataError` (expression memory), `ProgrammingError` (traversal depth, a
+syntax error raised before the statement runs) and `OperationalError`
+(`NestedEvaluationBudgetExceeded`). The per-statement budget of 1 000 000
+nested evaluations (`CALL`, `FOREACH`, filtered `EXISTS`/`COUNT` subqueries)
+has no setting on any surface. See
+[Limitations](../../limitations.md#setting-limits-per-surface) for the
+cross-surface table, the defaults and what each limit counts.
+
+```python
+import os
+os.environ["RELATE_EXPRESSION_MEMORY_LIMIT"] = "1gb"   # before connect()
+conn = relate.connect(":memory:")
+conn.execute("RETURN size(range(1, 9000000)) AS n")    # refused at the 256 MiB default
+```
+
+### Durability mode
+
+The commit durability policy (`full`, `everysecond`, `snapshot`) is not a
+`connect` argument either: set `RELATE_DURABILITY_MODE` before the open
+(`os.environ["RELATE_DURABILITY_MODE"] = "everysecond"`); a value that is not
+one of the three fails the open. It changes when a durable store's WAL is
+fsync'd and has **no effect on `:memory:`**, which has no durable medium. See
+[what each mode changes](../../guides/storage-engine.md#persistence-model).
 
 ## QueryResult metadata (ADR-0285)
 
@@ -168,8 +472,7 @@ are stamped at the end of execution):
 
 - `QueryResult.namespace` (`str`) — the statement's *resolved* namespace
   (ADR-0117 §7): the `USE` target when the statement carries a `USE` clause,
-  else the session namespace. One of `"neo4j"`, `"system"` or
-  `"system_ontologies"`. This is per-statement: a `USE`-routed statement
+  else the session namespace. One of `"neo4j"` or `"system"`. This is per-statement: a `USE`-routed statement
   reports its target without changing the session namespace
   (`Connection.namespace`).
 - `QueryResult.query_type` (`str`) — the statement's plan-time classification
@@ -177,6 +480,11 @@ are stamped at the end of execution):
   write with no returned columns), `"rw"` (a write with returned columns)
   or `"s"` (schema), the split per ADR-0332. EXPLAIN and PROFILE report
   the wrapped statement's type without executing it.
+- `QueryResult.write_routed` (`bool`) — conservative write-routing flag
+  (ADR-0937): `True` whenever the statement routes through the write engine,
+  including constant-false dead writes and read-only `LOAD CSV` statements
+  whose `query_type` is `"r"`. Check alongside `query_type` when enforcing
+  read-only gates.
 - `QueryResult.bookmark` (`str | None`) — the statement's bookmark
   (ADR-0502 §7): an auto-commit write's position in the engine's commit
   sequence, spelled `relate:<n>` (ADR-0310), with `n` monotonic per
@@ -195,6 +503,14 @@ are stamped at the end of execution):
   dispatch — or the EXPLAIN plan render for an `EXPLAIN` statement. Their
   sum never exceeds `elapsed_ms` (the inter-stage gaps stay in the total
   alone); the total keeps its ADR-0221 meaning.
+- `QueryResult.plan_cache` (`str`) — the statement's plan-cache outcome
+  (LABS-1120): which ADR-0503 stage served the plan — `"hit-template"`
+  (stage 2 parameterized template match), `"hit-raw-fastpath"` (stage 1 exact
+  statement match), `"replan"` (an invalidation epoch moved or value statistics
+  changed, so the entry replanned before serving), `"miss"` (no entry matched;
+  original compile), or `"bypassed"` (cache not consulted: statement bypassed,
+  reserved parameter prefix used, or uncacheable statement). Explains a hit's
+  near-zero `parse_ms`.
 - `QueryResult.column_types` (`list[str]`) — the engine-reported per-column
   type names (ADR-0224): one of the 18 canonical names (`STRING`, `INTEGER`,
   `FLOAT`, `BOOLEAN`, `NODE`, `RELATIONSHIP`, `PATH`, `LIST`, `MAP`, `POINT`,
@@ -202,10 +518,12 @@ are stamped at the end of execution):
   same length and order as `columns`, derived from the FIRST row; a column
   whose first-row value is `Null`, or a result with no rows, stamps `ANY`.
   The name describes the first row only — Cypher columns are heterogeneous.
-  **Byte arrays (ADR-0327).** The engine's statement-scoped byte array enters only through Bolt or a Rust `Value::Bytes` parameter, never through this surface's own parameters. A result value holding one comes back as a `list` of `int` 0–255 (the `value_to_cypher` crossing) and its column stamps `BINARY`; byte arrays cannot be stored as properties.
+  **Byte arrays (ADR-0915).** A byte array crosses as a Python `bytes` in both directions: `bytes`/`bytearray` parameters bind it and a result value holding one comes back as `bytes` (before ADR-0915 it was a `list` of `int` 0–255). Its column stamps `BINARY`; it stores as a node or relationship property, and a list holding one is the typed `TypeError`.
 - `QueryResult.notifications` (`list[dict]`) — the query notifications
   derived with the plan tree (ADR-0363): `EXPLAIN` and `PROFILE` populate
-  the list, a plain run leaves it empty. Each entry carries the
+  the list, a plain run leaves it empty except a schema statement that
+  applied nothing (`CREATE … IF NOT EXISTS` over an existing object,
+  `DROP … IF EXISTS` of a missing one; ADR-0876). Each entry carries the
   engine-native keys `code`, `gql_status`, `severity`, `category`,
   `title`, `description` and `remedy`, plus `operator_id` (the raising
   plan operator's id) on operator-scoped kinds. The list is deterministic:
@@ -218,18 +536,56 @@ are stamped at the end of execution):
   `{schema, profiled, statement, root}`: `schema` is the literal
   `"relate.plan/v1"`, `profiled` says whether the tree carries runtime
   metrics, `statement` is the echoed statement text (the `EXPLAIN`/`PROFILE`
-  preamble removed), and `root` is the operator tree — each node
-  `{operator, details, identifiers, estimated_rows, actual, children,
-  warnings}`. `actual` is `None` on an `EXPLAIN` tree and otherwise
+  preamble removed), `statement_peak_working_set_bytes` (present on `PROFILE`
+  when nonzero, ADR-0871: the peak live logical working set across the
+  statement), and `root` is the operator tree — each node
+  `{operator, details, identifiers, estimated_rows, estimate_provenance,
+  actual, children, warnings}`. `actual` is `None` on an `EXPLAIN` tree and otherwise
   `{rows, time_ms, total_time_ms, db_hits, memory_bytes, expression_built_bytes,
   hops, neighbor_walks, node_reads, seek_ms, walk_ms, loops, batched,
-  zone_skips, start}`
+  zone_skips, start}` — `rows` is `None` when the engine did not count the
+  operator's rows (ADR-0866) and `0` when it counted none — plus
+  `peak_working_set_bytes` when nonzero (ADR-0871: peak live logical working
+  set retained by the operator above its entry baseline), plus `memo` only when a memo was probed on the
+  operator (ADR-0654; see below), and `in_tx` only when the operator is a
+  `CALL { … } IN TRANSACTIONS` whose arm ran batches (REL8-2047:
+  `{batches, committed, rolled_back, peak_input_rows_bytes,
+  peak_output_rows_bytes, peak_scratch_bytes, peak_wal_bytes}` — the batch
+  counters and per-batch peaks), and the operator-specific counter groups,
+  each only when its operator ran on the node: `vector_scan`
+  (`{value_scan, companion, filter_first}`: the vector scans by the path that
+  served each — the binary companion of ADR-0424 (approximate ids, exact
+  scores, recall set by the expansion factor, ADR-0801), or the exact value
+  sweep it declines to, so `{value_scan: 1, companion: 0}` says the companion
+  declined; `filter_first` counts the sweeps the filter-first pre-filter
+  served — the exact sweep's fused arm or the companion's survivor-mask
+  arm, ADR-0892/ADR-0893/ADR-0894; the packed matrix was deleted, ADR-0786),
+  `fulltext_scan` (`{postings_read, docs_scored, corpus_warm, corpus_built, corpus_cold,
+  corpus_rebuilt, corpus_statement_built, corpus_delta, corpus_documents, build_enumerate_ms,
+  build_read_tokenize_ms, build_assemble_ms}`, ADR-0897, ADR-0930: how the
+  corpus was served — warm, built cold in the shared cache, rebuilt there after
+  a write, or built by the statement (`corpus_built` is their derived sum), or
+  `corpus_delta`: an exact-term hit ranked from the stale cached corpus plus the
+  documents edited since it was built, no build (ADR-0973) — plus the documents those builds
+  processed and their phase times in milliseconds, `0` when no build ran), `combine` (on a `COMBINE` operator: `{fused_entries,
+  fused_bytes, sources}` where each `sources` entry is `{source, kind, index,
+  candidates}` plus `vector_scan` for a vector source or `fulltext_scan` for a
+  fulltext one — `source` is the dot-joined 0-based ordinal path, a nested
+  `COMBINE`'s sources read `"1.0"`, `"1.1"`, and a nested combine's own entry
+  carries no scan object; ADR-0897), `expand_into`
+  (`{probes, reversed}`) and `hash_join`
+  (`{build_rows, probe_rows, semi_mask_rejected}`)
   (`batched` says whether the operator ran the ADR-0468 batch
   scan/filter/project chain — `False` on every operator the chain
   declined; `zone_skips` counts that chain's filter's zone skips —
   conjunct-batch evaluations the chunk's derived per-column min/max
   provably replaced with the correct empty survivor set, `0` when it
-  skipped nothing) where
+  skipped nothing; `memo` is `{probes, hits, inserts, refused, bytes,
+  disabled_count}` — the expression memos' counters summed over the
+  operator's memos, `bytes` their table allocation (never part of
+  `memory_bytes`), the key absent on an operator that used no memo, and
+  the root's `memo` adds `kinds`, the memo type names `node-label` /
+  `datetime`) where
   `start` is `{element, backward, reason}` (the walk's chosen
   start element index, its direction, and why: `bound-pivot`, `cheapest`,
   `seek-anchored` or `index-0`). `seek_ms`/`walk_ms` are the phase times
@@ -260,9 +616,39 @@ iteration — is a `relate.Record`: a `dict` subclass, so the DB-API
 contract (rows are mappings) is unchanged, with the Neo4j driver's row
 conveniences on top: attribute access (`row.name`), `row.keys()` (column
 order, not insertion order; a copy — mutating it never touches the row),
-and `row.data()` (a plain `dict` copy). Attribute access is read-only:
+and `row.data()` (a plain-data copy, converted all the way down — see
+below). Attribute access is read-only:
 `row.name = x` raises `AttributeError`, like the driver's `Record`;
 `row["name"] = x` still works because a `Record` is a `dict`.
+
+`row.data()` follows the Neo4j driver's `Record.data()`: a `Node` becomes the
+`dict` of its properties, a `Relationship` likewise, a `Path` a list that
+alternates node property dicts with relationship types
+(`[{"name": "a"}, "KNOWS", {"name": "b"}]`), and lists and maps are converted
+recursively. Ids, labels and endpoints are not part of that form: use
+`to_dict()` (below) to keep them. `Node.data()`, `Relationship.data()` and `Path.data()`
+return the same forms on their own (a relationship alone yields only its
+properties: it holds endpoint ids, not endpoint nodes). `Point`, `Duration`,
+temporal and `Vector` values are returned unchanged. `data()` always returns
+a copy, so mutating it never touches the row.
+
+`row.to_dict()` is the lossless, JSON-ready counterpart (Relate-specific, not
+in the driver): same recursion, but every graph value keeps its structure.
+
+| Value | `to_dict()` shape |
+| --- | --- |
+| `Node` | `{"id", "element_id", "labels", "properties"}` |
+| `Relationship` | `{"id", "element_id", "type", "start_node", "end_node", "start_node_element_id", "end_node_element_id", "properties"}` |
+| `Path` | `{"nodes": [<node dict>, …], "relationships": [<relationship dict>, …]}` |
+
+`dict(node)` and `dict(relationship)` (also `**node`) give just the property
+dict, as in the Neo4j driver: a `Node` and a `Relationship` expose `keys()`,
+`items()`, `[]` and `in` over their properties.
+
+`Node.to_dict()`, `Relationship.to_dict()` and `Path.to_dict()` return the
+same shapes on their own. Properties always sit under `"properties"`, so a
+property named `id` or `type` never collides. `Point`, `Duration`, temporal
+and `Vector` values are returned unchanged; every call returns a copy.
 
 Cursor-level conveniences (same semantics as the driver's `Result`):
 
@@ -281,8 +667,9 @@ Cursor-level conveniences (same semantics as the driver's `Result`):
 `to_df()` builds the frame from the already-materialized rows with pandas'
 own from-rows constructor; `to_arrow()` does the same through
 `pyarrow.Table.from_pylist` (an empty result keeps the column shape with
-null-typed columns). Neither re-runs the query. For zero-copy engine
-output use the native `Database.execute_arrow()` (Arrow IPC bytes) instead.
+null-typed columns). Neither re-runs the query. For a single bulk conversion
+of a large result use the native `Database.execute_arrow()` instead — it
+returns Arrow IPC stream bytes (one serialized conversion from engine rows).
 
 The package ships `py.typed` (PEP 561): type checkers and IDEs see the
 binding's annotations in the installed wheel. It also bundles a library
@@ -316,8 +703,7 @@ to consume here). A result with no graph entities returns an empty
 neo4j-viz-style consumers: `element_id` and `items()` (the property pairs).
 `element_id` is exactly what Cypher `elementId()` returns for the entity
 (ADR-0502 §6) — `4:rl-id:n<id>` for a node, `5:rl-id:r<id>` for a
-relationship in the `neo4j` namespace (`4:rl-onto:n<id>`
-in `system_ontologies`; the result's resolved namespace decides) — so
+relationship in the `neo4j` namespace — so
 `WHERE elementId(n) = $id` round-trips and node 0 never collides with
 relationship 0. A relationship also carries `start_node_element_id` /
 `end_node_element_id`, its endpoints' `elementId()`. All three are always
@@ -337,7 +723,9 @@ See [`examples/result_graph.py`](examples/result_graph.py).
 `.stats`, with Neo4j's counting, ADR-0309: labels per node, one
 `properties_set` per property write, schema DDL in the index and
 constraint counters), `namespace` (resolved, ADR-0285), `query_type` (`r`/`w`/`rw`/`s`),
-`elapsed_ms` — the engine-reported wall-clock milliseconds for the
+`write_routed` (`bool`, ADR-0937: conservative write-routing flag, `True` for writes, schema statements, constant-false dead writes, and read-only `LOAD CSV`),
+`plan_cache` (LABS-1120: `"hit-template"`, `"hit-raw-fastpath"`, `"replan"`,
+`"miss"`, or `"bypassed"`), `elapsed_ms` — the engine-reported wall-clock milliseconds for the
 statement (ADR-0221): parse, plan and run, stamped once in the engine and
 excluding client-side row handling — with its phase split
 `parse_ms`/`plan_ms`/`execute_ms` (ADR-0491: the PARSE / PLAN / EXECUTE
@@ -359,6 +747,27 @@ a positional list; `consume()` is the usual source of a summary. The DB-API
 surface the native `QueryResult` itself; the summary carries its
 statement metadata.
 
+## Statement classification (ADR-0773)
+
+`Connection.classify(statement, parameters=None)` plans a statement
+**without executing it** and returns the `EXPLAIN` run's result shape as
+a `ResultSummary` — the plan-derived `query_type`, the structured `plan`
+and the plan-time `notifications`, no rows. The statement is classified
+**as sent**: no `EXPLAIN` keyword is wrapped around the caller's text, so
+a syntax error raises the same mapped exception `execute` reports for it
+(the caller's own statement, caret at the caller's own column).
+`parameters` binds exactly as `execute`'s, so the plan is the run's.
+Nothing executes under any preamble: `classify("PROFILE CREATE (n)")`
+answers query type `"w"` and leaves the graph untouched, and a
+caller-typed `EXPLAIN` classifies its inner statement. Classification
+never opens a transaction (with `autocommit` off, no transaction begins).
+
+The native `Database.classify(query, params=None)` mirrors
+`Database.execute` and returns the native `QueryResult` (its `columns`
+and `data` empty, `query_type` / `plan` / `notifications` populated).
+
+See [`examples/classify.py`](examples/classify.py).
+
 ## Threading
 
 `relate.threadsafety` is 1: the module may be shared between threads, a
@@ -370,16 +779,38 @@ where the previous design leaked a pyo3 `PanicException` (GH #352 / LABS-700).
 The refusal is not fatal: the owning thread keeps the connection usable.
 
 Dropping the last reference on a foreign thread is safe. `close()` refuses on a
-foreign thread with the same typed error, and the deferred cleanup — the native
-`Drop`-time checkpoint — then runs from that thread; no unraisable exception is
-emitted.
+foreign thread with the same typed error, leaving both `Connection.closed` and
+the native `Database.closed` property `False` so the owning thread stays usable
+and can close to release the writer lease. Deferred cleanup on a foreign-thread
+drop — the native `Drop`-time checkpoint, the ADR-0646 close shape
+(`checkpoint_if_pending`) — then runs from that thread; no unraisable exception
+is emitted. The same holds at interpreter exit: a connection whose opening
+thread has ended, still referenced when the interpreter finalizes, is released
+silently — nothing is printed and the exit status is unchanged (GH #1803).
 
-The GIL is released around the engine call (`execute` / `execute_arrow`), so
-other Python threads make progress while a query runs; the constraint is
-affinity, not serialization. One connection per thread works for `:memory:`; a
+The GIL is released around queries (including introspection), transaction
+control (`begin()`, `commit()`, `rollback()`), memory-usage reads, and store
+open, clone, explicit checkpoints (`flush()` and `close()`), and teardown
+at `close()` (GH #1017). Other Python threads can make progress during this
+engine work, including the WAL sync in `commit()`. The connection itself
+remains thread-affine. One connection per thread works for `:memory:`; a
 second writable open of a file-backed store is refused by the writer lease
-(ADR-0136), so a shared file store means one owning connection per process (or
-a read-only handle beside a writer).
+(ADR-0136), so a shared file store means one owning connection per process
+(or a read-only handle beside a writer).
+
+## Using the driver from asyncio
+
+The driver has no async API; this is a recipe, not a surface. A connection is
+thread-affine, so `asyncio.to_thread` / the loop's default executor (any worker
+per call) fails with `WrongThread`. Own the connection on one dedicated thread
+instead: a `ThreadPoolExecutor(max_workers=1)`, open the connection on it with
+`loop.run_in_executor(executor, relate.connect, path)`, send every statement
+and the final `close()` through the same executor, and `await` the results.
+Tasks calling concurrently queue on the owner thread and run one statement at
+a time. Because the query call releases the GIL (above), the event loop keeps
+running while a statement executes. A second connection (for example a
+read-only handle beside the writer, or a `:memory:` store) is a second
+executor. See [`examples/asyncio_host.py`](examples/asyncio_host.py).
 
 ## Transactions and bookmarks (ADR-0502 §7)
 
@@ -388,6 +819,14 @@ first statement opens a transaction and `Connection.commit()` ends it,
 returning the transaction's bookmark — `relate:<n>`, the engine's commit
 sequence, monotonic per store — or `None` when nothing was committed
 (autocommit mode, no open transaction, or a transaction that wrote nothing).
+
+A connection holds one transaction. Once it is open (`begin()`, or the first
+statement with `autocommit = False`), every statement on that connection
+runs inside it and `begin()` raises `OperationalError`. A failed statement
+fails the transaction: every later statement and `commit()` is refused with
+`transaction failed; rollback required` until `rollback()`. For concurrent
+work open another connection on the same database (one per thread): it reads
+only committed data and runs its own transactions.
 The native `Database.commit_transaction()` returns the same value. An
 auto-commit write's bookmark is on its result (`QueryResult.bookmark`,
 `cursor.consume().bookmark`).
@@ -407,8 +846,9 @@ subclass declare them):
 | `gql_status` | the GQLSTATUS, e.g. `42N02` |
 | `stage` | `"compile"` (the statement was rejected before any work), `"runtime"` (discovered while producing rows) or `"internal"` (not the statement's fault), ADR-0319 |
 | `retryable` | `True` exactly when retrying the transaction can succeed — a write-write conflict, a retryable processing cap; `False` otherwise |
+| `line` / `column` / `offset` | where the engine rejected the statement (ADR-0824): the 1-based line, the 1-based character column and the byte offset, statement-relative; `None` on an error with no source position. The message text is unchanged |
 
-All four engine facts are `None` on a failure the engine never classified: a
+The four engine facts and the position are `None` on a failure the engine never classified: a
 binding-level refusal (`WrongThread`, `ConnectionClosed`, an Arrow
 conversion `InternalError`) or an error the Python layer raises itself (a
 closed connection, a parameter-shape mistake).
@@ -421,6 +861,15 @@ except relate.ProgrammingError as e:
     e.stage       # 'compile'
     e.retryable   # False
 ```
+
+## Query input limits (ADR-0257)
+
+Every statement passed to `Connection.execute` or `Cursor.execute` is subject to two hard input limits, enforced in the engine's parser before planning or execution:
+
+- **Query text size: 4 MiB (4 194 304 bytes).** The cap counts the UTF-8 bytes of one statement's text and is checked before lexing: a text of exactly 4 194 304 bytes is accepted, 4 194 305 bytes is refused.
+- **Nesting depth: 500.** Parser nesting (parenthesized expressions, list and map literals, `NOT` and unary-minus chains, function arguments, `CASE`, subqueries and similar) is capped at 500 levels; the front-end lowering boundary enforces the same cap again. The enclosing clause occupies levels of the 500, so the deepest nesting that is accepted depends on the construct and on the clauses around it (between 497 and 501 of the construct itself, for example 499 nested parentheses in `RETURN`), and one level more is refused.
+
+A refused statement raises `relate.ProgrammingError` (the DB-API class for a syntax error) with `neo4j_code` `Neo.ClientError.Statement.SyntaxError`, `gql_status` `42N06`, `stage` `"compile"` and a message that names the exceeded limit. The process never aborts and the connection stays usable.
 
 ## Error mapping for namespace errors
 
@@ -438,8 +887,9 @@ The binding-level thread-affinity refusal carries `kind = "WrongThread"` (no
 TCK class) and maps to `ProgrammingError`.
 
 The capacity family — the `--logical-graph-size-limit` graph cap, the
-per-allocation expression cap (ADR-0463), and the per-record 64 MiB WAL
-payload cap (ADR-0494) — carries `kind = "MemoryLimitExceeded"` and
+per-allocation expression cap (ADR-0463), and the per-record WAL
+payload cap (256 MiB by default, `RELATE_WAL_PAYLOAD_LIMIT`, ADR-0494,
+ADR-0650) — carries `kind = "MemoryLimitExceeded"` and
 `tck_class = "ArgumentError"` and maps to `DataError`, the same DB-API
 class for every capacity refusal. The WAL payload cap moved from the
 `StorageError` kind to this memory-limit kind in ADR-0494, while no
@@ -478,9 +928,12 @@ typed cross-thread refusal, per-thread connections, foreign-thread drop),
 [`result_metadata.py`](examples/result_metadata.py) (QueryResult `namespace` /
 `query_type` and the query `notifications` list),
 [`result_graph.py`](examples/result_graph.py) (`cursor.graph()` extraction),
+[`memory_usage.py`](examples/memory_usage.py) (the logical memory charge),
 [`engine_facts.py`](examples/engine_facts.py) (error classification,
 bookmarks, lossless `Duration`, typed `Vector`, `elementId()` element ids),
 [`temporal_fidelity.py`](examples/temporal_fidelity.py) (nanoseconds and
-IANA zone names) and
+IANA zone names),
+[`bundle_bytes.py`](examples/bundle_bytes.py) (the ephemeral and clone
+bundle-bytes grammars, ADR-0835) and
 [`visualization.py`](examples/visualization.py) (building a
 `VisualizationGraph` from two queries; needs `neo4j-viz`).

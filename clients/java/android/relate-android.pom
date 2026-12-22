@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>ai.relatedb</groupId>
+  <artifactId>relate-android</artifactId>
+  <version>@VERSION@</version>
+  <packaging>aar</packaging>
+  <name>relate-android</name>
+  <description>Android archive of the Relate Java client: arm64-v8a and x86_64 natives (ADR-0750).</description>
+  <url>https://github.com/relatedb/relate</url>
+  <licenses>
+    <license>
+      <name>Apache-2.0</name>
+      <url>https://www.apache.org/licenses/LICENSE-2.0.txt</url>
+    </license>
+  </licenses>
+  <developers>
+    <developer>
+      <name>Neo4j</name>
+      <organization>Neo4j</organization>
+      <organizationUrl>https://neo4j.com/</organizationUrl>
+    </developer>
+  </developers>
+  <scm>
+    <url>https://github.com/relatedb/relate</url>
+    <connection>scm:git:https://github.com/relatedb/relate.git</connection>
+    <developerConnection>scm:git:git@github.com:relatedb/relate.git</developerConnection>
+  </scm>
+  <dependencies>
+    <dependency>
+      <groupId>net.java.dev.jna</groupId>
+      <artifactId>jna</artifactId>
+      <version>@JNA_VERSION@</version>
+      <type>aar</type>
+    </dependency>
+    <dependency>
+      <groupId>com.fasterxml.jackson.core</groupId>
+      <artifactId>jackson-databind</artifactId>
+      <version>@JACKSON_VERSION@</version>
+    </dependency>
+  </dependencies>
+</project>

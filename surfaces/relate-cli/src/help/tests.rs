@@ -2,6 +2,7 @@
 //! the file-size budget; per-command page tests live beside their page).
 
 use super::*;
+use crate::parse_error::Rider;
 
 #[test]
 fn each_options_entry_renders_whole_and_in_table_order() {
@@ -9,9 +10,9 @@ fn each_options_entry_renders_whole_and_in_table_order() {
     // appear contiguously, in table order — a mid-block insertion cannot
     // separate a continuation from its flag (the --width/--max-rows drift
     // this pins), and no entry can vanish.
-    let help = top_level_with(true);
+    let help = top_level_with(crate::agent_mode::FeedbackSurface::Human, true);
     let mut cursor = 0;
-    for entry in options::OPTION_ENTRIES {
+    for entry in options::entries(&[]) {
         let block = options::entry_text(entry, "QUERY");
         // The entry's flag column carries the names its `flags` list
         // documents (the reverse is not derivable: `--format`'s
@@ -36,7 +37,7 @@ fn every_placeholder_in_the_table_is_substituted() {
     // nothing tying the table to the substituter: run each line through the
     // canonical `substitute` and require no brace survives (no provider can
     // emit one).
-    for entry in options::OPTION_ENTRIES {
+    for entry in options::entries(&[]) {
         for line in options::entry_lines(entry) {
             let filled = options::substitute(line, "QUERY");
             assert!(
@@ -67,7 +68,7 @@ fn the_query_page_documents_the_session_vocabulary() {
 fn every_help_page() -> Vec<(&'static str, String, &'static [crate::examples::Example])> {
     let mut pages = vec![(
         "top level",
-        top_level_with(true),
+        top_level_with(crate::agent_mode::FeedbackSurface::Human, true),
         crate::examples::TOP_LEVEL,
     )];
     for spec in commands() {
@@ -106,7 +107,8 @@ fn dropping_the_examples_leaves_the_rest_of_every_page_unchanged() {
     // The top level keeps its pointer line last either way; the page
     // without examples is the page as it was before them.
     let pointer = "Run 'relate <COMMAND> --help' for details on a command.\n";
-    let (with, without) = (top_level_with(true), top_level_with(false));
+    let human = crate::agent_mode::FeedbackSurface::Human;
+    let (with, without) = (top_level_with(human, true), top_level_with(human, false));
     assert!(with.contains("\nExamples:\n") && !without.contains("Examples:"));
     let head = without.strip_suffix(pointer).expect("pointer line");
     assert!(with.starts_with(head), "the head of the page is unchanged");
@@ -194,7 +196,7 @@ fn command_flags_are_all_on_their_help_page() {
 
 #[test]
 fn top_level_starts_with_both_usage_lines_and_ends_with_the_footer() {
-    let help = top_level();
+    let help = top_level(crate::agent_mode::FeedbackSurface::Human);
     assert!(help.starts_with(
         "Usage: relate [OPTIONS] [--database PATH] [QUERY]\n       relate <COMMAND> [ARGS]\n"
     ));
@@ -206,8 +208,12 @@ fn top_level_starts_with_both_usage_lines_and_ends_with_the_footer() {
 
 #[test]
 fn top_level_commands_follow_the_build() {
-    let help = top_level();
-    let width = command_column_width();
+    let help = top_level(crate::agent_mode::FeedbackSurface::Human);
+    let listed: Vec<&CommandSpec> = commands()
+        .iter()
+        .filter(|spec| spec.topic.surface() != Some(crate::agent_mode::FeedbackSurface::Agent))
+        .collect();
+    let width = command_column_width(&listed);
     // The gate half is the per-command coverage: only the compiled-in
     // decision per word is asserted against the page (the byte-exact
     // rendering, blurbs included, is derived from COMMANDS and pinned by
@@ -222,6 +228,8 @@ fn top_level_commands_follow_the_build() {
         (cfg!(feature = "skill"), "skill"),
         (cfg!(feature = "upgrade"), "upgrade"),
         (cfg!(feature = "telemetry"), "telemetry"),
+        (true, "feedback"),
+        (false, "agent-feedback"),
         (cfg!(feature = "extensions"), "run"),
         // `extension` is reserved in COMMAND_WORDS in every build but
         // listed only where compiled in (ADR-0431 §3) — the row must
@@ -239,6 +247,32 @@ fn top_level_commands_follow_the_build() {
     }
 }
 
+/// Each mode's top level lists only its own feedback surface (ADR-0588 §3).
+#[test]
+fn the_commands_section_lists_only_the_runs_feedback_surface() {
+    use crate::agent_mode::FeedbackSurface;
+    let words = |surface| -> Vec<String> {
+        top_level(surface)
+            .lines()
+            .skip_while(|line| *line != "Commands:")
+            .skip(1)
+            .take_while(|line| !line.is_empty())
+            .map(|line| {
+                line.split_whitespace()
+                    .next()
+                    .expect("a command row has a word")
+                    .to_string()
+            })
+            .collect()
+    };
+    let human = words(FeedbackSurface::Human);
+    assert!(human.iter().any(|word| word == "feedback"));
+    assert!(!human.iter().any(|word| word == "agent-feedback"));
+    let agent = words(FeedbackSurface::Agent);
+    assert!(agent.iter().any(|word| word == "agent-feedback"));
+    assert!(!agent.iter().any(|word| word == "feedback"));
+}
+
 #[test]
 fn commands_table_is_the_single_source_of_truth() {
     // Each compiled-in topic exactly once, words unique, and every help
@@ -250,21 +284,29 @@ fn commands_table_is_the_single_source_of_truth() {
         assert_single_usage(&help, &spec.usage);
     }
     // The Commands: section renders the table in order through the one
-    // shared row builder.
-    let help = top_level();
+    // shared row builder, less the other mode's feedback surface.
+    let help = top_level(crate::agent_mode::FeedbackSurface::Human);
     let section: Vec<&str> = help
         .lines()
         .skip_while(|line| *line != "Commands:")
         .skip(1)
         .take_while(|line| !line.is_empty())
         .collect();
-    let expected: Vec<String> = commands().iter().map(command_row).collect();
+    let listed: Vec<&CommandSpec> = commands()
+        .iter()
+        .filter(|spec| spec.topic.surface() != Some(crate::agent_mode::FeedbackSurface::Agent))
+        .collect();
+    let width = command_column_width(&listed);
+    let expected: Vec<String> = listed
+        .into_iter()
+        .map(|spec| command_row(spec, width))
+        .collect();
     assert_eq!(section, expected);
 }
 
 #[test]
 fn top_level_omits_lifecycle_flags() {
-    let help = top_level();
+    let help = top_level(crate::agent_mode::FeedbackSurface::Human);
     for absent in [
         // The skill verb's value-taking harness selector (`--agent NAME`) —
         // not the substring `--agent`, which the run-level `--agent-mode`
@@ -291,7 +333,7 @@ fn top_level_omits_lifecycle_flags() {
 
 #[test]
 fn top_level_keeps_the_query_run_options() {
-    let help = top_level();
+    let help = top_level(crate::agent_mode::FeedbackSurface::Human);
     for present in [
         "-h, --help",
         "--version",
@@ -357,5 +399,101 @@ fn no_help_page_carries_internal_record_ids() {
             !page.contains("ADR-") && !page.contains("LABS-"),
             "{name}: internal record id on the page:\n{page}"
         );
+    }
+}
+
+/// REL8-2959: the rider answers are row data, and the pin derives from
+/// the table it pins — no second hand-kept copy of the rows. The match
+/// over the closed `HelpTopic` enum classifies every compiled-in row's
+/// stance (a new command fails compilation here until it is classified),
+/// and each refusing row's homes are checked against its own grammar's
+/// flag vocabulary — the same `flags` list its did-you-mean suggestions
+/// read: a row whose grammar takes the store flag after the verb homes
+/// the store rider, one that takes the access flag homes the access
+/// rider. The evaluation over the rows is pinned directly
+/// (`rider_conflict`, pinned in the flags module's unit tests) and
+/// end-to-end by the e2e suite.
+#[test]
+fn the_rider_rows_state_a_stance_and_the_homes_their_grammars_take() {
+    // The one stance classification. `false` is Accepted: consumed
+    // (`query`) or inert (the store-less verbs) — the row's own doc
+    // records which class it is.
+    let refuses = |topic: HelpTopic| match topic {
+        HelpTopic::Query => false,
+        HelpTopic::Clone => true,
+        #[cfg(feature = "info")]
+        HelpTopic::Info => true,
+        #[cfg(feature = "import")]
+        HelpTopic::Import => true,
+        #[cfg(feature = "pull")]
+        HelpTopic::Pull => true,
+        #[cfg(feature = "push")]
+        HelpTopic::Push => true,
+        HelpTopic::Feedback => false,
+        HelpTopic::AgentFeedback => false,
+        #[cfg(feature = "extensions")]
+        HelpTopic::Run => true,
+        #[cfg(feature = "serve")]
+        HelpTopic::Serve => true,
+        #[cfg(feature = "agent-context")]
+        HelpTopic::AgentContext => true,
+        #[cfg(feature = "extensions")]
+        HelpTopic::Extension => true,
+        #[cfg(feature = "skill")]
+        HelpTopic::Skill => false,
+        #[cfg(feature = "upgrade")]
+        HelpTopic::Upgrade => false,
+        #[cfg(feature = "telemetry")]
+        HelpTopic::Telemetry => false,
+    };
+    for spec in commands() {
+        // The row's own flag vocabulary decides which riders it can
+        // home — both store spellings count (`-d` beside
+        // `--database`, ADR-0200).
+        match spec.riders {
+            RiderPolicy::Accepted => assert!(
+                !refuses(spec.topic),
+                "{}: the stance must be Accepted",
+                spec.word
+            ),
+            RiderPolicy::Refused { .. } => {
+                assert!(
+                    refuses(spec.topic),
+                    "{}: the stance must be Refused",
+                    spec.word
+                );
+                // A row homes a rider exactly when its own grammar takes
+                // that rider after the verb (the spellings the typed
+                // vocabulary names per rider), and the home example shows
+                // the spelling the grammar takes.
+                for rider in Rider::WALK {
+                    let grammar_flags: Vec<&str> = rider
+                        .post_verb_flags()
+                        .iter()
+                        .copied()
+                        .filter(|flag| spec.flags.contains(flag))
+                        .collect();
+                    let home = spec.riders.home(rider);
+                    assert_eq!(
+                        home.is_some(),
+                        !grammar_flags.is_empty(),
+                        "{}: the {rider:?} home must follow the grammar's own flag",
+                        spec.word
+                    );
+                    // The example shows a spelling the grammar takes, as a
+                    // whole token — `-d` is a substring of `--database`,
+                    // so a substring check would pass for the wrong flag.
+                    if let Some(example) = home {
+                        assert!(
+                            example
+                                .split_whitespace()
+                                .any(|token| grammar_flags.contains(&token)),
+                            "{}: the {rider:?} home {example:?} must show one of {grammar_flags:?}",
+                            spec.word
+                        );
+                    }
+                }
+            }
+        }
     }
 }

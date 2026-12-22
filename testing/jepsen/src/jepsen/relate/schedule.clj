@@ -48,7 +48,7 @@
     :storage-lock-probe? true
     :doc "docker pause / docker unpause — the cgroup freezer freezes
           every process in the container: the serve process stays alive,
-          mid-write, still holding the .cypherlite.writer flock (the
+          mid-write, still holding the .relate.writer flock (the
           freezer does not release file locks). While frozen, a second
           serve against the same store must be rejected with the
           storage-locked error — the flock pin."}
@@ -84,6 +84,7 @@
   {:start   :fired?
    :sigterm :fired?
    :pause   :fired?
+   :follower-restart :fired?
    :stop    :recovered?
    :resume  :recovered?})
 

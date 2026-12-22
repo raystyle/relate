@@ -1,0 +1,158 @@
+{
+  "vocab": {
+    "NAME": [
+      "p0",
+      "p1",
+      "p2",
+      "p3",
+      "p4",
+      "p5",
+      "p6",
+      "nobody"
+    ],
+    "CO": [
+      "co0",
+      "co1",
+      "co2",
+      "none"
+    ],
+    "CITY": [
+      "c0",
+      "c1",
+      "c2",
+      "c3"
+    ],
+    "ROLE": [
+      "r0",
+      "r1"
+    ],
+    "N": [
+      2,
+      3,
+      4,
+      5,
+      6,
+      8,
+      9,
+      12
+    ],
+    "AGE": [
+      20,
+      25,
+      30,
+      35,
+      40
+    ],
+    "Y": [
+      2003,
+      2008,
+      2012,
+      2016
+    ],
+    "PFX": [
+      "p",
+      "p1",
+      "p3",
+      "zz"
+    ]
+  },
+  "templates": [
+    {
+      "id": "t01",
+      "query": "MATCH (a:Person)-[r:KNOWS]->(b:Person) RETURN a.name AS a, b.name AS b"
+    },
+    {
+      "id": "t02",
+      "query": "MATCH (p:Person)-[:WORKS_AT]->(c:Company) WHERE c.name = '<<CO>>' RETURN p.name AS name, p.age AS age"
+    },
+    {
+      "id": "t03",
+      "query": "MATCH (p:Person)-[:LIVES_IN]->(c:City) RETURN c.name AS city, p.age AS age ORDER BY age, city LIMIT <<N>>"
+    },
+    {
+      "id": "t04",
+      "query": "MATCH (p:Person) WHERE p.name = '<<NAME>>' RETURN p.id AS id ORDER BY id LIMIT <<N>>",
+      "total_order": true
+    },
+    {
+      "id": "t05",
+      "query": "MATCH (p:Person)-[r:WORKS_AT]->(c:Company) RETURN c.name AS co, p.age AS age"
+    },
+    {
+      "id": "t06",
+      "query": "MATCH (p:Person)-[:KNOWS]->(q:Person) RETURN p.name AS name, count(q) AS n"
+    },
+    {
+      "id": "t07",
+      "query": "MATCH (a:Person)-[:KNOWS]->(b:Person)-[:WORKS_AT]->(c:Company) RETURN a.id AS a, c.name AS co"
+    },
+    {
+      "id": "t08",
+      "query": "MATCH (p:Person) WHERE p.age > <<AGE>> RETURN p.name AS name, p.age AS age"
+    },
+    {
+      "id": "t09",
+      "query": "MATCH (p:Person)-[k:KNOWS]->(q:Person) WHERE k.since > <<Y>> RETURN p.id AS a, q.id AS b ORDER BY a, b LIMIT <<N>>",
+      "total_order": true
+    },
+    {
+      "id": "t10",
+      "query": "MATCH (p:Person) RETURN p.city AS city, count(*) AS c"
+    },
+    {
+      "id": "t11",
+      "query": "MATCH (c:City {name: '<<CITY>>'})<-[:LIVES_IN]-(p:Person) RETURN p.id AS id ORDER BY id",
+      "total_order": true
+    },
+    {
+      "id": "t12",
+      "query": "MATCH (a:Person)-[:KNOWS]-(b:Person) WHERE a.name = '<<NAME>>' RETURN a.id AS a, b.id AS b"
+    },
+    {
+      "id": "t13",
+      "query": "MATCH (p:Person)-[w:WORKS_AT]->(c:Company) WHERE w.role = '<<ROLE>>' RETURN p.city AS city, c.name AS co"
+    },
+    {
+      "id": "t14",
+      "query": "MATCH (p:Person)-[:LIVES_IN]->(c:City) WHERE c.name = '<<CITY>>' RETURN p.name AS name, p.age AS age ORDER BY name, age LIMIT <<N>>"
+    },
+    {
+      "id": "t15",
+      "query": "MATCH (a:Person)<-[:KNOWS]-(b:Person)-[:LIVES_IN]->(c:City) RETURN a.id AS a, c.name AS city"
+    },
+    {
+      "id": "t16",
+      "query": "MATCH (p:Person) RETURN DISTINCT p.city AS city, p.age AS age"
+    },
+    {
+      "id": "t17",
+      "query": "MATCH (p:Person) WHERE p.age IS NULL RETURN p.id AS id ORDER BY id LIMIT <<N>>",
+      "total_order": true
+    },
+    {
+      "id": "t18",
+      "query": "MATCH (p:Person) WHERE p.name STARTS WITH '<<PFX>>' RETURN p.id AS id, p.name AS name"
+    },
+    {
+      "id": "t19",
+      "query": "MATCH (p:Person) WHERE p.id >= <<N>> AND p.name <> '<<NAME>>' RETURN p.id AS id"
+    },
+    {
+      "id": "t20",
+      "query": "MATCH (p:Person)-[:KNOWS]->(q:Person)-[:LIVES_IN]->(c:City {name: '<<CITY>>'}) RETURN p.name AS p, q.name AS q"
+    },
+    {
+      "id": "t21",
+      "query": "MATCH (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person) RETURN a.id AS a, c.id AS c"
+    },
+    {
+      "id": "t22",
+      "query": "MATCH (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person), (a)-[:KNOWS]->(c) RETURN a.id AS a, b.id AS b, c.id AS c"
+    },
+    {
+      "id": "t23",
+      "query": "MATCH (p:Person) WHERE p.name IN ['<<NAME>>', '<<NAME>>'] RETURN p.id AS id, p.age AS age ORDER BY id LIMIT <<N>>",
+      "total_order": true
+    }
+  ]
+}

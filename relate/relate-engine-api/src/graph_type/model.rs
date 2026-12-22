@@ -10,10 +10,10 @@ use relate_core::Value;
 use relate_error::EngineError;
 use relate_names::SmallName;
 use relate_parser::{
-    Expr, GraphTypeBody, GraphTypeConstraintSpec, GraphTypeConstraintVerb, GraphTypeEdgeTypeSpec,
-    GraphTypeElementRef, GraphTypeEntityQualifier, GraphTypeInlineConstraint, GraphTypeInlineVerb,
-    GraphTypeNodeTypeSpec, GraphTypePropertyType, LiteralValue, OptionsForm, PredefinedKind,
-    TypeExpr, VectorCoordKind,
+    Expr, ExprKind, GraphTypeBody, GraphTypeConstraintSpec, GraphTypeConstraintVerb,
+    GraphTypeEdgeTypeSpec, GraphTypeElementRef, GraphTypeEntityQualifier,
+    GraphTypeInlineConstraint, GraphTypeInlineVerb, GraphTypeNodeTypeSpec, GraphTypePropertyType,
+    LiteralValue, OptionsForm, PredefinedKind, TypeExpr, VectorCoordKind,
 };
 use serde::{Deserialize, Serialize};
 
@@ -605,7 +605,8 @@ impl GraphTypeConstraintModel {
                 .collect(),
             OptionsForm::Parameter(name) => {
                 return Err(syn(format!(
-                    "unresolved OPTIONS ${name}: graph-type constraint options must be resolved before capture"
+                    "unresolved OPTIONS {}: graph-type constraint options must be resolved before capture",
+                    relate_model::identifier::parameter_reference(name)
                 )))
             }
         };
@@ -716,12 +717,12 @@ impl OptionValueModel {
 
 impl From<&Expr> for OptionValueModel {
     fn from(e: &Expr) -> Self {
-        match e {
-            Expr::Literal(LiteralValue::Null) => Self::Null,
-            Expr::Literal(LiteralValue::Bool(b)) => Self::Bool(*b),
-            Expr::Literal(LiteralValue::Integer(i)) => Self::Integer(*i),
-            Expr::Literal(LiteralValue::Float(f)) => Self::Float(*f),
-            Expr::Literal(LiteralValue::String(s)) => Self::String(s.clone()),
+        match &e.kind {
+            ExprKind::Literal(LiteralValue::Null) => Self::Null,
+            ExprKind::Literal(LiteralValue::Bool(b)) => Self::Bool(*b),
+            ExprKind::Literal(LiteralValue::Integer(i)) => Self::Integer(*i),
+            ExprKind::Literal(LiteralValue::Float(f)) => Self::Float(*f),
+            ExprKind::Literal(LiteralValue::String(s)) => Self::String(s.clone()),
             _ => Self::NonLiteral,
         }
     }
@@ -729,13 +730,14 @@ impl From<&Expr> for OptionValueModel {
 
 impl From<&OptionValueModel> for Expr {
     fn from(v: &OptionValueModel) -> Self {
-        match v {
-            OptionValueModel::Null => Expr::Literal(LiteralValue::Null),
-            OptionValueModel::Bool(b) => Expr::Literal(LiteralValue::Bool(*b)),
-            OptionValueModel::Integer(i) => Expr::Literal(LiteralValue::Integer(*i)),
-            OptionValueModel::Float(f) => Expr::Literal(LiteralValue::Float(*f)),
-            OptionValueModel::String(s) => Expr::Literal(LiteralValue::String(s.clone())),
-            OptionValueModel::NonLiteral => Expr::OptionValuePlaceholder,
-        }
+        // A rebuilt option value has no source text: the node is unspanned.
+        Expr::unspanned(match v {
+            OptionValueModel::Null => ExprKind::Literal(LiteralValue::Null),
+            OptionValueModel::Bool(b) => ExprKind::Literal(LiteralValue::Bool(*b)),
+            OptionValueModel::Integer(i) => ExprKind::Literal(LiteralValue::Integer(*i)),
+            OptionValueModel::Float(f) => ExprKind::Literal(LiteralValue::Float(*f)),
+            OptionValueModel::String(s) => ExprKind::Literal(LiteralValue::String(s.clone())),
+            OptionValueModel::NonLiteral => ExprKind::OptionValuePlaceholder,
+        })
     }
 }

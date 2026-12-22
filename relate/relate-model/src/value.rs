@@ -1,7 +1,16 @@
-use crate::vector::float16::{bfloat16_bits, f16_bits_to_f32, f32_to_f16_bits};
+use crate::vector::coords::VectorCoords;
+use crate::vector::float16::{bf16_to_f64, f16_to_f64, f32_to_bf16_bits, f32_to_f16_bits};
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime};
 use indexmap::IndexMap;
 use std::fmt;
+
+// The float-text vocabulary's own module (ADR-0743 item 5), re-exported
+// once — the one public path the engine's text forms already name.
+mod float_text;
+pub use float_text::{
+    float_text, java_double_text, non_finite_float_text_of, parse_non_finite_float_text,
+    split_scientific,
+};
 
 /// ISO 8601 duration with separate month, day, second, and nanosecond components.
 /// chrono::Duration does not support months/years, so we need a custom type.
@@ -146,13 +155,10 @@ impl PointValue {
     /// srid/dimensionality pair is outside the four `point()` codes (a
     /// decoder can produce such a value; `point()` cannot). The names come
     /// from [`crate::wire::crs_name`], the canonical mapping every surface
-    /// shares.
+    /// shares. Describing surfaces read [`PointValue::frame`] (in
+    /// `point.rs`), the CRS-or-srid decision built on this.
     pub fn crs_name(&self) -> Option<&'static str> {
-        let canonical_3d = match self.srid {
-            4326 | 7203 => false,
-            4979 | 9157 => true,
-            _ => return None,
-        };
+        let canonical_3d = crate::point::srid_dimension(self.srid)? == 3;
         (canonical_3d == self.is_3d()).then(|| crate::wire::crs_name(self.srid))
     }
 }
@@ -174,6 +180,20 @@ impl fmt::Display for PointValue {
     }
 }
 
+/// Why [`VectorCoordKind::coerce`] rejected a coordinate — the reason
+/// vocabulary the boundary that renders it maps to its typed error
+/// (ADR-0706); the model owns no user-facing sentence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoordError {
+    /// Not finite (a NaN is only tolerated for the integer kinds, where
+    /// it coerces to zero, matching live Neo4j).
+    NonFinite,
+    /// Truncated value outside the kind's integer width.
+    Overflow,
+    /// The float does not survive the kind's precision.
+    Inexact,
+}
+
 /// A vector coordinate type (CIP-216/CIP-200): the numeric types valid
 /// inside `VECTOR<...>`/`VECTOR(...)`. `Int64`/`Float64` double as ordinary
 /// plain property types (aliases for `INTEGER`/`FLOAT`) outside a vector
@@ -183,7 +203,7 @@ impl fmt::Display for PointValue {
 /// runtime `CypherValue::Vector` variant can carry it without a circular
 /// crate dependency -- the parser re-exports this same type as
 /// `relate_parser::VectorCoordKind`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum VectorCoordKind {
     Int8,
     Int16,
@@ -198,59 +218,13 @@ pub enum VectorCoordKind {
     Float64,
 }
 
+/// The one spelling of the two-token `SIGNED INTEGER` alias — the key
+/// [`VectorCoordKind::from_alias`] matches. A reader that lexes the pair as
+/// two tokens joins it to this constant, so the spelling cannot drift from
+/// the alias table.
+pub const SIGNED_INTEGER_ALIAS: &str = "SIGNED INTEGER";
+
 impl VectorCoordKind {
-    /// CIP-100 "Default type names" table, vector coordinate half: the
-    /// canonical coordinate name rendered inside `VECTOR<...>` and by
-    /// `toString`/Display. `Int64`/`Float64` render as the plain
-    /// `INTEGER`/`FLOAT` names (CIP-216 S-6: they double as ordinary
-    /// property type aliases), not `INTEGER64`/`FLOAT64`.
-    pub fn canonical_name(&self) -> &'static str {
-        match self {
-            VectorCoordKind::Int8 => "INTEGER8",
-            VectorCoordKind::Int16 => "INTEGER16",
-            VectorCoordKind::Int32 => "INTEGER32",
-            VectorCoordKind::Int64 => "INTEGER",
-            VectorCoordKind::Float16 => "FLOAT16",
-            VectorCoordKind::BFloat16 => "BFLOAT16",
-            VectorCoordKind::Float32 => "FLOAT32",
-            VectorCoordKind::Float64 => "FLOAT",
-        }
-    }
-
-    /// Reverse of `canonical_name`, understanding only the canonical
-    /// (non-aliased) spelling -- used to round-trip a rendered type string.
-    pub fn from_canonical_name(name: &str) -> Option<Self> {
-        Some(match name {
-            "INTEGER8" => VectorCoordKind::Int8,
-            "INTEGER16" => VectorCoordKind::Int16,
-            "INTEGER32" => VectorCoordKind::Int32,
-            "INTEGER" => VectorCoordKind::Int64,
-            "FLOAT16" => VectorCoordKind::Float16,
-            "BFLOAT16" => VectorCoordKind::BFloat16,
-            "FLOAT32" => VectorCoordKind::Float32,
-            "FLOAT" => VectorCoordKind::Float64,
-            _ => return None,
-        })
-    }
-
-    /// Resolves the full CIP-200 alias vocabulary accepted by the `vector()`
-    /// constructor's `coordinateType` keyword argument (case-sensitive,
-    /// already-uppercased input expected): every alias in the "Type Name
-    /// Normalization" table, not just the canonical spelling.
-    pub fn from_alias(name: &str) -> Option<Self> {
-        Some(match name {
-            "INT8" | "INTEGER8" => VectorCoordKind::Int8,
-            "INT16" | "INTEGER16" => VectorCoordKind::Int16,
-            "INT32" | "INTEGER32" => VectorCoordKind::Int32,
-            "INT" | "INTEGER" | "INT64" | "INTEGER64" | "SIGNED INTEGER" => VectorCoordKind::Int64,
-            "FLOAT16" => VectorCoordKind::Float16,
-            "BFLOAT16" => VectorCoordKind::BFloat16,
-            "FLOAT32" => VectorCoordKind::Float32,
-            "FLOAT" | "FLOAT64" => VectorCoordKind::Float64,
-            _ => return None,
-        })
-    }
-
     /// Whether this coordinate kind stores its elements as `CypherValue::Int`
     /// (the four integer-family kinds) vs `CypherValue::Float` (the two
     /// floating-point kinds).
@@ -294,8 +268,8 @@ impl VectorCoordKind {
         let narrowed = match self {
             VectorCoordKind::Float64 => f,
             VectorCoordKind::Float32 => f as f32 as f64,
-            VectorCoordKind::Float16 => f16_bits_to_f32(f32_to_f16_bits(f as f32)) as f64,
-            VectorCoordKind::BFloat16 => f32::from_bits(bfloat16_bits(f as f32)) as f64,
+            VectorCoordKind::Float16 => f16_to_f64(f32_to_f16_bits(f as f32)),
+            VectorCoordKind::BFloat16 => bf16_to_f64(f32_to_bf16_bits(f as f32)),
             VectorCoordKind::Int8
             | VectorCoordKind::Int16
             | VectorCoordKind::Int32
@@ -314,6 +288,41 @@ impl VectorCoordKind {
     /// converted by their own path.
     pub fn is_exact(self, f: f64) -> bool {
         f.is_finite() && self.narrow_float(f) == Some(f)
+    }
+
+    /// Coerce one `vector()` coordinate to this kind's `Coord` — the one
+    /// spelling of the kind→family mapping and the per-kind value rules
+    /// (integer truncation/width, float narrowing/finiteness), beside
+    /// `holds_int`/`narrow_float`. `Err` carries the caller-facing
+    /// reason; the executor maps it to its typed errors.
+    pub fn coerce(self, n: f64) -> Result<crate::Coord, CoordError> {
+        if self.is_integer() {
+            let n = if n.is_nan() { 0.0 } else { n };
+            if !n.is_finite() {
+                return Err(CoordError::NonFinite);
+            }
+            let truncated = n.trunc();
+            let in_cast_range = truncated >= i64::MIN as f64 && truncated <= i64::MAX as f64;
+            let value = truncated as i64;
+            if !(in_cast_range && self.holds_int(value)) {
+                return Err(CoordError::Overflow);
+            }
+            Ok(crate::Coord::I(value))
+        } else {
+            if !n.is_finite() {
+                return Err(CoordError::NonFinite);
+            }
+            self.narrow_float(n)
+                .map(crate::Coord::F)
+                .ok_or(CoordError::Inexact)
+        }
+    }
+
+    /// Whether this kind is stored as a 2-byte family (FLOAT16, BFLOAT16;
+    /// ADR-0736) — the one predicate for the half-width kind pair, beside
+    /// [`Self::is_integer`].
+    pub fn is_half_width(self) -> bool {
+        matches!(self, VectorCoordKind::Float16 | VectorCoordKind::BFloat16)
     }
 
     /// Whether the integer `n` is a coordinate this kind holds — within
@@ -463,6 +472,16 @@ pub enum CypherValue {
     Int(i64),
     Float(f64),
     Str(String),
+    /// The UUID kind (ADR-0747): the engine's `Value::Uuid` crosses here
+    /// losslessly, renders as its canonical lowercase hyphenated string,
+    /// and classifies the column type `UUID`. Equality-only in Cypher —
+    /// `PartialOrd` never orders two UUIDs.
+    Uuid(u128),
+    /// A byte array (ADR-0915): the engine's `Value::Bytes` crosses here
+    /// losslessly, replacing the ADR-0327 list-of-integers crossing. The
+    /// wire JSON renders it as standard padded base64 under the `BINARY`
+    /// column type; Bolt carries it as PackStream Bytes.
+    Bytes(std::sync::Arc<[u8]>),
     List(Vec<CypherValue>),
     Map(IndexMap<String, CypherValue>),
     Node {
@@ -490,15 +509,14 @@ pub enum CypherValue {
     Point(PointValue),
     Geometry(GeometryValue),
     /// CIP-200 VECTOR runtime value: a fixed-length, homogeneously-typed
-    /// numeric vector distinct from `List`. `values` elements are always
-    /// `CypherValue::Int` when `coord.is_integer()`, `CypherValue::Float`
-    /// otherwise (never `Null` or any other variant -- enforced by the
-    /// `vector()` constructor, the only way to produce one). `dim` is
-    /// always `values.len()`.
+    /// numeric vector distinct from `List`, its coordinates packed per
+    /// family (ADR-0706). Homogeneous and kind-exact by construction —
+    /// the canonical [`CypherValue::vector`] constructor is the only way
+    /// to produce one. The dimension is `coords.len()` — carried by the
+    /// family buffer, never a second field that could desync.
     Vector {
         coord: VectorCoordKind,
-        dim: usize,
-        values: Vec<CypherValue>,
+        coords: VectorCoords,
     },
 }
 
@@ -506,6 +524,22 @@ impl CypherValue {
     /// Returns true if this value is Null.
     pub fn is_null(&self) -> bool {
         matches!(self, CypherValue::Null)
+    }
+
+    /// The one way a `Vector` is built (ADR-0706): `dim` is
+    /// `coords.len()`, and no site constructs the variant by hand, so the
+    /// packed form cannot desync from `coord` or `dim`. The constructor
+    /// owns the whole exactness invariant
+    /// ([`VectorCoords::assert_conforms`]) — family/kind pairing and
+    /// every coordinate's width and precision — so no consumer downstream
+    /// re-validates (the encode-side checks this replaces lived in
+    /// `serde_value`). User-input rejection stays typed at the coercion
+    /// boundaries (`vector()`'s Overflow/TypeError, the serde decoder's
+    /// fail-closed paths); this assert fires only on an engine bug that
+    /// bypasses them.
+    pub fn vector(coord: VectorCoordKind, coords: VectorCoords) -> CypherValue {
+        coords.assert_conforms(coord);
+        CypherValue::Vector { coord, coords }
     }
 
     /// True for the five temporal variants (`Date`, `Time`, `DateTime`,
@@ -525,6 +559,8 @@ impl CypherValue {
             | CypherValue::Int(_)
             | CypherValue::Float(_)
             | CypherValue::Str(_)
+            | CypherValue::Uuid(_)
+            | CypherValue::Bytes(_)
             | CypherValue::List(_)
             | CypherValue::Map(_)
             | CypherValue::Node { .. }
@@ -536,6 +572,48 @@ impl CypherValue {
         }
     }
 
+    /// The constructor word a wire scalar's Cypher literal round-trips
+    /// through (`date('…')`, `duration('…')`, `uuid('…')`) — the ONE
+    /// table of the bare-Display set: every member names its constructor
+    /// here and nothing else enumerates the set. `None` = not a wire
+    /// scalar.
+    pub fn wire_constructor(&self) -> Option<&'static str> {
+        match self {
+            CypherValue::Date(_) => Some("date"),
+            CypherValue::Time(..) => Some("time"),
+            CypherValue::DateTime(..) => Some("datetime"),
+            CypherValue::LocalDateTime(_) => Some("localdatetime"),
+            CypherValue::Duration(_) => Some("duration"),
+            CypherValue::Uuid(_) => Some("uuid"),
+            // Every non-member spelled: a future variant is a compile
+            // error at this one table, never a silent None.
+            CypherValue::Null
+            | CypherValue::Bool(_)
+            | CypherValue::Int(_)
+            | CypherValue::Float(_)
+            | CypherValue::Str(_)
+            | CypherValue::Bytes(_)
+            | CypherValue::List(_)
+            | CypherValue::Map(_)
+            | CypherValue::Node { .. }
+            | CypherValue::Relationship { .. }
+            | CypherValue::Path { .. }
+            | CypherValue::Geometry(_)
+            | CypherValue::Vector { .. }
+            | CypherValue::Point(_) => None,
+        }
+    }
+
+    /// True for the scalars whose `Display` is their wire form — the
+    /// temporals (their ISO-8601 spellings) and a UUID (its canonical
+    /// hyphenated text, ADR-0747): derived from
+    /// [`Self::wire_constructor`], the one table, so a renderer never
+    /// re-lists the variants and a new bare-Display scalar is declared
+    /// exactly once. [`Self::is_temporal`] is the subset.
+    pub fn is_wire_scalar(&self) -> bool {
+        self.wire_constructor().is_some()
+    }
+
     /// Returns the type name as a string (for the `type()` function).
     pub fn type_name(&self) -> &'static str {
         match self {
@@ -544,6 +622,8 @@ impl CypherValue {
             CypherValue::Int(_) => "INTEGER",
             CypherValue::Float(_) => "FLOAT",
             CypherValue::Str(_) => "STRING",
+            CypherValue::Uuid(_) => "UUID",
+            CypherValue::Bytes(_) => "BINARY",
             CypherValue::List(_) => "LIST",
             CypherValue::Map(_) => "MAP",
             CypherValue::Node { .. } => "NODE",
@@ -636,18 +716,14 @@ impl fmt::Display for CypherValue {
             CypherValue::Null => write!(f, "null"),
             CypherValue::Bool(b) => write!(f, "{b}"),
             CypherValue::Int(i) => write!(f, "{i}"),
-            CypherValue::Float(v) => {
-                if v.is_nan() {
-                    write!(f, "NaN")
-                } else if v.is_infinite() {
-                    write!(f, "{}Inf", if *v < 0.0 { "-" } else { "" })
-                } else if v.fract() == 0.0 {
-                    write!(f, "{v}.0")
-                } else {
-                    write!(f, "{v}")
-                }
-            }
+            CypherValue::Float(v) => f.write_str(&float_text(*v)),
             CypherValue::Str(s) => write!(f, "\"{s}\""),
+            // The canonical hyphenated text, bare — the same spelling the
+            // engine's display form gives a UUID (ADR-0747); a UUID is not
+            // a quoted string.
+            CypherValue::Uuid(u) => write!(f, "{}", crate::uuid::uuid_hyphenated(*u)),
+            // The wire text (ADR-0915): standard padded base64, bare.
+            CypherValue::Bytes(b) => f.write_str(&crate::bytes_to_base64(b)),
             CypherValue::List(items) => {
                 write!(f, "[")?;
                 for (i, item) in items.iter().enumerate() {
@@ -821,16 +897,7 @@ impl fmt::Display for CypherValue {
             CypherValue::Duration(d) => write!(f, "{d}"),
             CypherValue::Point(p) => write!(f, "{p}"),
             CypherValue::Geometry(g) => write!(f, "{g}"),
-            CypherValue::Vector { coord, dim, values } => {
-                write!(f, "vector([")?;
-                for (i, v) in values.iter().enumerate() {
-                    if i > 0 {
-                        write!(f, ", ")?;
-                    }
-                    write!(f, "{v}")?;
-                }
-                write!(f, "], {}, {} NOT NULL)", dim, coord.canonical_name())
-            }
+            CypherValue::Vector { coord, coords } => coords.fmt_display(f, *coord),
         }
     }
 }
@@ -855,6 +922,8 @@ impl PartialEq for CypherValue {
                 crate::canonical_key::eq_i64_f64(*b, *a)
             }
             (CypherValue::Str(a), CypherValue::Str(b)) => a == b,
+            (CypherValue::Uuid(a), CypherValue::Uuid(b)) => a == b,
+            (CypherValue::Bytes(a), CypherValue::Bytes(b)) => a == b,
             (CypherValue::List(a), CypherValue::List(b)) => a == b,
             (CypherValue::Map(a), CypherValue::Map(b)) => a == b,
             (CypherValue::Node { id: a, .. }, CypherValue::Node { id: b, .. }) => a == b,
@@ -871,15 +940,20 @@ impl PartialEq for CypherValue {
             (
                 CypherValue::Vector {
                     coord: ca,
-                    dim: da,
-                    values: va,
+                    coords: va,
                 },
                 CypherValue::Vector {
                     coord: cb,
-                    dim: db,
-                    values: vb,
+                    coords: vb,
                 },
-            ) => ca == cb && da == db && va == vb,
+            ) => {
+                // The one vector-equality policy (ADR-0706): same kind,
+                // elementwise-exact numeric coordinates — the same rule
+                // the scalar arms apply and the core value's
+                // `eq_non_null` shares, so `vector([1], … FLOAT)` equals
+                // its integer spelling on both value types.
+                ca == cb && va.numeric_eq(vb)
+            }
             (
                 CypherValue::Path {
                     nodes: n1,
@@ -1225,65 +1299,69 @@ mod tests {
 
     #[test]
     fn test_float_display_infinity_and_nan() {
-        // CIP-55: the special float values render as `Inf`/`-Inf`/`NaN`,
-        // matching Neo4j's `RETURN Infinity` result rendering (as opposed
-        // to `toString()`, which spells them out as `'Infinity'`).
-        assert_eq!(format!("{}", CypherValue::Float(f64::INFINITY)), "Inf");
-        assert_eq!(format!("{}", CypherValue::Float(f64::NEG_INFINITY)), "-Inf");
+        // ADR-0858: non-finite floats render through `float_text` as
+        // `Infinity`/`-Infinity`/`NaN`, matching Neo4j and `toString()`.
+        assert_eq!(format!("{}", CypherValue::Float(f64::INFINITY)), "Infinity");
+        assert_eq!(
+            format!("{}", CypherValue::Float(f64::NEG_INFINITY)),
+            "-Infinity"
+        );
         assert_eq!(format!("{}", CypherValue::Float(f64::NAN)), "NaN");
         // Ordinary finite floats are unaffected.
         assert_eq!(format!("{}", CypherValue::Float(2.0)), "2.0");
         assert_eq!(format!("{}", CypherValue::Float(1.5)), "1.5");
+        assert_eq!(format!("{}", CypherValue::Float(0.0)), "0.0");
+        assert_eq!(format!("{}", CypherValue::Float(-0.0)), "-0.0");
     }
 
     // ---- CIP-200 VECTOR runtime value type ----
 
     #[test]
     fn test_vector_display() {
-        let v = CypherValue::Vector {
-            coord: VectorCoordKind::Int64,
-            dim: 3,
-            values: vec![
-                CypherValue::Int(1),
-                CypherValue::Int(2),
-                CypherValue::Int(3),
-            ],
-        };
-        assert_eq!(format!("{v}"), "vector([1, 2, 3], 3, INTEGER NOT NULL)");
+        let v = CypherValue::vector(
+            VectorCoordKind::Int64,
+            VectorCoords::from_int(vec![1i64, 2, 3]),
+        );
+        assert_eq!(format!("{v}"), "vector([1, 2, 3], 3, INTEGER64 NOT NULL)");
 
-        let float_v = CypherValue::Vector {
-            coord: VectorCoordKind::Float32,
-            dim: 2,
-            values: vec![CypherValue::Float(1.0), CypherValue::Float(2.5)],
-        };
+        let float_v = CypherValue::vector(
+            VectorCoordKind::Float32,
+            VectorCoords::from_f32(vec![1.0f32, 2.5]),
+        );
         assert_eq!(
             format!("{float_v}"),
             "vector([1.0, 2.5], 2, FLOAT32 NOT NULL)"
+        );
+
+        let f64_v = CypherValue::vector(
+            VectorCoordKind::Float64,
+            VectorCoords::from_f64(vec![1.0, 2.0]),
+        );
+        assert_eq!(
+            format!("{f64_v}"),
+            "vector([1.0, 2.0], 2, FLOAT64 NOT NULL)"
         );
     }
 
     #[test]
     fn test_vector_equality_compares_coord_dim_and_values() {
-        let a = CypherValue::Vector {
-            coord: VectorCoordKind::Int32,
-            dim: 2,
-            values: vec![CypherValue::Int(1), CypherValue::Int(2)],
-        };
+        let a = CypherValue::vector(
+            VectorCoordKind::Int32,
+            VectorCoords::from_int(vec![1i64, 2]),
+        );
         let same = a.clone();
         assert_eq!(a, same);
 
-        let different_coord = CypherValue::Vector {
-            coord: VectorCoordKind::Int64,
-            dim: 2,
-            values: vec![CypherValue::Int(1), CypherValue::Int(2)],
-        };
+        let different_coord = CypherValue::vector(
+            VectorCoordKind::Int64,
+            VectorCoords::from_int(vec![1i64, 2]),
+        );
         assert_ne!(a, different_coord);
 
-        let different_values = CypherValue::Vector {
-            coord: VectorCoordKind::Int32,
-            dim: 2,
-            values: vec![CypherValue::Int(2), CypherValue::Int(1)],
-        };
+        let different_values = CypherValue::vector(
+            VectorCoordKind::Int32,
+            VectorCoords::from_int(vec![2i64, 1]),
+        );
         assert_ne!(a, different_values);
 
         // A vector is never equal to a plain list, even with identical
@@ -1294,11 +1372,7 @@ mod tests {
 
     #[test]
     fn test_vector_type_name_and_ordering_is_unordered() {
-        let a = CypherValue::Vector {
-            coord: VectorCoordKind::Int32,
-            dim: 1,
-            values: vec![CypherValue::Int(1)],
-        };
+        let a = CypherValue::vector(VectorCoordKind::Int32, VectorCoords::from_int(vec![1i64]));
         let b = a.clone();
         assert_eq!(a.type_name(), "VECTOR");
         // `CypherValue::partial_cmp` deliberately has no Vector<->Vector
@@ -1309,32 +1383,9 @@ mod tests {
     }
 
     #[test]
-    fn test_vector_coord_kind_aliases_and_canonical_names() {
-        assert_eq!(
-            VectorCoordKind::from_alias("INT8"),
-            Some(VectorCoordKind::Int8)
-        );
-        assert_eq!(
-            VectorCoordKind::from_alias("INTEGER8"),
-            Some(VectorCoordKind::Int8)
-        );
-        assert_eq!(
-            VectorCoordKind::from_alias("SIGNED INTEGER"),
-            Some(VectorCoordKind::Int64)
-        );
-        assert_eq!(
-            VectorCoordKind::from_alias("FLOAT64"),
-            Some(VectorCoordKind::Float64)
-        );
-        assert_eq!(VectorCoordKind::from_alias("STRING"), None);
-
-        assert_eq!(VectorCoordKind::Int64.canonical_name(), "INTEGER");
-        assert_eq!(VectorCoordKind::Float64.canonical_name(), "FLOAT");
-        assert_eq!(VectorCoordKind::Float32.canonical_name(), "FLOAT32");
-
-        // Coordinate-type ordering rank (CIP-200 "Ordering of the Vector
-        // Type"): INTEGER8 < INTEGER16 < INTEGER32 < INTEGER64 < BFLOAT16
-        // < FLOAT16 < FLOAT32 < FLOAT64.
+    fn test_vector_coord_kind_order_rank() {
+        // Coordinate-type ordering rank: INTEGER8 < INTEGER16 < INTEGER32 <
+        // INTEGER64 < BFLOAT16 < FLOAT16 < FLOAT32 < FLOAT64.
         assert!(VectorCoordKind::Int8.order_rank() < VectorCoordKind::Int16.order_rank());
         assert!(VectorCoordKind::Int16.order_rank() < VectorCoordKind::Int32.order_rank());
         assert!(VectorCoordKind::Int32.order_rank() < VectorCoordKind::Int64.order_rank());

@@ -11,6 +11,9 @@ license.workspace = true
 # the FROM scratch runtime has no shell to run entrypoint.sh. The crate's
 # other historical binary (`relate-bolt`) is retired: `relate serve`
 # is the one product binary (LABS-381, ADR-0368).
+[lints]
+workspace = true
+
 [[bin]]
 name = "entrypoint"
 path = "src/bin/entrypoint/main.rs"
@@ -45,5 +48,6 @@ clap = { workspace = true }
 
 [dev-dependencies]
 relate-test-support = { workspace = true, features = ["bolt", "durability"] }
+kla = { workspace = true }
 rcgen = "0.14"
 tempfile = { workspace = true }

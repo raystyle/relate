@@ -1,20 +1,25 @@
 name: Publish registries
 
 # One publisher for every package registry (ADR-0560, ADR-0278), kept out
-# of release.yml so it can also run by hand: release.yml calls it after
-# the GitHub release exists; a manual dispatch re-publishes (or dry-runs)
-# any subset of registries against an existing tag.
+# of release.yml so it can also run by hand: a manual dispatch re-publishes
+# (or dry-runs) any subset of registries against an existing tag, and
+# release.yml chains it after the GitHub release exists for the legs whose
+# registries accept the chained OIDC identity — everything except PyPI,
+# whose Trusted Publishing does not support reusable workflows and
+# publishes inline in release.yml instead (ADR-0710).
 #
 # Artifacts always come from the GitHub release's assets — never from
 # workflow artifacts — so the chained run and a manual re-publish a week
 # later share one code path. Registries are append-only: a partial
-# publish (say, crate 9 of 17 hits index lag) is recovered by
+# publish (say, crate 9 of the closure hits index lag) is recovered by
 # re-dispatching with only that registry enabled; already-published
 # versions are skipped by the registry itself.
 #
 # Dry runs: pypi-target=testpypi exercises the OIDC trusted publisher end
 # to end; npm-dry-run and crates-io-dry-run validate packaging only (npm
-# and crates.io have no staging registry).
+# and crates.io have no staging registry); maven-dry-run runs the publish
+# profile's enforcer, packaging and GPG signing against main, stopping
+# short of the Central upload.
 on:
   workflow_call:
     inputs:
@@ -26,10 +31,15 @@ on:
         required: false
         type: boolean
         default: true
+      # Off by default on this path: PyPI's Trusted Publishing does not
+      # support reusable workflows, so a chained call's OIDC token names
+      # the caller (release.yml) and no PyPI registration can accept it.
+      # Release cuts publish PyPI inline (ADR-0710); this leg is the
+      # direct-dispatch recovery arm.
       pypi:
         required: false
         type: boolean
-        default: true
+        default: false
       crates-io:
         required: false
         type: boolean
@@ -46,10 +56,79 @@ on:
         required: false
         type: boolean
         default: false
+      chocolatey:
+        required: false
+        type: boolean
+        default: true
+      chocolatey-dry-run:
+        required: false
+        type: boolean
+        default: false
+      # Off by default on this path so the OIDC chain call above never
+      # deploys the jars a second time: the release publishes Maven from
+      # its own call (publish-maven-central), which sets the flag.
       maven:
         required: false
         type: boolean
         default: false
+      # Off by default on this path too, for a harder reason: the nuget.org
+      # policy names this workflow file, and a chained call's OIDC token
+      # names release.yml instead (the mismatch the PyPI leg documents
+      # above) — a chained NuGet publish fails the policy check. The NuGet
+      # leg is a direct dispatch (docs/PUBLISHING.md).
+      nuget:
+        required: false
+        type: boolean
+        default: false
+      # Validate the policy match without publishing: the job exchanges the
+      # OIDC token for a short-lived key and stops before the push.
+      nuget-dry-run:
+        required: false
+        type: boolean
+        default: false
+    # The Maven Central credentials are repository secrets (ADR-0630):
+    # a called workflow's `secrets` context carries only what its caller
+    # forwards — repository secrets included; the v1.2.0 cut's call
+    # forwarded nothing and the job imported an empty signing key (run
+    # 44705331863). The release's maven call therefore passes all four.
+    # Optional: the OIDC-only chain call runs no maven job and passes
+    # none. A direct dispatch ignores this block — its jobs read the
+    # repository secrets ambiently.
+    secrets:
+      MAVEN_GPG_KEY:
+        description: "base64-encoded GPG secret key that signs the jars"
+        required: false
+      MAVEN_GPG_PASSPHRASE:
+        description: "Passphrase of the signing key"
+        required: false
+      MAVEN_CENTRAL_USERNAME:
+        description: "Central Portal user-token username"
+        required: false
+      MAVEN_CENTRAL_TOKEN:
+        description: "Central Portal user-token password"
+        required: false
+      # The repository signing key for the APT and RPM channels — the
+      # public half is committed as distribution/repo-signing-key.asc, the
+      # private half only ever exists as this secret (ADR-0630; see
+      # RELEASING.md, "Repository signing key"). The apt/rpm publish lanes
+      # read it through their signing step; a direct dispatch reads the
+      # repository secret ambiently.
+      REPO_GPG_KEY:
+        description: "base64-encoded GPG secret key that signs the APT and RPM repository metadata"
+        required: false
+      # The Chocolatey community repository API key (ADR-0659); the push
+      # step warns and skips while it is unset, and fails closed once set.
+      CHOCOLATEY_API_KEY:
+        description: "API key that pushes the relate package to the Chocolatey community repository"
+        required: false
+      # The nuget.org profile name of the trusted-publishing policy's owner.
+      # A chained call forwards nothing and the NuGet leg does not run on
+      # that path (its policy names this workflow, not release.yml), so no
+      # caller passes it today; declaring it keeps the direct dispatch's
+      # requirement visible.
+      NUGET_USER:
+        description: "nuget.org profile name that owns the trusted-publishing policy"
+        required: false
   workflow_dispatch:
     inputs:
       tag:
@@ -67,10 +146,45 @@ on:
         type: boolean
         default: true
       crates-io:
-        description: "Publish the 17-crate facade closure"
+        description: "Publish the relate facade crate closure"
         required: false
         type: boolean
         default: true
+      maven:
+        description: "Publish the Java client jars to Maven Central"
+        required: false
+        type: boolean
+        default: true
+      maven-dry-run:
+        description: "mvn verify -Pcentral-publish against main: run the publish profile's enforcer, packaging and GPG signing without uploading"
+        required: false
+        type: boolean
+        default: false
+      # ADR-0828: the recovery arm ADR-0750's job comment promised — a tag
+      # whose jars are already on Central re-publishes only the AAR.
+      maven-aar-only:
+        description: "Publish only the Android AAR: build and sign the Java client (verify), skip the jars' Central deploy — the recovery for a tag that already carries its jars (run with maven=true; ADR-0828)"
+        required: false
+        type: boolean
+        default: false
+      repo-signing-dry-run:
+        description: "sign the fixture repository metadata with the REPO_GPG_KEY secret against main, proving the secret matches the committed public key without publishing"
+        required: false
+        type: boolean
+        default: false
+      # Off by default because only releases cut after the NuGet leg landed
+      # carry a Relate.Net package: a re-publish of an older tag would fail
+      # the asset download. Turn it on for a release cut with the leg.
+      nuget:
+        description: "Publish the .NET client's Relate.Net package to nuget.org"
+        required: false
+        type: boolean
+        default: false
+      nuget-dry-run:
+        description: "Exchange the OIDC token for a short-lived key (validates the nuget.org trusted-publishing policy) without pushing"
+        required: false
+        type: boolean
+        default: false
       pypi-target:
         description: "PyPI for a real publish, TestPyPI for an auth/packaging dry run"
         required: false
@@ -89,8 +203,13 @@ on:
         required: false
         type: boolean
         default: false
-      maven:
-        description: "Publish the Java client jars to Maven Central (dormant: default off)"
+      chocolatey:
+        description: "Pack, install-verify and push the Windows Chocolatey package"
+        required: false
+        type: boolean
+        default: true
+      chocolatey-dry-run:
+        description: "pack and install the package from a local source on Windows, then stop before the choco push"
         required: false
         type: boolean
         default: false
@@ -127,9 +246,10 @@ jobs:
 
       # Shape is not provenance: a write-access collaborator could push
       # their own vX.Y.Z tag with their own release assets and dispatch
-      # from main. release.yml only ever tags the version-bump commit on
-      # main, so the tag's commit must be an ancestor of origin/main.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # from main. release.yml only ever tags release commits (the Swift
+      # stamp commit, ADR-0572) on main, so the tag's commit must be an
+      # ancestor of origin/main.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -151,11 +271,15 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: echo "sha=$(git rev-parse "$TAG^{commit}")" >> "$GITHUB_OUTPUT"
 
-  # PyPI (ADR-0560): trusted publishing, id-token: write, no API token
-  # anywhere. The pending publisher for relate-db on PyPI — and on
-  # TestPyPI for dry runs — points at this workflow; docs/PUBLISHING.md
-  # is the runbook. Publishes the exact wheels and sdist attached to the
-  # release: five wheels plus one sdist.
+  # PyPI (ADR-0560, ADR-0710): trusted publishing, id-token: write, no
+  # API token anywhere. Direct dispatch only: the trusted publisher for
+  # relate-db on PyPI — and on TestPyPI for dry runs — points at this
+  # workflow, and a direct dispatch's OIDC token names it (the v1.3.0
+  # and v1.4.0 recoveries proved the arm). A chained call's token names
+  # release.yml instead, which PyPI structurally rejects — release cuts
+  # publish through release.yml's inline publish-pypi job. Publishes the
+  # exact wheels and sdist attached to the release: five wheels plus one
+  # sdist.
   pypi:
     name: Publish relate-db to PyPI
     needs: registry-owner
@@ -180,7 +304,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install --only-upgrade -y ca-certificates
           sudo update-ca-certificates --fresh
-          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
             echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
             exit 1
           fi
@@ -260,7 +390,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install --only-upgrade -y ca-certificates
           sudo update-ca-certificates --fresh
-          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
             echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
             exit 1
           fi
@@ -275,7 +411,7 @@ jobs:
       # by run 43020568298 re-failing on the pre-fix action). The
       # artifacts still come from the tag: the release's assets,
       # attestation-verified below.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
 
@@ -327,7 +463,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install --only-upgrade -y ca-certificates
           sudo update-ca-certificates --fresh
-          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
             echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
             exit 1
           fi
@@ -335,7 +477,7 @@ jobs:
 
       # Action from the dispatch ref like npm-platform-wasm above; the
       # artifacts still come from the tag's release assets.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
 
@@ -362,8 +504,77 @@ jobs:
           expected-count: 1
           dry-run: ${{ inputs.npm-dry-run }}
 
-  # crates.io (ADR-0560): the facade's 17-crate workspace closure, in
-  # topological dependency order, with a settle delay between crates
+  crates-io-order:
+    name: Compute crates.io publish order
+    needs: registry-owner
+    if: github.ref == 'refs/heads/main' && inputs.crates-io
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      crates: ${{ steps.order.outputs.crates }}
+    steps:
+      - name: Patch CVE-2026-111943 (eMudhra CA compromise)
+        run: |
+          sudo apt-get update
+          sudo apt-get install --only-upgrade -y ca-certificates
+          sudo update-ca-certificates --fresh
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
+            echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
+            exit 1
+          fi
+          dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Install stable cargo for metadata
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Resolve topological publish order
+        id: order
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+          SHA: ${{ needs.registry-owner.outputs.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --quiet origin "refs/tags/$TAG:refs/tags/$TAG"
+          if [ "$(git rev-parse "$TAG^{commit}")" != "$SHA" ]; then
+            echo "::error::tag $TAG moved since registry-owner resolved $SHA" >&2
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/tag-tree"
+          git archive "$SHA" | tar -x -C "$RUNNER_TEMP/tag-tree"
+          order=$(
+            rustup run stable cargo metadata --no-deps --format-version 1 \
+              --manifest-path "$RUNNER_TEMP/tag-tree/Cargo.toml" \
+              | python3 scripts/crates_publish_order.py --metadata -
+          )
+          mapfile -t crates <<< "$order"
+          if [ "${#crates[@]}" -eq 0 ] || [ -z "${crates[0]}" ]; then
+            echo "::error::crates_publish_order.py produced no crates" >&2
+            exit 1
+          fi
+          for c in "${crates[@]}"; do
+            if [[ ! "$c" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
+              echo "::error::invalid crate name in publish order: $c" >&2
+              exit 1
+            fi
+          done
+          echo "Publish order (${#crates[@]} crates): ${crates[*]}"
+          echo "crates=${crates[*]}" >> "$GITHUB_OUTPUT"
+
+  # crates.io (ADR-0560): the facade's workspace closure, in topological
+  # dependency order derived from `cargo metadata` in the unprivileged
+  # `crates-io-order` job above, with a settle delay between crates
   # because the registry index lags a fresh publish. Trusted publishing
   # (OIDC) once each crate exists; the one-time manual bootstrap (token
   # publishes, then per-crate trusted-publisher setup) is the runbook in
@@ -374,7 +585,7 @@ jobs:
   # the trusted-publishing token exchange.
   crates-io:
     name: Publish the facade closure to crates.io
-    needs: registry-owner
+    needs: [registry-owner, crates-io-order]
     # Main-only like every publish job (see pypi). Publishes the tag's
     # source closure via OIDC trusted publishing: it fails closed at
     # authentication until every crate's trusted publisher is configured
@@ -397,14 +608,21 @@ jobs:
           sudo apt-get update
           sudo apt-get install --only-upgrade -y ca-certificates
           sudo update-ca-certificates --fresh
-          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
             echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
             exit 1
           fi
           dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
 
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ needs.registry-owner.outputs.sha }}
 
       - name: Install stable cargo for publishing
@@ -426,6 +644,7 @@ jobs:
           # Empty when the auth step was skipped; exported below only
           # when set, so a dry run behaves exactly as before.
           CRATES_IO_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
+          CRATES_LIST: ${{ needs.crates-io-order.outputs.crates }}
         run: |
           set -euo pipefail
           if [ -n "$CRATES_IO_TOKEN" ]; then
@@ -434,23 +653,37 @@ jobs:
             echo "::error::crates-io-auth produced no token and this is not a dry run" >&2
             exit 1
           fi
-          crates=(
-            relate-model relate-names relate-splitter relate-core
-            relate-parser relate-catalog relate-error relate-ir
-            relate-markdown relate-ontology relate-front relate-planner
-            relate-engine-api relate-executor relate-storage
-            relate-write-local relate
-          )
+          read -r -a crates <<< "$CRATES_LIST"
+          if [ "${#crates[@]}" -eq 0 ]; then
+            echo "::error::crates-io-order produced no crates" >&2
+            exit 1
+          fi
+          for c in "${crates[@]}"; do
+            if [[ ! "$c" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
+              echo "::error::invalid crate name in publish order: $c" >&2
+              exit 1
+            fi
+          done
+          echo "Publish order (${#crates[@]} crates): ${crates[*]}"
           args=()
           if [ "$DRY_RUN" = "true" ]; then
             args+=(--dry-run)
           fi
+          # A crate's dependency, published seconds earlier, can stay
+          # missing from the index for minutes (v1.7.0: relate-splitter
+          # failed three attempts, about 90 s, on the just-published
+          # relate-names; the crate then waited for a manual re-dispatch).
+          # Ten attempts at 30 s ride out a stalled index for about five
+          # minutes. The registry token lives 30 minutes and a clean loop
+          # takes about 13, so one stalled crate fits; a longer stall
+          # fails the step and the re-dispatch finishes the loop.
+          max_attempts=10
           for c in "${crates[@]}"; do
             # A re-dispatch after an interrupted run must be able to
             # finish the loop: a crate whose version already landed in
             # the earlier attempt is done, not a failure — skip it
             # instead of burning the retries and exiting.
-            for attempt in 1 2 3; do
+            for attempt in $(seq 1 "$max_attempts"); do
               if out=$(rustup run stable cargo publish -p "$c" "${args[@]}" 2>&1); then
                 printf '%s\n' "$out"
                 break
@@ -459,9 +692,9 @@ jobs:
                 echo "$c: version already on the registry — skipping"
                 break
               fi
-              if [ "$attempt" = 3 ]; then
+              if [ "$attempt" = "$max_attempts" ]; then
                 printf '%s\n' "$out" >&2
-                echo "cargo publish -p $c failed after 3 attempts" >&2
+                echo "cargo publish -p $c failed after $max_attempts attempts" >&2
                 exit 1
               fi
               printf '%s\n' "$out" | tail -5 >&2
@@ -471,17 +704,157 @@ jobs:
             sleep 30
           done
 
-  # Maven Central (dormant). Off unless the dispatch opts in (maven=true,
-  # the input's default on both trigger paths); until then this job is
-  # skipped and the jars land only on the GitHub release. Unlike the OIDC
-  # registries above, Maven Central publishes with static credentials —
-  # the secrets below are available to manual dispatches; a chained
-  # release call would additionally need the caller to pass them. The
-  # pom's `central-publish` profile does the real work (sources,
-  # javadoc, GPG, upload with autoPublish=false); see
+  # NuGet (ADR-0652). Trusted publishing: the job's OIDC token is exchanged
+  # for a short-lived API key — no stored credential exists. The nuget.org
+  # policy (owner `relate`, repository relatedb/relate, workflow
+  # publish-registries.yml, environment `release`, glob Relate.Net) is
+  # registered per docs/PUBLISHING.md; the environment field is what makes
+  # a token minted outside `release` unusable. Direct dispatch only: a
+  # chained call's OIDC token names release.yml, which this policy does not
+  # name, so the exchange fails closed. The release's own publish-nuget job
+  # (ADR-0785) publishes from a cut under a second policy naming release.yml;
+  # this job stays the direct-dispatch recovery and backfill arm.
+  nuget:
+    name: Publish Relate.Net to NuGet
+    needs: registry-owner
+    # Main-only like every publish job (see pypi).
+    if: github.ref == 'refs/heads/main' && inputs.nuget
+    runs-on: ubuntu-latest
+    # Publishes run in the `release` environment: its deployment branch
+    # rule (main only) stops a write-access collaborator from publishing
+    # with the registry's trust from a dispatched branch. No required
+    # reviewers. The policy's environment field is the registry-side half
+    # of the same binding.
+    environment: release
+    permissions:
+      id-token: write
+      contents: read
+      attestations: read
+    steps:
+      - name: Patch CVE-2026-111943 (eMudhra CA compromise)
+        run: |
+          sudo apt-get update
+          sudo apt-get install --only-upgrade -y ca-certificates
+          sudo update-ca-certificates --fresh
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
+            echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
+            exit 1
+          fi
+          dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
+
+      # dotnet nuget push is the whole toolchain here; the package is built
+      # and checked by the release's dotnet-nupkg job.
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Download the release's NuGet package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern 'Relate.Net.*.nupkg' --pattern 'Relate.Net.*.snupkg' \
+            --dir dist --clobber
+
+      - name: Check the package set
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          packages=(dist/*.nupkg)
+          symbols=(dist/*.snupkg)
+          if [ "${#packages[@]}" -ne 1 ] || [ "${#symbols[@]}" -ne 1 ]; then
+            echo "expected one .nupkg and one .snupkg, found ${#packages[@]} and ${#symbols[@]}" >&2
+            exit 1
+          fi
+          # The published version must be the release: a package named for a
+          # stale csproj version would publish a version no one asked for.
+          expected="Relate.Net.${TAG#v}.nupkg"
+          if [ "${packages[0]}" != "dist/$expected" ]; then
+            echo "expected dist/$expected, found ${packages[0]}" >&2
+            exit 1
+          fi
+
+      # Count is not provenance: verify both files against the release run's
+      # build attestation, so bytes attached to the release after the fact
+      # cannot ride the trusted publisher.
+      - name: Verify build provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in dist/*.nupkg dist/*.snupkg; do
+            gh attestation verify "$f" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-ref refs/heads/main
+          done
+
+      # The exchange itself: nuget.org validates this run's OIDC token
+      # against the trusted-publishing policy and returns a one-hour key.
+      # It is the step that fails when the policy, the workflow file, or the
+      # environment do not match, so nuget-dry-run stops right after it.
+      - name: NuGet login (OIDC → short-lived API key)
+        id: login
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1
+        with:
+          user: ${{ secrets.NUGET_USER }}
+
+      - name: Publish to NuGet
+        if: ${{ !inputs.nuget-dry-run }}
+        shell: bash
+        env:
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          packages=(dist/*.nupkg)
+          symbols=(dist/*.snupkg)
+          # `dotnet nuget push` of a .nupkg also pushes its sibling .snupkg
+          # unless told not to; --no-symbols keeps the two pushes explicit,
+          # so the symbols package goes up exactly once (a second push is a
+          # 409 while the first is pending validation, ADR-0785).
+          dotnet nuget push "${packages[0]}" --api-key "$NUGET_API_KEY" \
+            --no-symbols --source https://api.nuget.org/v3/index.json
+          dotnet nuget push "${symbols[0]}" --api-key "$NUGET_API_KEY" \
+            --source https://api.nuget.org/v3/index.json
+
+      - name: Dry run
+        if: ${{ inputs.nuget-dry-run }}
+        run: 'echo "nuget-dry-run: the OIDC exchange succeeded; nothing was pushed"'
+
+  # Maven Central. On for direct dispatches (maven=true, the dispatch
+  # input's default) and for the release's `registries` call (which sets
+  # the flag), off on release.yml's OIDC chain call — so a release with
+  # `registries` on deploys the jars exactly once. Unlike the OIDC
+  # registries, Central never checks the run's identity: the static
+  # token does, so no registry-side registration precedes the chain. The
+  # four credentials are repository secrets (ADR-0630) — ambient on a
+  # dispatch, forwarded by the release's call on the chained path: a
+  # called workflow sees only caller-passed secrets, repository ones
+  # included — the v1.2.0 lesson (run 44705331863). This job's own
+  # `environment: release` binding stays for its main-only branch
+  # policy. The pom's `central-publish`
+  # profile does the real work (sources, javadoc, GPG, upload) and
+  # publishes the deployment once Central validates it (autoPublish=true,
+  # ADR-0630) — a failed validation fails this job; see
   # clients/java/README.md, "Publishing to Maven Central".
+  #
+  # maven-dry-run rehearses the profile without uploading: the checkout
+  # is main rather than the tag, so the run validates the config the next
+  # release will carry — the profile is otherwise never exercised, and a
+  # broken one is discovered at release time (a `requireProperty` rule
+  # enforcer 3.7.0 no longer accepts reached the v1.1.0 publish this way).
   maven-central:
-    name: Publish the Java client to Maven Central (dormant)
+    name: Publish the Java client to Maven Central
     needs: registry-owner
     if: github.ref == 'refs/heads/main' && inputs.maven
     runs-on: ubuntu-latest
@@ -495,7 +868,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install --only-upgrade -y ca-certificates
           sudo update-ca-certificates --fresh
-          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
             echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
             exit 1
           fi
@@ -505,12 +884,31 @@ jobs:
       # release shipped. In release.yml this job consumed the ffi job's
       # workflow artifacts; a separate workflow run cannot see those, so
       # the natives come from the release's own assets — the same five
-      # FFI archives the release attached.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # FFI archives the release attached. A dry run takes main instead:
+      # it validates the config the next release will carry, and nothing
+      # is signed into a registry, so the tag's tree is not the subject.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.registry-owner.outputs.sha }}
+          ref: ${{ inputs.maven-dry-run && 'main' || needs.registry-owner.outputs.sha }}
 
-      - uses: actions/setup-java@v5
+      # ADR-0828: the project follows the tag (ADR-0704's guarantee — the
+      # published version is the tag's pom), the publisher follows the
+      # dispatch: a sparse checkout of scripts/ from the dispatching
+      # commit, overlaid onto the tag tree, so a publisher bug fixed on
+      # main reaches the re-publish of an older tag whose own tree froze
+      # it (the v1.6.0 AAR recovery dispatched against a tag carrying the
+      # unfixed android-aar.sh and could not have succeeded either way).
+      # On the dry-run path the checkout above is already main, so the
+      # overlay is a no-op.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts
+          path: dispatch-scripts
+      - name: Overlay the dispatching commit's publisher scripts
+        run: cp -R dispatch-scripts/scripts/. scripts/
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "17"
@@ -534,7 +932,7 @@ jobs:
             --source-ref refs/heads/main
           done
 
-      - name: Stage natives, import the signing key, deploy
+      - name: Stage natives, import the signing key, run the publish profile
         env:
           MAVEN_GPG_KEY: ${{ secrets.MAVEN_GPG_KEY }}
           MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
@@ -556,7 +954,8 @@ jobs:
             test -s "natives/$key/$lib"
           done
           # The Central Portal credentials ride a settings.xml server entry
-          # (the pom's publishingServerId is `central`); the GPG key is
+          # (the pom's publishingServerId is `central`); Maven reads the
+          # environment through ${env.NAME}, not a bare ${NAME}. The GPG key is
           # imported into the runner's keyring for maven-gpg-plugin.
           mkdir -p ~/.m2
           cat > ~/.m2/settings.xml <<SETTINGS
@@ -564,12 +963,218 @@ jobs:
             <servers>
               <server>
                 <id>central</id>
-                <username>\${MAVEN_CENTRAL_USERNAME}</username>
-                <password>\${MAVEN_CENTRAL_TOKEN}</password>
+                <username>\${env.MAVEN_CENTRAL_USERNAME}</username>
+                <password>\${env.MAVEN_CENTRAL_TOKEN}</password>
               </server>
             </servers>
           </settings>
           SETTINGS
+          # Fail loud before the GPG import when the credentials never
+          # arrived: on a chained call the release must forward the four
+          # repository secrets (publish-maven-central in release.yml,
+          # ADR-0630); on a dispatch they are repository secrets read
+          # ambiently. The v1.2.0 chained run died at the cryptic
+          # `gpg: no valid OpenPGP data found` instead (run 44705331863).
+          if [ -z "${MAVEN_GPG_KEY}" ] || [ -z "${MAVEN_CENTRAL_TOKEN}" ] \
+            || [ -z "${MAVEN_CENTRAL_USERNAME}" ] \
+            || [ -z "${MAVEN_GPG_PASSPHRASE}" ]; then
+            echo "::error::the Maven Central credentials are empty — store the four MAVEN_* repository secrets (docs/PUBLISHING.md, Maven Central; ADR-0630)" >&2
+            exit 1
+          fi
           echo "$MAVEN_GPG_KEY" | base64 --decode | gpg --batch --import
-          mvn -B -f clients/java/pom.xml deploy -Pcentral-publish \
-            -Drelate.natives.dir="$PWD/natives"
+          # The Central upload binds to `deploy`; `verify` stops after the
+          # GPG signature, so a dry run exercises the profile end to end
+          # without reaching the registry. ADR-0828: the AAR-only arm
+          # shares the verify goal set — the classes, sources and javadoc
+          # the AAR assembles from are built and signed, the jars'
+          # deployment is not re-attempted for a version Central already
+          # carries (a duplicate deploy fails the Portal's validation
+          # after minting a dead deployment, ADR-0704's debris class).
+          if [ "${{ inputs.maven-dry-run }}" = "true" ] \
+            || [ "${{ inputs.maven-aar-only }}" = "true" ]; then
+            mvn -B -f clients/java/pom.xml verify -Pcentral-publish \
+              -Drelate.natives.dir="$PWD/natives"
+          else
+            mvn -B -f clients/java/pom.xml deploy -Pcentral-publish \
+              -Drelate.natives.dir="$PWD/natives"
+          fi
+
+      # ADR-0750: the Android archive publishes beside the jars, from the
+      # same release assets (the two Android FFI archives were downloaded
+      # and attestation-verified with the rest). The classes, sources and
+      # javadoc are the Java jars' own build output from the step above.
+      # Order matters on a re-run: the jars are already on Central by now,
+      # so recover an AAR-only failure with a `maven-aar-only=true`
+      # dispatch (ADR-0828) — this step publishes the AAR for real on
+      # every non-dry path.
+      - name: Assemble and publish the Android archive
+        env:
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_TOKEN: ${{ secrets.MAVEN_CENTRAL_TOKEN }}
+        run: |
+          set -euo pipefail
+          for pair in "aarch64-linux-android:arm64-v8a" "x86_64-linux-android:x86_64"; do
+            triple="${pair%%:*}"; abi="${pair##*:}"
+            mkdir -p "android-natives/$abi"
+            tar xzf "ffi/relate-ffi-$triple.tar.gz" -C "android-natives/$abi"
+          done
+          bash scripts/android-aar.sh assemble --natives android-natives --out android-aar
+          if [ "${{ inputs.maven-dry-run }}" = "true" ]; then
+            bash scripts/android-aar.sh publish --out android-aar --dry-run
+          else
+            bash scripts/android-aar.sh publish --out android-aar
+          fi
+
+  # A rehearsal for the APT/RPM signing lanes before they exist as
+  # publish jobs: nothing is signed into a registry, so the tag's tree is
+  # not the subject — the dry run takes main, like the maven dry run, and
+  # proves the one thing that cannot be proven anywhere else: the
+  # REPO_GPG_KEY secret holds the private half of the committed public
+  # key (the v1.2.0 maven cut imported an empty key instead and died at
+  # the cryptic `gpg: no valid OpenPGP data found`, ADR-0630).
+  repo-signing-dry-run:
+    name: Prove the REPO_GPG_KEY secret against the committed public key
+    needs: registry-owner
+    # Main-only like every secret-using publish job: the dry run still reads
+    # REPO_GPG_KEY, so it declares the same ref gate and environment binding.
+    if: github.ref == 'refs/heads/main' && inputs.repo-signing-dry-run
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - name: Patch CVE-2026-111943 (eMudhra CA compromise)
+        run: |
+          sudo apt-get update
+          sudo apt-get install --only-upgrade -y ca-certificates
+          sudo update-ca-certificates --fresh
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
+            echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
+            exit 1
+          fi
+          dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: main
+
+      # The signing step the APT and RPM lanes will run: the secret key,
+      # the committed fingerprint and the committed public key must agree
+      # before any metadata is signed. The fixture Release is the same
+      # bytes the scripts/tests suite signs and verifies offline.
+      - name: Sign the fixture repository metadata with the repository signing key
+        env:
+          REPO_GPG_KEY: ${{ secrets.REPO_GPG_KEY }}
+        run: |
+          set -euo pipefail
+          scripts/sign-repo-metadata.sh \
+            scripts/tests/fixtures/repo-signing/Release \
+            "$RUNNER_TEMP/Release.gpg"
+
+  # Chocolatey (ADR-0659): the Windows CLI as a Chocolatey package. The
+  # package is one template (distribution/chocolatey) with no baked
+  # checksum — its install script verifies the release's SSHSIG-signed
+  # SHA256SUMS and gates the download on that entry, and refuses a binary
+  # not signed by the pinned Authenticode certificate — so the same nuspec
+  # serves every version. The job packs it from the dispatched tree (the
+  # machinery, not the frozen tag: see the npm job's checkout note), installs
+  # the packed package from a local source on Windows and asserts the
+  # installed binary reports the release version; only then does the push
+  # run. The push reads CHOCOLATEY_API_KEY, and a dry run stops before it.
+  chocolatey:
+    name: Pack, install and push the Chocolatey package
+    needs: registry-owner
+    # Main-only like every publish job (see pypi). A dry run is a publish
+    # job too: it packs and installs the same package, and only the push
+    # is skipped.
+    if: github.ref == 'refs/heads/main' && inputs.chocolatey
+    runs-on: windows-latest
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+
+      # The package version is the release tag without its `v` — the only
+      # input the template needs; the install script derives the release
+      # URL from it, so a mismatch would fetch the wrong release. The
+      # Authenticode signer thumbprint the install refuses anything else
+      # against is the same variable the release's windows-sign action pins
+      # (ADR-0594): the pack step writes it into the package's tools so a
+      # package packed without it never installs.
+      - name: Pack the package at the release version
+        shell: pwsh
+        env:
+          TAG: ${{ inputs.tag }}
+          WINDOWS_SIGN_CERT_FINGERPRINT: ${{ vars.WINDOWS_SIGN_CERT_FINGERPRINT }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:TAG -match '^v(\d+\.\d+\.\d+)$') { $version = $Matches[1] }
+          else { throw "tag '$env:TAG' is not vX.Y.Z" }
+          if (-not $env:WINDOWS_SIGN_CERT_FINGERPRINT) {
+            throw 'WINDOWS_SIGN_CERT_FINGERPRINT is not set; the Chocolatey package pins the Authenticode signer thumbprint (ADR-0594)'
+          }
+          $nupkg = "dist/relate.$version.nupkg"
+          # GITHUB_ENV writes apply to later steps, so they carry what the
+          # install and push steps need.
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "NUPKG=$nupkg" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Set-Content -LiteralPath distribution/chocolatey/tools/signer-thumbprint.txt -Value $env:WINDOWS_SIGN_CERT_FINGERPRINT -NoNewline -Encoding ascii
+          choco pack distribution/chocolatey/relate.nuspec --version $version --output-directory dist
+          if ($LASTEXITCODE -ne 0) { throw 'choco pack failed' }
+          if (-not (Test-Path -LiteralPath $nupkg)) { throw "$nupkg was not packed" }
+
+      # The install the acceptance names: the nupkg from a local source
+      # (never a public feed), so the package's own install path runs — the
+      # manifest fetch, the sha256 gate, the provenance marker and the
+      # shim — and the resulting `relate --version` must report the release
+      # version.
+      - name: Install the packed package from a local source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          choco install relate --source (Join-Path $PWD 'dist') --version $env:VERSION -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw 'choco install failed' }
+          $shim = Join-Path $env:ChocolateyInstall 'bin\relate.exe'
+          $resolved = (Get-Command relate -CommandType Application | Select-Object -First 1).Path
+          if ($resolved -ne $shim) { throw "relate resolves to '$resolved', not the Chocolatey shim $shim" }
+          $printed = relate --version | Out-String
+          if ($LASTEXITCODE -ne 0 -or -not $printed.Contains("v$env:VERSION")) { throw "--version: $printed" }
+          # Install provenance (ADR-0659): the marker sits beside the real
+          # binary, not the shim, so `relate upgrade` defers to choco.
+          $markerPath = Join-Path $env:ChocolateyInstall 'lib\relate\tools\.relate-package-managed'
+          if (-not (Test-Path -LiteralPath $markerPath)) { throw "no provenance marker at $markerPath" }
+          $marker = Get-Content -LiteralPath $markerPath -Raw | ConvertFrom-Json
+          if ($marker.manager -ne 'chocolatey' -or -not $marker.upgrade) { throw "provenance marker: $marker" }
+
+      - name: Dry run — stop before the push
+        if: inputs.chocolatey-dry-run
+        shell: pwsh
+        run: |
+          Write-Host "dry run: packed and installed $env:NUPKG; stopping before choco push"
+
+      # Skip-open, then fail closed (the windows-sign precedent): while the
+      # API key secret is unset the push warns and stands down, and a push
+      # that does run must succeed.
+      - name: Push to the Chocolatey community repository
+        if: ${{ !inputs.chocolatey-dry-run }}
+        shell: pwsh
+        env:
+          CHOCOLATEY_API_KEY: ${{ secrets.CHOCOLATEY_API_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:CHOCOLATEY_API_KEY) {
+            Write-Host '::warning::CHOCOLATEY_API_KEY is not set - skipping the Chocolatey push (ADR-0659).'
+            exit 0
+          }
+          choco push $env:NUPKG --source https://push.chocolatey.org/ --api-key $env:CHOCOLATEY_API_KEY
+          if ($LASTEXITCODE -ne 0) { throw 'choco push failed' }

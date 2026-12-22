@@ -1,0 +1,42 @@
+schema: https://neo4j.com/docs/ontology-graph-spec/2.0.0/schema.json
+version: "1"
+id: dotenv-codeowners
+nodes:
+  setting:
+    labels: {identifier: Setting}
+    properties:
+      name: {type: STRING}
+      value: {type: STRING}
+  rule:
+    labels: {identifier: OwnerRule}
+    properties:
+      pattern: {type: STRING}
+      owners: {type: STRING}
+extensions:
+  data_source_tables:
+    env:
+      source: local
+      columns: [{name: name}, {name: value}]
+      custom:
+        relate: {files: .env, format: lines, template: "{name}={value}", skip: "#*"}
+    owners:
+      source: local
+      columns: [{name: pattern}, {name: owners}]
+      custom:
+        relate: {files: CODEOWNERS, format: lines, template: "{pattern} {owners}", skip: "#*"}
+  data_source_mappings:
+    repo:
+      - type: NODE
+        node: setting
+        table: env
+        identifying_properties: [name]
+        properties:
+          name: {column: name}
+          value: {column: value}
+      - type: NODE
+        node: rule
+        table: owners
+        identifying_properties: [pattern]
+        properties:
+          pattern: {column: pattern}
+          owners: {column: owners}

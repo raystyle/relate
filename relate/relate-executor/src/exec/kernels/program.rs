@@ -1,36 +1,45 @@
-//! The contracted kernels' predicate programs (ADR-0473): the closed
+//! The contracted kernels' predicate programs (ADR-0473, ADR-0720): the closed
 //! vocabulary a node's admission check compiles to, and the monomorphic
 //! dispatch that keeps every per-candidate check a static, inlined call —
 //! never a per-row `dyn Fn`.
 //!
-//! One program is a pattern's static label conjunction plus **at most one**
-//! property predicate (`<var>.<key> <op> <row-invariant bound>` or
-//! `<var>.<key> IS [NOT] NULL`). A second predicate on the same variable, or
-//! any conjunct shape outside the vocabulary (functions over the row, `OR`,
-//! `NOT`, property maps, comparisons of two properties), declines the whole
-//! clause — the per-row walker keeps it, answers identical (the differential
-//! tests pin that). The one-predicate bound is what keeps the monomorphic
-//! table closed: three program kinds, three instantiations of every kernel
-//! loop, no filter-axis template grid (ADR-0473's rejection).
+//! One program is a pattern's static label conjunction plus:
+//! - zero property predicates (`Prog::Bare`),
+//! - a single `<var>.<key> <op> <row-invariant bound>` (`Prog::Cmp`) or
+//!   `<var>.<key> IS [NOT] NULL` (`Prog::Null`) kept on the zero-overhead
+//!   fast path, or
+//! - any multi-predicate conjunction, multi-entry property map, two-property
+//!   comparison on the same node, or boolean `AND`/`OR`/`NOT` expression over
+//!   the node's own properties compiled to flat stack bytecode
+//!   (`Prog::Bytecode`, ADR-0720).
 //!
-//! The bound is evaluated **lazily, once per stage**: a stage with no
-//! candidates never evaluates it, which is the per-row path's behavior (an
+//! Any conjunct shape outside that single-node vocabulary (functions over the
+//! row, multi-variable predicates, non-row-invariant bounds) declines the
+//! whole clause — the per-row walker keeps it, answers identical (the
+//! differential tests pin that).
+//!
+//! Bounds are evaluated **lazily, once per stage**: a stage with no
+//! candidates never evaluates them, which is the per-row path's behavior (an
 //! empty candidate set never reaches `residual_ok`). Error parity otherwise
 //! follows the scan-filter chain's stated caveat (`exec/batch.rs`): rows
 //! kept and dropped are identical, but a pathological `WHERE` whose
 //! conjuncts error on disjoint candidate subsets can surface a different
 //! conjunct's message than the walk order would.
 
+use std::collections::BTreeMap;
+
 use relate_core::{NodeId, Result, Value};
-use relate_ir::{var_prop_named, BinaryOp, Expr, NodePattern, UnaryOp};
-use relate_names::{NamedToken, SmallName, Token};
+use relate_ir::{
+    is_pred_op, pattern_prop_key, var_prop_named, BinaryOp, Expr, LabelScanShape, NodePattern,
+    UnaryOp,
+};
+use relate_names::{NamedToken, PropKeyId, SmallName};
 
 use crate::ctx::ExecCtx;
-use crate::eval::{binary_pure, eval, expr_vars, is_nondeterministic, orient};
+use crate::eval::bytecode::{NodeBytecode, PreparedBytecode};
+use crate::eval::ValueScope;
+use crate::eval::{binary_pure, eval, orient, predicate_value_holds};
 use crate::overlay::ExecGraph;
-use crate::row::Row;
-
-use super::super::agg_fold::is_pred_op;
 
 /// One node's compiled property predicate: the bound stays an expression
 /// until the stage prepares it (the lazy, once-per-stage evaluation).
@@ -43,13 +52,20 @@ pub(crate) enum Prog {
     /// evaluator, three-valued logic included (a null operand makes the
     /// comparison null, and a `WHERE` keeps only `true`).
     Cmp {
-        key: NamedToken,
+        key: NamedToken<PropKeyId>,
         op: BinaryOp,
         bound: Expr,
     },
     /// `<var>.<key> IS [NOT] NULL` — answered from the property read
     /// alone; nothing can error.
-    Null { key: NamedToken, is_null: bool },
+    Null {
+        key: NamedToken<PropKeyId>,
+        is_null: bool,
+    },
+    /// Multi-predicate, multi-entry property map, or boolean `OR`/`NOT`
+    /// expression over the node's own properties, compiled to flat stack
+    /// bytecode (ADR-0720).
+    Bytecode(NodeBytecode),
 }
 
 /// One pattern node plus its compiled program: what a kernel stage admits
@@ -57,6 +73,7 @@ pub(crate) enum Prog {
 pub(crate) struct NodeTarget<'a> {
     pub(crate) pattern: &'a NodePattern,
     pub(crate) prog: Prog,
+    pub(crate) bytecode: Option<NodeBytecode>,
 }
 
 impl NodeTarget<'_> {
@@ -72,65 +89,161 @@ impl NodeTarget<'_> {
     }
 }
 
-/// The interned form of a pattern's static label conjunction, resolved
-/// once per stage ([`NodePred::prepare`]): one interner lookup per label,
-/// never per candidate (ADR-0473 — the per-candidate string interning was
-/// the measured gap between the first kernel cut and the speed-of-light
-/// kernels). A label nothing in the committed store ever carried has no
-/// id — no committed node can carry it either, so its check fails without
-/// a store read; a write scratch's overlay is the exception (write-path
-/// labels stay strings there, interned only at commit), and its nodes
-/// answer through the string arm instead.
+#[inline]
+fn node_has_resolved(
+    graph: &ExecGraph<'_>,
+    node: NodeId,
+    label: &SmallName,
+    id: Option<relate_names::LabelId>,
+) -> bool {
+    match id {
+        Some(id) => matches!(
+            label.with_str(|text| graph.node_has_label_id(node, id, text)),
+            Some(true)
+        ),
+        // A label the base interner never recorded can still ride a write
+        // scratch: write-path labels stay strings in the overlay, interned
+        // only at commit. Without a scratch nothing can carry an uninterned
+        // label, so the check fails without a store read.
+        None => label.with_str(|text| graph.node_has_uninterned_label(node, text)) == Some(true),
+    }
+}
+
+/// The interned form of a pattern's static label requirement (conjunction,
+/// disjunction, or conjunction-plus-disjunction), resolved once per stage
+/// ([`NodePred::prepare`]): one interner lookup per label, never per
+/// candidate (ADR-0473).
 pub(crate) struct InternedLabels<'a> {
-    labels: &'a [(SmallName, Token)],
-    ids: Vec<Option<u32>>,
+    required: Vec<(&'a SmallName, Option<relate_names::LabelId>)>,
+    any_of: Vec<(&'a SmallName, Option<relate_names::LabelId>)>,
 }
 
 impl InternedLabels<'_> {
-    /// Read the ids the planner resolved onto `pattern` (ADR-0541); an
-    /// unresolved plan falls back to the interner lookup, a label the plan
-    /// saw as never interned has no id.
-    fn resolve<'a>(ctx: ExecCtx<'_>, pattern: &'a NodePattern) -> InternedLabels<'a> {
-        InternedLabels {
-            labels: &pattern.labels,
-            ids: pattern
-                .labels
-                .iter()
-                .map(|(label, token)| {
-                    token.id_or_else(|| {
-                        label.with_str(|text| ctx.graph.base().interned_label_id(text))
+    /// Resolve `pattern`'s static label requirement once against the store
+    /// interner (preferring planner-resolved tokens when present,
+    /// ADR-0541), declining — `None` — the shapes whose retained list
+    /// is not the requirement: a mixed expression's positive base
+    /// (`Superset`) or a keyless shape (`All`). Interning a base as
+    /// `required` would make `admits` over-answer (the base's
+    /// superset, the expression's residual never applied), so the
+    /// refusal is the one precondition every caller shares for free:
+    /// the gates upstream keep those shapes from the fast paths —
+    /// `compile_node` and the cross-slot endpoints through
+    /// `plain_pattern`'s `scan_answers_exactly`, the WCOJ plan
+    /// through `has_static_labels`, the shortest-route prepare through
+    /// its own resolve-or-fallback — and a caller reading `None`
+    /// declines its fast path rather than answering a superset.
+    pub(crate) fn resolve<'a>(
+        ctx: ExecCtx<'_>,
+        pattern: &'a NodePattern,
+    ) -> Option<InternedLabels<'a>> {
+        let intern = |label: &'a SmallName| {
+            (
+                label,
+                label.with_str(|text| ctx.graph.base().interned_label_id(text)),
+            )
+        };
+        match pattern.label_scan() {
+            // The keyed exact arm: the retained list is the whole
+            // requirement, interned as the exact required set.
+            LabelScanShape::Exact => Some(InternedLabels {
+                required: pattern
+                    .labels
+                    .iter()
+                    .map(|(label, token)| {
+                        let id = token.id_or_else(|| {
+                            label.with_str(|text| ctx.graph.base().interned_label_id(text))
+                        });
+                        (label, id)
                     })
-                })
-                .collect(),
+                    .collect(),
+                any_of: Vec::new(),
+            }),
+            LabelScanShape::Disjunction(arms) => Some(InternedLabels {
+                required: arms.base().iter().copied().map(intern).collect(),
+                any_of: arms.disjuncts().iter().copied().map(intern).collect(),
+            }),
+            LabelScanShape::Superset | LabelScanShape::All => None,
         }
     }
 
-    /// The static label conjunction and visibility check — `node_ok`'s two
-    /// label arms for an unbound variable: every pattern label present
-    /// (`None` for an invisible node fails exactly like an absent label),
-    /// and a pattern with no labels at all checking bare visibility.
-    fn admits(&self, graph: &ExecGraph<'_>, node: NodeId) -> bool {
-        if self.labels.is_empty() {
+    /// Whether this filter requires no static labels.
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.required.is_empty() && self.any_of.is_empty()
+    }
+
+    /// Resolve a pattern whose servability an upstream gate has already
+    /// proven, surfacing a decline as the one internal error spelling
+    /// the shared precondition: every caller's builder gates its
+    /// pattern through `scan_answers_exactly` upstream (`compile_node` for a
+    /// `NodeTarget`, `plain_pattern` for a cross-slot endpoint), so a
+    /// `None` reaching here is a regression in that gate, never a
+    /// silent superset — the prepared forms call this instead of
+    /// re-spelling the gate message at each resolve.
+    pub(crate) fn resolve_servable<'a>(
+        ctx: ExecCtx<'_>,
+        pattern: &'a NodePattern,
+    ) -> Result<InternedLabels<'a>> {
+        Self::resolve(ctx, pattern).ok_or_else(|| {
+            relate_core::Error::internal(
+                "the pattern must pass the scan_answers_exactly gate its builder enforces upstream",
+            )
+        })
+    }
+
+    /// Check `node` visibility and static label requirement (all `required`
+    /// labels present, plus at least one `any_of` label when non-empty).
+    #[inline]
+    pub(crate) fn admits(&self, graph: &ExecGraph<'_>, node: NodeId) -> bool {
+        if self.required.is_empty() && self.any_of.is_empty() {
             return graph.node_exists(node);
         }
-        self.labels
+        self.required
             .iter()
-            .zip(&self.ids)
-            .all(|((label, _), id)| match id {
-                Some(id) => matches!(
-                    label.with_str(|text| graph.node_has_label_id(node, *id, text)),
-                    Some(true)
-                ),
-                // A label the base interner never recorded can still ride
-                // a write scratch: write-path labels stay strings in the
-                // overlay, interned only at commit, so the string arm of
-                // `node_has_label` serves them. Without a scratch nothing
-                // can carry an uninterned label, so the check fails
-                // without a store read.
-                None => {
-                    label.with_str(|text| graph.node_has_uninterned_label(node, text)) == Some(true)
-                }
-            })
+            .all(|&(label, id)| node_has_resolved(graph, node, label, id))
+            && (self.any_of.is_empty()
+                || self
+                    .any_of
+                    .iter()
+                    .any(|&(label, id)| node_has_resolved(graph, node, label, id)))
+    }
+
+    /// Check `node` visibility and static label requirement under an
+    /// already-held [`crate::graph::NodeReadGuard`] (valid only when the graph
+    /// has no pending overlay writes).
+    #[inline]
+    pub(crate) fn admits_with_guard(
+        &self,
+        nodes: &crate::graph::NodeReadGuard<'_>,
+        ts: u64,
+        node: NodeId,
+    ) -> bool {
+        let Some(req) = crate::graph::LabelRequest::resolve(&self.required, &self.any_of) else {
+            return false;
+        };
+        nodes.admits_labels_at(node, ts, req)
+    }
+
+    /// Filter a bounded batch of `nodes` in place, taking a single `nodes`
+    /// read guard when `graph` has no uncommitted overlay writes.
+    pub(crate) fn filter_batch(
+        &self,
+        graph: &ExecGraph<'_>,
+        nodes: &[NodeId],
+        mask: &mut crate::eval::bytecode::SelectionMask,
+    ) {
+        if graph.has_no_pending_writes() {
+            let ts = graph.snapshot_ts();
+            let req = crate::graph::LabelRequest::resolve(&self.required, &self.any_of);
+            graph.base().filter_nodes_by_labels_at(nodes, ts, req, mask);
+            return;
+        }
+        for (i, &node) in nodes.iter().enumerate() {
+            if mask.is_set(i) && !self.admits(graph, node) {
+                mask.clear(i);
+            }
+        }
     }
 }
 
@@ -158,45 +271,12 @@ pub(crate) trait NodePred: Copy {
     /// [`NodePred::admits`]'s lazy path (and once per run).
     fn prepare(&self, ctx: ExecCtx<'_>) -> Result<Self::Prepared>;
 
-    /// Whether `node` admits.
-    fn admits(
-        &self,
-        prepared: &mut Option<Self::Prepared>,
-        ctx: ExecCtx<'_>,
-        node: NodeId,
-    ) -> Result<bool>;
-}
+    /// Whether `node` admits, over the prepared facts alone.
+    fn check(&self, prepared: &mut Self::Prepared, ctx: ExecCtx<'_>, node: NodeId) -> Result<bool>;
 
-/// Labels only.
-#[derive(Clone, Copy)]
-pub(crate) struct LabelsOnly<'a> {
-    pattern: &'a NodePattern,
-}
-
-/// Labels plus one property comparison.
-#[derive(Clone, Copy)]
-pub(crate) struct PropCmp<'a> {
-    pattern: &'a NodePattern,
-    key: &'a NamedToken,
-    op: BinaryOp,
-    bound: &'a Expr,
-}
-
-/// Labels plus one null check.
-#[derive(Clone, Copy)]
-pub(crate) struct PropNull<'a> {
-    pattern: &'a NodePattern,
-    key: &'a NamedToken,
-    is_null: bool,
-}
-
-impl<'a> NodePred for LabelsOnly<'a> {
-    type Prepared = InternedLabels<'a>;
-
-    fn prepare(&self, ctx: ExecCtx<'_>) -> Result<Self::Prepared> {
-        Ok(InternedLabels::resolve(ctx, self.pattern))
-    }
-
+    /// Whether `node` admits: the prepared slot filled at the first
+    /// candidate that reaches the check — the lazy once-per-stage
+    /// evaluation, spelled here once so no impl carries the preamble.
     fn admits(
         &self,
         prepared: &mut Option<Self::Prepared>,
@@ -206,28 +286,46 @@ impl<'a> NodePred for LabelsOnly<'a> {
         if prepared.is_none() {
             *prepared = Some(self.prepare(ctx)?);
         }
-        let prepared = prepared.as_ref().expect("prepared before the label check");
-        Ok(prepared.admits(ctx.graph, node))
+        self.check(
+            prepared.as_mut().expect("prepared before the check"),
+            ctx,
+            node,
+        )
     }
 }
 
-/// The prepared comparison: the bound's value, evaluated once per run,
-/// plus the interned labels (checked before the comparison) — and the
-/// check itself, over the prepared facts alone.
-pub(crate) struct CmpPrepared<'a> {
+/// A property-only check run after [`InternedLabels::admits`] has cleared the
+/// node's static label conjunction.
+pub(crate) trait PropCheck {
+    fn check_props(&mut self, ctx: ExecCtx<'_>, node: NodeId) -> Result<bool>;
+}
+
+/// Shared label-gated wrapper for every property-bearing prepared predicate:
+/// checks the interned label conjunction once before delegating to the
+/// property check, so no prepared variant duplicates the label guard.
+pub(crate) struct PreparedPred<'a, C> {
     labels: InternedLabels<'a>,
-    key: &'a NamedToken,
+    check: C,
+}
+
+impl<C: PropCheck> PreparedPred<'_, C> {
+    fn admits(&mut self, ctx: ExecCtx<'_>, node: NodeId) -> Result<bool> {
+        if !self.labels.admits(ctx.graph, node) {
+            return Ok(false);
+        }
+        self.check.check_props(ctx, node)
+    }
+}
+
+/// The prepared comparison check: the bound's value, evaluated once per run.
+pub(crate) struct CmpCheck<'a> {
+    key: &'a NamedToken<PropKeyId>,
     op: BinaryOp,
     value: Value,
 }
 
-impl CmpPrepared<'_> {
-    /// The comparison check: the label conjunction first, then the
-    /// canonical property read against the once-evaluated bound.
-    fn admits(&self, ctx: ExecCtx<'_>, node: NodeId) -> Result<bool> {
-        if !self.labels.admits(ctx.graph, node) {
-            return Ok(false);
-        }
+impl PropCheck for CmpCheck<'_> {
+    fn check_props(&mut self, ctx: ExecCtx<'_>, node: NodeId) -> Result<bool> {
         // A null bound makes every comparison null, and a `WHERE` drops
         // null — the shortcut is `binary`'s own null arm, without paying
         // the property read.
@@ -243,86 +341,26 @@ impl CmpPrepared<'_> {
         if have.is_null() {
             return Ok(false);
         }
-        Ok(binary_pure(self.op, have, self.value.clone())?.truthy() == Some(true))
+        // The kernel holds the statement's view, so its comparison
+        // carries the bare cancel handle — the one regex poll (ADR-0763)
+        // reaches this contracted program like every other `=~` entry.
+        predicate_value_holds(&binary_pure(
+            ctx.graph.cancel_token(),
+            self.op,
+            have,
+            self.value.clone(),
+        )?)
     }
 }
 
-impl<'a> NodePred for PropCmp<'a> {
-    type Prepared = CmpPrepared<'a>;
-
-    fn prepare(&self, ctx: ExecCtx<'_>) -> Result<Self::Prepared> {
-        // The bound is variable-free by the decoder, so the empty row it
-        // cannot read is inert — the same evaluation the per-row path
-        // makes against each matched row, minus the row it never reads.
-        let value = eval(
-            ctx.graph,
-            &Row::new(),
-            self.bound,
-            ctx.params,
-            ctx.cypher_version,
-        )?;
-        Ok(CmpPrepared {
-            labels: InternedLabels::resolve(ctx, self.pattern),
-            key: self.key,
-            op: self.op,
-            value,
-        })
-    }
-
-    fn admits(
-        &self,
-        prepared: &mut Option<Self::Prepared>,
-        ctx: ExecCtx<'_>,
-        node: NodeId,
-    ) -> Result<bool> {
-        if prepared.is_none() {
-            *prepared = Some(self.prepare(ctx)?);
-        }
-        let prepared = prepared.as_ref().expect("prepared before the comparison");
-        prepared.admits(ctx, node)
-    }
-}
-
-impl<'a> NodePred for PropNull<'a> {
-    type Prepared = PreparedNull<'a>;
-
-    fn prepare(&self, ctx: ExecCtx<'_>) -> Result<Self::Prepared> {
-        Ok(PreparedNull {
-            labels: InternedLabels::resolve(ctx, self.pattern),
-            key: self.key,
-            is_null: self.is_null,
-        })
-    }
-
-    fn admits(
-        &self,
-        prepared: &mut Option<Self::Prepared>,
-        ctx: ExecCtx<'_>,
-        node: NodeId,
-    ) -> Result<bool> {
-        if prepared.is_none() {
-            *prepared = Some(self.prepare(ctx)?);
-        }
-        let prepared = prepared.as_ref().expect("prepared before the null check");
-        prepared.admits(ctx, node)
-    }
-}
-
-/// The prepared null check: the interned labels plus the key and the
-/// written polarity — the check itself reads only the property.
-pub(crate) struct PreparedNull<'a> {
-    labels: InternedLabels<'a>,
-    key: &'a NamedToken,
+/// The prepared null check: the property key and written polarity.
+pub(crate) struct NullCheck<'a> {
+    key: &'a NamedToken<PropKeyId>,
     is_null: bool,
 }
 
-impl PreparedNull<'_> {
-    /// The null check: the label conjunction first, then the property
-    /// read's presence compared to the written polarity.
-    fn admits(&self, ctx: ExecCtx<'_>, node: NodeId) -> Result<bool> {
-        if !self.labels.admits(ctx.graph, node) {
-            return Ok(false);
-        }
+impl PropCheck for NullCheck<'_> {
+    fn check_props(&mut self, ctx: ExecCtx<'_>, node: NodeId) -> Result<bool> {
         let is_null = ctx
             .graph
             .node_prop_resolved(node, self.key)
@@ -331,87 +369,143 @@ impl PreparedNull<'_> {
     }
 }
 
-/// The monomorphic admission of one [`NodeTarget`] — the one runtime
-/// dispatch per stage: the caller passes it to its kernel loop, after
-/// which every per-candidate check inside the loop is
-/// [`NodePred::admits`], statically dispatched and inlined. The three
-/// arms are the whole vocabulary; a program outside them is
-/// unconstructible (the decoder declines before a stage exists).
-#[derive(Clone, Copy)]
-pub(crate) enum Admission<'a> {
-    Bare(LabelsOnly<'a>),
-    Cmp(PropCmp<'a>),
-    Null(PropNull<'a>),
-}
-
-/// The [`Admission`] wrapper's prepared form — the small enum that folds
-/// the three kinds' prepared forms into one, so a kernel loop holds one
-/// `Option<AdmissionPrepared>` beside one `Admission` and never
-/// re-dispatches per candidate.
-pub(crate) enum AdmissionPrepared<'a> {
-    Bare(InternedLabels<'a>),
-    Cmp(CmpPrepared<'a>),
-    Null(PreparedNull<'a>),
-}
-
-impl AdmissionPrepared<'_> {
-    /// The prepared form's check — the variant's own, over its prepared
-    /// facts.
-    fn admits(&self, ctx: ExecCtx<'_>, node: NodeId) -> Result<bool> {
-        match self {
-            AdmissionPrepared::Bare(labels) => Ok(labels.admits(ctx.graph, node)),
-            AdmissionPrepared::Cmp(prepared) => prepared.admits(ctx, node),
-            AdmissionPrepared::Null(prepared) => prepared.admits(ctx, node),
-        }
+impl PropCheck for PreparedBytecode<'_> {
+    fn check_props(&mut self, ctx: ExecCtx<'_>, node: NodeId) -> Result<bool> {
+        self.admits(ctx, node)
     }
 }
 
-impl<'a> NodePred for Admission<'a> {
+/// The compiled program's prepared form — the small enum holding the stage's
+/// resolved facts (interned labels and any evaluated bound or bytecode
+/// stack), with per-candidate check inlined via the `NodePred::check`
+/// impl over it.
+pub(crate) enum AdmissionPrepared<'a> {
+    Bare(InternedLabels<'a>),
+    Cmp(PreparedPred<'a, CmpCheck<'a>>),
+    Null(PreparedPred<'a, NullCheck<'a>>),
+    Bytecode(PreparedPred<'a, PreparedBytecode<'a>>),
+}
+
+impl<'a> NodePred for &'a NodeTarget<'a> {
     type Prepared = AdmissionPrepared<'a>;
 
     fn prepare(&self, ctx: ExecCtx<'_>) -> Result<Self::Prepared> {
-        Ok(match self {
-            Admission::Bare(pred) => AdmissionPrepared::Bare(pred.prepare(ctx)?),
-            Admission::Cmp(pred) => AdmissionPrepared::Cmp(pred.prepare(ctx)?),
-            Admission::Null(pred) => AdmissionPrepared::Null(pred.prepare(ctx)?),
+        let labels = InternedLabels::resolve_servable(ctx, self.pattern)?;
+        Ok(match &self.prog {
+            Prog::Bare => AdmissionPrepared::Bare(labels),
+            Prog::Cmp { key, op, bound } => {
+                let seed = ctx.scope_seed();
+                let value = eval(ctx.graph, seed, bound, ctx.params)?;
+                AdmissionPrepared::Cmp(PreparedPred {
+                    labels,
+                    check: CmpCheck {
+                        key,
+                        op: *op,
+                        value,
+                    },
+                })
+            }
+            Prog::Null { key, is_null } => AdmissionPrepared::Null(PreparedPred {
+                labels,
+                check: NullCheck {
+                    key,
+                    is_null: *is_null,
+                },
+            }),
+            Prog::Bytecode(code) => AdmissionPrepared::Bytecode(PreparedPred {
+                labels,
+                check: code.prepare(ctx)?,
+            }),
         })
     }
 
-    fn admits(
-        &self,
-        prepared: &mut Option<Self::Prepared>,
-        ctx: ExecCtx<'_>,
-        node: NodeId,
-    ) -> Result<bool> {
-        if prepared.is_none() {
-            *prepared = Some(self.prepare(ctx)?);
+    /// The prepared form's check — the variant's own, over its prepared
+    /// facts, one operation and one name at the boundary that performs
+    /// it.
+    fn check(&self, prepared: &mut Self::Prepared, ctx: ExecCtx<'_>, node: NodeId) -> Result<bool> {
+        match prepared {
+            AdmissionPrepared::Bare(labels) => Ok(labels.admits(ctx.graph, node)),
+            AdmissionPrepared::Cmp(prepared) => prepared.admits(ctx, node),
+            AdmissionPrepared::Null(prepared) => prepared.admits(ctx, node),
+            AdmissionPrepared::Bytecode(prepared) => prepared.admits(ctx, node),
         }
-        let prepared = prepared
-            .as_ref()
-            .expect("the wrapper prepares before the check");
-        prepared.admits(ctx, node)
     }
 }
 
-impl<'a> Admission<'a> {
-    /// The dispatched admission of `target`'s compiled program.
-    pub(crate) fn of(target: &'a NodeTarget<'a>) -> Admission<'a> {
-        let pattern = target.pattern;
-        match &target.prog {
-            Prog::Bare => Admission::Bare(LabelsOnly { pattern }),
-            Prog::Cmp { key, op, bound } => Admission::Cmp(PropCmp {
-                pattern,
-                key,
-                op: *op,
-                bound,
-            }),
-            Prog::Null { key, is_null } => Admission::Null(PropNull {
-                pattern,
-                key,
-                is_null: *is_null,
-            }),
-        }
+/// One node's compiled admission (ADR-0473 + ADR-0720): zero or one simple
+/// predicate compiles to `Prog::Bare` / `Prog::Cmp` / `Prog::Null` for zero
+/// overhead; multi-predicate conjunctions, multi-entry property maps, or
+/// boolean `OR`/`NOT` expressions compile to `Prog::Bytecode(NodeBytecode)`.
+///
+/// An inline element `WHERE` or dynamic label expression declines here —
+/// `NodeTarget` reads neither, so riding one would silently drop the check.
+/// Every kernel family (chains, hub-stars, and the frontier boundary matcher)
+/// compiles node targets through this one function.
+pub(crate) fn compile_node_in_scope<'a>(
+    pattern: &'a NodePattern,
+    grouped: &BTreeMap<SmallName, Vec<&Expr>>,
+    scope: ValueScope<'_>,
+) -> Option<NodeTarget<'a>> {
+    if pattern.where_clause.is_some() || !pattern.scan_answers_exactly() {
+        return None;
     }
+    let conjuncts = pattern
+        .variable
+        .as_ref()
+        .and_then(|var| grouped.get(var))
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let map_entries: Vec<(NamedToken<PropKeyId>, &Expr)> = match &pattern.properties {
+        None => Vec::new(),
+        Some(Expr::Map(entries)) => {
+            let mut out = Vec::with_capacity(entries.len());
+            for (key, value) in entries {
+                if !scope.bound_invariant(value) {
+                    return None;
+                }
+                out.push((pattern_prop_key(&pattern.prop_keys, key), value));
+            }
+            out
+        }
+        Some(_) => return None,
+    };
+    let prog = match (map_entries.as_slice(), conjuncts) {
+        ([], []) => Prog::Bare,
+        ([(key, value)], []) => Prog::Cmp {
+            key: key.clone(),
+            op: BinaryOp::Eq,
+            bound: (*value).clone(),
+        },
+        ([], [only]) => {
+            if let Some((_, prog)) = decode_conjunct_in_scope(only, scope) {
+                prog
+            } else {
+                Prog::Bytecode(NodeBytecode::compile_entries_and_exprs_in_scope(
+                    pattern.variable.as_ref(),
+                    std::iter::empty(),
+                    std::iter::once(*only),
+                    scope,
+                )?)
+            }
+        }
+        _ => Prog::Bytecode(NodeBytecode::compile_entries_and_exprs_in_scope(
+            pattern.variable.as_ref(),
+            map_entries,
+            conjuncts.iter().copied(),
+            scope,
+        )?),
+    };
+    let bytecode = match &prog {
+        Prog::Bare => None,
+        Prog::Bytecode(code) => Some(code.clone()),
+        Prog::Cmp { key, op, bound } => Some(NodeBytecode::from_cmp(key.clone(), *op, bound)?),
+        Prog::Null { key, is_null } => Some(NodeBytecode::from_null(key.clone(), *is_null)?),
+    };
+    Some(NodeTarget {
+        pattern,
+        prog,
+        bytecode,
+    })
 }
 
 /// Decode one flattened `WHERE` conjunct into the kernels' vocabulary:
@@ -423,10 +517,18 @@ impl<'a> Admission<'a> {
 /// row-invariant bound: the mirror policy is the shared `orient`
 /// (a property on the right of a symmetric comparison flips the operator;
 /// a property on the right of an operand-asymmetric one — `IN`, the string
-/// predicates — declines), and the bound's row-invariance, determinism,
-/// and scope-freedom are proven here once. The scan-filter chain's gate
-/// (`exec/batch.rs`) reads the same proof for its own bounds.
-pub(crate) fn decode_conjunct(expr: &Expr) -> Option<(String, Prog)> {
+/// predicates — declines), and the admission is proven here once, in both
+/// arms — the comparison's bound through [`ValueScope::admits_bound`]
+/// (invariant over the scope's constants, and the conjunct's own
+/// variable not a VALUE binding), the null check's variable through
+/// [`ValueScope::binds`] alone (it has no bound of its own) — a VALUE
+/// binding is a value, not a store node, so no kernel can read its
+/// property. The scan-filter chain's gate (`exec/batch.rs`) reads the
+/// same proof for its own bounds.
+pub(crate) fn decode_conjunct_in_scope(
+    expr: &Expr,
+    scope: ValueScope<'_>,
+) -> Option<(String, Prog)> {
     match expr {
         Expr::Unary { op, expr } => {
             let is_null = match op {
@@ -435,11 +537,14 @@ pub(crate) fn decode_conjunct(expr: &Expr) -> Option<(String, Prog)> {
                 _ => return None,
             };
             let (var, key) = var_prop_named(expr)?;
+            if scope.binds(var) {
+                return None;
+            }
             Some((var.to_string(), Prog::Null { key, is_null }))
         }
         Expr::Binary { op, left, right } if is_pred_op(*op) => {
             let ((var, key), other, op) = orient(var_prop_named, left, right, *op)?;
-            if !bound_is_row_invariant(other) {
+            if !scope.admits_bound(other, var) {
                 return None;
             }
             Some((
@@ -455,21 +560,6 @@ pub(crate) fn decode_conjunct(expr: &Expr) -> Option<(String, Prog)> {
     }
 }
 
-/// Whether the bound expression may evaluate once per clause instead of
-/// per row: no variables at all (so no row can change it), no
-/// nondeterministic call (`rand()` may differ per row), and no
-/// scope-bearing variant (a subquery hides its internals from the walk).
-pub(crate) fn bound_is_row_invariant(bound: &Expr) -> bool {
-    let mut named = std::collections::HashSet::new();
-    expr_vars(bound, &mut named);
-    named.is_empty()
-        && !bound.any(&mut |expr| {
-            matches!(expr, Expr::Function { name, .. }
-                if name.with_str(is_nondeterministic))
-                || expr.is_scope_bearing()
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use relate_front::parse_and_lower;
@@ -481,19 +571,26 @@ mod tests {
     fn where_conjuncts(cypher: &str) -> Vec<Expr> {
         let query = parse_and_lower(cypher).unwrap();
         let plan = relate_planner::plan(query, &mut |_| false).unwrap();
-        match &plan.parts[0][0] {
-            Clause::Match {
+        // The first `MATCH`: a statement-volatile bound plans a hoisted
+        // `WITH` ahead of it (ADR-0851), so the clause is not always first.
+        let clause = plan.parts[0]
+            .clauses
+            .iter()
+            .find(|clause| matches!(clause, Clause::Match { .. }));
+        match clause {
+            Some(Clause::Match {
                 where_clause: Some(w),
                 ..
-            } => crate::exec::pushdown::flatten_and_owned(w),
+            }) => crate::exec::pushdown::flatten_and_owned(w),
             other => panic!("not a MATCH with WHERE: {other:?}"),
         }
     }
 
     fn decoded(cypher: &str) -> Vec<Option<(String, Prog)>> {
+        let none = ValueScope::none();
         where_conjuncts(cypher)
             .iter()
-            .map(decode_conjunct)
+            .map(|conjunct| decode_conjunct_in_scope(conjunct, none))
             .collect()
     }
 
@@ -545,6 +642,8 @@ mod tests {
             "MATCH (n) WHERE size(n.k) > 3 RETURN n",
             "MATCH (n) WHERE n.k > 1 OR n.j < 2 RETURN n",
             "MATCH (n) WHERE NOT n.k > 1 RETURN n",
+            // the volatile bound plans as a hoisted row variable (ADR-0851),
+            // which the scope-free decode does not admit
             "MATCH (n) WHERE n.k > toInteger(rand()) RETURN n",
             "MATCH (n) WHERE [1] IN n.k RETURN n",
         ];
@@ -564,7 +663,7 @@ mod tests {
         assert!(is_bare(&Prog::Bare));
         // Prog is Clone (the matcher stores it beside its pattern).
         let prog = Prog::Cmp {
-            key: ("k".into(), Token::Unresolved),
+            key: ("k".into(), relate_names::Token::Unresolved),
             op: BinaryOp::Eq,
             bound: Expr::Int(1),
         };

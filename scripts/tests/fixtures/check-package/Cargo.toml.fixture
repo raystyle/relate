@@ -1,0 +1,7 @@
+[package]
+name = "relate-core"
+version = "0.0.0"
+edition = "2021"
+description = "Fixture crate for the check-package seeded-failure test"
+license = "Apache-2.0"
+include = ["src/**", "data.txt", "Cargo.toml"]

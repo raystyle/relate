@@ -1,9 +1,10 @@
 //! SumAcc / agg_eval tests (F-1-19: the test module outgrew the
 //! implementation file).
 
-use super::aggregate::desugar_star_keys;
+use super::aggregate::desugar_star_keys_over;
+use super::kernels::with_kernels_disabled;
 use super::test_support::{
-    agg_eval_rows, agg_fn, duration, group_with_vals, group_with_xs, percentile_fn,
+    agg_eval_rows, agg_fn, duration, exec_cypher, group_with_vals, group_with_xs, percentile_fn,
 };
 use crate::graph::Graph;
 use crate::overlay::ExecGraph;
@@ -12,17 +13,17 @@ use crate::test_support::ints;
 use relate_core::{Error, Value};
 use relate_ir::Expr;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 /// The fallible form of [`run`]: the agg_eval error propagates so tests
 /// can assert it.
-fn run_result(group: &[Row], expr: &Expr) -> relate_core::Result<Value> {
+pub(super) fn run_result(group: &[Row], expr: &Expr) -> relate_core::Result<Value> {
     let g = Graph::default();
     let graph = ExecGraph::read(&g);
-    agg_eval_rows(&graph, group, expr, &BTreeMap::new(), None)
+    agg_eval_rows(&graph, group, expr, &BTreeMap::new())
 }
 
-fn run(group: &[Row], expr: &Expr) -> Value {
+pub(super) fn run(group: &[Row], expr: &Expr) -> Value {
     run_result(group, expr).unwrap()
 }
 
@@ -114,75 +115,6 @@ fn sum_promotes_integer_overflow_to_float() {
         run(&group_with_xs(&[MAX, 0]), &agg_fn("sum")),
         Value::Int(MAX)
     );
-}
-
-/// avg() is a running mean, not a divided sum: an overflowing `f64` sum
-/// would turn two max-double values into infinity, and a wrapped i64 sum
-/// would turn the large-integer cases negative (`Avg.feature` "avg() over
-/// large floats" / "avg() over integers whose sum exceeds the long range").
-#[test]
-fn avg_does_not_overflow_through_an_accumulated_sum() {
-    const DBL_MAX: f64 = f64::MAX;
-    let floats: [(&[f64], f64); 4] = [
-        (&[DBL_MAX, DBL_MAX], DBL_MAX),
-        (&[-DBL_MAX, -DBL_MAX], -DBL_MAX),
-        (&[DBL_MAX, -DBL_MAX], 0.0),
-        (&[DBL_MAX, 1.0], 8.988465674311579e307),
-    ];
-    for (values, expected) in floats {
-        let group = group_with_vals(&values.iter().map(|v| Value::Float(*v)).collect::<Vec<_>>());
-        assert_eq!(
-            run(&group, &agg_fn("avg")),
-            Value::Float(expected),
-            "avg({values:?})"
-        );
-    }
-    const MAX: i64 = i64::MAX;
-    const MIN: i64 = i64::MIN;
-    let ints_cases: [(&[i64], f64); 5] = [
-        (&[MAX, MAX], 9.223372036854776e18),
-        (&[MAX, MAX, MAX], 9.223372036854776e18),
-        (&[MAX, 1], 4.611686018427388e18),
-        (&[MIN, MIN], -9.223372036854776e18),
-        (&[MIN, -1], -4.611686018427388e18),
-    ];
-    for (values, expected) in ints_cases {
-        assert_eq!(
-            run(&group_with_xs(values), &agg_fn("avg")),
-            Value::Float(expected),
-            "avg({values:?})"
-        );
-    }
-    // Once the sum is not finite, the overflow-safe mean takes over:
-    // `mean - mean/n + value/n` never forms `value - mean`, so the
-    // opposite-sign step cannot overflow it.
-    let group = group_with_vals(&[
-        Value::Float(1e308),
-        Value::Float(1e308),
-        Value::Float(-1e308),
-    ]);
-    assert_eq!(
-        run(&group, &agg_fn("avg")),
-        Value::Float(3.333333333333334e307)
-    );
-    // Inputs that are already infinite or NaN keep the divided-sum answer:
-    // the running mean goes NaN on `Infinity - Infinity`, while the pinned
-    // result is the sum's own infinity.
-    for (values, expected) in [
-        (vec![f64::NEG_INFINITY, 1.0], f64::NEG_INFINITY),
-        (vec![f64::INFINITY, 1.0], f64::INFINITY),
-        (vec![f64::INFINITY, f64::NEG_INFINITY], f64::NAN),
-        (vec![f64::NAN], f64::NAN),
-    ] {
-        let group = group_with_vals(&values.iter().map(|v| Value::Float(*v)).collect::<Vec<_>>());
-        let Value::Float(actual) = run(&group, &agg_fn("avg")) else {
-            panic!("avg over {values:?} is not a float");
-        };
-        assert!(
-            actual == expected || (actual.is_nan() && expected.is_nan()),
-            "avg({values:?}) = {actual}, expected {expected}"
-        );
-    }
 }
 
 #[test]
@@ -295,127 +227,6 @@ fn stdev_and_percentiles_reject_non_numeric_operands() {
     );
 }
 
-/// The percentile argument's two failures are distinct: a non-numeric value
-/// is the wrong-type class, a number outside [0, 1] the `NumberOutOfRange`
-/// kind on the run-time `ArgumentValue` variant.
-#[test]
-fn percentile_argument_splits_wrong_type_from_out_of_range() {
-    let group = group_with_vals(&[Value::Int(1), Value::Int(2)]);
-    let non_numeric = Expr::Function {
-        name: "percentileCont".into(),
-        distinct: false,
-        args: vec![Expr::Variable("x".into()), Expr::String("0.5".into())],
-    };
-    let error = run_result(&group, &non_numeric).unwrap_err();
-    assert!(
-        matches!(&error, Error::InvalidArgumentType(detail) if detail == "percentile must be a number"),
-        "{error}"
-    );
-    let error = run_result(&group, &percentile_fn("percentileCont", 2.0)).unwrap_err();
-    assert!(matches!(&error, Error::ArgumentValue { .. }), "{error}");
-    assert_eq!(
-        error.to_string(),
-        "semantic error: NumberOutOfRange: percentile"
-    );
-}
-
-/// LABS-709: an empty group has no percentile to report — and no row for the
-/// second argument to be evaluated against. The `AggScope` seed policy
-/// (`group.first().or(import)`) never fabricates a row, so the percentile
-/// evaluation does not either.
-#[test]
-fn percentile_over_an_empty_group_is_null() {
-    for name in ["percentileCont", "percentileDisc"] {
-        assert_eq!(run(&[], &percentile_fn(name, 0.5)), Value::Null, "{name}");
-    }
-}
-
-/// LABS-709: the percentile sample sorts with the engine's total order
-/// (`f64::total_cmp`), which places NaN after every number — a defined
-/// rule, never `partial_cmp(...).unwrap_or(Equal)`'s fabricated position.
-/// With NaN sorted last, the p=0.5 position reads the middle value.
-#[test]
-fn percentile_samples_sort_nan_by_total_order() {
-    let group = group_with_vals(&[Value::Float(f64::NAN), Value::Float(1.0), Value::Float(3.0)]);
-    for name in ["percentileCont", "percentileDisc"] {
-        assert_eq!(
-            run(&group, &percentile_fn(name, 0.5)),
-            Value::Float(3.0),
-            "{name}"
-        );
-    }
-}
-
-/// LABS-709: percentile position 0 is the first sample value for both
-/// kinds. The discrete rank arithmetic is total (`saturating_sub`), so
-/// `p == 0.0` cannot wrap `(len * p).ceil() as usize - 1` to the last
-/// element in a release build.
-#[test]
-fn percentile_zero_is_the_first_sample_value() {
-    for name in ["percentileCont", "percentileDisc"] {
-        assert_eq!(
-            run(&group_with_xs(&[3, 1, 2]), &percentile_fn(name, 0.0)),
-            Value::Float(1.0),
-            "{name}"
-        );
-    }
-}
-
-/// LABS-709: the single-sample percentile returns the sample itself, which
-/// is load-bearing for ±Infinity — the general interpolation multiplies the
-/// one value by 0.0, and `inf * 0.0` is NaN, so the degenerate-weight branch
-/// is what keeps `percentileCont([inf], 0.5)` infinite rather than NaN.
-#[test]
-fn percentile_single_infinite_sample_stays_infinite() {
-    for sample in [f64::INFINITY, f64::NEG_INFINITY] {
-        assert_eq!(
-            run(
-                &group_with_vals(&[Value::Float(sample)]),
-                &percentile_fn("percentileCont", 0.5)
-            ),
-            Value::Float(sample),
-            "single sample {sample}"
-        );
-    }
-}
-
-/// rust-review (Medium): a zero interpolation weight must never turn an
-/// infinite endpoint into NaN. A percentile position landing exactly on a
-/// sample (`f == 0.0`) has one weight of 1.0 and the other of 0.0, so the
-/// endpoint must be selected, not multiplied in — both endpoints are
-/// pinned, and a mid-interval weight keeps an infinite endpoint infinite.
-#[test]
-fn percentile_interpolation_keeps_infinite_endpoints_infinite() {
-    let group = group_with_vals(&[
-        Value::Float(1.0),
-        Value::Float(2.0),
-        Value::Float(f64::NEG_INFINITY),
-        Value::Float(f64::INFINITY),
-    ]);
-    // p == 0.0 selects the first sample: weight 1.0, the second weight 0.0.
-    assert_eq!(
-        run(&group, &percentile_fn("percentileCont", 0.0)),
-        Value::Float(f64::NEG_INFINITY),
-        "p == 0.0"
-    );
-    // p == 1.0 selects the last sample: weight 0.0, the last weight 1.0.
-    assert_eq!(
-        run(&group, &percentile_fn("percentileCont", 1.0)),
-        Value::Float(f64::INFINITY),
-        "p == 1.0"
-    );
-    // A non-degenerate weight (0 < f < 1) over an infinite endpoint already
-    // stays infinite; pinned so the short-circuit cannot narrow that.
-    assert_eq!(
-        run(
-            &group_with_vals(&[Value::Float(1.0), Value::Float(f64::INFINITY)]),
-            &percentile_fn("percentileCont", 0.5)
-        ),
-        Value::Float(f64::INFINITY),
-        "mid-interval weight"
-    );
-}
-
 /// LABS-709: the grouped path and the horizontal rewrite share one min/max
 /// fold, and it keeps the FIRST of equal extremes — Neo4j's
 /// `MaxAggregator.shouldUpdate`/`MinAggregator.shouldUpdate` update only on
@@ -496,6 +307,8 @@ fn stdev_nan_and_infinite_inputs_are_nan() {
 
 #[test]
 fn star_key_desugar_preserves_borrows_scope_and_empty_inputs() {
+    let store = Graph::default();
+    let graph = ExecGraph::read(&store);
     let star = Expr::Star;
     let key = Expr::Variable("x".into());
     let rows = [Row::from([
@@ -503,25 +316,42 @@ fn star_key_desugar_preserves_borrows_scope_and_empty_inputs() {
         ("__agg_0".into(), Value::Int(9)),
         ("a".into(), Value::Int(1)),
     ])];
-    let expanded = desugar_star_keys(vec![Cow::Borrowed(&star), Cow::Borrowed(&key)], &rows);
+    let nothing_excluded = HashSet::new();
+    let expanded = desugar_star_keys_over(
+        &graph,
+        vec![Cow::Borrowed(&star), Cow::Borrowed(&key)],
+        &rows,
+        &nothing_excluded,
+    );
     assert!(matches!(&expanded[0], Cow::Owned(Expr::Variable(n)) if n == "a"));
     assert!(matches!(&expanded[1], Cow::Owned(Expr::Variable(n)) if n == "b"));
     assert!(matches!(&expanded[2], Cow::Borrowed(e) if std::ptr::eq(*e, &key)));
 
-    let repeated = desugar_star_keys(vec![Cow::Borrowed(&star); 2], &rows);
+    let repeated = desugar_star_keys_over(
+        &graph,
+        vec![Cow::Borrowed(&star); 2],
+        &rows,
+        &nothing_excluded,
+    );
     assert_eq!(repeated.len(), 4);
     assert_eq!(&repeated[..2], &repeated[2..]);
 
-    let empty = desugar_star_keys(vec![Cow::Borrowed(&star)], &[]);
+    let empty = desugar_star_keys_over(&graph, vec![Cow::Borrowed(&star)], &[], &nothing_excluded);
     assert!(matches!(empty.as_slice(), [Cow::Borrowed(Expr::Star)]));
-    assert!(desugar_star_keys(vec![], &[]).is_empty());
-    assert!(desugar_star_keys(vec![Cow::Borrowed(&star)], &[Row::new()]).is_empty());
-    let no_star = desugar_star_keys(vec![Cow::Borrowed(&key)], &[]);
+    assert!(desugar_star_keys_over(&graph, vec![], &[], &nothing_excluded).is_empty());
+    assert!(desugar_star_keys_over(
+        &graph,
+        vec![Cow::Borrowed(&star)],
+        &[Row::new()],
+        &nothing_excluded
+    )
+    .is_empty());
+    let no_star = desugar_star_keys_over(&graph, vec![Cow::Borrowed(&key)], &[], &nothing_excluded);
     assert!(matches!(no_star.as_slice(), [Cow::Borrowed(e)] if std::ptr::eq(*e, &key)));
 
     let no_star = vec![Cow::Borrowed(&key)];
     let allocation = no_star.as_ptr();
-    let no_star = desugar_star_keys(no_star, &rows);
+    let no_star = desugar_star_keys_over(&graph, no_star, &rows, &nothing_excluded);
     assert_eq!(no_star.as_ptr(), allocation);
     assert!(matches!(no_star.as_slice(), [Cow::Borrowed(e)] if std::ptr::eq(*e, &key)));
 }
@@ -575,6 +405,14 @@ fn slice_of_collect_on_empty_group() {
     assert_eq!(run(&[], &expr), Value::List(vec![].into()));
 }
 
+#[test]
+fn a_runtime_value_literal_survives_an_empty_group() {
+    // ADR-0503: row-independent leaves resolve without a seed row, a folded
+    // run-time literal included.
+    let expr = Expr::RuntimeValue(Value::Int(7));
+    assert_eq!(run(&[], &expr), Value::Int(7));
+}
+
 // ADR-0198 ruling 2: an aggregate call inside a CASE arm belongs to the
 // enclosing aggregating projection.
 #[test]
@@ -582,6 +420,7 @@ fn case_arm_collects_over_the_group() {
     // CASE WHEN true THEN collect(x) + [3] ELSE [] END
     let group = group_with_xs(&[1, 2]);
     let expr = Expr::Case {
+        operand: None,
         when_then: vec![(
             Expr::Bool(true),
             Expr::Binary {
@@ -603,6 +442,7 @@ fn case_not_taken_arm_still_belongs_to_the_projection() {
     // CASE WHEN false THEN [] ELSE collect(x) + [3] END
     let group = group_with_xs(&[1, 2]);
     let expr = Expr::Case {
+        operand: None,
         when_then: vec![(Expr::Bool(false), Expr::List(vec![]))],
         else_expr: Some(Box::new(Expr::Binary {
             op: relate_ir::BinaryOp::Add,
@@ -614,6 +454,76 @@ fn case_not_taken_arm_still_belongs_to_the_projection() {
         run(&group, &expr),
         Value::List(vec![Value::Int(1), Value::Int(2), Value::Int(3)].into())
     );
+}
+
+/// The gap-2 shape: a CASE whose WHEN reads the group's aggregate must
+/// select before it evaluates — the unselected arm's erroring division
+/// never runs (live Neo4j answers 1 for both spellings), while the
+/// arm a group actually takes still evaluates and still fails.
+#[test]
+fn case_over_an_aggregate_skips_only_the_unselected_arms() {
+    // CASE count(*) WHEN 0 THEN 1/0 ELSE 1 END, one row: count(*) is 1,
+    // the WHEN falls through, and the THEN's 1/0 must not evaluate.
+    let when_is_eq = |n: i64| Expr::Binary {
+        op: relate_ir::BinaryOp::Eq,
+        left: Box::new(Expr::CountStar),
+        right: Box::new(Expr::Int(n)),
+    };
+    let div_by_zero = || Expr::Binary {
+        op: relate_ir::BinaryOp::Div,
+        left: Box::new(Expr::Int(1)),
+        right: Box::new(Expr::Int(0)),
+    };
+    let skip_then = Expr::Case {
+        operand: None,
+        when_then: vec![(when_is_eq(0), div_by_zero())],
+        else_expr: Some(Box::new(Expr::Int(1))),
+    };
+    let group = group_with_xs(&[7]);
+    assert_eq!(run(&group, &skip_then), Value::Int(1));
+    // CASE count(*) WHEN 1 THEN 1 ELSE 1/0 END, one row: the WHEN holds
+    // and the ELSE's 1/0 must not evaluate.
+    let skip_else = Expr::Case {
+        operand: None,
+        when_then: vec![(when_is_eq(1), Expr::Int(1))],
+        else_expr: Some(Box::new(div_by_zero())),
+    };
+    assert_eq!(run(&group, &skip_else), Value::Int(1));
+    // The taken arm still fails: over an empty group count(*) is 0, the
+    // WHEN matches, and the THEN's 1/0 is the statement's error — live
+    // Neo4j raises it too.
+    let error = run_result(&[], &skip_then).unwrap_err();
+    assert!(error.to_string().contains("/ by zero"), "{error}");
+}
+
+/// Gap 2 end to end, both spellings: the simple form and the searched
+/// form lower to the one IR shape (the parser folds the test operand into
+/// the arm's equality comparison) and both must answer `x = 1` — live
+/// Neo4j's answer, with the unselected arm's `1/0` never evaluated.
+#[test]
+fn both_aggregate_case_forms_answer_the_selected_branch() {
+    for q in [
+        "UNWIND [1] AS k RETURN CASE count(*) WHEN 0 THEN 1/0 ELSE 1 END AS x",
+        "UNWIND [1] AS k RETURN CASE WHEN count(*) = 0 THEN 1/0 ELSE 1 END AS x",
+    ] {
+        let result = super::test_support::try_exec_cypher(&Graph::default(), q)
+            .unwrap_or_else(|e| panic!("{q}: {e}"));
+        assert_eq!(result.rows, vec![vec![Value::Int(1)]], "{q}");
+    }
+}
+
+/// A CASE without an aggregate keeps the row-scalar laziness inside an
+/// aggregating projection: the `count(*)` item makes the projection
+/// aggregate, but the CASE item itself carries no aggregate, so it rides
+/// the scalar path and its unselected `1/0` never runs.
+#[test]
+fn a_plain_case_beside_an_aggregate_stays_lazy() {
+    let result = super::test_support::try_exec_cypher(
+        &Graph::default(),
+        "UNWIND [1] AS k RETURN CASE 1 WHEN 1 THEN 1 ELSE 1/0 END AS x, count(*) AS c",
+    )
+    .expect("the plain CASE item keeps the scalar evaluation path");
+    assert_eq!(result.rows, vec![vec![Value::Int(1), Value::Int(1)]]);
 }
 
 /// An aggregate that only an `ORDER BY` key reads keeps the documented
@@ -632,19 +542,21 @@ fn an_order_by_only_aggregate_that_fails_to_fold_sorts_as_null() {
 /// HAVING follows the predicate-positions contract (ADR-0458 §7): a
 /// predicate-evaluation error aborts the statement — live 2026.10.1
 /// surfaces 22N27 for a failing HAVING predicate and never silently
-/// drops the group; an item's own fold error fails it the same way.
+/// drops the group; an item's own fold error fails it the same way. The
+/// input is heterogeneous so only a row decides the element kind: a
+/// uniform STRING `x` is the compile-time type mismatch instead.
 #[test]
 fn a_having_only_aggregate_that_fails_to_fold_aborts_the_statement() {
     let error = super::test_support::try_exec_cypher(
         &Graph::default(),
-        "UNWIND ['a', 'b'] AS x WITH count(*) AS c WHERE sum(x) > 0 RETURN c",
+        "UNWIND ['a', 1] AS x WITH count(*) AS c WHERE sum(x) > 0 RETURN c",
     )
     .err()
     .expect("a failing HAVING aggregate aborts the statement");
     assert!(error.to_string().contains("needs numbers"), "{error}");
     let error = super::test_support::try_exec_cypher(
         &Graph::default(),
-        "UNWIND ['a', 'b'] AS x RETURN sum(x) AS s",
+        "UNWIND ['a', 1] AS x RETURN sum(x) AS s",
     )
     .err()
     .expect("an item's fold error fails the statement");
@@ -652,7 +564,7 @@ fn a_having_only_aggregate_that_fails_to_fold_aborts_the_statement() {
 }
 
 /// ADR-0458 §7 at the HAVING position, through the query-level harness
-/// (the same `GroupSubclauses::having` path a real statement drives): a
+/// (the same `GroupSubclauses::having` HAVING path a real statement
 /// non-empty `collect(x)` converts to true so the group is kept, an empty
 /// one drops it (the keyless phantom group), and a non-boolean (`count(x)`)
 /// is the typed rejection live raises (22N01) — never a silent group drop.
@@ -678,5 +590,65 @@ fn the_having_predicate_converts_lists_and_rejects_non_booleans() {
             .rows
             .len();
         assert_eq!(rows, expected, "{cypher}");
+    }
+}
+
+/// A keyless aggregation has one group, seeded before any row arrives, and
+/// every row lands in it without a key lookup. The general (eager) group
+/// table is forced — kernels down — over 5,000 rows: every aggregate folds
+/// all of them, in the one output row.
+#[test]
+fn a_keyless_aggregation_lands_every_row_in_its_one_group() {
+    let builder = crate::exec::test_support::Builder::new();
+    for i in 0..5_000_i64 {
+        builder.prop_node(&format!("p{i}"), &["P"], &[("v", Value::Int(i))]);
+    }
+    let g = builder.done();
+    let r = with_kernels_disabled(|| {
+        exec_cypher(
+            &g,
+            "MATCH (n:P) RETURN size(collect(n.v)) AS c, max(n.v) AS m, sum(n.v) AS s, count(*) AS k",
+        )
+    });
+    assert_eq!(
+        r.rows.len(),
+        1,
+        "a keyless aggregation emits exactly one row"
+    );
+    assert_eq!(r.rows[0][0], Value::Int(5_000));
+    assert_eq!(r.rows[0][1], Value::Int(4_999));
+    assert_eq!(r.rows[0][2], Value::Int(5_000 * 4_999 / 2));
+    assert_eq!(r.rows[0][3], Value::Int(5_000));
+}
+
+/// The keyless group over an empty input is the phantom group (ADR-0453):
+/// one row of zero-state aggregates, and the first row to land after it is
+/// the seed. Both ends of the keyless fast landing: an empty input emits
+/// the seeded group untouched, an importing subquery with no match emits
+/// one zero row per imported row.
+#[test]
+fn a_keyless_aggregation_over_no_rows_emits_its_phantom_group() {
+    let builder = crate::exec::test_support::Builder::new();
+    builder.node("a", &["A"]);
+    let g = builder.done();
+    let empty = with_kernels_disabled(|| {
+        exec_cypher(
+            &g,
+            "MATCH (n:Nope) RETURN size(collect(n)) AS c, max(n.v) AS m",
+        )
+    });
+    assert_eq!(empty.rows.len(), 1);
+    assert_eq!(empty.rows[0][0], Value::Int(0));
+    assert_eq!(empty.rows[0][1], Value::Null);
+    let imported = with_kernels_disabled(|| {
+        exec_cypher(
+            &g,
+            "UNWIND [1, 2, 3] AS x CALL { WITH x MATCH (n:Nope) RETURN size(collect(n)) AS c } RETURN x, c",
+        )
+    });
+    assert_eq!(imported.rows.len(), 3);
+    for (i, row) in imported.rows.iter().enumerate() {
+        assert_eq!(row[0], Value::Int(i as i64 + 1));
+        assert_eq!(row[1], Value::Int(0));
     }
 }

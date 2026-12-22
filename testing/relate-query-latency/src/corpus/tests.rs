@@ -90,7 +90,6 @@ fn a_file_without_one_status_marker_is_rejected() {
 /// every name round-trips through `FromStr`.
 #[test]
 fn the_all_list_is_the_variants() {
-    assert_eq!(Workload::ALL.len(), 5);
     for w in Workload::ALL {
         assert_eq!(Workload::from_str(w.as_str()).unwrap(), w);
         assert!(!w.dir().as_os_str().is_empty());
@@ -105,11 +104,12 @@ fn the_committed_workloads_load() {
         let queries = workload_queries(workload).unwrap();
         assert!(!queries.is_empty(), "{workload}");
         // Every corpus statement is a read: a MATCH, or (bi-16) the
-        // UNWIND of its parameter maps a MATCH follows.
+        // UNWIND of its parameter maps a MATCH follows, or (nested-bodies)
+        // the DEFINE of a local callable a MATCH follows.
         assert!(
-            queries
-                .iter()
-                .all(|q| q.text.starts_with("MATCH") || q.text.starts_with("UNWIND")),
+            queries.iter().all(|q| q.text.starts_with("MATCH")
+                || q.text.starts_with("UNWIND")
+                || q.text.starts_with("DEFINE")),
             "{workload}: every corpus statement is a read"
         );
     }
@@ -154,47 +154,54 @@ fn the_committed_workloads_load() {
     );
 }
 
+/// One lane per workload, in [`Workload::ALL`] order — the ONE fixture
+/// the lane-fact tests below build from: the match is exhaustive over
+/// the workload vocabulary and the list derives from `ALL`, so a new
+/// workload fails to compile here rather than leaving a test that
+/// silently never sees its lane.
+fn every_lane(sf: ScaleFactor) -> Vec<Lane> {
+    Workload::ALL
+        .iter()
+        .map(|w| match w {
+            Workload::Pathdb => Lane::Pathdb {
+                graph: graph_opts(sf),
+                seed_policy: SeedPolicy::Recorded,
+            },
+            Workload::FraudQpp => Lane::Fraud {
+                fraud: FraudConfig::ci(),
+            },
+            Workload::SnbBi => Lane::GraphStore {
+                workload: StoreWorkload::SnbBi,
+                graph: graph_opts(sf),
+            },
+            Workload::Ukrailway => Lane::Ukrailway {
+                data_root: PathBuf::from("/nonexistent"),
+                download: false,
+            },
+            Workload::AggStress => Lane::GraphStore {
+                workload: StoreWorkload::AggStress,
+                graph: graph_opts(sf),
+            },
+            Workload::EquiJoin => Lane::GraphStore {
+                workload: StoreWorkload::EquiJoin,
+                graph: graph_opts(sf),
+            },
+            Workload::NestedBodies => Lane::GraphStore {
+                workload: StoreWorkload::NestedBodies,
+                graph: graph_opts(sf),
+            },
+        })
+        .collect()
+}
+
 /// The derived workload of each lane never disagrees with the lane
-/// itself — the derivation is the only statement of the fact.
+/// itself — the derivation is the only statement of the fact, and the
+/// fixture's order is `ALL`'s own, so the pairing cannot drift.
 #[test]
 fn the_derived_workload_of_each_lane_is_the_lane_itself() {
-    assert_eq!(
-        Lane::Pathdb {
-            graph: graph_opts(ScaleFactor::Sf0_1),
-            seed_policy: SeedPolicy::Recorded,
-        }
-        .workload(),
-        Workload::Pathdb
-    );
-    assert_eq!(
-        Lane::Fraud {
-            fraud: FraudConfig::ci()
-        }
-        .workload(),
-        Workload::FraudQpp
-    );
-    assert_eq!(
-        Lane::SnbBi {
-            graph: graph_opts(ScaleFactor::Sf0_1)
-        }
-        .workload(),
-        Workload::SnbBi
-    );
-    assert_eq!(
-        Lane::Ukrailway {
-            data_root: PathBuf::from("/nonexistent"),
-            download: false,
-        }
-        .workload(),
-        Workload::Ukrailway
-    );
-    assert_eq!(
-        Lane::AggStress {
-            graph: graph_opts(ScaleFactor::Sf0_1),
-        }
-        .workload(),
-        Workload::AggStress
-    );
+    for (lane, w) in every_lane(ScaleFactor::Sf0_1).iter().zip(Workload::ALL) {
+        assert_eq!(lane.workload(), w);
+    }
 }
 
 fn graph_opts(sf: ScaleFactor) -> GraphOptions {
@@ -204,114 +211,68 @@ fn graph_opts(sf: ScaleFactor) -> GraphOptions {
         store: None,
         data_root: PathBuf::from("/nonexistent"),
         download: false,
+        ..GraphOptions::default()
     }
 }
 
 /// Each lane's default report name, byte-identical to the names the
 /// binary writes: the graph-benchmark-ldbc-store lanes carry their own graph scale
-/// factor in the name; the one-size lanes record none.
+/// factor in the name; the one-size lanes record none. Driven from the
+/// one fixture, so a new lane is covered without touching this test.
 #[test]
 fn report_names_carry_the_workload_and_scale_factor() {
+    for lane in every_lane(ScaleFactor::Sf0_1) {
+        let w = lane.workload();
+        let expected = match w {
+            // The one-size lanes — fraud-qpp's generator knobs,
+            // ukrailway's single-size data set — have no scale factor to
+            // record.
+            Workload::FraudQpp | Workload::Ukrailway => format!("report-corpus-{w}.json"),
+            _ => format!("report-corpus-{w}-sf0.1.json"),
+        };
+        assert_eq!(lane.report_name(), expected, "{w}");
+    }
+    // The scale factor really is read from the lane: the same workload
+    // at SF1 names its report for SF1.
     assert_eq!(
-        (Lane::Pathdb {
-            graph: graph_opts(ScaleFactor::Sf0_1),
-            seed_policy: SeedPolicy::Recorded,
-        })
-        .report_name(),
-        "report-corpus-pathdb-sf0.1.json"
-    );
-    assert_eq!(
-        (Lane::SnbBi {
+        (Lane::GraphStore {
+            workload: StoreWorkload::SnbBi,
             graph: graph_opts(ScaleFactor::Sf1),
         })
         .report_name(),
         "report-corpus-snb-bi-sf1.json"
-    );
-    // The one-size lanes — fraud-qpp's generator knobs, ukrailway's
-    // single-size data set — have no scale factor to record.
-    assert_eq!(
-        (Lane::Fraud {
-            fraud: FraudConfig::ci(),
-        })
-        .report_name(),
-        "report-corpus-fraud-qpp.json"
-    );
-    // The agg-stress lane runs the graph-benchmark-ldbc store's scale factor, so its
-    // report name carries it like the other graph-benchmark-ldbc-store lanes'.
-    assert_eq!(
-        (Lane::AggStress {
-            graph: graph_opts(ScaleFactor::Sf0_1),
-        })
-        .report_name(),
-        "report-corpus-agg-stress-sf0.1.json"
-    );
-    assert_eq!(
-        (Lane::Ukrailway {
-            data_root: PathBuf::from("/nonexistent"),
-            download: false,
-        })
-        .report_name(),
-        "report-corpus-ukrailway.json"
     );
 }
 
 /// Each lane's default per-entry timeout is its own
 /// [`Lane::default_timeout`], which reads its own facts — the one home
 /// of every lane's bound, so no lane-class summary is restated here to
-/// go stale when a lane joins.
+/// go stale when a lane joins. Driven from the one fixture, and each
+/// lane's bound stated exactly once in the exhaustive match below.
 #[test]
 fn each_lanes_default_timeout_reads_its_own_facts() {
-    for sf in [ScaleFactor::Sf0_1, ScaleFactor::Sf1] {
-        let want = match sf {
-            ScaleFactor::Sf0_1 => Duration::from_secs(10),
-            ScaleFactor::Sf1 => Duration::from_secs(20),
-        };
-        assert_eq!(
-            (Lane::Pathdb {
-                graph: graph_opts(sf),
-                seed_policy: SeedPolicy::Recorded,
-            })
-            .default_timeout(),
-            want,
-            "pathdb at {sf}"
-        );
-        assert_eq!(
-            (Lane::SnbBi {
-                graph: graph_opts(sf),
-            })
-            .default_timeout(),
-            want,
-            "snb-bi at {sf}"
-        );
+    // The two table-recorded lanes scale their bound off their graph
+    // (10 s at SF0.1, 20 s at SF1); every other lane carries a flat bound
+    // whose why is on its `*_TIMEOUT` const, whatever the scale factor.
+    for (sf, scaled) in [
+        (ScaleFactor::Sf0_1, Duration::from_secs(10)),
+        (ScaleFactor::Sf1, Duration::from_secs(20)),
+    ] {
+        for lane in every_lane(sf) {
+            let want = match lane.workload() {
+                Workload::Pathdb | Workload::SnbBi => scaled,
+                Workload::FraudQpp => super::FRAUD_TIMEOUT,
+                Workload::Ukrailway => super::UKRAILWAY_TIMEOUT,
+                Workload::AggStress => super::AGG_STRESS_TIMEOUT,
+                Workload::EquiJoin => super::EQUI_JOIN_TIMEOUT,
+                Workload::NestedBodies => super::NESTED_BODIES_TIMEOUT,
+            };
+            assert_eq!(
+                lane.default_timeout(),
+                want,
+                "{} at {sf:?}",
+                lane.workload()
+            );
+        }
     }
-    // The fraud graphs are generator-sized — no scale factor, a
-    // flat bound.
-    assert_eq!(
-        (Lane::Fraud {
-            fraud: FraudConfig::ci(),
-        })
-        .default_timeout(),
-        Duration::from_secs(10),
-        "fraud runs no scale factor — a flat bound"
-    );
-    // The ukrailway lane's r02 entry is minutes-scale over the
-    // imported graph: its own generous bound.
-    assert_eq!(
-        (Lane::Ukrailway {
-            data_root: PathBuf::from("/nonexistent"),
-            download: false,
-        })
-        .default_timeout(),
-        Duration::from_secs(600)
-    );
-    // The agg-stress lane's slowest entry (a02, 15.3 s measured) is
-    // past the graph-benchmark-ldbc-store lanes' 10 s SF0.1 default: its own flat,
-    // generous bound.
-    assert_eq!(
-        (Lane::AggStress {
-            graph: graph_opts(ScaleFactor::Sf0_1),
-        })
-        .default_timeout(),
-        Duration::from_secs(60)
-    );
 }

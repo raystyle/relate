@@ -1,6 +1,7 @@
 use super::*;
 use crate::packstream::{decode, encode, MAX_DEPTH};
 use relate::Value;
+use relate_test_support::values::wrapped_in_lists;
 
 /// ADR-0328: a byte array result is PackStream Bytes, with the shortest
 /// length marker, at any depth.
@@ -78,32 +79,22 @@ fn nested_value(depth: usize) -> relate::Value {
     wrapped_in_lists(relate::Value::Null, depth)
 }
 
-/// `base` wrapped in `depth` nested lists: the one spelling of the
-/// wrap-in-N-lists loop this file's nesting tests share.
-fn wrapped_in_lists(base: relate::Value, depth: usize) -> relate::Value {
-    let mut value = base;
-    for _ in 0..depth {
-        value = relate::Value::List(vec![value].into());
-    }
-    value
-}
-
 fn test_node(id: i64) -> relate::Node {
-    relate::Node {
+    relate::Node::new(
         id,
-        labels: vec![format!("L{id}")].into(),
-        properties: relate_core::PropertyMap::share(std::collections::BTreeMap::new()),
-    }
+        vec![format!("L{id}")].into(),
+        relate_core::PropertyMap::share(std::collections::BTreeMap::new()),
+    )
 }
 
 fn test_rel(id: i64, start: i64, end: i64) -> relate::Relationship {
-    relate::Relationship {
+    relate::Relationship::new(
         id,
         start,
         end,
-        rel_type: format!("T{id}"),
-        properties: relate_core::PropertyMap::share(std::collections::BTreeMap::new()),
-    }
+        format!("T{id}"),
+        relate_core::PropertyMap::share(std::collections::BTreeMap::new()),
+    )
 }
 
 fn test_path(nodes: Vec<relate::Node>, rels: Vec<relate::Relationship>) -> relate::Value {
@@ -225,7 +216,7 @@ fn path_nested_in_list_in_map_encodes_identically_and_decodes() {
         "p".to_string(),
         relate::Value::List(vec![path.clone()].into()),
     );
-    let value = relate::Value::Map(map.into());
+    let value = relate::Value::map(map);
     let pack = Pack::from_mdb(&value, ValueCodec::plain_44()).unwrap();
     let Pack::Map(entries) = &pack else {
         panic!("root must be a map");

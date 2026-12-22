@@ -35,6 +35,8 @@ Rows are :class:`Record` dicts with the Neo4j driver's conveniences:
 ``data()`` and ``to_df()`` (pandas via the optional ``[pandas]`` extra).
 """
 
+from typing import Optional
+
 from relate._native import (
     RelateNativeError,
     Database,
@@ -47,7 +49,7 @@ from relate._native import (
     Temporal,
     Vector,
 )
-from relate.connection import Connection
+from relate.connection import Connection, MemoryUsage
 from relate.cursor import Cursor
 from relate.record import Record
 from relate.result_graph import ResultGraph
@@ -87,7 +89,7 @@ from relate.types import (
 apilevel = "2.0"
 
 #: Threads may share the module, but not connections (a ``Database`` is
-#: single-threaded / GIL-bound). Level 1 per PEP 249.
+#: thread-affine). Level 1 per PEP 249.
 threadsafety = 1
 
 #: Parameter marker style. Relate/Cypher uses ``$name`` -- a named style
@@ -105,9 +107,9 @@ def _resolve_version() -> str:
         try:
             return version("relate")
         except PackageNotFoundError:
-            return "1.0.0"
+            return "1.7.1"
     except Exception:
-        return "1.0.0"
+        return "1.7.1"
 
 
 __version__ = _resolve_version()
@@ -116,6 +118,7 @@ __all__ = [
     # Module API
     "connect",
     "Connection",
+    "MemoryUsage",
     "Cursor",
     "Database",
     "QueryResult",
@@ -164,7 +167,11 @@ __all__ = [
 
 
 def connect(
-    database: str = ":memory:", namespace: str = "neo4j", read_only: bool = False
+    database: str = ":memory:",
+    namespace: str = "neo4j",
+    read_only: bool = False,
+    preview: Optional[str] = None,
+    create: str = "if_missing",
 ) -> Connection:
     """Open a connection to a Relate database.
 
@@ -172,12 +179,25 @@ def connect(
         database: Path to the database file, or ":memory:" for an in-memory
             database.
         namespace: Session namespace the connection's statements run in when
-            they carry no ``USE`` clause: ``"neo4j"`` (default), ``"system"``
-            or ``"system_ontologies"``, matched case-insensitively
-            (ADR-0117).
+            they carry no ``USE`` clause: ``"neo4j"`` (default) or
+            ``"system"``, matched case-insensitively (ADR-0117).
         read_only: When true, load once and refuse writes and checkpoints
             (ADR-0136). A missing store is not created. Default false keeps
             the writable open.
+        preview: The typed preview opt-in (ADR-0719) — a comma-separated
+            feature-name list, the same grammar as ``RELATE_PREVIEW``,
+            unioned once at the open with the variable and the store's
+            ``relate.yaml`` ``preview:`` list. A bad name fails the open
+            with the engine's fail-closed error.
+        create: Whether the open may create the store (ADR-0890) —
+            ``"if_missing"`` (the default) adopts an existing store and
+            creates a missing one, ``"must_exist"`` never creates (a
+            missing store raises with ``kind = "StoreNotFound"``, a
+            zero-length ``.rl`` file with the invalid-store-file
+            refusal), ``"must_not_exist"`` creates only (an existing
+            store raises with ``kind = "StoreAlreadyExists"``; of
+            concurrent opens exactly one wins). An unknown value is a
+            ``ProgrammingError``.
 
     Returns:
         A :class:`Connection`.
@@ -186,5 +206,8 @@ def connect(
         OperationalError: If the database cannot be opened, or ``namespace``
             names anything other than a fixed namespace
             (``Graph not found: <name>``, ADR-0146).
+        ProgrammingError: If ``create`` is not one of the three values.
     """
-    return Connection(database, namespace=namespace, read_only=read_only)
+    return Connection(
+        database, namespace=namespace, read_only=read_only, preview=preview, create=create
+    )

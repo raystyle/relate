@@ -190,12 +190,12 @@ impl DynamicPropertyFacts {
     /// precedence, but the evidence set, not the mention set (a `!`
     /// sub-term or a negated predicate is not evidence the variable
     /// carries the label).
-    fn declare(
+    fn declare<K>(
         &mut self,
         variable: &SmallName,
         kind: EntityKind,
         name_expr: Option<&LabelExpr>,
-        flat_names: &[(SmallName, Token)],
+        flat_names: &[(SmallName, Token<K>)],
     ) {
         let facts = self
             .variables

@@ -33,6 +33,18 @@ pub(crate) struct FetchLimits {
     pub(crate) https_only: bool,
 }
 
+/// The distinctions within a failed request that a caller may word apart —
+/// classified from the typed transport error, never from its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TransportKind {
+    /// The global timeout elapsed.
+    Timeout,
+    /// A redirect was refused: the hop bound, or a hop off the `https` pin.
+    Redirect,
+    /// Anything else: name resolution, connection, TLS, protocol.
+    Other,
+}
+
 /// Why a GET failed — the fact each caller words for its own flag.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum FetchFailure {
@@ -40,8 +52,10 @@ pub(crate) enum FetchFailure {
     Status(u16),
     /// The body exceeded the caller's cap.
     ExceededCap,
-    /// The request itself failed (transport, DNS, timeout).
-    Transport(String),
+    /// The request itself failed (transport, DNS, timeout, redirect): the
+    /// kind for a caller that words it apart, the detail for one that
+    /// quotes it.
+    Transport { kind: TransportKind, detail: String },
     /// Reading the response body failed mid-stream.
     Read(String),
     /// Writing the body to the caller's sink failed (the streaming form).
@@ -56,7 +70,7 @@ impl FetchFailure {
         match self {
             Self::Status(status) => format!("HTTP {status}"),
             Self::ExceededCap => cap_sentence.to_string(),
-            Self::Transport(e) => format!("request failed: {e}"),
+            Self::Transport { detail, .. } => format!("request failed: {detail}"),
             Self::Read(e) => format!("reading response: {e}"),
             Self::Write(e) => format!("writing the response: {e}"),
         }
@@ -75,7 +89,10 @@ fn open(url: &str, limits: &FetchLimits) -> Result<impl Read, FetchFailure> {
         .http_status_as_error(false)
         .build()
         .call()
-        .map_err(|e| FetchFailure::Transport(e.to_string()))?;
+        .map_err(|e| FetchFailure::Transport {
+            kind: transport_kind(&e),
+            detail: e.to_string(),
+        })?;
     let status = response.status();
     if !status.is_success() {
         return Err(FetchFailure::Status(status.as_u16()));
@@ -117,6 +134,19 @@ pub(crate) fn get_into(
     }
 }
 
+/// The kind of a failed request, from the typed error: the redirect refusals
+/// (`https_only` raises its own variant for a hop off the pin) and the
+/// timeout are facts a caller words apart from the rest.
+fn transport_kind(error: &ureq::Error) -> TransportKind {
+    match error {
+        ureq::Error::Timeout(_) => TransportKind::Timeout,
+        ureq::Error::TooManyRedirects
+        | ureq::Error::RedirectFailed
+        | ureq::Error::RequireHttpsOnly(_) => TransportKind::Redirect,
+        _ => TransportKind::Other,
+    }
+}
+
 /// The one client every fetch here rides: the caller's global timeout and
 /// its redirect-chain transport pin, built per call (as the release
 /// channel's client is) so the pins are the only thing the request carries.
@@ -149,6 +179,28 @@ mod tests {
         assert!(!client(&limits(false)).config().https_only());
     }
 
+    /// The kind comes from the typed transport error: the three redirect
+    /// refusals and the timeout are told apart, every other failure is
+    /// `Other` — including a plain unreachable host.
+    #[test]
+    fn transport_errors_are_classified_by_variant() {
+        use ureq::Error as E;
+        assert_eq!(
+            transport_kind(&E::Timeout(ureq::Timeout::Global)),
+            TransportKind::Timeout
+        );
+        for redirect in [
+            E::TooManyRedirects,
+            E::RedirectFailed,
+            E::RequireHttpsOnly("http://example.org/".into()),
+        ] {
+            assert_eq!(transport_kind(&redirect), TransportKind::Redirect);
+        }
+        for other in [E::HostNotFound, E::ConnectionFailed, E::BadUri("x".into())] {
+            assert_eq!(transport_kind(&other), TransportKind::Other);
+        }
+    }
+
     /// The one shared wording over the five facts: only the cap sentence is
     /// the caller's.
     #[test]
@@ -157,7 +209,11 @@ mod tests {
         assert_eq!(FetchFailure::Status(404).message(cap), "HTTP 404");
         assert_eq!(FetchFailure::ExceededCap.message(cap), cap);
         assert_eq!(
-            FetchFailure::Transport("timed out".into()).message(cap),
+            FetchFailure::Transport {
+                kind: TransportKind::Timeout,
+                detail: "timed out".into()
+            }
+            .message(cap),
             "request failed: timed out"
         );
         assert_eq!(

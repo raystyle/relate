@@ -16,6 +16,12 @@
 # - the lib-shard count has one derivation: the leg axis's lib-N cells
 #   equal the bolt stage's partition denominator
 #
+# - the Sonic image tag has one derivation: every `relate-sonic-*:<tag>`
+#   spelling in .sonic/ci.yml and the Dockerfiles agrees, and it is the
+#   Rust toolchain's major.minor the rust image installs. Every image is
+#   spelled at one definition site — ci.yml's anchored node, and the
+#   polyglot Dockerfile's build-arg — never per use
+#
 # Assertions use the shared TAP harness (scripts/tests/lib/tap.sh).
 
 set -u
@@ -88,6 +94,12 @@ done
 # smoke-leg sequence by its one dispatch (LABS-623), the port poll and
 # driver smokes by bolt-smoke.sh alone. grep -c exits 1 on a zero
 # count; the count is data, not an error.
+#
+# The two ADR-0831 demotion entries pin the cross-CPU wiring to
+# exactly its two owning lanes (one spelling each): the query-latency
+# Sonic stage and the ci.yml loadtest-baselines job. Zero re-creates
+# the cross-SKU noise fails; two means a second lane picked up a policy
+# it has not been given.
 for spec in \
   '.sonic/ci.yml:bash scripts/install-wasm-bindgen:0' \
   '.sonic/ci.yml:bash scripts/install-binaryen:0' \
@@ -112,6 +124,9 @@ for spec in \
   '.sonic/ci.yml:source scripts/ffi-lib.sh:1' \
   '.sonic/ci.yml:bash /workspace/scripts:0' \
   '.sonic/ci.yml:source scripts/install-wasm-toolchain.sh:1' \
+  '.sonic/ci.yml:relate-sonic-:2' \
+  '.sonic/docker/sonic-polyglot.Dockerfile:FROM ${RUST_IMAGE}:1' \
+  '.sonic/docker/sonic-rust.Dockerfile:default-toolchain:1' \
   '.github/workflows/ci.yml:^ *crates::0' \
   '.github/workflows/ci.yml:LIB_SHARDS:0' \
   '.sonic/ci.yml:bash scripts/bolt-smoke.sh:1' \
@@ -124,7 +139,9 @@ for spec in \
   'scripts/bolt-smoke.sh:spawn_serve:6' \
   'scripts/bolt-smoke.sh:python_driver_smoke.py:1' \
   'scripts/bolt-smoke.sh:go_driver_smoke:1' \
-  'scripts/bolt-smoke.sh:java_driver_smoke:1'; do
+  'scripts/bolt-smoke.sh:java_driver_smoke:1' \
+  '.sonic/ci.yml:QUERY_LATENCY_WARN_ON_DIFFERENT_CPU: "1":1' \
+  '.github/workflows/ci.yml:LOADTEST_WARN_ON_DIFFERENT_CPU: "1":1'; do
   file=${spec%%:*}
   rest=${spec#*:}
   want=${rest##*:}
@@ -160,6 +177,39 @@ denominator=$(grep -oE 'count:.\{shard\}/[0-9]+' "$ROOT/.sonic/ci.yml" | head -n
 [ "$lib_cells" -eq "$denominator" ]
 tap_check "lib-shard count: $lib_cells axis cells == partition denominator $denominator" $?
 
+# --- .sonic: the image tag has one derivation -------------------------------
+
+# The Sonic image reference is spelled twice in .sonic/ci.yml — one
+# anchored node per image — because both `docker build -t` commands read
+# their node through the environment (RUST_IMAGE / POLYGLOT_IMAGE), and the
+# polyglot Dockerfile takes its base as the RUST_IMAGE build-arg; the site
+# counts above pin how many each file carries.
+# What the counts cannot see is the derivation itself: every spelling must
+# carry the same tag, and that tag must be the major.minor of the
+# toolchain the rust image installs (its `--default-toolchain`, which
+# follows rust-toolchain.toml). A toolchain bump that misses one spelling
+# fails here instead of silently running two toolchains in one pipeline.
+sonic_tag_spellings=$(grep -ohE 'relate-sonic-[a-z]+:[^[:space:]]+' \
+	"$ROOT/.sonic/ci.yml" \
+	"$ROOT/.sonic/docker/sonic-rust.Dockerfile" \
+	"$ROOT/.sonic/docker/sonic-polyglot.Dockerfile" \
+	| sed 's/.*://' | sort -u)
+sonic_tags=$(printf '%s\n' "$sonic_tag_spellings" | sed '/^$/d' | wc -l | tr -d ' ')
+# The message is built before the assertion: a command substitution in a
+# tap_check argument would reset $? for the status argument beside it.
+sonic_tag_list=$(printf '%s' "$sonic_tag_spellings" | tr '\n' ' ')
+[ "$sonic_tags" -eq 1 ]
+tap_check "the Sonic image tag is spelled once ($sonic_tag_list)" $?
+
+sonic_toolchain=$(grep -oE -- '--default-toolchain [0-9.]+' \
+	"$ROOT/.sonic/docker/sonic-rust.Dockerfile" \
+	| head -n 1 | sed 's/.* //' | cut -d. -f1,2)
+# The harness's equality assertion: both values must be non-empty and
+# equal, so a failed toolchain extraction fails here too.
+assert_same \
+	"the Sonic image tag ($sonic_tag_list) is the rust toolchain's major.minor" \
+	"$sonic_tag_spellings" "$sonic_toolchain"
+
 # --- the two _topology policy modules: identical policy text ----------------
 
 # The two-copy layout is sanctioned (each tree self-contained; neither
@@ -191,6 +241,15 @@ tap_run_failure \
   "github-download treats a literal GITHUB_TOKEN forward as unset" \
   env -u GH_TOKEN GITHUB_ACTIONS=true GITHUB_TOKEN=GITHUB_TOKEN \
   sh "$ROOT/scripts/github-download.sh" --repo mozilla/sccache --tag v0.19.0 --asset sccache.tar.gz -o "$sandbox/out"
+# A repository named like its owner is valid (gitleaks/gitleaks): it must get
+# as far as the token policy, not die in the OWNER/NAME check.
+tap_run_success \
+  "github-download accepts OWNER/OWNER and stops at the token policy" \
+  sh -c 'env -u GH_TOKEN GITHUB_ACTIONS=true GITHUB_TOKEN= sh "$1/scripts/github-download.sh" --repo gitleaks/gitleaks --tag v1 --asset a -o "$2/out" 2>&1 | grep -q "GITHUB_TOKEN is required"' _ "$ROOT" "$sandbox"
+tap_run_failure \
+  "github-download rejects a repo with no slash" \
+  env -u GH_TOKEN GITHUB_ACTIONS=false \
+  sh "$ROOT/scripts/github-download.sh" --repo gitleaks --tag v1 --asset a -o "$sandbox/out"
 tap_run_failure \
   "github-download rejects a raw URL that is not raw.githubusercontent.com" \
   env -u GH_TOKEN -u GITHUB_TOKEN -u GITHUB_ACTIONS \

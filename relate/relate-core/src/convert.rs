@@ -1,6 +1,11 @@
 //! Relate `Value` <-> CypherValue bridge (relate-model).
+//!
+//! The forward crossing (engine `Value` -> `CypherValue`) is the one
+//! iterative walk in [`crate::convert_walk`], shared by both policies —
+//! ADR-0462's data-value cap and ADR-0628's plan-wire budget; this module
+//! holds the walk's two public front ends, the reverse crossing, and the
+//! temporal arm of the mapping.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use chrono::{FixedOffset, TimeZone};
@@ -8,27 +13,83 @@ use relate_model::value::IsoDuration;
 use relate_model::wire::ColumnTypeKind;
 use relate_model::{CypherValue, IndexMap};
 
-use crate::temporal::Temporal;
-use crate::value::{next_depth, Node, Path, Relationship, Value};
+use crate::convert_walk::{value_to_cypher_walk, DepthPolicy};
+// The budget const's one public path runs through this module (the plan
+// front end below is its consumer); the walk owns its definition.
+pub use crate::convert_walk::MAX_PLAN_WIRE_DEPTH;
+use crate::temporal::{canonical_stored_zone, Temporal, TemporalKind};
+use crate::value::{Node, Path, Relationship, Value};
+
+pub fn value_to_cypher(v: &Value) -> CypherValue {
+    // The data policy saturates at its cap (ADR-0462), never errors: the
+    // Result channel exists for the plan policy's budget (ADR-0628), so
+    // this front end's unwrap states an invariant, never a reachable
+    // error.
+    value_to_cypher_walk(v, DepthPolicy::Data)
+        .expect("the data-value crossing saturates at its cap, never errors")
+}
+
+/// The plan-wire form of [`value_to_cypher`] (ADR-0628): the identical
+/// mapping under the plan policy — **not** the ADR-0462 data-value cap (a
+/// plan tree is engine-produced metadata whose depth scales with the
+/// statement's clause count, not a runtime data value that cap governs)
+/// but [`MAX_PLAN_WIRE_DEPTH`], the walk-sized budget above. The one
+/// conversion every plan-path crossing routes through — the wire
+/// envelope's plan document, the formatter's plan-wire composition, the
+/// HTTP Query API v2 plan field — never a per-surface re-derivation.
+/// Iterative: the crossing holds constant stack on any caller's thread.
+///
+/// # Errors
+///
+/// Past [`MAX_PLAN_WIRE_DEPTH`] container levels the crossing fails with
+/// the typed [`Error::Capacity`] refusal in the
+/// [`crate::CapacityKind::PlanWire`] class — never a silent truncation,
+/// never a panic. The error's text states the scope: the statement itself
+/// executed; only its plan document is refused.
+///
+/// ```
+/// use relate_core::{plan_value_to_cypher, Value};
+/// use relate_model::CypherValue;
+///
+/// // A plan tree nests as deep as the statement has clauses — past the
+/// // ADR-0462 data-value cap — and the crossing keeps every level under
+/// // its budget.
+/// let mut tree = Value::Int(1);
+/// for _ in 0..600 {
+///     tree = Value::List(vec![tree].into());
+/// }
+/// let crossed =
+///     plan_value_to_cypher(&tree).expect("600 levels sit far under the budget");
+/// let mut node = &crossed;
+/// for _ in 0..600 {
+///     let CypherValue::List(items) = node else {
+///         panic!("every plan-wire level crosses as a list, got {node:?}")
+///     };
+///     node = &items[0];
+/// }
+/// assert_eq!(*node, CypherValue::Int(1));
+/// ```
+pub fn plan_value_to_cypher(v: &Value) -> crate::Result<CypherValue> {
+    value_to_cypher_walk(v, DepthPolicy::Plan)
+}
 
 /// Classify an engine `Value` into its canonical ADR-0224 kind — the
 /// engine-side spelling of `relate_model::wire::column_type_kind`,
 /// classifying into the same single-sourced [`ColumnTypeKind`] set.
 ///
 /// `Value` has no `Geometry` variant (that is a `CypherValue`-only kind,
-/// `Point` on this side). `Value::Uuid` has no `CypherValue` counterpart —
-/// `value_to_cypher` crosses it as `Str` — so it classifies `String`: the
-/// wire taxonomy cannot distinguish it, and the `Uuid` kind stays reserved
-/// per ADR-0224. `Value::Bytes` stamps ADR-0224's `BINARY`: the column type
-/// names the engine value, which the Bolt surface sends as PackStream Bytes
-/// (ADR-0327).
+/// `Point` on this side). `Value::Uuid` crosses as `CypherValue::Uuid`
+/// (ADR-0747) and classifies the reserved-then-live `Uuid` kind.
+/// `Value::Bytes` crosses as `CypherValue::Bytes` (ADR-0915) and stamps
+/// ADR-0224's `BINARY`.
 pub fn column_type_kind(value: &Value) -> ColumnTypeKind {
     match value {
         Value::Null => ColumnTypeKind::Any,
         Value::Bool(_) => ColumnTypeKind::Boolean,
         Value::Int(_) => ColumnTypeKind::Integer,
         Value::Float(_) => ColumnTypeKind::Float,
-        Value::String(_) | Value::Uuid(_) => ColumnTypeKind::String,
+        Value::String(_) => ColumnTypeKind::String,
+        Value::Uuid(_) => ColumnTypeKind::Uuid,
         Value::Bytes(_) => ColumnTypeKind::Binary,
         Value::List(_) => ColumnTypeKind::List,
         Value::Map(_) => ColumnTypeKind::Map,
@@ -37,13 +98,13 @@ pub fn column_type_kind(value: &Value) -> ColumnTypeKind {
         Value::Path(_) => ColumnTypeKind::Path,
         Value::Point(_) => ColumnTypeKind::Point,
         Value::Vector { .. } => ColumnTypeKind::Vector,
-        Value::Temporal(t) => match t {
-            Temporal::Date(_) | Temporal::CivilDate { .. } => ColumnTypeKind::Date,
-            Temporal::LocalTime(_) | Temporal::Time { .. } => ColumnTypeKind::Time,
-            Temporal::LocalDateTime(_)
-            | Temporal::CivilDateTime { .. }
-            | Temporal::DateTime { .. } => ColumnTypeKind::DateTime,
-            Temporal::Duration { .. } => ColumnTypeKind::Duration,
+        // The canonical variant grouping (`Temporal::kind` folds the civil
+        // out-of-range forms into their kind), never a second split here.
+        Value::Temporal(t) => match t.kind() {
+            TemporalKind::Date => ColumnTypeKind::Date,
+            TemporalKind::Time | TemporalKind::LocalTime => ColumnTypeKind::Time,
+            TemporalKind::DateTime | TemporalKind::LocalDateTime => ColumnTypeKind::DateTime,
+            TemporalKind::Duration => ColumnTypeKind::Duration,
         },
     }
 }
@@ -55,119 +116,64 @@ pub fn column_type_name(value: &Value) -> &'static str {
     column_type_kind(value).name()
 }
 
-pub fn value_to_cypher(v: &Value) -> CypherValue {
-    value_to_cypher_at(v, 0)
-}
-
-/// [`value_to_cypher`] with the ADR-0462 `depth` (the number of containers
-/// enclosing `v`): past [`crate::MAX_VALUE_DEPTH`] a container crosses as
-/// `CypherValue::Null` instead of recursing. Unreachable behind the checked
-/// constructors; the bridge has no error channel of its own.
-fn value_to_cypher_at(v: &Value, depth: u32) -> CypherValue {
-    match v {
-        Value::Null => CypherValue::Null,
-        Value::Bool(b) => CypherValue::Bool(*b),
-        Value::Int(i) => CypherValue::Int(*i),
-        Value::Float(f) => CypherValue::Float(*f),
-        Value::String(s) => CypherValue::Str(String::from(&**s)),
-        // CIP-246 documented deviation: the model-level CypherValue (FFI /
-        // Python surface) has no UUID variant, so UUIDs cross as their
-        // canonical STRING form.
-        Value::Uuid(u) => CypherValue::Str(crate::value::uuid_hyphenated(*u)),
-        // ADR-0327 documented deviation: CypherValue has no byte-array
-        // variant, so bytes cross as the LIST<INTEGER> of their byte values
-        // 0-255 — the representation ADR-0219 gives Python `bytes`
-        // parameters. Only the Bolt surface carries real bytes.
-        Value::Bytes(b) => {
-            CypherValue::List(b.iter().map(|&x| CypherValue::Int(x.into())).collect())
-        }
-        Value::List(xs) => {
-            let Some(next) = next_depth(depth) else {
-                return CypherValue::Null;
-            };
-            CypherValue::List(xs.iter().map(|v| value_to_cypher_at(v, next)).collect())
-        }
-        Value::Map(m) => {
-            let Some(next) = next_depth(depth) else {
-                return CypherValue::Null;
-            };
-            CypherValue::Map(
-                m.iter()
-                    .map(|(k, v)| (k.clone(), value_to_cypher_at(v, next)))
-                    .collect(),
-            )
-        }
-        Value::Node(n) => node_to_cypher(n, depth),
-        Value::Relationship(r) => rel_to_cypher(r, depth),
-        Value::Path(p) => {
-            if next_depth(depth).is_none() {
-                return CypherValue::Null;
-            }
-            // A path's embedded entities are not an extra container level
-            // (ADR-0462 depth accounting); they share the path's.
-            CypherValue::Path {
-                nodes: p.nodes.iter().map(|n| node_to_cypher(n, depth)).collect(),
-                relationships: p.rels.iter().map(|r| rel_to_cypher(r, depth)).collect(),
-            }
-        }
-        Value::Point(p) => CypherValue::Point(p.clone()),
-        Value::Vector { coord, values } => {
-            let Some(next) = next_depth(depth) else {
-                return CypherValue::Null;
-            };
-            let mapped: Vec<CypherValue> =
-                values.iter().map(|v| value_to_cypher_at(v, next)).collect();
-            CypherValue::Vector {
-                coord: *coord,
-                dim: mapped.len(),
-                values: mapped,
-            }
-        }
-        Value::Temporal(t) => temporal_to_cypher(t),
-    }
-}
-
-/// Node -> CypherValue, shared by the [`Value::Node`] arm and the
-/// [`Value::Path`] arm, which converts each path element directly instead
-/// of cloning it into a [`Value`] and re-entering the generic dispatcher
-/// (which cloned labels and properties a second time).
-fn node_to_cypher(n: &Node, depth: u32) -> CypherValue {
-    // `depth` is the node's ancestor-container count; its property values
-    // sit one container deeper. The same guard at the entity boundary keeps
-    // all four renderers agreeing (ADR-0462).
-    let Some(next) = next_depth(depth) else {
-        return CypherValue::Null;
-    };
-    CypherValue::Node {
-        id: n.id,
-        labels: (*n.labels).clone(),
-        properties: n
-            .properties
-            .iter()
-            .map(|(k, v)| (k.clone(), value_to_cypher_at(v, next)))
-            .collect(),
-    }
-}
-
-/// Relationship -> CypherValue, shared by the [`Value::Relationship`] arm
-/// and the [`Value::Path`] arm (see [`node_to_cypher`]).
-fn rel_to_cypher(r: &Relationship, depth: u32) -> CypherValue {
-    let Some(next) = next_depth(depth) else {
-        return CypherValue::Null;
-    };
-    CypherValue::Relationship {
-        id: r.id,
-        start_id: r.start,
-        end_id: r.end,
-        rel_type: r.rel_type.clone(),
-        properties: r
-            .properties
-            .iter()
-            .map(|(k, v)| (k.clone(), value_to_cypher_at(v, next)))
-            .collect(),
-    }
-}
-
+/// Converts a wire-side [`CypherValue`] into the engine [`Value`].
+///
+/// # Panics
+///
+/// Panics when `v` is, or contains, a `CypherValue::Path` whose `nodes` are
+/// not all `CypherValue::Node` or whose `relationships` are not all
+/// `CypherValue::Relationship`: `CypherValue::Path` erases its element
+/// types, so a hand-built path can carry a non-entity member, and that is an
+/// invariant violation, never a silently dropped element. The engine, the
+/// typed-JSON decoder and every parameter API never build such a value; a
+/// caller holding an unvalidated value validates first (the sibling helpers
+/// `cypher_to_node` and `cypher_to_relationship` return a `Result`).
+///
+/// ```
+/// use relate_core::{cypher_to_value, Value};
+/// use relate_model::{CypherValue, IndexMap};
+///
+/// let node = |id| CypherValue::Node {
+///     id,
+///     labels: vec![],
+///     properties: IndexMap::new(),
+/// };
+/// let path = CypherValue::Path {
+///     nodes: vec![node(1), node(2)],
+///     relationships: vec![CypherValue::Relationship {
+///         id: 10,
+///         start_id: 1,
+///         end_id: 2,
+///         rel_type: "KNOWS".into(),
+///         properties: IndexMap::new(),
+///     }],
+/// };
+/// assert!(matches!(cypher_to_value(&path), Value::Path(_)));
+/// ```
+///
+/// A path whose `nodes` hold a non-node member panics:
+///
+/// ```should_panic(expected = "CypherValue::Path nodes must be CypherValue::Node")
+/// use relate_core::cypher_to_value;
+/// use relate_model::CypherValue;
+///
+/// cypher_to_value(&CypherValue::Path {
+///     nodes: vec![CypherValue::Int(1)],
+///     relationships: vec![],
+/// });
+/// ```
+///
+/// So does one whose `relationships` hold a non-relationship member:
+///
+/// ```should_panic(expected = "CypherValue::Path relationships must be CypherValue::Relationship")
+/// use relate_core::cypher_to_value;
+/// use relate_model::CypherValue;
+///
+/// cypher_to_value(&CypherValue::Path {
+///     nodes: vec![],
+///     relationships: vec![CypherValue::Int(1)],
+/// });
+/// ```
 pub fn cypher_to_value(v: &CypherValue) -> Value {
     match v {
         CypherValue::Null => Value::Null,
@@ -175,14 +181,15 @@ pub fn cypher_to_value(v: &CypherValue) -> Value {
         CypherValue::Int(i) => Value::Int(*i),
         CypherValue::Float(f) => Value::Float(*f),
         CypherValue::Str(s) => Value::String(s.as_str().into()),
+        CypherValue::Uuid(u) => Value::Uuid(*u),
+        CypherValue::Bytes(b) => Value::Bytes(Arc::clone(b)),
         CypherValue::List(xs) => {
             Value::List(xs.iter().map(cypher_to_value).collect::<Vec<_>>().into())
         }
-        CypherValue::Map(m) => Value::Map(
+        CypherValue::Map(m) => Value::map(
             m.iter()
                 .map(|(k, v)| (k.clone(), cypher_to_value(v)))
-                .collect::<BTreeMap<_, _>>()
-                .into(),
+                .collect::<crate::ValueMap>(),
         ),
         CypherValue::Node {
             id,
@@ -221,43 +228,42 @@ pub fn cypher_to_value(v: &CypherValue) -> Value {
                 .expect("CypherValue::Path relationships must be CypherValue::Relationship");
             Value::Path(Arc::new(Path { nodes, rels }))
         }
-        CypherValue::Date(d) => Value::Temporal(Temporal::Date(*d)),
+        CypherValue::Date(d) => Value::temporal(Temporal::Date(*d)),
         CypherValue::Time(t, tz) => match tz {
-            None => Value::Temporal(Temporal::LocalTime(*t)),
-            Some(off) => Value::Temporal(Temporal::Time {
+            None => Value::temporal(Temporal::LocalTime(*t)),
+            Some(off) => Value::temporal(Temporal::Time {
                 time: *t,
                 offset: off.local_minus_utc(),
             }),
         },
-        CypherValue::LocalDateTime(dt) => Value::Temporal(Temporal::LocalDateTime(*dt)),
+        CypherValue::LocalDateTime(dt) => Value::temporal(Temporal::LocalDateTime(*dt)),
         CypherValue::DateTime(dt, zone) => {
             let offset = dt.offset().local_minus_utc();
             let utc = dt.naive_utc();
-            Value::Temporal(Temporal::DateTime {
+            // The model side carries whatever spelling a wire, a reader or
+            // a JSON document held — the engine's own canonical id is what
+            // the value keeps (`canonical_stored_zone`), so the id renders,
+            // compares and re-encodes as the engine's constructors keep it.
+            Value::temporal(Temporal::DateTime {
                 utc,
                 offset,
-                zone: zone.clone(),
+                zone: zone.as_deref().map(canonical_stored_zone),
             })
         }
-        CypherValue::Duration(d) => Value::Temporal(Temporal::Duration {
+        CypherValue::Duration(d) => Value::temporal(Temporal::Duration {
             months: d.months,
             days: d.days,
             nanos: d.seconds as i128 * 1_000_000_000 + d.nanoseconds as i128,
         }),
-        CypherValue::Point(p) => Value::Point(p.clone()),
-        CypherValue::Vector { coord, values, .. } => Value::Vector {
-            coord: *coord,
-            values: values
-                .iter()
-                .map(cypher_to_value)
-                .collect::<Vec<_>>()
-                .into(),
-        },
-        // Documented deviation (mirrors the Uuid arm in `value_to_cypher`):
-        // the core `Value` has no Geometry variant, so a Geometry crossing
-        // the model -> core bridge degrades to Null. Persisted properties
-        // never take this path: the storage codec rejects Geometry before
-        // conversion (`reject_geometry` in relate-storage).
+        CypherValue::Point(p) => Value::point(p.clone()),
+        // The packed form crosses as one Arc clone (ADR-0706) — the
+        // per-coordinate `cypher_to_value` walk is gone.
+        CypherValue::Vector { coord, coords, .. } => Value::vector(*coord, coords.clone()),
+        // Documented deviation: the core `Value` has no Geometry variant,
+        // so a Geometry crossing the model -> core bridge degrades to
+        // Null. Persisted properties never take this path: the storage
+        // codec rejects Geometry before conversion (`reject_geometry` in
+        // relate-storage).
         CypherValue::Geometry(_) => Value::Null,
     }
 }
@@ -269,16 +275,16 @@ fn node_from_fields(
     labels: &[String],
     properties: &IndexMap<String, CypherValue>,
 ) -> Node {
-    Node {
+    Node::new(
         id,
-        labels: Arc::new(labels.to_vec()),
-        properties: crate::PropertyMap::share(
+        Arc::new(labels.to_vec()),
+        crate::PropertyMap::share(
             properties
                 .iter()
                 .map(|(k, v)| (k.clone(), cypher_to_value(v)))
                 .collect::<std::collections::BTreeMap<_, _>>(),
         ),
-    }
+    )
 }
 
 /// Typed conversion of a `CypherValue::Path` node element: errors on any
@@ -306,18 +312,18 @@ fn rel_from_fields(
     rel_type: &str,
     properties: &IndexMap<String, CypherValue>,
 ) -> Relationship {
-    Relationship {
+    Relationship::new(
         id,
         start,
         end,
-        rel_type: rel_type.to_string(),
-        properties: crate::PropertyMap::share(
+        rel_type.to_string(),
+        crate::PropertyMap::share(
             properties
                 .iter()
                 .map(|(k, v)| (k.clone(), cypher_to_value(v)))
                 .collect::<std::collections::BTreeMap<_, _>>(),
         ),
-    }
+    )
 }
 
 /// Typed conversion of a `CypherValue::Path` relationship element: errors
@@ -340,7 +346,7 @@ fn cypher_to_relationship(v: &CypherValue) -> Result<Relationship, String> {
     }
 }
 
-fn temporal_to_cypher(t: &Temporal) -> CypherValue {
+pub(crate) fn temporal_to_cypher(t: &Temporal) -> CypherValue {
     match t {
         Temporal::Date(d) => CypherValue::Date(*d),
         // Both civil arms cross as the value's own ISO rendering when the
@@ -368,15 +374,19 @@ fn temporal_to_cypher(t: &Temporal) -> CypherValue {
             Some(d) => CypherValue::LocalDateTime(d.and_time(*time)),
             None => CypherValue::Str(t.iso_string()),
         },
+        // A far-year zoned datetime (ADR-0683) crosses as its ISO
+        // rendering — the same stated fallback the other out-of-range
+        // civil arms use; the model's DateTime is chrono-bound.
+        Temporal::CivilZoned(_) => CypherValue::Str(t.iso_string()),
         Temporal::DateTime { utc, offset, zone } => {
             let Some(off) = FixedOffset::east_opt(*offset) else {
                 return CypherValue::Str(t.iso_string());
             };
             let dt = off.from_utc_datetime(utc);
-            // The model's second field is the IANA region name it brackets
-            // in `Display`; a fixed-offset spelling (`Z`, `+01:00`,
-            // `GMT+03:00`) is already carried by the offset and must not
-            // render as a second zone suffix.
+            // The model's second field is the named-zone id it brackets in
+            // `Display` (an IANA region or a `UTC`/`GMT`-prefixed zone); a
+            // fixed-offset spelling (`Z`, `+01:00`) is already carried by
+            // the offset and must not render as a second zone suffix.
             CypherValue::DateTime(
                 dt,
                 crate::temporal::zone_region(zone.as_deref()).map(String::from),
@@ -416,29 +426,27 @@ fn civil_naive_date(year: i64, month: u32, day: u32) -> Option<chrono::NaiveDate
 #[cfg(test)]
 mod tests {
     use super::*;
-
+    use crate::Error;
+    use std::collections::BTreeMap;
     fn node(id: i64) -> Node {
-        Node {
+        Node::new(
             id,
-            labels: Arc::new(vec!["L".into()]),
-            properties: crate::PropertyMap::share(BTreeMap::from([(
+            Arc::new(vec!["L".into()]),
+            crate::PropertyMap::share(BTreeMap::from([(
                 "name".to_string(),
                 Value::String("x".into()),
             )])),
-        }
+        )
     }
 
     fn rel(id: i64, start: i64, end: i64) -> Relationship {
-        Relationship {
+        Relationship::new(
             id,
             start,
             end,
-            rel_type: "R".into(),
-            properties: crate::PropertyMap::share(BTreeMap::from([(
-                "w".to_string(),
-                Value::Float(0.5),
-            )])),
-        }
+            "R".into(),
+            crate::PropertyMap::share(BTreeMap::from([("w".to_string(), Value::Float(0.5))])),
+        )
     }
 
     // The Path arm converts each element directly through the extracted
@@ -470,13 +478,42 @@ mod tests {
         );
     }
 
+    // ADR-0747: the UUID crossing is lossless in both directions, and the
+    // engine-side classifier stamps the live `UUID` kind (both directions
+    // of the bridge agree with the model-side table).
+    #[test]
+    fn a_uuid_crosses_losslessly_and_classifies_uuid() {
+        let u: u128 = 0x550e8400_e29b_41d4_a716_446655440000;
+        assert_eq!(value_to_cypher(&Value::Uuid(u)), CypherValue::Uuid(u));
+        assert_eq!(cypher_to_value(&CypherValue::Uuid(u)), Value::Uuid(u));
+        assert_eq!(column_type_kind(&Value::Uuid(u)), ColumnTypeKind::Uuid);
+        assert_eq!(column_type_name(&Value::Uuid(u)), "UUID");
+        // The kind is distinct from a string's, on both classifiers.
+        assert_eq!(
+            column_type_kind(&Value::String("x".into())),
+            ColumnTypeKind::String
+        );
+        assert_eq!(
+            relate_model::wire::column_type_kind(&CypherValue::Uuid(u)),
+            ColumnTypeKind::Uuid
+        );
+    }
+
     // B1: an extreme civil year must not wrap into a plausible-looking one —
     // `*year as i32` turned `4294967397` into year 101 and answered a wrong
-    // LocalDateTime instead of the ISO-string fallback.
+    // LocalDateTime instead of the ISO-string fallback. Built directly, like
+    // the C6 twin below: a year that wide is past the nine-digit bound the
+    // literal parse caps, but the bridge must stay honest should any seam
+    // hand it one.
     #[test]
     fn a_civil_year_past_i32_keeps_its_iso_string() {
-        let t = crate::temporal::parse_iso("localdatetime", "4294967397-01-01T12:00").unwrap();
-        match value_to_cypher(&Value::Temporal(t)) {
+        let t = Temporal::CivilDateTime {
+            year: 4_294_967_397,
+            month: 1,
+            day: 1,
+            time: chrono::NaiveTime::from_hms_opt(12, 0, 0).unwrap(),
+        };
+        match value_to_cypher(&Value::temporal(t)) {
             CypherValue::Str(s) => {
                 assert!(s.contains("4294967397"), "{s}");
                 assert!(!s.contains("0101"), "the year wrapped: {s}");
@@ -492,7 +529,7 @@ mod tests {
         };
         assert!(
             matches!(
-                value_to_cypher(&Value::Temporal(small)),
+                value_to_cypher(&Value::temporal(small)),
                 CypherValue::LocalDateTime(_)
             ),
             "a representable civil year must keep the typed form"
@@ -505,7 +542,7 @@ mod tests {
             day: 1,
         };
         assert_eq!(
-            value_to_cypher(&Value::Temporal(civil_date.clone())),
+            value_to_cypher(&Value::temporal(civil_date.clone())),
             CypherValue::Str(civil_date.iso_string())
         );
     }
@@ -522,14 +559,14 @@ mod tests {
             offset: 100_000,
         };
         assert_eq!(
-            value_to_cypher(&Value::Temporal(unrepresentable.clone())),
+            value_to_cypher(&Value::temporal(unrepresentable.clone())),
             CypherValue::Str(unrepresentable.iso_string())
         );
         // An in-range offset keeps the typed Time carrying it.
         let representable = Temporal::Time { time, offset: 3600 };
         assert!(
             matches!(
-                value_to_cypher(&Value::Temporal(representable)),
+                value_to_cypher(&Value::temporal(representable)),
                 CypherValue::Time(_, Some(_))
             ),
             "an in-range offset must keep the typed Time"
@@ -546,7 +583,7 @@ mod tests {
             days: 0,
             nanos,
         };
-        match value_to_cypher(&Value::Temporal(t)) {
+        match value_to_cypher(&Value::temporal(t)) {
             CypherValue::Str(s) => assert!(s.starts_with('P'), "{s}"),
             other => panic!("expected the ISO-string fallback, got {other:?}"),
         }
@@ -557,7 +594,7 @@ mod tests {
             nanos: 1_000_000_000,
         };
         assert!(matches!(
-            value_to_cypher(&Value::Temporal(ok)),
+            value_to_cypher(&Value::temporal(ok)),
             CypherValue::Duration(_)
         ));
     }
@@ -578,5 +615,89 @@ mod tests {
         assert!(bad.contains("INTEGER"), "unexpected error: {bad}");
         let bad = cypher_to_relationship(&cypher).expect_err("path accepted as relationship");
         assert!(bad.contains("PATH"), "unexpected error: {bad}");
+    }
+
+    // ADR-0628: a container chain deeper than MAX_VALUE_DEPTH — a plan
+    // tree's own shape — converts intact through the plan-wire crossing
+    // (501 levels, far under the plan budget), while the data crossing
+    // saturates at the ADR-0462 cap. Both sides of the contrast pinned on
+    // one value.
+    #[test]
+    fn a_past_cap_chain_converts_intact_as_plan_wire_and_nulls_as_data() {
+        // Built raw, the way the plan producer builds its tree: the checked
+        // constructors reject this depth by design (ADR-0462), and a plan
+        // tree never goes through them.
+        let mut deep = Value::Int(7);
+        for _ in 0..=crate::MAX_VALUE_DEPTH {
+            deep = Value::List(vec![deep].into());
+        }
+
+        // The plan-wire crossing keeps every one of the 501 levels.
+        let plan =
+            plan_value_to_cypher(&deep).expect("501 levels sit far under the plan-wire budget");
+        let mut node = &plan;
+        for _ in 0..=crate::MAX_VALUE_DEPTH {
+            let CypherValue::List(items) = node else {
+                panic!("every plan-wire level crosses as a list, got {node:?}");
+            };
+            assert_eq!(items.len(), 1, "each level keeps its single member");
+            node = &items[0];
+        }
+        assert_eq!(*node, CypherValue::Int(7), "the innermost scalar survives");
+
+        // The data crossing saturates: the 501st container crosses as Null
+        // inside the capped 500th (ADR-0462's valve).
+        let data = value_to_cypher(&deep);
+        let mut node = &data;
+        for _ in 1..crate::MAX_VALUE_DEPTH {
+            let CypherValue::List(items) = node else {
+                panic!("the data crossing keeps the 500 capped levels, got {node:?}");
+            };
+            node = &items[0];
+        }
+        let CypherValue::List(items) = node else {
+            panic!("the 500th level stays a list, got {node:?}");
+        };
+        assert_eq!(
+            items[0],
+            CypherValue::Null,
+            "the past-cap container crosses as Null (ADR-0462)"
+        );
+    }
+
+    // ADR-0628's stack-safe budget (the rust round's final shape): exactly
+    // MAX_PLAN_WIRE_DEPTH container levels cross intact, one more refuses
+    // with the typed capacity error naming the budget — never a silent
+    // truncation, never a panic. The crossing is iterative (constant
+    // stack), and the crossed values' recursive drops — the by-design
+    // per-level frames the budget still admits — are the walk-sized
+    // ~100 KB a 1 000-level value costs, held by any ordinary thread.
+    #[test]
+    fn the_plan_wire_budget_pins_its_boundary() {
+        let build =
+            |levels: u32| (0..levels).fold(Value::Int(7), |v, _| Value::List(vec![v].into()));
+        let at = plan_value_to_cypher(&build(crate::MAX_PLAN_WIRE_DEPTH));
+        let past = plan_value_to_cypher(&build(crate::MAX_PLAN_WIRE_DEPTH + 1));
+        assert!(
+            at.is_ok(),
+            "exactly the budget's levels cross intact: {at:?}"
+        );
+        match past {
+            Err(Error::Capacity {
+                kind: crate::CapacityKind::PlanWire,
+                limit,
+                ..
+            }) => {
+                assert_eq!(
+                    limit,
+                    u64::from(crate::MAX_PLAN_WIRE_DEPTH),
+                    "the refusal names the budget"
+                );
+            }
+            other => panic!(
+                "one level past the budget refuses with the typed plan-wire \
+                 capacity class, got {other:?}"
+            ),
+        }
     }
 }

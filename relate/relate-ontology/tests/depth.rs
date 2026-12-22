@@ -20,8 +20,10 @@
 //! anything; the value model has no alias concept, so no representable
 //! document is lost.
 
+#![forbid(unsafe_code)]
+
 use relate_ontology::{
-    parse_document_value, parse_ontology_document, DocumentFormat, OntologyError, Value,
+    parse_document_value, parse_ontology_document, Construct, DocumentFormat, OntologyError, Value,
     PINNED_SCHEMA_URI,
 };
 
@@ -110,10 +112,11 @@ fn yaml_flow_deep_nesting_fails_with_typed_error() {
 fn json_boundary_127_passes_128_fails() {
     // 127 nested objects parse end-to-end: serde_json's native 128-level
     // recursion limit counts the scalar leaf as a level.
-    let (value, format) = parse_document_value(nested_json_maps(LIMIT - 1).as_bytes())
+    let document = nested_json_maps(LIMIT - 1);
+    let parsed = parse_document_value(document.as_bytes())
         .expect("127 nested objects are within serde_json's limit");
-    assert_eq!(format, DocumentFormat::Json);
-    assert!(value.as_object().is_some());
+    assert_eq!(parsed.format, DocumentFormat::Json);
+    assert!(parsed.root.as_object().is_some());
     // 128 nested objects trip serde_json's recursion limit, mapped to the
     // typed depth error; 129 fail the same way.
     expect_too_deep(parse_document_value(nested_json_maps(LIMIT).as_bytes()));
@@ -143,10 +146,11 @@ fn yaml_compact_dash_run_boundary_128_passes_129_fails() {
 
 #[test]
 fn hundred_level_yaml_document_validates() {
-    let (value, _) = parse_document_value(nested_yaml_maps(100).as_bytes())
+    let document = nested_yaml_maps(100);
+    let parsed = parse_document_value(document.as_bytes())
         .expect("a ~100-level document is well within the limit");
     // Spot-check the shape: nested single-key maps down to the leaf.
-    let mut current = &value;
+    let mut current = &parsed.root;
     for _ in 0..100 {
         current = &current.as_object().expect("mapping")["k"];
     }
@@ -159,7 +163,7 @@ fn valid_document_with_deep_extension_payload_validates() {
     // the limit.
     let doc = valid_doc_with_deep_extension(96);
     let parsed = parse_ontology_document(doc.as_bytes()).expect("a ~100-level document validates");
-    assert_eq!(parsed.id(), "deep");
+    assert_eq!(parsed.id, "deep");
 }
 
 // ---------------------------------------------------------------------------
@@ -168,9 +172,11 @@ fn valid_document_with_deep_extension_payload_validates() {
 
 #[test]
 fn bracket_runs_inside_json_strings_do_not_count() {
+    // The name's length stays inside the library's 256-character core
+    // bound — the point here is the brackets, not the length.
     let doc = format!(
         "{{\"schema\":\"{PINNED_SCHEMA_URI}\",\"id\":\"s\",\"version\":\"1\",\"name\":\"{}\"}}",
-        "[".repeat(10_000)
+        "[".repeat(200)
     );
     parse_ontology_document(doc.as_bytes()).expect("string content is not structure");
 }
@@ -215,7 +221,7 @@ fn expect_no_anchor(result: Result<impl std::fmt::Debug, OntologyError>) -> Onto
     assert!(
         matches!(
             err,
-            OntologyError::UnsupportedConstruct(ref msg) if msg.contains("anchors and aliases")
+            OntologyError::UnsupportedConstruct(Construct::AnchorsAndAliases)
         ),
         "expected the anchor/alias UnsupportedConstruct, got: {err}"
     );
@@ -314,7 +320,7 @@ fn the_same_fanout_written_literally_parses() {
     );
     let parsed = parse_ontology_document(doc.as_bytes())
         .expect("the literal fan-out has no anchors and must parse");
-    assert_eq!(parsed.id(), "bomb");
+    assert_eq!(parsed.id, "bomb");
 }
 
 // ---------------------------------------------------------------------------
@@ -353,22 +359,4 @@ fn hand_built_value_within_the_cap_serializes() {
     assert!(relate_ontology::to_json_string(&value).is_ok());
     assert!(relate_ontology::to_yaml_string(&value).is_ok());
     assert!(relate_ontology::to_json_sorted_string(&value).is_ok());
-}
-
-#[test]
-fn hand_built_nan_value_fails_serialization_typed_not_panic() {
-    // Value::Float is publicly constructible; a NaN must fail the
-    // Result-returning serializers typed, not panic the expect guards.
-    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-        let value = Value::Float(bad);
-        let err = relate_ontology::to_json_string(&value).unwrap_err();
-        assert!(
-            err.to_string().contains("non-finite"),
-            "names the non-finite rule: {err}"
-        );
-        assert!(relate_ontology::to_yaml_string(&value).is_err());
-        assert!(relate_ontology::to_json_sorted_string(&value).is_err());
-    }
-    // A finite float serializes.
-    assert!(relate_ontology::to_json_string(&Value::Float(1.5)).is_ok());
 }

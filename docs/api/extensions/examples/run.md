@@ -4,7 +4,7 @@ One extension is a package directory under the extensions dir. This
 example builds the smallest possible one — a POSIX `sh` child that speaks
 MCP stdio and reports a two-row import — installs it by hand, runs it into
 a store, and queries the result. It is the fixture the end-to-end suite
-[`surfaces/relate-cli/tests/e2e_run.rs`](../../../surfaces/relate-cli/tests/e2e_run.rs)
+[`surfaces/relate-cli/tests/integration/e2e_run.rs`](../../../surfaces/relate-cli/tests/integration/e2e_run.rs)
 drives through the real binary in CI (the same manifest, the same child,
 the same assertions; the wire-driven tests are unix-gated, like the host
 and protocol suites).
@@ -119,14 +119,15 @@ and leaves no store behind.
 ## What fails closed
 
 An uninstalled name — any word the registry does not resolve —
-never fetches; it fails with the pinned discovery error, exit 2:
+never fetches and never claims the channel carries the name; it fails
+with the pinned discovery error (ADR-0840), exit 2:
 
 ```bash
 relate run git-to-graph
 ```
 
 ```text
-Error: no installed action 'git-to-graph' — first-party extension available: relate extension install git-to-graph
+Error: no installed action 'git-to-graph' — 'relate extension list --available' lists the channel's packages; 'relate extension install git-to-graph' installs one
 Usage: relate run <name> [flags]
 Run 'relate run --help' for more information.
 ```

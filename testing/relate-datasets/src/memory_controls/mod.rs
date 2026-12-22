@@ -6,6 +6,7 @@
 pub mod calibration;
 pub mod controls;
 pub mod harness;
+pub(crate) mod logical;
 pub mod scenario;
 pub mod workload;
 

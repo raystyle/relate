@@ -19,16 +19,19 @@ use relate::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::harness::scalar;
 use crate::report::{LatencyNs, Rank};
 
 mod args;
 pub mod fraud;
+mod fraud_audit;
 pub mod identity;
+mod identity_audit;
 mod memory;
 mod report;
 
 pub use args::{parse_cli_size, CommonArgs, StorageArgs};
-pub use fraud::{planned_cypher, FraudKnobsArgs, FraudLoadtest, Planned, Workload, CATALOG};
+pub use fraud::{FraudKnobsArgs, FraudLoadtest};
 pub use identity::{IdentityKnobsArgs, IdentityLoadtest};
 pub use memory::{
     build_memory_report, sample_rss, GraphMemory, MemoryPoint, MemoryReport, MemoryWorkloadDelta,
@@ -47,6 +50,23 @@ pub fn validate_write_fraction(write_fraction: f64) -> Result<f64> {
         )));
     }
     Ok(write_fraction)
+}
+
+/// An attach hook is valid only on a read-only workload: a write after the
+/// attach makes an attached store decline every read, so the pair is
+/// rejected before any graph is generated — a harness/setup error, not a
+/// run whose every read silently fails.
+fn validate_attach(
+    write_fraction: f64,
+    attach: Option<relate_test_support::AttachHook>,
+) -> Result<()> {
+    if attach.is_some() && write_fraction != 0.0 {
+        return Err(Error::semantic(format!(
+            "the attach hook requires write_fraction: 0.0 (got {write_fraction}): \
+             a write after the attach makes an attached store decline every read"
+        )));
+    }
+    Ok(())
 }
 
 /// Dataset-specific generator knobs carried by [`LoadtestConfig`].
@@ -92,6 +112,12 @@ pub struct LoadtestConfig {
     pub logical_graph_size_limit: Option<u64>,
     /// WAL durability policy. Ignored for `:memory:`.
     pub durability_mode: DurabilityMode,
+    /// An experimental property-store attach hook (ADR-0665), run once on
+    /// the loaded graph before the worker phase — the same seam
+    /// `relate-query-latency` carries. Requires `write_fraction: 0.0`
+    /// (enforced by `validate_attach`): a write after the attach makes an
+    /// attached store decline every read. `None` runs the default store.
+    pub attach: Option<relate_test_support::AttachHook>,
 }
 
 impl Default for LoadtestConfig {
@@ -111,6 +137,7 @@ impl Default for LoadtestConfig {
             write_fraction: 0.5,
             logical_graph_size_limit: None,
             durability_mode: DurabilityMode::Full,
+            attach: None,
         }
     }
 }
@@ -168,6 +195,15 @@ pub trait LoadtestDataset: Copy + Send + Sync + 'static {
     fn generate(self, cfg: &LoadtestConfig) -> Result<Self::Graph>;
     /// Load the generated graph into a freshly opened database.
     fn load(self, conn: &mut Connection, graph: &Self::Graph) -> Result<()>;
+    /// Post-load result-invariant assertions (ADR-1007, REL8-4073). Called once after `load`.
+    fn verify_loaded(self, _conn: &mut Connection) -> Result<()> {
+        Ok(())
+    }
+    /// Post-run answer audit (ADR-1010): called once on the quiescent final
+    /// store, after the timed phase and outside every measured duration.
+    fn verify_answers(self, _conn: &mut Connection, _graph: &Self::Graph) -> Result<()> {
+        Ok(())
+    }
     /// Dataset-specific snapshot scalars (`accounts`, `users`, …).
     fn snapshot_scalars(self, conn: &mut Connection) -> Result<BTreeMap<String, i64>>;
     /// Build the workload picker from the generated graph.
@@ -257,6 +293,7 @@ impl PlannedStatement {
 pub fn run<D: LoadtestDataset>(dataset: D, cfg: &LoadtestConfig) -> Result<LoadtestReport> {
     crate::memory::require_sampling_available()?;
     let write_fraction = validate_write_fraction(cfg.write_fraction)?;
+    validate_attach(cfg.write_fraction, cfg.attach)?;
     let started = Utc::now();
     let started_ms = unix_ms();
     let wall = Instant::now();
@@ -280,6 +317,7 @@ pub fn run<D: LoadtestDataset>(dataset: D, cfg: &LoadtestConfig) -> Result<Loadt
     let mut conn = db.connect()?;
     let after_open_mem = sample_rss(None, dataset.unit());
     dataset.load(&mut conn, &graph)?;
+    dataset.verify_loaded(&mut conn)?;
 
     let start_size = snapshot(&mut conn, dataset)?;
     let start_mem = sample_rss(Some(&start_size), dataset.unit());
@@ -287,6 +325,15 @@ pub fn run<D: LoadtestDataset>(dataset: D, cfg: &LoadtestConfig) -> Result<Loadt
     drop(conn);
     db.clear_commit_timing();
     let load_duration_ms = load_wall.elapsed().as_millis() as u64;
+
+    // The attach point: the graph is quiescent (load done, no worker
+    // connected yet), which is the hook's precondition. A hook failure is
+    // an internal/setup error, the class the pokec A/B consumer uses for
+    // the same seam — never `semantic`, which the engine reserves for bad
+    // Cypher.
+    if let Some(attach) = cfg.attach {
+        attach(&db).map_err(relate::Error::internal)?;
+    }
 
     let db = Arc::new(db);
     let work = dataset.workload(&graph, cfg.workload_seed, write_fraction);
@@ -311,6 +358,9 @@ pub fn run<D: LoadtestDataset>(dataset: D, cfg: &LoadtestConfig) -> Result<Loadt
     let finished_ms = unix_ms();
     let duration_ms = wall.elapsed().as_millis() as u64;
     let throughput = throughput_from(&records, worker_duration_ms);
+    // After every duration above was taken: the audit cannot move ops/s,
+    // p99 or the wall clock the report states.
+    dataset.verify_answers(&mut conn, &graph)?;
 
     let report = LoadtestReport {
         schema_version: REPORT_SCHEMA_VERSION,
@@ -402,10 +452,7 @@ fn run_workers<D: LoadtestDataset>(
         handles.push(std::thread::spawn(move || -> Result<Vec<OpRecord>> {
             let mut conn = db.connect()?;
             let mut records = Vec::new();
-            loop {
-                let Some((seq, phase)) = claim_next_op(&next, total, warmup as u64) else {
-                    break;
-                };
+            while let Some((seq, phase)) = claim_next_op(&next, total, warmup as u64) {
                 records.push(exec_one(dataset, &mut conn, &work, seq, phase, wid as u32)?);
             }
             Ok(records)
@@ -559,16 +606,6 @@ fn snapshot<D: LoadtestDataset>(conn: &mut Connection, dataset: D) -> Result<Gra
         relationships: scalar(conn, "MATCH ()-[r]->() RETURN count(r) AS n")?,
         scalars: dataset.snapshot_scalars(conn)?,
     })
-}
-
-/// `SELECT` a single integer (`AS n`).
-pub fn scalar(conn: &mut Connection, cypher: &str) -> Result<i64> {
-    let r = conn.query(cypher)?;
-    Ok(r.rows
-        .first()
-        .and_then(|row| row.first())
-        .and_then(Value::as_int)
-        .unwrap_or(0))
 }
 
 pub fn summarize<W, P>(ops: &[OpRecord], catalog: &[Catalog<W, P>]) -> Vec<UsecaseSummary> {

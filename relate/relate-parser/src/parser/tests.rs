@@ -1,29 +1,51 @@
 use super::*;
 
 mod admin;
+mod annotations;
+mod ast_forms;
 mod braces;
+mod case_keyword_operand;
+mod case_operand;
+mod comprehension_where;
 mod conditionals;
 mod cypher_prefix;
 mod expressions;
+mod fsm_comprehension_where_model;
+mod fsm_hop_param_model;
+mod fsm_interp_model;
 mod gql_for;
+mod gql_value;
 mod graph_types;
+mod group_by;
+mod hop_param_bounds;
 mod hybrid_search;
+mod insert;
 mod keyword_aliases;
 mod keyword_label_names;
 mod keyword_map_keys;
+mod keyword_not_distinct;
 mod keyword_variables;
+mod keyword_variables_probes;
 mod label_expressions;
 mod let_filter;
 mod literals;
+mod match_mode;
+mod merge;
 mod next;
+mod pattern_comprehension;
 mod patterns;
 mod qpp;
+mod recursion_inventory;
 mod schema;
+mod spans;
+mod stack_budget;
 mod statements;
 mod strings;
 mod subqueries;
 mod type_predicates;
+mod type_union_nullability;
 mod unicode_identifiers;
+mod vector_call;
 
 // ADR-0116 §2: every database administration command outside CE's
 // supported set fails the parse with a `ParseError` tagged
@@ -49,8 +71,8 @@ fn unsupported_admin_commands() -> impl Iterator<Item = (&'static str, &'static 
 fn is_type_of(query: &str) -> IsTypeExpr {
     let stmt = parse(query).unwrap();
     match &stmt.clauses[0] {
-        Clause::Return(r) => match &r.items[0].expr {
-            Expr::IsType(it) => (**it).clone(),
+        Clause::Return(r) => match &r.items[0].expr.kind {
+            ExprKind::IsType(it) => (**it).clone(),
             other => panic!("expected IsType, got {other:?}"),
         },
         other => panic!("expected Return, got {other:?}"),
@@ -73,7 +95,7 @@ fn interp_parts(q: &str) -> Vec<InterpPart> {
     let Clause::Return(r) = &stmt.clauses[0] else {
         panic!("expected Return");
     };
-    let Expr::StringInterp(parts) = &r.items[0].expr else {
+    let ExprKind::StringInterp(parts) = &r.items[0].expr.kind else {
         panic!("expected StringInterp, got {:?}", r.items[0].expr);
     };
     parts.clone()
@@ -92,7 +114,7 @@ fn return_group_by(q: &str) -> Option<GroupBySpec> {
 
 /// The `CALL { ... }` clause of a parsed statement. `find_map` locates the
 /// clause regardless of how many `WITH`/`MATCH` clauses precede it, so the
-/// CIP-141 scope and CIP-32 `IN TRANSACTIONS` tests share one extraction
+/// `CALL` scope and `IN TRANSACTIONS` tests share one extraction
 /// instead of re-matching the clause chain at a varying index; each caller
 /// selects the field it cares about (`scope`, `in_transactions`).
 fn call_subquery_of(s: &Statement) -> &CallSubqueryClause {
@@ -103,6 +125,26 @@ fn call_subquery_of(s: &Statement) -> &CallSubqueryClause {
             _ => None,
         })
         .expect("no CALL subquery clause")
+}
+
+/// The shared rejection assertion of the map-key tests: `q` fails the
+/// parse with the key-position `UnexpectedSyntax` detail and the
+/// `expected map key (identifier)` message — the digit-leading and
+/// pure-number keys (literals.rs) and the quoted string-literal key in
+/// an expression position (literals.rs, schema.rs) all share it.
+fn assert_map_key_rejected(q: &str) {
+    let err = parse(q).unwrap_err();
+    assert_eq!(
+        err.detail,
+        Some("UnexpectedSyntax"),
+        "expected UnexpectedSyntax detail for {q:?}, got {:?}",
+        err.detail
+    );
+    assert!(
+        err.message.starts_with("expected map key (identifier)"),
+        "message drifted for {q:?}: {}",
+        err.message
+    );
 }
 
 /// One row of the keyword-symbolic-names probe fixture
@@ -196,7 +238,12 @@ fn probe_accepted_rows_parse(group: &str) {
 
 /// Parses `q`, which must succeed, naming the query text when it does not.
 fn parse_ok(q: &str) -> Statement {
-    parse(q).unwrap_or_else(|e| panic!("{q:?} must parse: {e}"))
+    parse_ok_with(q, crate::lexer::ParseOptions::default())
+}
+
+/// [`parse_ok`] under explicit parse options (a preview gate open).
+fn parse_ok_with(q: &str, options: crate::lexer::ParseOptions) -> Statement {
+    parse_with_options(q, options).unwrap_or_else(|e| panic!("{q:?} must parse: {e}"))
 }
 
 /// The leading MATCH clause of `s`, which must be a MATCH.
@@ -207,12 +254,55 @@ fn match_clause(s: &Statement) -> &MatchClause {
     }
 }
 
+/// The single or trailing RETURN clause.
+fn return_clause(s: &Statement) -> &ReturnClause {
+    match s.clauses.last() {
+        Some(Clause::Return(r)) => r,
+        other => panic!("expected RETURN, got {other:?}"),
+    }
+}
+
+/// The first WITH clause.
+fn with_clause(s: &Statement) -> &WithClause {
+    match &s.clauses[0] {
+        Clause::With(w) => w,
+        other => panic!("expected WITH, got {other:?}"),
+    }
+}
+
 /// The first item expression of the statement's last RETURN clause.
 fn return_expr(s: &Statement) -> &Expr {
     match s.clauses.last() {
         Some(Clause::Return(rc)) => &rc.items[0].expr,
         other => panic!("expected RETURN, got {other:?}"),
     }
+}
+
+/// The `i`th WHEN's condition as the comparison predicate the
+/// simple-CASE tests assert through.
+fn when_condition(c: &crate::ast::CaseExpr, i: usize) -> &crate::ast::ComparisonExpr {
+    let ExprKind::Comparison(cmp) = &c.whens[i].condition.kind else {
+        panic!(
+            "expected comparison predicate, got {:?}",
+            c.whens[i].condition
+        );
+    };
+    cmp
+}
+
+/// Whether a comprehension WHERE is a plain `HasLabel` on a single label —
+/// the shape the pipe-ambiguity tests assert stays the label predicate.
+fn is_plain_label(e: &Option<Expr>) -> bool {
+    matches!(
+        e.as_ref(),
+        Some(Expr { kind: ExprKind::HasLabel(h), .. }) if matches!(&h.label_expr, LabelExpr::Label(_))
+    )
+}
+
+/// Whether a comprehension's map expression is a map projection — the
+/// one spelling every comprehension-split test asserts with.
+fn is_map_projection(e: &Expr) -> bool {
+    matches!(&e.kind, ExprKind::MapProjection(_))
 }
 
 /// ADR-0191's probe fixture covers all four name groups and every row id

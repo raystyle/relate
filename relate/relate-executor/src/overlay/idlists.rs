@@ -3,20 +3,21 @@
 //! serve and lookup produces — iterating the lists directly instead of
 //! re-materializing them into a per-statement `HashSet<NodeId>`.
 //!
-//! Home: the lowest module both consumers import — this overlay's own
-//! scratch merge (`seek.rs`) and the pattern-walk tier's candidate
-//! folds (which sit above the overlay and read it downward), so the one
-//! spelling serves both without an upward edge.
+//! Home: the lowest module every consumer imports — this overlay's own
+//! scratch merge (`seek.rs`), the pattern-walk tier's candidate folds
+//! (which sit above the overlay and read it downward), and the fulltext
+//! scan's clause combination (its `u32` document indices, another
+//! ascending-deduplicated id space) — so the one spelling serves every
+//! consumer without an upward edge. The element is generic over any
+//! `Ord + Copy` id; the overlay's own lists are `NodeId`'s.
 
 use std::cmp::Ordering;
-
-use relate_core::NodeId;
 
 /// The union of two ascending, deduplicated id lists — a two-pointer
 /// merge whose answer keeps the same ascending, deduplicated contract,
 /// so every later fold — and every membership probe, a binary search on
 /// the sorted slice — stays correct.
-pub(crate) fn union_ids(a: Vec<NodeId>, b: Vec<NodeId>) -> Vec<NodeId> {
+pub(crate) fn union_ids<T: Ord + Copy>(a: Vec<T>, b: Vec<T>) -> Vec<T> {
     let mut ids = Vec::with_capacity(a.len() + b.len());
     let (mut left, mut right) = (0, 0);
     while left < a.len() && right < b.len() {
@@ -43,7 +44,7 @@ pub(crate) fn union_ids(a: Vec<NodeId>, b: Vec<NodeId>) -> Vec<NodeId> {
 
 /// The intersection of two ascending, deduplicated id lists — the
 /// two-pointer twin of [`union_ids`], answer ascending and deduplicated.
-pub(crate) fn intersect_ids(a: Vec<NodeId>, b: Vec<NodeId>) -> Vec<NodeId> {
+pub(crate) fn intersect_ids<T: Ord + Copy>(a: Vec<T>, b: Vec<T>) -> Vec<T> {
     let mut ids = Vec::with_capacity(a.len().min(b.len()));
     let (mut left, mut right) = (0, 0);
     while left < a.len() && right < b.len() {
@@ -62,6 +63,8 @@ pub(crate) fn intersect_ids(a: Vec<NodeId>, b: Vec<NodeId>) -> Vec<NodeId> {
 
 #[cfg(test)]
 mod tests {
+    use relate_core::NodeId;
+
     use super::*;
 
     /// Union merges two ascending lists without duplicating the shared

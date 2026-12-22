@@ -5,43 +5,54 @@ use relate_names::SmallName;
 
 pub(super) fn lower_clause(c: &cl::Clause) -> Result<mdb::Clause> {
     Ok(match c {
-        cl::Clause::Match(m) => mdb::Clause::Match {
-            optional: m.optional,
-            match_mode: match m.match_mode {
-                cl::MatchMode::DifferentRelationships => mdb::MatchMode::DifferentRelationships,
-                cl::MatchMode::RepeatableElements => mdb::MatchMode::RepeatableElements,
-            },
-            patterns: {
-                let mut patterns = lower_paths(&m.pattern)?;
-                apply_scan_hints(&mut patterns, &m.using_scan);
-                patterns
-            },
-            where_clause: m.where_expr.as_ref().map(lower_expr).transpose()?,
-            // Carried for the plan-time hint notifications (ADR-0363); the
-            // planner steers nothing by them.
-            using_index: m.using_index.clone(),
-            using_join: m.using_join.clone(),
-            search: lower_boxed(m.search.as_ref(), |search| {
-                lower_search_clause(search, &m.pattern)
-            })?,
-        },
+        cl::Clause::Match(m) => {
+            // ADR-0678's window split runs before the clause is built, so
+            // the SEARCH clause carries its own score half (the entity
+            // half stays the MATCH's `where_clause`).
+            let halves = split_match_where(m)?;
+            mdb::Clause::Match {
+                optional: m.optional,
+                match_mode: match m.match_mode {
+                    cl::MatchMode::DifferentRelationships => mdb::MatchMode::DifferentRelationships,
+                    cl::MatchMode::RepeatableElements => mdb::MatchMode::RepeatableElements,
+                },
+                patterns: {
+                    let mut patterns = lower_paths(&m.pattern)?;
+                    apply_scan_hints(&mut patterns, &m.using_scan);
+                    patterns
+                },
+                where_clause: halves.entity,
+                // Carried for the plan-time hint notifications (ADR-0363); the
+                // planner steers nothing by them.
+                using_index: m.using_index.clone(),
+                using_join: m.using_join.clone(),
+                search: lower_boxed(m.search.as_ref(), |search| {
+                    lower_search_clause(search, halves.score)
+                })?,
+            }
+        }
         cl::Clause::Create(cr) => mdb::Clause::Create {
             patterns: lower_paths(&cr.pattern)?,
+            span: cr.span,
         },
         cl::Clause::Merge(mg) => mdb::Clause::Merge {
             pattern: lower_path(&mg.pattern)?,
             on_create: lower_set_items(&mg.on_create)?,
             on_match: lower_set_items(&mg.on_match)?,
+            span: mg.span,
         },
         cl::Clause::Delete(d) => mdb::Clause::Delete {
             detach: d.detach,
             expressions: map_exprs(&d.expressions)?,
+            span: d.span,
         },
         cl::Clause::Set(s) => mdb::Clause::Set {
             items: lower_set_items(&s.items)?,
+            span: s.span,
         },
         cl::Clause::Remove(r) => mdb::Clause::Remove {
             items: lower_remove_items(&r.items)?,
+            span: r.span,
         },
         cl::Clause::Return(r) => mdb::Clause::Return {
             distinct: r.distinct,
@@ -71,11 +82,18 @@ pub(super) fn lower_clause(c: &cl::Clause) -> Result<mdb::Clause> {
         },
         cl::Clause::CallProcedure(p) => mdb::Clause::Call {
             name: p.procedure.clone(),
-            args: map_exprs(&p.args)?,
-            explicit: p.explicit_args,
+            // The one passing-mode value, lowered once: the explicit
+            // positional list or the implicit form — the clause's own
+            // fact from here on, never a bool beside a bare slice.
+            args: if p.explicit_args {
+                mdb::CallArgs::Explicit(map_exprs(&p.args)?)
+            } else {
+                mdb::CallArgs::Implicit
+            },
             yield_items: lower_yield_items(p),
             optional: p.optional,
             where_clause: p.where_expr.as_ref().map(lower_expr).transpose()?,
+            span: p.span,
         },
         // Schema DDL and the catalog/SHOW family lower as one unit in
         // `lower_schema_ddl`: the `CREATE/DROP INDEX` shapes the IR models
@@ -101,7 +119,7 @@ pub(super) fn lower_clause(c: &cl::Clause) -> Result<mdb::Clause> {
         | cl::Clause::CreateGraphType(_)
         | cl::Clause::AlterCurrentGraphType(_)
         | cl::Clause::AlterDatabase(_) => lower_schema_ddl(c)?,
-        cl::Clause::Finish => mdb::Clause::Finish,
+        cl::Clause::Finish(_) => mdb::Clause::Finish,
         cl::Clause::LoadCSV(l) => mdb::Clause::LoadCsv {
             with_headers: l.with_headers,
             url: lower_expr(&l.source)?,
@@ -121,6 +139,7 @@ pub(super) fn lower_clause(c: &cl::Clause) -> Result<mdb::Clause> {
                 .as_ref()
                 .map(lower_in_transactions)
                 .transpose()?,
+            origin: lower_call_origin(&cs.origin),
         },
         cl::Clause::StandaloneOrderBy(_) => {
             // Never reached: lower_clauses intercepts the paging clause
@@ -132,6 +151,7 @@ pub(super) fn lower_clause(c: &cl::Clause) -> Result<mdb::Clause> {
             variable: f.variable.clone(),
             list: lower_expr(&f.list_expr)?,
             clauses: lower_clauses(&f.clauses)?,
+            span: f.span,
         },
         cl::Clause::Conditional(c) => mdb::Clause::Conditional {
             branches: c
@@ -173,7 +193,7 @@ fn is_legacy_range_form(ix: &cl::CreateIndexClause) -> bool {
         && ix.properties.len() == 1
         && ix.with_properties.is_empty()
         && matches!(ix.options, cl::OptionsForm::Absent)
-        && matches!(ix.kind, cl::IndexKind::Range)
+        && matches!(&ix.kind, cl::IndexKind::Range)
         && ix
             .name
             .as_ref()
@@ -219,6 +239,34 @@ pub(super) fn schema_name(n: &cl::SchemaName) -> Result<String> {
     match n {
         cl::SchemaName::Literal(s) => Ok(s.clone()),
         cl::SchemaName::Parameter(_) => Err(nyi("schema name parameter")),
+    }
+}
+
+/// The lowering of a `CALL` subquery's origin (parser → IR), one variant
+/// to one variant. The parameter-import contract lowers its types through
+/// the one [`lower_type_expr`] every type expression lowers through.
+fn lower_call_origin(origin: &cl::CallOrigin) -> mdb::CallOrigin {
+    match origin {
+        cl::CallOrigin::Written => mdb::CallOrigin::Written,
+        cl::CallOrigin::BracedBlock => mdb::CallOrigin::BracedBlock,
+        cl::CallOrigin::Synthesized => mdb::CallOrigin::Synthesized,
+        cl::CallOrigin::LocalProcedure { name, output } => mdb::CallOrigin::LocalProcedure {
+            name: name.clone(),
+            output: match output {
+                cl::ProcedureOutput::Void => mdb::ProcedureOutput::Void,
+                cl::ProcedureOutput::Yields => mdb::ProcedureOutput::Yields,
+            },
+        },
+        cl::CallOrigin::LocalCallableImport { imports } => mdb::CallOrigin::LocalCallableImport {
+            imports: imports
+                .iter()
+                .map(|import| mdb::ScopeImport {
+                    name: import.name.clone(),
+                    param: import.param.clone(),
+                    type_expr: lower_type_expr(&import.type_expr),
+                })
+                .collect(),
+        },
     }
 }
 
@@ -269,69 +317,16 @@ pub(super) fn lower_projections(items: &[cl::ReturnItem]) -> Result<Vec<mdb::Pro
     items
         .iter()
         .map(|i| {
-            let expr = if i.all {
-                mdb::Expr::Star
-            } else {
-                lower_expr(&i.expr)?
-            };
             Ok(mdb::Projection {
-                source_text: column_label(&i.expr, &i.source_text, &expr),
-                expr,
+                source_text: i.source_text.clone(),
+                expr: lower_expr(&i.expr)?,
                 alias: i.alias.clone(),
             })
         })
         .collect()
 }
 
-/// Column label for an unaliased projection: the parser's verbatim source
-/// text, except for aggregate aliases (`percentile_cont`, `stdev_samp`,
-/// …) whose column name follows the CIP-128 canonical function name
-/// resolved during expression lowering. Doing the rewrite once at
-/// lowering time keeps [`relate_ir::Projection::output_name`] a plain
-/// field read.
-fn column_label(
-    parsed: &cl::Expr,
-    source_text: &Option<String>,
-    lowered: &mdb::Expr,
-) -> Option<String> {
-    let src = source_text.as_ref()?;
-    // CIP-128: aggregate aliases execute under their canonical name
-    // (`percentile_cont` → `percentileCont`); the column name follows.
-    // Scoped to the function-call arm: `RETURN (1 + 2)` keeps its parens
-    // in the column name, matching Neo4j. `Expr::Paren` is unwrapped by
-    // `lower_expr`, so unwrap it in the parsed AST too — and strip the
-    // matching outer parens from the source text in lockstep — before
-    // checking for the function call under the parens.
-    if let mdb::Expr::Function { name, .. } = lowered {
-        if let Some(args_src) = unwrapped_call_source(parsed, src) {
-            return Some(format!("{name}{args_src}"));
-        }
-    }
-    Some(src.clone())
-}
-
-/// If `parsed` is a (possibly parenthesized) function call, returns the
-/// argument-list substring of `src` starting at the call's `(`. Advances
-/// the AST and text views in lockstep so a parse/text mismatch degrades
-/// to `None` rather than desynchronizing.
-fn unwrapped_call_source<'a>(parsed: &cl::Expr, src: &'a str) -> Option<&'a str> {
-    let mut inner = parsed;
-    let mut text = src;
-    while let cl::Expr::Paren(p) = inner {
-        let stripped = text
-            .strip_prefix('(')
-            .and_then(|s| s.strip_suffix(')'))
-            .map(str::trim)?;
-        inner = p;
-        text = stripped;
-    }
-    if !matches!(inner, cl::Expr::FunctionCall(_)) {
-        return None;
-    }
-    text.find('(').map(|open| &text[open..])
-}
-
-pub(super) fn lower_order(items: &[cl::OrderByItem]) -> Result<Vec<mdb::OrderItem>> {
+pub fn lower_order(items: &[cl::OrderByItem]) -> Result<Vec<mdb::OrderItem>> {
     items
         .iter()
         .map(|o| {
@@ -346,59 +341,41 @@ pub(super) fn lower_order(items: &[cl::OrderByItem]) -> Result<Vec<mdb::OrderIte
 pub(super) fn lower_set_items(items: &[cl::SetItem]) -> Result<Vec<mdb::SetItem>> {
     items
         .iter()
-        .map(|s| {
-            if let Some((target, op)) = &s.labels_function {
-                return Ok(mdb::SetItem::LabelsFunction {
+        .map(|s| match &s.kind {
+            cl::SetItemKind::LabelsFunction { target, op, value } => {
+                Ok(mdb::SetItem::LabelsFunction {
                     target: lower_expr(target)?,
-                    value: s
-                        .value
-                        .as_ref()
-                        .map(lower_expr)
-                        .transpose()?
-                        .unwrap_or(mdb::Expr::Null),
+                    value: lower_expr(value)?,
                     op: match op {
                         cl::LabelsFunctionOp::Overwrite => mdb::LabelsFunctionOp::Overwrite,
                         cl::LabelsFunctionOp::Extend => mdb::LabelsFunctionOp::Extend,
                         cl::LabelsFunctionOp::Remove => mdb::LabelsFunctionOp::Remove,
                     },
-                });
+                })
             }
-            if !s.labels.is_empty() {
-                let labels = s
+            cl::SetItemKind::Labels(set) => Ok(mdb::SetItem::Labels {
+                target: mdb::Expr::Variable(set.variable.clone()),
+                labels: set
                     .labels
                     .iter()
                     .map(lower_label_expr)
-                    .collect::<Result<_>>()?;
-                let target = s
-                    .variable
-                    .as_ref()
-                    .map(|v| mdb::Expr::Variable(v.clone()))
-                    .ok_or_else(|| nyi("SET labels without variable"))?;
-                return Ok(mdb::SetItem::Labels { target, labels });
-            }
-            let target = if let Some(p) = &s.property {
-                lower_property(p)?
-            } else if let Some(v) = &s.variable {
-                mdb::Expr::Variable(v.clone())
-            } else {
-                return Err(nyi("SET item shape"));
-            };
-            let value = s
-                .value
-                .as_ref()
-                .map(lower_expr)
-                .transpose()?
-                .unwrap_or(mdb::Expr::Null);
-            // The parser already keeps the `SET n = <map>` vs
-            // `SET n.k = v` split (`s.property`), so the IR variant is
-            // minted here rather than re-derived downstream by sniffing
-            // the target expression's shape.
-            if s.merge {
-                Ok(mdb::SetItem::MergeMap { target, value })
-            } else if s.property.is_some() {
-                Ok(mdb::SetItem::Property { target, value })
-            } else {
-                Ok(mdb::SetItem::ReplaceAll { target, value })
+                    .collect::<Result<_>>()?,
+            }),
+            cl::SetItemKind::Property { target, value } => Ok(mdb::SetItem::Property {
+                target: lower_property(target)?,
+                value: lower_expr(value)?,
+            }),
+            cl::SetItemKind::Variable {
+                variable,
+                value,
+                op,
+            } => {
+                let target = mdb::Expr::Variable(variable.clone());
+                let value = lower_expr(value)?;
+                match op {
+                    cl::VariableSetOp::Merge => Ok(mdb::SetItem::MergeMap { target, value }),
+                    cl::VariableSetOp::Assign => Ok(mdb::SetItem::ReplaceAll { target, value }),
+                }
             }
         })
         .collect()
@@ -407,67 +384,129 @@ pub(super) fn lower_set_items(items: &[cl::SetItem]) -> Result<Vec<mdb::SetItem>
 pub(super) fn lower_remove_items(items: &[cl::RemoveItem]) -> Result<Vec<mdb::RemoveItem>> {
     items
         .iter()
-        .map(|r| {
-            if !r.labels.is_empty() {
-                let labels = r
+        .map(|r| match &r.kind {
+            cl::RemoveItemKind::Labels(set) => Ok(mdb::RemoveItem::Labels {
+                target: mdb::Expr::Variable(set.variable.clone()),
+                labels: set
                     .labels
                     .iter()
                     .map(lower_label_expr)
-                    .collect::<Result<_>>()?;
-                let target = r
-                    .variable
-                    .as_ref()
-                    .map(|v| mdb::Expr::Variable(v.clone()))
-                    .ok_or_else(|| nyi("REMOVE labels without variable"))?;
-                return Ok(mdb::RemoveItem::Labels { target, labels });
-            }
-            let Some(p) = &r.property else {
-                return Err(nyi("REMOVE item shape"));
-            };
-            Ok(mdb::RemoveItem::Property {
+                    .collect::<Result<_>>()?,
+            }),
+            cl::RemoveItemKind::Property(p) => Ok(mdb::RemoveItem::Property {
                 target: lower_property(p)?,
-            })
+            }),
         })
         .collect()
 }
 
+/// The two halves of a searching MATCH's outer WHERE (ADR-0678's window
+/// split), each a folded `AND` chain. Which half a conjunct belongs to,
+/// and why, is [`split_match_where`]'s one statement of the rule.
+struct MatchWhereHalves {
+    entity: Option<mdb::Expr>,
+    score: Option<mdb::Expr>,
+}
+
+/// ADR-0678's window split, one lowering for both halves: a searching
+/// MATCH's outer WHERE splits at its top-level `AND` conjuncts (the one
+/// canonical [`flatten_binary`](crate::ast::tree::flatten_binary),
+/// paren-transparent so `(a AND s)` splits like its paren-free spelling) —
+/// the conjuncts that never mention a `SCORE AS` variable stay the
+/// MATCH's `where_clause`, the mentioning ones become the SEARCH clause's
+/// `post_where`. Which half carries which conjunct, and why the score
+/// cannot join the window's count, is `SearchClause::post_where`'s
+/// contract — the one statement of the rule (ADR-0678). A MATCH with no
+/// SEARCH, no score variable, or a WHERE that never
+/// reads it lowers exactly as before — the whole WHERE restricts, no
+/// post-filter.
+fn split_match_where(m: &cl::MatchClause) -> Result<MatchWhereHalves> {
+    let Some(where_expr) = &m.where_expr else {
+        return Ok(MatchWhereHalves {
+            entity: None,
+            score: None,
+        });
+    };
+    let score_vars: Vec<_> = crate::ast::collect::search_score_vars(m).collect();
+    if score_vars.is_empty() {
+        return Ok(MatchWhereHalves {
+            entity: Some(lower_expr(where_expr)?),
+            score: None,
+        });
+    }
+    let mut conjuncts = Vec::new();
+    crate::ast::tree::flatten_binary(where_expr, "AND", &mut conjuncts);
+    // The score half is the whole-tree mention test (ADR-0678's split):
+    // a score reference inside a correlated subquery or comprehension
+    // body is still a score conjunct — the scope collector would miss
+    // it, and the pattern-side probe would then evaluate the conjunct
+    // with no score binding at all.
+    let (score_side, entity_side): (Vec<&cl::Expr>, Vec<&cl::Expr>) =
+        conjuncts.into_iter().partition(|conjunct| {
+            score_vars
+                .iter()
+                .any(|name| crate::ast::collect::expr_mentions_variable(conjunct, name))
+        });
+    // Each side folds back through the IR's one conjunction constructor
+    // (left-associative `AND`: each conjunct becomes the right child of
+    // the chain built so far) — `lower_expr` lowers each conjunct
+    // unconditionally, with no constant-folding of its own.
+    let lowered = |side: Vec<&cl::Expr>| -> Result<Option<mdb::Expr>> {
+        Ok(mdb::Expr::conjunction(
+            side.into_iter()
+                .map(lower_expr)
+                .collect::<Result<Vec<_>>>()?,
+        ))
+    };
+    Ok(MatchWhereHalves {
+        entity: lowered(entity_side)?,
+        score: lowered(score_side)?,
+    })
+}
+
 /// Lowers a CIP-278 `SEARCH` clause: the bound variable, its source
-/// specification, the score variable, and whether the MATCH's pattern is
-/// the gated complex shape (the executor's top-K rule keys on it).
+/// specification, the score variable, and the outer WHERE's
+/// score-referencing half (ADR-0678's window split — see
+/// [`split_match_where`]).
 fn lower_search_clause(
     search: &cl::SearchClause,
-    pattern: &[cl::PatternPath],
+    post_where: Option<mdb::Expr>,
 ) -> Result<mdb::SearchClause> {
     Ok(mdb::SearchClause {
         binding_var: search.binding_var.clone(),
         spec: lower_search_spec(&search.binding_var, &search.spec)?,
         score_var: search.score_var.clone(),
-        complex_pattern: crate::validate::search_pattern_is_complex(pattern),
+        post_where,
     })
 }
 
-/// Lowers a CIP-278 `<source specification clause>`: one index
+/// Lowers a `<source specification clause>`: one index
 /// specification or a (possibly nested) combined one.
 fn lower_search_spec(binding_var: &SmallName, spec: &cl::SearchSpec) -> Result<mdb::SearchSpec> {
     Ok(match spec {
-        cl::SearchSpec::Index(spec) => mdb::SearchSpec::Index(Box::new(mdb::SearchIndexSpec {
-            kind: match spec.kind {
-                cl::SearchKind::Vector => mdb::SearchKind::Vector,
-                cl::SearchKind::Fulltext => mdb::SearchKind::Fulltext,
-            },
-            // Map-bridge feed: the IR's index name is catalog-facing
-            // (a stored index reference), rendered once here.
-            index_name: spec.index_name.to_string(),
-            for_expr: lower_expr(&spec.for_expr)?,
-            analyzer: lower_boxed(spec.analyzer.as_ref(), lower_expr)?,
-            filters: super::search_filter::lower_search_filters(
-                binding_var,
-                &spec.for_expr,
-                spec.inner_where.as_ref(),
-            )?,
-            offset_expr: lower_boxed(spec.offset_expr.as_ref(), lower_expr)?,
-            limit_expr: lower_expr(&spec.limit_expr)?,
-        })),
+        cl::SearchSpec::Index(spec) => {
+            // The kind rides both the IR (the executor's source dispatch)
+            // and the filter lowering (ADR-0714's per-kind predicate
+            // grammar) through the one `From` conversion (the
+            // `SearchOp`→`BinaryOp` idiom beside it).
+            let kind: mdb::SearchKind = spec.kind.into();
+            mdb::SearchSpec::Index(Box::new(mdb::SearchIndexSpec {
+                kind,
+                // Map-bridge feed: the IR's index name is catalog-facing
+                // (a stored index reference), rendered once here.
+                index_name: spec.index_name.to_string(),
+                for_expr: lower_expr(&spec.for_expr)?,
+                analyzer: lower_boxed(spec.analyzer.as_ref(), lower_expr)?,
+                filters: super::search_filter::lower_search_filters(
+                    binding_var,
+                    kind,
+                    &spec.for_expr,
+                    spec.inner_where.as_ref(),
+                )?,
+                offset_expr: lower_boxed(spec.offset_expr.as_ref(), lower_expr)?,
+                limit_expr: lower_expr(&spec.limit_expr)?,
+            }))
+        }
         cl::SearchSpec::Combine(spec) => mdb::SearchSpec::Combine(mdb::SearchCombineSpec {
             sources: spec
                 .sources
@@ -475,6 +514,7 @@ fn lower_search_spec(binding_var: &SmallName, spec: &cl::SearchSpec) -> Result<m
                 .map(|source| {
                     Ok(mdb::SearchWeightedSource {
                         spec: lower_search_spec(binding_var, &source.spec)?,
+                        score_var: source.score_var.clone(),
                         weight_expr: lower_boxed(source.weight_expr.as_ref(), lower_expr)?,
                     })
                 })
@@ -484,3 +524,7 @@ fn lower_search_spec(binding_var: &SmallName, spec: &cl::SearchSpec) -> Result<m
         }),
     })
 }
+
+#[cfg(test)]
+#[path = "clause_tests.rs"]
+mod tests;

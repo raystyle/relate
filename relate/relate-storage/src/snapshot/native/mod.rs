@@ -8,7 +8,6 @@ use super::*;
 #[cfg(test)]
 use std::ops::Range;
 
-use relate_engine_api::CheckpointTheater;
 #[cfg(test)]
 use relate_executor::Graph;
 
@@ -16,14 +15,31 @@ use crate::codec::parquet::{load_nodes, load_rels, Loader, Origin, MAX_FILE};
 // Test modules reach the preflighting wrappers through `use super::*`.
 #[cfg(test)]
 use crate::codec::parquet::{nodes_parquet_ids, rels_parquet_ids};
-use crate::vfs::{native, BoundedSink, Refusal, Vfs};
-use crate::{storage_context, Manifest, SnapshotCodecKind};
+use crate::vfs::native;
+use crate::vfs::Vfs;
+#[cfg(test)]
+use crate::SnapshotCodecKind;
+use crate::{storage_context, Manifest};
 
 mod coalesce;
 mod layout;
+mod load;
 mod ontology;
 mod shard_name;
+mod write;
+
+use crate::codec::cut::{CheckpointCut, Rewrite};
+#[cfg(test)]
+pub use load::load;
+pub(crate) use load::load_with_checkpoint_lsn;
 pub(crate) use shard_name::ShardName;
+pub(crate) use write::checkpoint_at;
+#[cfg(test)]
+use write::ewma_density;
+use write::AnchorState;
+use write::ShardWrite;
+#[cfg(test)]
+pub(crate) use write::{checkpoint_at_with_bytes, checkpoint_at_with_rewrite};
 
 /// Per-kind manifest/graph pairing: the four choices `rewrite_kind` and
 /// the manifest recheck must keep consistent, stated once here.
@@ -50,23 +66,28 @@ impl Kind {
         }
     }
 
-    /// Ids changed since the last checkpoint, sorted.
-    fn dirty_ids(self, graph: &dyn relate_engine_api::GraphImport) -> Vec<i64> {
+    /// Ids the previous checkpoint did not cover, sorted. Takes the marks the
+    /// caller already fetched — one fetch per checkpoint covers both kinds,
+    /// so neither pays for a clone of the other's set.
+    fn dirty_ids(self, marks: &relate_engine_api::CheckpointDirty) -> Vec<i64> {
         let mut ids: Vec<i64> = match self {
-            Self::Node => graph.dirty_node_ids(),
-            Self::Rel => graph.dirty_rel_ids(),
-        }
-        .into_iter()
-        .collect();
+            Self::Node => marks.nodes.iter().copied().collect(),
+            Self::Rel => marks.rels.iter().copied().collect(),
+        };
         ids.sort_unstable();
         ids
     }
 
-    fn all_ids(self, graph: &dyn relate_engine_api::GraphImport, ts: u64) -> Vec<i64> {
-        match self {
+    /// The live ids at `ts`, strictly ascending: the planner, the layout and
+    /// every `partition_point` over them rely on that order, which the
+    /// engine's enumerators promise and this boundary states once.
+    fn all_ids(self, graph: &dyn relate_engine_api::GraphExport, ts: u64) -> Vec<i64> {
+        let ids = match self {
             Self::Node => graph.all_node_ids_at(ts),
             Self::Rel => graph.all_rel_ids_at(ts),
-        }
+        };
+        debug_assert!(ids.is_sorted_by(|a, b| a < b), "live ids ascend strictly");
+        ids
     }
 
     fn loader(self) -> Loader {
@@ -100,9 +121,21 @@ const FLOOR_BYTES_PER_ROW: f64 = 256.0;
 const ASSUMED_BYTES_PER_ROW: f64 = 1024.0;
 
 pub fn shard_target_bytes() -> Result<u64> {
-    match std::env::var("RELATE_SHARD_TARGET_BYTES") {
-        Err(std::env::VarError::NotPresent) => Ok(DEFAULT_SHARD_TARGET_BYTES),
-        Ok(value) => parse_shard_target(&value),
+    shard_target_from_setting(std::env::var("RELATE_SHARD_TARGET_BYTES"))
+}
+
+/// The shard byte budget from an already-read `RELATE_SHARD_TARGET_BYTES`
+/// value: unset or blank is the default (the shared
+/// [`relate_core::present_env_value`] triage), a present value must parse in
+/// `1..=MAX_FILE`, and a value that is not valid UTF-8 fails naming the
+/// variable. Pure in the raw result, so tests never touch the process
+/// environment.
+pub(crate) fn shard_target_from_setting(
+    raw: std::result::Result<String, std::env::VarError>,
+) -> Result<u64> {
+    match relate_core::present_env_value(raw) {
+        Ok(None) => Ok(DEFAULT_SHARD_TARGET_BYTES),
+        Ok(Some(value)) => parse_shard_target(value.trim()),
         Err(_) => Err(Error::storage(format!(
             "RELATE_SHARD_TARGET_BYTES must be valid UTF-8 in 1..={MAX_FILE}"
         ))),
@@ -129,234 +162,6 @@ pub fn window_width(target_bytes: u64, bytes_per_row: f64) -> i64 {
     };
     let w = (target_bytes as f64 / bpr).floor() as i64;
     w.clamp(MIN_WINDOW, MAX_WINDOW)
-}
-
-// Stop serializing before retaining an unbounded schema image in the v3
-// manifest. The same 16 MiB limit applies on both checkpoint and recovery.
-fn encode_manifest(manifest: &Manifest) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    {
-        // The sink's refusal is the canonical manifest-size error — the
-        // size class's own too-large constructor, the same error the
-        // manifest length checks return — so the one refusal channel
-        // returns it directly (ADR-0492's one-channel sink shape).
-        let mut writer = BoundedSink::capture(
-            &mut bytes,
-            MAX_JSON_OBJECT,
-            Refusal::Fixed(manifest_too_large()),
-        );
-        let result = serde_json::to_writer_pretty(&mut writer, manifest);
-        writer.finish(
-            result,
-            |e| Error::storage(e.to_string()),
-            // An uncharged capture never refuses an allocation.
-            |bytes| Error::storage(format!("buffer allocation of {bytes} bytes failed")),
-        )?;
-    }
-    Ok(bytes)
-}
-
-/// Resolve the configured shard byte budget and snapshot.
-pub fn checkpoint_at(
-    target: &StoreTarget,
-    graph: &dyn relate_engine_api::GraphImport,
-    checkpoint_lsn: u64,
-    snapshot_ts: u64,
-    ontology: Option<&str>,
-) -> Result<()> {
-    checkpoint_at_with_bytes(
-        target,
-        graph,
-        checkpoint_lsn,
-        snapshot_ts,
-        shard_target_bytes()?,
-        ontology,
-    )
-}
-pub(crate) fn checkpoint_at_with_bytes(
-    target: &StoreTarget,
-    graph: &dyn relate_engine_api::GraphImport,
-    checkpoint_lsn: u64,
-    snapshot_ts: u64,
-    target_bytes: u64,
-    ontology: Option<&str>,
-) -> Result<()> {
-    if !(1..=MAX_FILE).contains(&target_bytes) {
-        return Err(Error::storage(format!(
-            "Parquet shard target must be in 1..={MAX_FILE} bytes"
-        )));
-    }
-    if snapshot_ts == u64::MAX || graph.next_node_id() < 0 || graph.next_rel_id() < 0 {
-        return Err(Error::storage(
-            "snapshot has unsupported timestamp or next ID",
-        ));
-    }
-    // Validate against the named catalog before creating *any* shard.
-    let theater = graph.checkpoint_theater_for_write()?;
-    let prev = read_manifest(target)?.map(|(m, _)| m);
-    // A kind with no previous parts is not checked by read_manifest. Reject
-    // even an unused alias before a new leaf can be created through it.
-    for kind in Kind::ALL {
-        if let Some(root) = &target.native_root {
-            validate_dir(root, kind.dir(), "shard directory", DirAdmit::Optional)?;
-        }
-    }
-    let mut owned = Vec::new();
-    let mut ctx = ShardWrite::new(
-        target,
-        graph,
-        snapshot_ts,
-        Kind::Node,
-        target_bytes,
-        &mut owned,
-    );
-    // The publish phase is known statically: a prepare failure cleans up as
-    // not-publishing, a publish failure as publishing.
-    let prepared =
-        match prepare_manifest(&mut ctx, checkpoint_lsn, theater, prev.as_ref(), ontology) {
-            Ok(result) => result,
-            Err(error) => return Err(cleanup_unreferenced(target, &owned, false, error)),
-        };
-    if let Err(error) = put_object(target, MANIFEST_JSON, &prepared.bytes) {
-        return Err(cleanup_unreferenced(target, &owned, true, error));
-    }
-    retire_superseded(target, prev.as_ref(), &prepared.manifest, prepared.retired);
-    // The shared checkpoint tail (ADR-0481 §4/§5): the mirror publishes
-    // after the manifest it reflects, then the dirty tracking clears.
-    crate::schema_files::finish_checkpoint(target, graph, ontology)?;
-    Ok(())
-}
-
-/// Retire superseded and legacy-monolith objects after a successful publish.
-/// Windows cannot prove namespace persistence of a renamed manifest after
-/// power loss, so older generations are retained there for a possible
-/// fallback: a restored old manifest can still need its monolithic objects,
-/// and the retired generations may still be referenced.
-fn retire_superseded(
-    target: &StoreTarget,
-    prev: Option<&Manifest>,
-    manifest: &Manifest,
-    retired_parts: Vec<String>,
-) {
-    if cfg!(windows) && target.native_root.is_some() {
-        return;
-    }
-    let mut retired: Vec<String> = Vec::new();
-    for p in retired_parts {
-        if !referenced(manifest, &p) {
-            retired.push(p);
-        }
-    }
-    for kind in Kind::ALL {
-        if prev.is_none_or(|m| kind.parts(m).is_empty()) {
-            retired.extend(kind.legacy_names().map(str::to_string));
-        }
-    }
-    // The superseded ontology object retires only now, after the manifest
-    // that no longer selects it has published (ADR-0120 §5).
-    if let Some(old) = prev.and_then(|m| m.ontology_path.as_deref()) {
-        if manifest.ontology_path.as_deref() != Some(old) {
-            retired.push(old.to_owned());
-        }
-    }
-    // One batch keeps a `.rl` retirement to a single catalog generation.
-    delete_objects(target, &retired);
-}
-#[cfg(test)]
-pub fn load(target: &StoreTarget) -> Result<Graph> {
-    Ok(load_with_checkpoint_lsn::<Graph>(target)?.graph)
-}
-
-/// Load the snapshot and the checkpoint LSN from the one manifest read,
-/// reporting the decoded manifest version marker (ADR-0127 Decision 2) and
-/// the ontology document the manifest selects (ADR-0120 §5; `None` when
-/// the store holds none). The LSN is 0 when no manifest exists yet.
-pub(crate) fn load_with_checkpoint_lsn<G: relate_engine_api::SnapshotGraph>(
-    target: &StoreTarget,
-) -> Result<LoadedSnapshot<G>> {
-    // read_manifest rejects an unsupported format_version and classifies the
-    // marker at its gate before anything else inspects the manifest
-    // (ADR-0114 Decision 2, ADR-0127 Decision 2).
-    let Some((manifest, marker)) = read_manifest(target)? else {
-        return Ok(LoadedSnapshot::empty(0));
-    };
-    let checkpoint_lsn = manifest.checkpoint_lsn;
-    match load_manifest_body(target, &manifest) {
-        Ok((graph, ontology)) => Ok(LoadedSnapshot {
-            graph,
-            checkpoint_lsn,
-            ontology,
-            marker,
-            deferred: None,
-        }),
-        // A legacy-store failure names the version where the loader knows
-        // it (ADR-0127 Decision 4); a current store keeps its error verbatim.
-        Err(error) => Err(crate::version::annotate_legacy_failure(error, marker)),
-    }
-}
-
-/// Load one kind's shards: the pre-shard monolith object when the manifest
-/// predates sharding (format ≤ 2 with no parts), else every manifest part,
-/// each held to the shard rules over its `[id_lo, id_hi)`;
-/// [`Origin::Monolith`] says why the monolith is not. A failure names the
-/// object that failed.
-/// All per-kind projections derive from `kind` itself.
-fn load_kind(
-    target: &StoreTarget,
-    graph: &dyn relate_engine_api::GraphImport,
-    manifest: &Manifest,
-    kind: Kind,
-) -> Result<()> {
-    let load = kind.loader();
-    if manifest.format_version <= 2 && kind.parts(manifest).is_empty() {
-        let name = kind.legacy_names()[0];
-        if let Some(b) = get_parquet_opt(target, name)? {
-            load(graph, b, Origin::Monolith)
-                .map_err(|e| storage_context(e, format_args!("legacy shard {name}")))?;
-        }
-        return Ok(());
-    }
-    for part in kind.parts(manifest) {
-        let b = get_parquet(target, &part.path)?;
-        load(graph, b, Origin::Part(part.id_lo..part.id_hi))
-            .map_err(|e| storage_context(e, format_args!("manifest part {}", part.path)))?;
-    }
-    Ok(())
-}
-
-fn load_manifest_body<G: relate_engine_api::SnapshotGraph>(
-    target: &StoreTarget,
-    manifest: &Manifest,
-) -> Result<(G, Option<String>)> {
-    let graph = G::default();
-    graph.set_next_node_id(manifest.next_node_id);
-    graph.set_next_rel_id(manifest.next_rel_id);
-    graph.set_commit_ts(manifest.commit_ts);
-    for kind in Kind::ALL {
-        load_kind(target, &graph, manifest, kind)?;
-    }
-    // The load-tail commit-timestamp floor, through the one home of the
-    // policy (the graph is fresh, so its live nodes are this load's
-    // rows).
-    crate::snapshot::ensure_commit_ts(&graph, graph.live_node_count());
-    for idx in &manifest.indexes {
-        graph.install_named_index(idx.clone())?;
-    }
-    for constraint in &manifest.constraints {
-        graph.install_named_constraint(constraint.clone())?;
-    }
-    if let Some(theater) = &manifest.theater {
-        graph.restore_checkpoint_theater(theater.clone())?;
-    } else {
-        graph.mark_legacy_unenforced();
-    }
-    graph.finish_restore();
-    let ontology = manifest
-        .ontology_path
-        .as_deref()
-        .map(|path| ontology::load_ontology_document(target, path))
-        .transpose()?;
-    Ok((graph, ontology))
 }
 
 /// Sum of live snapshot objects (manifest + Parquet parts). Excludes WAL
@@ -480,30 +285,21 @@ pub(crate) fn read_manifest(
             "manifest has unsupported timestamp or next ID",
         ));
     }
+    validate_manifest_parts(target, &m)?;
+    Ok(Some((m, marker)))
+}
+
+/// Validate every part a manifest names — the established-part check both
+/// the open's `read_manifest` and a rewrite's recheck (every proposed
+/// reference after writing, not just new leaves) consult: one spelling of
+/// the walk over the `Kind::ALL` vocabulary.
+fn validate_manifest_parts(target: &StoreTarget, m: &Manifest) -> Result<()> {
     for kind in Kind::ALL {
-        let (mut rows, mut bytes) = (0u64, 0u64);
-        for part in kind.parts(&m) {
+        for part in kind.parts(m) {
             validate_part(target, kind, part)?;
-            if part.rows == 0
-                || part.rows > MAX_WINDOW as u64
-                || part.rows > (part.id_hi - part.id_lo) as u64
-                || part.bytes == 0
-                || part.bytes > MAX_FILE
-            {
-                return Err(Error::storage(format!(
-                    "invalid manifest shard metrics: {} (rows {}, bytes {})",
-                    part.path, part.rows, part.bytes
-                )));
-            }
-            rows = rows
-                .checked_add(part.rows)
-                .ok_or_else(|| Error::storage("manifest shard row total overflow"))?;
-            bytes = bytes
-                .checked_add(part.bytes)
-                .ok_or_else(|| Error::storage("manifest shard byte total overflow"))?;
         }
     }
-    Ok(Some((m, marker)))
+    Ok(())
 }
 
 fn validate_part(target: &StoreTarget, kind: Kind, part: &ShardPart) -> Result<()> {
@@ -512,7 +308,19 @@ fn validate_part(target: &StoreTarget, kind: Kind, part: &ShardPart) -> Result<(
     if name.kind != kind || name.lo != part.id_lo || name.hi != part.id_hi {
         return Err(invalid());
     }
-    validate_shard_name(target, name).map_err(|_| invalid())
+    validate_shard_name(target, name).map_err(|_| invalid())?;
+    if part.rows == 0
+        || part.rows > MAX_WINDOW as u64
+        || part.rows > name.width()
+        || part.bytes == 0
+        || part.bytes > MAX_FILE
+    {
+        return Err(Error::storage(format!(
+            "invalid manifest shard metrics: {} (rows {}, bytes {})",
+            part.path, part.rows, part.bytes
+        )));
+    }
+    Ok(())
 }
 
 /// Whether the `root`-relative `rel` resolves to a real directory, never
@@ -546,211 +354,6 @@ fn validate_native_plain_file(root: &std::path::Path, rel: &str, what: &str) -> 
     Ok(())
 }
 
-fn validate_shard_name(target: &StoreTarget, name: ShardName) -> Result<()> {
-    let path = name.path();
-    let invalid = || Error::storage(format!("invalid manifest shard path: {path}"));
-    if let Some(root) = &target.native_root {
-        validate_dir(root, name.kind.dir(), "shard directory", DirAdmit::Required)
-            .map_err(|_| invalid())?;
-        validate_native_plain_file(root, &path, "shard")?;
-    }
-    Ok(())
-}
-
-/// The invariant bundle threaded through the shard-write recursion
-/// (`rewrite_kind` → `coalesce::rewrite` → `publish_part`): everything
-/// except the varying id window.
-struct ShardWrite<'a> {
-    target: &'a StoreTarget,
-    graph: &'a dyn relate_engine_api::GraphImport,
-    ts: u64,
-    kind: Kind,
-    target_bytes: u64,
-    owned: &'a mut Vec<String>,
-}
-
-impl<'a> ShardWrite<'a> {
-    /// The one construction — both kinds' rewrites and the test literals,
-    /// so a field is added once.
-    fn new(
-        target: &'a StoreTarget,
-        graph: &'a dyn relate_engine_api::GraphImport,
-        ts: u64,
-        kind: Kind,
-        target_bytes: u64,
-        owned: &'a mut Vec<String>,
-    ) -> Self {
-        Self {
-            target,
-            graph,
-            ts,
-            kind,
-            target_bytes,
-            owned,
-        }
-    }
-}
-
-/// One prepared checkpoint generation (ADR-0183): the manifest, its
-/// encoded bytes, and the part paths its rewrites retired.
-struct Prepared {
-    manifest: Manifest,
-    bytes: Vec<u8>,
-    retired: Vec<String>,
-}
-
-/// Prepare one checkpoint generation (ADR-0183, ADR-0534): rewrite both
-/// kinds' parts under the store's encoding, publish the ontology object
-/// the manifest selects, and assemble and revalidate the manifest —
-/// everything before the manifest object itself is put. Runs with
-/// `ctx`'s kind set per rewrite pass; a failure here cleans up as
-/// not-publishing.
-fn prepare_manifest(
-    ctx: &mut ShardWrite<'_>,
-    checkpoint_lsn: u64,
-    theater: CheckpointTheater,
-    prev: Option<&Manifest>,
-    ontology: Option<&str>,
-) -> Result<Prepared> {
-    ctx.kind = Kind::Node;
-    let (node_parts, retired_nodes) = rewrite_kind(ctx, prev)?;
-    ctx.kind = Kind::Rel;
-    let (rel_parts, retired_rels) = rewrite_kind(ctx, prev)?;
-    let bytes_per_node = ewma_density(
-        prev.map(|m| Kind::Node.bytes_per_row(m)).unwrap_or(0.0),
-        &node_parts,
-    )?;
-    let bytes_per_rel = ewma_density(
-        prev.map(|m| Kind::Rel.bytes_per_row(m)).unwrap_or(0.0),
-        &rel_parts,
-    )?;
-    // The ontology object publishes before the manifest that selects it
-    // (ADR-0120 §5, the ADR-0092/ADR-0089 rules): exclusive create,
-    // sync, durable name — and `owned` collects it for the crash and
-    // failure cleanup paths.
-    let ontology_path = ontology
-        .map(|document| ontology::publish_ontology(ctx.target, prev, document, ctx.owned))
-        .transpose()?;
-    let manifest = Manifest {
-        // The Parquet codec writes the wide pair, always (ADR-0553).
-        format_version: crate::version::manifest::version_for_write(ontology_path.is_some(), true),
-        next_node_id: ctx.graph.next_node_id(),
-        next_rel_id: ctx.graph.next_rel_id(),
-        checkpoint_lsn,
-        commit_ts: ctx.ts,
-        node_parts,
-        rel_parts,
-        bytes_per_node,
-        bytes_per_rel,
-        codec: SnapshotCodecKind::Parquet,
-        indexes: ctx.graph.named_indexes(),
-        constraints: ctx.graph.named_constraints(),
-        theater: Some(theater),
-        ontology_path,
-        query_engine: relate_engine_api::MEMORY_QUERY_ENGINE.to_owned(),
-        write_engine: relate_engine_api::LOCAL_WRITE_ENGINE.to_owned(),
-    };
-    // Unchanged (including legacy fixed-name) parts are published again.
-    // Recheck every proposed reference after writing, not just new leaves.
-    for kind in Kind::ALL {
-        for part in kind.parts(&manifest) {
-            validate_part(ctx.target, kind, part)?;
-        }
-    }
-    let bytes = encode_manifest(&manifest)?;
-    Ok(Prepared {
-        manifest,
-        bytes,
-        retired: retired_nodes.into_iter().chain(retired_rels).collect(),
-    })
-}
-
-/// Rewrite one kind's parts, every live id joining the dirty set when
-/// this checkpoint is the one-time legacy→wide upgrade (ADR-0553) —
-/// extends, never replaces, so a part whose rows were all deleted stays
-/// touched and retires instead of republishing them.
-fn rewrite_kind(
-    ctx: &mut ShardWrite<'_>,
-    prev: Option<&Manifest>,
-) -> Result<(Vec<ShardPart>, Vec<String>)> {
-    let parts = prev.map(|m| ctx.kind.parts(m).to_vec()).unwrap_or_default();
-    let all_ids = ctx.kind.all_ids(ctx.graph, ctx.ts);
-    let mut dirty = ctx.kind.dirty_ids(ctx.graph);
-    // ADR-0553: the one derivation, from the manifest this rewrite serves —
-    // a previous manifest below the wide versions upgrades every part.
-    let upgrading = prev.is_some_and(|m| !crate::version::manifest::writes_wide(m.format_version));
-    if upgrading {
-        dirty.extend(all_ids.iter().copied());
-        dirty.sort_unstable();
-        dirty.dedup();
-    }
-    let bytes_per_row = prev.map(|m| ctx.kind.bytes_per_row(m)).unwrap_or(0.0);
-    let w = window_width(ctx.target_bytes, bytes_per_row);
-    // ADR-0183: heal, cover, plan and write id ranges as coalesced units,
-    // not per previous part.
-    coalesce::rewrite(ctx, parts, &all_ids, &dirty, w)
-}
-
-/// Exclusive-reservation loop shared by generated immutable objects: pick a
-/// fresh name, create it without overwriting, record it in `owned` for
-/// cleanup, write and fsync its bytes, then persist the containing directory.
-/// A collision retries with a new name; all other failures abort. Callers own
-/// any directory preparation before the first attempt.
-fn reserve_owned_object(
-    vfs: &dyn Vfs,
-    dir: &str,
-    make_name: impl FnMut() -> Result<String>,
-    bytes: &[u8],
-    owned: &mut Vec<String>,
-    what: &str,
-) -> Result<String> {
-    let (path, mut file) = reserve_exclusive(vfs, make_name, owned, what)?;
-    let result = file.write_all(bytes).and_then(|()| file.sync_all());
-    drop(file);
-    result?;
-    vfs.sync_dir(dir)?;
-    Ok(path)
-}
-
-/// The exclusive-reservation policy every generated immutable object
-/// runs: pick a fresh name, create it without overwriting, record it in
-/// `owned` for cleanup — up to eight collisions, then a refusal. The
-/// caller owns directory preparation and what it writes through the
-/// handle.
-fn reserve_exclusive(
-    vfs: &dyn Vfs,
-    mut make_name: impl FnMut() -> Result<String>,
-    owned: &mut Vec<String>,
-    what: &str,
-) -> Result<(String, Box<dyn crate::vfs::VfsFile>)> {
-    for _ in 0..8 {
-        let path = make_name()?;
-        if let Some(file) = vfs.open_exclusive(&path)? {
-            owned.push(path.clone());
-            return Ok((path, file));
-        }
-    }
-    Err(Error::storage(format!(
-        "could not reserve a unique {what} path"
-    )))
-}
-
-/// The validate/create/re-validate directory sandwich every immutable
-/// object publish performs on its family directory before the first
-/// reservation attempt: refuse an alias or non-directory both before and
-/// after creating the directory, so a race into the create window is
-/// caught (ADR-0089, ADR-0120 §5).
-fn prepare_object_dir(target: &StoreTarget, dir: &str, what: &str) -> Result<()> {
-    if let Some(root) = &target.native_root {
-        validate_dir(root, dir, what, DirAdmit::Optional)?;
-    }
-    target.vfs.create_dir_all_for_atomic(dir)?;
-    if let Some(root) = &target.native_root {
-        validate_dir(root, dir, what, DirAdmit::Required)?;
-    }
-    Ok(())
-}
-
 fn referenced(m: &Manifest, path: &str) -> bool {
     m.ontology_path.as_deref() == Some(path)
         || m.node_parts
@@ -759,38 +362,69 @@ fn referenced(m: &Manifest, path: &str) -> bool {
             .any(|p| p.path == path)
 }
 
-fn cleanup_unreferenced(
+/// Whether this store retains superseded and orphaned shard objects instead
+/// of deleting them: Windows cannot prove namespace persistence of a renamed
+/// manifest after power loss, so a native directory there keeps older
+/// generations for a fallback manifest. The one home of the rule — the
+/// superseded-object retirement and [`sweep_orphans`] both consult it, and
+/// so do the suites that assert which objects a store keeps.
+fn keeps_superseded(target: &StoreTarget) -> bool {
+    cfg!(windows) && target.native_root.is_some()
+}
+
+/// The snapshot answer when `manifest.json` is absent: empty only when no
+/// snapshot object the manifest could have selected exists beside it.
+/// Reading leftovers as empty would let the next writable open's orphan
+/// sweep ([`sweep_orphans`]) delete them, so the open fails closed in every
+/// mode and the owner restores the manifest or removes the objects. The
+/// families checked are the ones the sweep deletes (generated shards,
+/// ontology documents) plus the retired monoliths; the schema mirror and
+/// codec sidecars are derived, never the only copy.
+pub(super) fn empty_without_manifest<G: relate_engine_api::SnapshotGraph>(
     target: &StoreTarget,
-    owned: &[String],
-    publishing: bool,
-    error: Error,
-) -> Error {
-    if owned.is_empty() {
-        return error;
-    }
-    // Manifest replacement can return an error *after* the rename. Never
-    // remove a part unless a readable manifest proves it is unreferenced.
-    let manifest = match read_manifest(target) {
-        Ok(Some((m, _))) => Some(m),
-        Ok(None) if !publishing => None,
-        _ => return error,
+) -> Result<LoadedSnapshot<G>> {
+    let dirs: Vec<&str> = Kind::ALL
+        .map(Kind::dir)
+        .into_iter()
+        .chain([ONTOLOGY_DIR])
+        .collect();
+    let Some(path) = stray_snapshot_object(target, &dirs)? else {
+        return Ok(LoadedSnapshot::empty(0));
     };
-    let mut failures = Vec::new();
-    for path in owned {
-        if manifest.as_ref().is_none_or(|m| !referenced(m, path)) {
-            if let Err(e) = delete_object(target, path) {
-                failures.push(format!("{path}: {e}"));
+    Err(Error::storage(format!(
+        "store is damaged: {MANIFEST_JSON} is missing but snapshot object {path} exists; \
+         opening it as empty would lose the data. Restore {MANIFEST_JSON} from a backup, \
+         or, after checking the wal/ directory holds nothing you need, remove the stray \
+         files under {dirs}",
+        dirs = dirs.join("/, ") + "/",
+    )))
+}
+
+/// The first shard, ontology document or legacy monolith found, if any. A
+/// failed existence check or listing propagates: a gate that cannot inspect
+/// the directory must refuse, not read the store as clean.
+fn stray_snapshot_object(target: &StoreTarget, dirs: &[&str]) -> Result<Option<String>> {
+    for dir in dirs {
+        if !target.vfs.exists(dir)? {
+            continue;
+        }
+        for name in target.vfs.list_dir(dir)? {
+            let path = format!("{dir}/{name}");
+            if matches!(
+                object_name(&path),
+                Some(ObjectName::Shard(_) | ObjectName::Ontology)
+            ) {
+                return Ok(Some(path));
             }
         }
     }
-    if failures.is_empty() {
-        error
-    } else {
-        Error::storage(format!(
-            "{error}; checkpoint cleanup failed: {}",
-            failures.join(", ")
-        ))
+    for kind in Kind::ALL {
+        let legacy = kind.legacy_names()[0];
+        if target.vfs.exists(legacy)? {
+            return Ok(Some(legacy.to_string()));
+        }
     }
+    Ok(None)
 }
 
 /// Run only after a complete snapshot and WAL replay have established the
@@ -799,8 +433,7 @@ pub(crate) fn sweep_orphans(target: &StoreTarget) -> Result<()> {
     let Some((manifest, _)) = read_manifest(target)? else {
         return Ok(());
     };
-    #[cfg(windows)]
-    if target.native_root.is_some() {
+    if keeps_superseded(target) {
         return Ok(());
     }
     for dir in Kind::ALL.map(Kind::dir) {
@@ -855,27 +488,6 @@ fn sweep_dir_orphans(
     }
 }
 
-fn ewma_density(prev: f64, parts: &[ShardPart]) -> Result<f64> {
-    let mut bytes = 0u64;
-    let mut rows = 0u64;
-    for p in parts {
-        bytes = bytes
-            .checked_add(p.bytes)
-            .ok_or_else(|| Error::storage("manifest shard byte total overflow"))?;
-        rows = rows
-            .checked_add(p.rows)
-            .ok_or_else(|| Error::storage("manifest shard row total overflow"))?;
-    }
-    if rows == 0 {
-        return Ok(prev);
-    }
-    let sample = bytes as f64 / rows as f64;
-    if prev > 0.0 && prev.is_finite() {
-        Ok(0.7 * prev + 0.3 * sample)
-    } else {
-        Ok(sample)
-    }
-}
 pub(crate) fn delete_object(target: &StoreTarget, name: &str) -> Result<()> {
     validate_deletable(target, name)?;
     target.vfs.remove_file(name)
@@ -905,6 +517,79 @@ fn validate_deletable(target: &StoreTarget, name: &str) -> Result<()> {
             "invalid manifest shard path: {name}"
         ))),
     }
+}
+
+/// The native alias proof of one shard part: its family directory must be a
+/// real directory and the part a plain file, never a symlink/junction.
+fn validate_shard_name(target: &StoreTarget, name: ShardName) -> Result<()> {
+    let path = name.path();
+    let invalid = || Error::storage(format!("invalid manifest shard path: {path}"));
+    if let Some(root) = &target.native_root {
+        validate_dir(root, name.kind.dir(), "shard directory", DirAdmit::Required)
+            .map_err(|_| invalid())?;
+        validate_native_plain_file(root, &path, "shard")?;
+    }
+    Ok(())
+}
+
+/// The validate/create/re-validate directory sandwich every immutable
+/// object publish performs on its family directory before the first
+/// reservation attempt: refuse an alias or non-directory both before and
+/// after creating the directory, so a race into the create window is
+/// caught (ADR-0089, ADR-0120 §5).
+fn prepare_object_dir(target: &StoreTarget, dir: &str, what: &str) -> Result<()> {
+    if let Some(root) = &target.native_root {
+        validate_dir(root, dir, what, DirAdmit::Optional)?;
+    }
+    target.vfs.create_dir_all_for_atomic(dir)?;
+    if let Some(root) = &target.native_root {
+        validate_dir(root, dir, what, DirAdmit::Required)?;
+    }
+    Ok(())
+}
+
+/// The exclusive-reservation policy every generated immutable object
+/// runs: pick a fresh name, create it without overwriting, record it in
+/// `owned` for cleanup — up to eight collisions, then a refusal. The
+/// caller owns directory preparation and what it writes through the
+/// handle.
+fn reserve_exclusive(
+    vfs: &dyn Vfs,
+    mut make_name: impl FnMut() -> Result<String>,
+    owned: &mut Vec<String>,
+    what: &str,
+) -> Result<(String, Box<dyn crate::vfs::VfsFile>)> {
+    for _ in 0..8 {
+        let path = make_name()?;
+        if let Some(file) = vfs.open_exclusive(&path)? {
+            owned.push(path.clone());
+            return Ok((path, file));
+        }
+    }
+    Err(Error::storage(format!(
+        "could not reserve a unique {what} path"
+    )))
+}
+
+/// Exclusive-reservation loop shared by generated immutable objects: pick a
+/// fresh name, create it without overwriting, record it in `owned` for
+/// cleanup, write and fsync its bytes, then persist the containing directory.
+/// A collision retries with a new name; all other failures abort. Callers own
+/// any directory preparation before the first attempt.
+fn reserve_owned_object(
+    vfs: &dyn Vfs,
+    dir: &str,
+    make_name: impl FnMut() -> Result<String>,
+    bytes: &[u8],
+    owned: &mut Vec<String>,
+    what: &str,
+) -> Result<String> {
+    let (path, mut file) = reserve_exclusive(vfs, make_name, owned, what)?;
+    let result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    result?;
+    vfs.sync_dir(dir)?;
+    Ok(path)
 }
 
 #[cfg(test)]

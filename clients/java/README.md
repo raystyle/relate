@@ -7,7 +7,7 @@ jar packaging of ADR-0490. API contract: [`docs/api/java/spec.md`](../../docs/ap
 ## Prerequisites
 
 - JDK 17+ and Maven
-- The Rust toolchain (1.88) to build the native library
+- The Rust toolchain (1.99) to build the native library
 
 ## Build the native library
 
@@ -79,31 +79,36 @@ GitHub release — so the jars on a release always carry the release
 version (the pom is a `release-bump` version surface like the npm
 manifests and `pyproject.toml`).
 
-Publication to Maven Central is prepared for but dormant — see
+Publication to Maven Central ships wired and on by default for
+`publish-registries` dispatches — see
 ["Publishing to Maven Central"](#publishing-to-maven-central) below.
 
 ## Publishing to Maven Central
 
-Everything needed ships in the repo, off by default:
+Everything needed ships in the repo:
 
 - the pom's `central-publish` profile (activated only by
   `-Pcentral-publish`): sources jar, javadoc jar, GPG signature, and the
-  central-publishing-maven-plugin upload with `autoPublish=false` — the
-  first deployments are validated and released by hand from the Central
-  Portal;
-- the release workflow's `java-central` job, skipped unless the
-  repository variable `MAVEN_CENTRAL_ENABLED` is `'true'`.
+  central-publishing-maven-plugin upload — the deployment publishes
+  itself once Central validates it (ADR-0630);
+- the `maven-central` job in `publish-registries.yml`: it downloads the
+  release's five FFI archives, verifies their build attestations, stages
+  the natives and runs `mvn deploy -Pcentral-publish`. A release
+  dispatched with `registries=true` chains it
+  (`publish-maven-central` in `release.yml`), forwarding the four
+  repository-level credentials (ADR-0630), and the deployment publishes
+  itself once Central validates it — no Portal step. A manual dispatch
+  of that workflow is the recovery arm: `maven` is on by default there,
+  it publishes Maven alone without touching npm, PyPI or crates.io, and
+  `maven-dry-run=true` rehearses the profile against `main` without
+  uploading.
 
-Turning it on is an owner action, in this order: verify the `com.relate`
-namespace on the Central Portal; set the repository variable
-`MAVEN_CENTRAL_ENABLED=true` and the secrets `MAVEN_GPG_KEY` (base64
-armored), `MAVEN_GPG_PASSPHRASE`, `MAVEN_CENTRAL_USERNAME`, and
-`MAVEN_CENTRAL_TOKEN`; then cut a release — the `java-central` job
-deploys the fat jar and the five classifier jars (sources and javadoc
-attached, signed) alongside the GitHub-release jars.
-
-Until then `mvn package` and the release `java` job are unchanged: no
-signing, no upload, jars only on the GitHub release.
+The coordinates are `ai.relatedb:relate` (the fat jar) plus one
+classifier jar per platform. Completing the owner setup — Central
+account, namespace verification, signing key and the four secrets — is
+what stands between the wired job and the first publish; the
+step-by-step is "Maven Central" in
+[`docs/PUBLISHING.md`](../../docs/PUBLISHING.md).
 
 ### Cross-building the five natives
 

@@ -13,67 +13,52 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::{slash_path, walk_files};
+
 /// The published crate's copy, relative to the workspace root.
-const FACADE: &str = "relate/relate/tests/fixtures/pre_adr0084_default_wal";
+const FIXTURE_TREE: &str = "relate/relate/tests/fixtures/pre_adr0084_default_wal";
 /// The tree that owns the bytes, relative to the workspace root.
 const SOURCE: &str = "relate/relate-storage/tests/fixtures/pre_adr0084_default_wal";
 
 /// Every file under `root`, keyed by its exact path relative to `root` —
 /// `PathBuf`, not a lossy string, so distinct non-UTF-8 names stay
-/// distinct keys and a comparison can never collapse them.
+/// distinct keys and a comparison can never collapse them. The walk is
+/// [`walk_files`], xtask's one directory walker.
 fn tree(root: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, String> {
     let mut files = BTreeMap::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let entries = fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
-            let path = entry.path();
-            let file_type = entry
-                .file_type()
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            if file_type.is_dir() {
-                stack.push(path);
-            } else {
-                let rel = path.strip_prefix(root).expect("walked path is under root");
-                let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-                files.insert(rel.to_path_buf(), bytes);
-            }
-        }
-    }
+    walk_files(root, &mut |path, rel| {
+        let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        files.insert(rel.to_path_buf(), bytes);
+        Ok(())
+    })?;
     Ok(files)
 }
 
-/// The message rendering of a fixture-relative path: forward slashes on
-/// every platform, matching the check's other path spellings.
-fn show(rel: &Path) -> String {
-    rel.display().to_string().replace('\\', "/")
-}
-
 /// One violation per file that is missing, extra, or drifted on either
-/// side of the pair.
+/// side of the pair. Paths render through [`slash_path`], the crate's one
+/// spelling.
 pub fn check(root: &Path) -> Result<Vec<String>, String> {
-    let facade = tree(&root.join(FACADE))?;
+    let facade = tree(&root.join(FIXTURE_TREE))?;
     let source = tree(&root.join(SOURCE))?;
     let mut violations = Vec::new();
     for (rel, source_bytes) in &source {
         match facade.get(rel) {
             Some(facade_bytes) if facade_bytes == source_bytes => {}
             Some(_) => violations.push(format!(
-                "{FACADE}/{}: drifted from {SOURCE} — recopy it",
-                show(rel)
+                "{FIXTURE_TREE}/{}: drifted from {SOURCE} — recopy it",
+                slash_path(rel)
             )),
             None => violations.push(format!(
-                "{FACADE}/{}: missing from the copy — recopy it",
-                show(rel)
+                "{FIXTURE_TREE}/{}: missing from the copy — recopy it",
+                slash_path(rel)
             )),
         }
     }
     for rel in facade.keys() {
         if !source.contains_key(rel) {
             violations.push(format!(
-                "{FACADE}/{}: not in {SOURCE} — stale file in the copy",
-                show(rel)
+                "{FIXTURE_TREE}/{}: not in {SOURCE} — stale file in the copy",
+                slash_path(rel)
             ));
         }
     }
@@ -83,14 +68,20 @@ pub fn check(root: &Path) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
-    /// A scratch root holding the guard's two hardcoded subtrees, unique
-    /// per test (and per process) so parallel runs never share it.
-    fn temp_root(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir();
-        let root = dir.join(format!("xtask-fixture-sync-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+    /// A scratch root holding the guard's two hardcoded subtrees, from
+    /// the crate's one scratch-dir policy (a `TempDir`, removed on every
+    /// exit path) — no per-test naming and no manual removal.
+    fn temp_root() -> tempfile::TempDir {
+        crate::scratch_dir().expect("scratch dir")
+    }
+
+    /// The clean pair: both subtrees built and ready for one mutation —
+    /// the arrange every violation test shares.
+    fn both_trees() -> tempfile::TempDir {
+        let root = temp_root();
+        build(&root.path().join(SOURCE));
+        build(&root.path().join(FIXTURE_TREE));
         root
     }
 
@@ -110,63 +101,59 @@ mod tests {
 
     #[test]
     fn identical_trees_are_clean() {
-        let root = temp_root("clean");
-        build(&root.join(SOURCE));
-        build(&root.join(FACADE));
-        assert_eq!(check(&root), Ok(Vec::new()));
-        let _ = fs::remove_dir_all(&root);
+        let root = both_trees();
+        assert_eq!(check(root.path()), Ok(Vec::new()));
     }
 
     #[test]
     fn drifted_byte_is_a_violation() {
-        let root = temp_root("drift");
-        build(&root.join(SOURCE));
-        build(&root.join(FACADE));
-        put(&root.join(FACADE), "manifest.json", b"manifest!");
-        let violations = check(&root).expect("both trees readable");
-        assert_eq!(violations.len(), 1);
+        let root = both_trees();
+        put(
+            &root.path().join(FIXTURE_TREE),
+            "manifest.json",
+            b"manifest!",
+        );
+        let violations = check(root.path()).expect("both trees readable");
+        assert_eq!(violations.len(), 1, "{violations:?}");
         assert!(
             violations[0].contains("manifest.json: drifted from"),
             "{violations:?}"
         );
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn file_missing_from_the_copy_is_a_violation() {
-        let root = temp_root("missing");
-        build(&root.join(SOURCE));
-        build(&root.join(FACADE));
-        fs::remove_file(root.join(FACADE).join("wal/00000001.log")).expect("remove copy file");
-        let violations = check(&root).expect("both trees readable");
-        assert_eq!(violations.len(), 1);
+        let root = both_trees();
+        fs::remove_file(root.path().join(FIXTURE_TREE).join("wal/00000001.log"))
+            .expect("remove copy file");
+        let violations = check(root.path()).expect("both trees readable");
+        assert_eq!(violations.len(), 1, "{violations:?}");
         assert!(
             violations[0].contains("wal/00000001.log: missing from the copy"),
             "{violations:?}"
         );
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn stale_extra_file_in_the_copy_is_a_violation() {
-        let root = temp_root("stale");
-        build(&root.join(SOURCE));
-        build(&root.join(FACADE));
-        put(&root.join(FACADE), "wal/00000002.log", b"stale");
-        let violations = check(&root).expect("both trees readable");
-        assert_eq!(violations.len(), 1);
+        let root = both_trees();
+        put(
+            &root.path().join(FIXTURE_TREE),
+            "wal/00000002.log",
+            b"stale",
+        );
+        let violations = check(root.path()).expect("both trees readable");
+        assert_eq!(violations.len(), 1, "{violations:?}");
         assert!(
             violations[0].contains("wal/00000002.log: not in"),
             "{violations:?}"
         );
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn a_missing_source_tree_is_an_error_not_clean() {
-        let root = temp_root("nosource");
-        build(&root.join(FACADE));
-        assert!(check(&root).is_err());
-        let _ = fs::remove_dir_all(&root);
+        let root = temp_root();
+        build(&root.path().join(FIXTURE_TREE));
+        assert!(check(root.path()).is_err());
     }
 }

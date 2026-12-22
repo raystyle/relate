@@ -1,0 +1,22 @@
+[package]
+name = "relate-property-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Layout benchmark for packed per-node property records over real property data (ADR-0909)"
+publish = false
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+relate = { workspace = true, features = ["parquet"] }
+# The shared counting allocator and the synthetic pokec fixture.
+relate-test-support = { workspace = true, features = ["pokec"] }
+clap = { workspace = true }
+serde_json = { workspace = true }
+
+[[bin]]
+name = "relate-property-bench"
+path = "src/main.rs"

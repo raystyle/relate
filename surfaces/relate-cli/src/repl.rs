@@ -5,9 +5,12 @@
 //! `repl` feature (ADR-0104) use the plain-stdin loop instead. Piped stdin
 //! and one-shot queries never enter this module.
 
+use std::cell::RefCell;
 use std::io::{self, BufRead, Write};
 
 use relate_splitter::input_is_complete;
+
+use crate::history::SessionHistory;
 
 /// Primary prompt when the multi-line buffer is empty.
 pub const PRIMARY_PROMPT: &str = "cypher> ";
@@ -85,27 +88,20 @@ pub fn apply_eof(buf: &mut String) -> ReplStep {
     ReplStep::Exit { pending }
 }
 
-/// History records completed, non-empty input as a single entry.
-#[cfg_attr(not(feature = "repl"), allow(dead_code))]
-pub fn history_entry(submitted: &str) -> Option<&str> {
-    let trimmed = submitted.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed)
-    }
-}
-
 /// Run the TTY prompt loop. `exec` is invoked for each complete submit
 /// (including a non-empty pending buffer at EOF). Returns the process exit
 /// code: 0 on clean EOF, 1 if the editor fails after it has already started.
 /// Without the `repl` feature this is the plain-stdin loop.
-pub fn run_interactive<F>(style: &PromptStyle, mut exec: F) -> i32
+pub fn run_interactive<F>(
+    style: &PromptStyle,
+    #[cfg_attr(not(feature = "repl"), allow(unused_variables))] history: &RefCell<SessionHistory>,
+    mut exec: F,
+) -> i32
 where
     F: FnMut(&str),
 {
     #[cfg(feature = "repl")]
-    match editor::run(style, &mut exec) {
+    match editor::run(style, history, &mut exec) {
         Ok(code) => return code,
         Err(e) => crate::print_error(format!(
             "warning: line editor unavailable ({e}); falling back to plain stdin"
@@ -128,8 +124,8 @@ mod editor {
     use rustyline::{Config, Editor, Helper};
 
     use super::{
-        apply_interrupt, apply_line, finish_eof, history_entry, repl_prompt, PromptStyle, ReplStep,
-        ARCHIE_PROMPT,
+        apply_interrupt, apply_line, finish_eof, repl_prompt, PromptStyle, RefCell, ReplStep,
+        SessionHistory, ARCHIE_PROMPT,
     };
 
     /// Colours the Archie glyph. rustyline sizes the prompt from the raw
@@ -165,7 +161,10 @@ mod editor {
     pub(super) fn new_editor(
         style: &PromptStyle,
     ) -> rustyline::Result<Editor<PromptHelper, FileHistory>> {
-        let config = Config::builder().auto_add_history(false).build();
+        let config = Config::builder()
+            .auto_add_history(false)
+            .max_history_size(crate::history::MAX_ENTRIES)?
+            .build();
         let mut editor = Editor::with_config(config)?;
         if let PromptStyle::Archie { tint } = style {
             editor.set_helper(Some(PromptHelper { tint: tint.clone() }));
@@ -173,22 +172,42 @@ mod editor {
         Ok(editor)
     }
 
-    pub(super) fn run<F>(style: &PromptStyle, exec: &mut F) -> rustyline::Result<i32>
+    /// Load the session list into the editor when it changed since the last
+    /// sync: one list feeds recall, Ctrl-R and `.history` (ADR-0945 §5).
+    fn sync_history(
+        editor: &mut Editor<PromptHelper, FileHistory>,
+        history: &RefCell<SessionHistory>,
+        seen: &mut Option<u64>,
+    ) -> rustyline::Result<()> {
+        let history = history.borrow();
+        if *seen == Some(history.version()) {
+            return Ok(());
+        }
+        editor.clear_history()?;
+        for entry in history.entries() {
+            editor.add_history_entry(entry.as_str())?;
+        }
+        *seen = Some(history.version());
+        Ok(())
+    }
+
+    pub(super) fn run<F>(
+        style: &PromptStyle,
+        history: &RefCell<SessionHistory>,
+        exec: &mut F,
+    ) -> rustyline::Result<i32>
     where
         F: FnMut(&str),
     {
         let mut editor = new_editor(style)?;
+        let mut seen = None;
         let mut buf = String::new();
         loop {
+            sync_history(&mut editor, history, &mut seen)?;
             match editor.readline(repl_prompt(&buf, style)) {
                 Ok(line) => match apply_line(&mut buf, &line) {
                     ReplStep::Continue => {}
-                    ReplStep::Submit(input) => {
-                        if let Some(entry) = history_entry(&input) {
-                            let _ = editor.add_history_entry(entry);
-                        }
-                        exec(&input);
-                    }
+                    ReplStep::Submit(input) => exec(&input),
                     ReplStep::Exit { .. } => unreachable!("apply_line never exits"),
                 },
                 Err(ReadlineError::Interrupted) => {
@@ -350,16 +369,5 @@ mod tests {
             }
         );
         assert!(buf.is_empty());
-    }
-
-    #[test]
-    fn history_skips_blank_submits() {
-        assert_eq!(history_entry("\n"), None);
-        assert_eq!(history_entry("   \n"), None);
-        assert_eq!(history_entry("RETURN 1;\n"), Some("RETURN 1;"));
-        assert_eq!(
-            history_entry("MATCH (n)\nRETURN n;\n"),
-            Some("MATCH (n)\nRETURN n;")
-        );
     }
 }

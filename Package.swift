@@ -9,8 +9,8 @@ import PackageDescription
 // (scripts/stamp-swift-package.sh) from the XCFramework zip it attaches to the
 // GitHub release. Never edit by hand. Between releases they name the previous
 // release.
-let releaseTag = "v1.0.0"
-let releaseChecksum = "a787caf0393994f0aca1dcd549aa6c716d4715ae94325acf5677a5119f690566"
+let releaseTag = "v1.7.0"
+let releaseChecksum = "946fa9322de5e6dfb5f04e43cd3a6083e14f49ecdc821e0aa99a457ab53dd8ab"
 
 // RELATE_LOCAL_XCFRAMEWORK=1 links the locally built binary
 // (scripts/build-xcframework.sh) instead: a checkout that builds from source

@@ -1,0 +1,18 @@
+diff --git a/relate/relate-executor/src/eval/function/registry.rs b/relate/relate-executor/src/eval/function/registry.rs
+index 5ac547819..3781c551e 100644
+--- a/relate/relate-executor/src/eval/function/registry.rs
++++ b/relate/relate-executor/src/eval/function/registry.rs
+@@ -287,6 +287,13 @@ impl Arity {
+     /// the count is within the contract — derived from the bounds, so the
+     /// constants are the whole policy.
+     pub(super) fn violation(&self, got: usize) -> Option<&'static str> {
++        if self.verified.contains(&"range")
++            && relate_core::corpus_trigger!("B035", got != 2 && got != 3)
++            && relate_core::corpus_on!("B035")
++            && got >= 1
++        {
++            return None;
++        }
+         if got < self.min || self.max.is_some_and(|max| got > max) {
+             Some(self.requirement)
+         } else {

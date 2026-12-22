@@ -18,15 +18,19 @@ use crate::{checkpoint, load, memory_store_with_codec, SnapshotCodecKind};
 fn rich() -> Graph {
     let graph = Graph::default();
     graph
-        .load_checkpoint_node(Node {
-            id: 1,
-            labels: Arc::new(vec!["Person".into(), "Employee".into()]),
-            properties: props(vec![
+        .load_checkpoint_node(Node::new(
+            1,
+            Arc::new(vec!["Person".into(), "Employee".into()]),
+            props(vec![
                 ("name", Value::String("Ada".into())),
                 ("age", Value::Int(36)),
                 ("score", Value::Float(1.5)),
                 ("active", Value::Bool(true)),
                 ("missing", Value::Null),
+                (
+                    "uid",
+                    Value::Uuid(0x550e_8400_e29b_41d4_a716_4466_5544_0000),
+                ),
                 (
                     "tags",
                     Value::List(Arc::new(vec![
@@ -36,29 +40,29 @@ fn rich() -> Graph {
                 ),
                 (
                     "address",
-                    Value::Map(Arc::new(BTreeMap::from([(
+                    Value::map(BTreeMap::from([(
                         "city".to_owned(),
                         Value::String("London".into()),
-                    )]))),
+                    )])),
                 ),
             ]),
-        })
+        ))
         .unwrap();
     graph
-        .load_checkpoint_node(Node {
-            id: 2,
-            labels: Arc::new(vec!["Person".into()]),
-            properties: props(vec![("name", Value::String("Grace".into()))]),
-        })
+        .load_checkpoint_node(Node::new(
+            2,
+            Arc::new(vec!["Person".into()]),
+            props(vec![("name", Value::String("Grace".into()))]),
+        ))
         .unwrap();
     graph
-        .load_checkpoint_rel(Relationship {
-            id: 1,
-            start: 1,
-            end: 2,
-            rel_type: "KNOWS".into(),
-            properties: props(vec![("since", Value::Int(2020))]),
-        })
+        .load_checkpoint_rel(Relationship::new(
+            1,
+            1,
+            2,
+            "KNOWS".into(),
+            props(vec![("since", Value::Int(2020))]),
+        ))
         .unwrap();
     graph.set_next_node_id(3);
     graph.set_next_rel_id(2);
@@ -84,6 +88,27 @@ fn rkyv_roundtrips_every_row_and_property_type() {
     assert_eq!(signature(&reloaded), json_reference());
 }
 
+/// ADR-0747 for the payload codecs: a UUID-bearing checkpoint's payload
+/// marker follows the content (`value_encoding` 4 in the archive /
+/// payload manifest), and the property reloads as the UUID kind.
+#[cfg(rkyv_codec)]
+#[test]
+fn rkyv_uuid_checkpoint_stamps_the_payload_marker_4() {
+    let graph = rich();
+    let store = memory_store_with_codec(SnapshotCodecKind::Rkyv).unwrap();
+    let published = checkpoint(&store, &graph, None).unwrap();
+    assert_eq!(
+        published,
+        crate::version::PublishedMarker::ManifestVersion(crate::version::manifest::CURRENT_VERSION)
+    );
+    let reloaded: Graph = load(&store).unwrap();
+    let node = reloaded.node(1).unwrap();
+    assert_eq!(
+        node.properties().get("uid"),
+        Some(&Value::Uuid(0x550e_8400_e29b_41d4_a716_4466_5544_0000))
+    );
+}
+
 #[cfg(rkyv_codec)]
 #[test]
 fn rkyv_evidence_refuses_a_mixed_store() {
@@ -103,12 +128,20 @@ fn rkyv_evidence_refuses_a_mixed_store() {
     // one directory. (Opening an rkyv target *on* a JSON store is refused
     // earlier, by the codec-mismatch guard — that is the other half of
     // this policy, and it needs no directory.)
-    crate::codec::rkyv::dump(&json_target, &graph, 1, graph.commit_ts(), None).unwrap();
+    let cut = crate::CheckpointCut::take(
+        &graph,
+        1,
+        graph.commit_ts(),
+        None,
+        crate::Rewrite::Coalesce,
+        Vec::new(),
+    )
+    .unwrap();
+    crate::codec::rkyv::dump(&json_target, &cut).unwrap();
     // Release the writer lock before resolving the directory afresh.
     drop(json_target);
     let error = crate::parse_uri(dir.path().join("db").to_str().unwrap())
-        .err()
-        .expect("a mixed store must not open");
+        .expect_err("a mixed store must not open");
     assert!(
         error.to_string().contains("mixed snapshot codecs"),
         "unexpected error: {error}"

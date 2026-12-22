@@ -1,13 +1,14 @@
 //! The run lifecycle (ADR-0430 §7): the host-owned store, the MCP session,
 //! the summary rendering, and the interactive handoff/checkpoint.
 
-use relate::{Database, Namespace};
+use relate::{Namespace, OpenOptions};
 use relate_formatter::sanitize_error_text;
 
-use crate::extensions::protocol::{Caps, ProtocolError};
+use crate::extensions::protocol::Caps;
 use crate::extensions::registry::ExtensionEntry;
 use crate::extensions::write;
 use crate::telemetry::Telemetry;
+use relate_codec_host::child::ChildError;
 
 use super::ExtensionRun;
 
@@ -25,7 +26,7 @@ use super::ExtensionRun;
 pub(crate) enum HostError {
     /// The wire refused: the protocol's typed refusal, its own pinned
     /// text (a decode violation, a cap, a killed child, a failed exit).
-    Wire(ProtocolError),
+    Wire(ChildError),
     /// The engine failed at the write boundary — carried across intact
     /// (the `ImportError::Engine` rule, ADR-0392), so the `Error:` line
     /// renders the engine's own text, byte for byte.
@@ -48,8 +49,8 @@ pub(crate) enum HostError {
     Mcp(crate::extensions::mcp::McpError),
 }
 
-impl From<ProtocolError> for HostError {
-    fn from(error: ProtocolError) -> Self {
+impl From<ChildError> for HostError {
+    fn from(error: ChildError) -> Self {
         Self::Wire(error)
     }
 }
@@ -111,16 +112,15 @@ pub(crate) fn run_action(
         crate::print_error(format!("Error: {error}"));
         1
     }
-    let command = entry.command();
+    let command = &entry.manifest;
     // An omitted `--database` is the default in-memory target (ADR-0286),
-    // resolved once here the way `run_import` resolves it.
-    let db_path = run.db.as_deref().unwrap_or(":memory:");
-    let db = match Database::open(db_path) {
+    // resolved once here the way `run_import` resolves it — through the
+    // one absent→default resolution `flags` states, never a spelling of
+    // the host's own.
+    let db_path = crate::flags::resolve_db_target(run.db.as_deref());
+    let db = match crate::open_cli_database(db_path, OpenOptions::default(), None) {
         Ok(db) => db,
-        Err(e) => {
-            crate::print_error(format!("Failed to open Relate: {e}"));
-            return 1;
-        }
+        Err(e) => return fail(format!("Failed to open Relate: {e}")),
     };
     let mut conn = match db.connect_typed(Namespace::Neo4j) {
         Ok(conn) => conn,
@@ -135,7 +135,7 @@ pub(crate) fn run_action(
         };
         if nodes > 0 {
             return fail(HostError::FreshStoreRequired {
-                name: entry.mount_name().to_string(),
+                name: entry.manifest.name.clone(),
                 nodes,
             });
         }
@@ -144,16 +144,21 @@ pub(crate) fn run_action(
     // refused an escaping path, ADR-0429 §2); existence is spawn-time —
     // `spawn_piped`'s typed refusal (ADR-0430 §5). The child inherits
     // the user's cwd: the host passes no directory of its own.
-    let exe = entry.package_dir.join(&command.executable);
+    let exe = entry.executable_path();
     // The mount's one wire (ADR-0447): the MCP stdio server drives the
     // child as its client, under the host-owned store, the fresh-store
     // check, the manifest's commit policy, the summary rendering and the
     // checkpoint.
-    let process =
-        match crate::extensions::mcp::spawn(&exe, &run.envelope, Caps::MOUNT, command, None) {
-            Ok(process) => process,
-            Err(e) => return fail(HostError::from(e)),
-        };
+    let process = match crate::extensions::mcp::process::spawn(
+        &exe,
+        &run.envelope,
+        Caps::MOUNT,
+        command,
+        None,
+    ) {
+        Ok(process) => process,
+        Err(e) => return fail(HostError::from(e)),
+    };
     let summary = match process.drive(&db, &mut conn) {
         Ok(summary) => summary,
         Err(e) => return fail(e),

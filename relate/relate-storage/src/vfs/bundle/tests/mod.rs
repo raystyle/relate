@@ -51,7 +51,7 @@ fn forged_bundle(
             .unwrap();
         file.write_all(bytes).unwrap();
     }
-    let mut superblock = read_page(&mut file, 0).unwrap();
+    let mut superblock = raw_read_page(&mut file, 0);
     superblock[OFF_CATALOG_ROOT..OFF_CATALOG_ROOT + 4].copy_from_slice(&root.to_le_bytes());
     superblock[OFF_CATALOG_LEN..OFF_CATALOG_LEN + 4].copy_from_slice(&catalog_len.to_le_bytes());
     superblock[OFF_FILE_PAGES..OFF_FILE_PAGES + 4].copy_from_slice(&declared_pages.to_le_bytes());
@@ -59,27 +59,35 @@ fn forged_bundle(
     superblock[OFF_WAL_LEN..OFF_WAL_LEN + 8].copy_from_slice(&wal_len.to_le_bytes());
     let checksum = crc32fast::hash(&superblock[..OFF_CHECKSUM]);
     superblock[OFF_CHECKSUM..OFF_CHECKSUM + 4].copy_from_slice(&checksum.to_le_bytes());
-    write_page(&mut file, 0, &superblock).unwrap();
+    raw_write_page(&mut file, 0, &superblock);
     (dir, path)
 }
 
-/// Read the whole host `.rl` through a duplicate of the VFS's own locked
-/// handle. Windows byte-range locks are enforced against any *other* handle,
-/// so a fresh `File::open` of the raw path fails with `os error 33` while the
-/// bundle lease is held; a handle duplicated with `try_clone` shares the lock
-/// and can still read.
+/// Page I/O on a raw host handle — the fixture twin of the production
+/// `read_page`/`write_page`, whose domain is the `BundleIo` backing.
+fn raw_read_page(file: &mut File, page: u32) -> [u8; PAGE] {
+    file.seek(SeekFrom::Start(page as u64 * PAGE_U64)).unwrap();
+    let mut buf = [0u8; PAGE];
+    file.read_exact(&mut buf).unwrap();
+    buf
+}
+
+fn raw_write_page(file: &mut File, page: u32, data: &[u8; PAGE]) {
+    file.seek(SeekFrom::Start(page as u64 * PAGE_U64)).unwrap();
+    file.write_all(data).unwrap();
+}
+
 fn host_bytes(vfs: &BundleVfs) -> Vec<u8> {
-    let mut file = vfs.lock().file.try_clone().unwrap();
+    let mut file = vfs.lock().access.host().try_clone().unwrap();
     file.seek(SeekFrom::Start(0)).unwrap();
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).unwrap();
     bytes
 }
 
-/// Read one physical host page through the VFS's locked handle (see above).
 fn host_page(vfs: &BundleVfs, page: u32) -> [u8; PAGE] {
-    let mut file = vfs.lock().file.try_clone().unwrap();
-    read_page(&mut file, page).unwrap()
+    let mut file = vfs.lock().access.host().try_clone().unwrap();
+    raw_read_page(&mut file, page)
 }
 
 fn write_pages(vfs: &BundleVfs, name: &str, pages: usize) -> Box<dyn VfsFile> {
@@ -106,8 +114,11 @@ fn reject_unchanged(path: &Path) {
     );
 }
 
+mod bytes;
 mod freelist;
+mod image;
 mod manifest;
+mod model_check;
 mod sparse;
 mod validation;
 mod wal;

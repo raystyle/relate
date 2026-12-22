@@ -2,6 +2,8 @@
 //! classifies under `Scalar`), its dimension accessor and the
 //! similarity/distance family (CIP-116, CIP-121).
 
+use relate_model::DEFAULT_STORED_VECTOR_KIND;
+
 use super::{FunctionCategory, FunctionMeta};
 use crate::catalog_meta::ProcArgMeta;
 
@@ -21,10 +23,11 @@ pub(super) const ENTRIES: &[FunctionMeta] = &[
                 "The dimension (number of coordinates) of the vector.",
                 "INTEGER",
             ),
-            ProcArgMeta::described(
+            ProcArgMeta::with_default(
                 "coordinateType",
-                "The type of each coordinate in the vector.",
-                "[INTEGER64, INTEGER32, INTEGER16, INTEGER8, FLOAT64, FLOAT32]",
+                "The type of each coordinate in the vector; omitted, the vector is stored at the default stored kind and each coordinate rounds at ingest.",
+                "[INTEGER64, INTEGER32, INTEGER16, INTEGER8, FLOAT64, FLOAT32, FLOAT16, BFLOAT16]",
+                DEFAULT_STORED_VECTOR_KIND.canonical_name(),
             ),
         ],
         "VECTOR",

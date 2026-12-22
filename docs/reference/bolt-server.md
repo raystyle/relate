@@ -44,7 +44,7 @@ Crate-level knobs:
 | `--wal-dir <PATH>` | unset | Local WAL directory (ignored for `:memory:`) |
 | `--checkpoint-interval-secs <N>` | `300` (`RELATE_CHECKPOINT_INTERVAL_SECS`) | Seconds between timed checkpoints when the WAL has work. `0` disables. Persistent URIs only. |
 | `--durability-mode <MODE>` | `full` | `full`, `everysecond`, or `snapshot` WAL durability |
-| `--logical-graph-size-limit <SIZE>` | unset (`RELATE_LOGICAL_GRAPH_SIZE_LIMIT`; `0`/omit = unlimited) | Live graph + index cap in logical bytes. `SIZE` is bytes, or an integer plus `mb`/`mib`/`gb`/`gib`. Exceeding it fails a growing write with `capacity exceeded: used=… limit=…`. |
+| `--logical-graph-size-limit <SIZE>` | unset (`RELATE_LOGICAL_GRAPH_SIZE_LIMIT`; `0`/omit = unlimited) | Live graph + index cap in logical bytes. `SIZE` is bytes, or an integer plus `mb`/`mib`/`gb`/`gib`. Exceeding it fails a growing write with `capacity exceeded: used=… limit=… requested=… (raise --logical-graph-size-limit)`. |
 
 `full` acknowledges only after the WAL barrier. `everysecond` acknowledges
 after apply and can lose the latest approximately one second of acknowledged

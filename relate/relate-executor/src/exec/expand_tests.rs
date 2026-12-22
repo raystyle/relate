@@ -164,7 +164,7 @@ fn cheapest_start_ladder_matches_the_index_zero_expansion_on_named_paths() {
     };
     assert_eq!(p.nodes.len(), 2);
     assert_eq!(p.rels.len(), 1);
-    assert_eq!(p.nodes[0].labels.as_ref(), &vec!["Common".to_string()][..]);
+    assert_eq!(p.nodes[0].labels(), &vec!["Common".to_string()][..]);
 }
 
 /// The eval walker's terminal path-name bind stamps its ladder's

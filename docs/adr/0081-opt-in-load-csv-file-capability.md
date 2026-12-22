@@ -1,8 +1,21 @@
-# 0081. Opt-in, rooted local-file capability for LOAD CSV
+---
+type: adr
+area: engine
+date: 2026-09-23
+deciders: CypherLite maintainers
+name: 0081-opt-in-load-csv-file-capability
+status: accepted
+tags:
+  - load
+  - security
+title: Opt-in, rooted local-file capability for LOAD CSV
+REFERENCES:
+  - "[[adr/0108-load-csv-open-then-verify]]"
+  - "[[adr/0257-query-input-limits]]"
+  - "[[adr/0259-query-execution-stack-provisioning]]"
+---
 
-- **Status**: Proposed
-- **Date**: 2026-09-23
-- **Deciders**: CypherLite maintainers
+# 0081. Opt-in, rooted local-file capability for LOAD CSV
 
 ## Context
 
@@ -11,15 +24,15 @@ and reads them with `std::fs::read_to_string`. A query can read arbitrary
 files, block on `/dev/zero` or a FIFO, amplify reads by repeating the same
 source across input rows, and receive OS error text containing filesystem
 paths (LABS-78; security-review handoff stream 2). This applies to queries
-from every client, including Bolt. ADR-0257 bounds query *text* and ADR-0259
+from every client, including Bolt. [ADR-0257](./0257-query-input-limits.md) bounds query *text* and [ADR-0259](./0259-query-execution-stack-provisioning.md)
 provisions its execution stack; neither limits the filesystem access or bytes
 read by an executing query.
 
 Using the database location as the CSV root would exclude `:memory:` and
 `.cl` bundle databases and would implicitly grant access to files beside the
 database. The file capability instead needs a separately configured root.
-The existing CIP-202 `artists.csv` case is a canned in-memory fixture for the
-CIP evaluation suite, not a general network or file loader.
+The existing `artists.csv` case is a canned in-memory fixture for the
+evaluation suite, not a general network or file loader.
 
 ## Decision
 
@@ -83,7 +96,7 @@ most once; each input row still produces its own CSV result rows. A later
 statement gets a new memo, so the first successful read is a stable snapshot
 only for that statement. The exact
 `https://data.neo4j.com/bands/artists.csv` URL remains a hardcoded,
-in-memory CIP-202 fixture, even without a file root. It does not issue a
+in-memory fixture, even without a file root. It does not issue a
 network request and does not enable other URLs or local filesystem access.
 
 ## Alternatives considered
@@ -98,7 +111,7 @@ network request and does not enable other URLs or local filesystem access.
 - **Validate only metadata size and then read the entire file.** Rejected:
   size can change after inspection and special files may not report a useful
   length; only a bounded actual read enforces the limit.
-- **Remove the CIP-202 URL or enable arbitrary HTTP to support it.**
+- **Remove the canned URL or enable arbitrary HTTP to support it.**
   Rejected: removing it regresses the existing CIP evaluation case, while
   network fetching creates a new, unrelated capability. An exact canned
   fixture preserves the test without granting either file or network access.
@@ -118,18 +131,44 @@ network request and does not enable other URLs or local filesystem access.
 - A statement holds at most one bounded copy of each distinct successfully
   referenced source in its memo; repeated input rows do not multiply file
   reads. The per-file cap is not a total query-memory or output-row governor.
-- The exact CIP-202 artists fixture continues to work without a configured
+- The exact artists fixture continues to work without a configured
   root; other HTTPS URLs stay unavailable.
 
 ## Later references
 
-ADR-0108 closes the gap documented in the second Consequences bullet above,
+[ADR-0108](./0108-load-csv-open-then-verify.md) closes the gap documented in the second Consequences bullet above,
 which stated that canonicalization "does not make inspection and opening
 atomic" and that "atomic directory-relative opening would require a separate
-design." ADR-0108
+design." [ADR-0108](./0108-load-csv-open-then-verify.md)
 records the canonical target's physical file identity at validation, opens it
 with `O_NOFOLLOW` on Unix, and requires the opened handle's identity to equal
 the recorded one before the bounded read, denying with the generic `LOAD CSV
-file unavailable` on mismatch. The remaining ADR-0081 rules (root
+file unavailable` on mismatch. The remaining [ADR-0081](./0081-opt-in-load-csv-file-capability.md) rules (root
 confinement, regular-file requirement, byte cap, statement memoization and
 generic errors) are unchanged.
+
+[ADR-0723](./0723-remote-load-csv.md) lifts the "no HTTP fetching" rule for hosts
+that supply a fetcher: an http(s) source is read through a host-supplied hook under
+the byte cap above, off by default, with its own generic errors. The local-file
+rules, the generic `LOAD CSV file unavailable` wording and the canned fixture are unchanged.
+
+The byte cap is now exposed by every surface, not only the Rust option.
+`RELATE_LOAD_CSV_MAX_BYTES` (a `SIZE` in bytes or mb/mib/gb/gib within the
+same 1..=64 MiB range) is the environment opt-in when
+`OpenOptions.load_csv_max_bytes` is `None` — the root's own ladder
+(`OpenOptions.load_csv_dir`, then `RELATE_LOAD_CSV_DIR`) applied to the
+cap, so a served store and an embedded one share it — and the CLI query
+session and the library Bolt server expose `--load-csv-max-bytes SIZE`
+beside their `--load-csv-dir` (the product `serve` path carries no LOAD
+CSV flags, ADR-0368; its knob is the variable). Each source's bad value
+names itself: the flags reject at parse time naming the flag, the variable
+fails the open naming the variable, and the typed option fails the open
+naming the field through the same enforcer — the "generic configuration
+error" sentence above keeps its meaning for the root and for a direct
+`CsvPolicy::new` construction, the executor-level backstop. The over-limit
+refusal keeps the
+sentence above as its prefix and adds the configured cap (exact, e.g.
+`8 MiB (8388608 bytes)`), the two raise-spellings, the ceiling, and the
+bulk-import alternative (`relate import`) — configuration only; the
+no-leak rule (no requested path, canonical path, OS errno, or OS error
+text) is unchanged.

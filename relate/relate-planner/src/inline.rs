@@ -22,11 +22,16 @@
 //! This rides the planner's canonical walks ([`plan_any_clause`], the
 //! expression descent of [`crate::plan::walk_plan_exprs`]) and the IR's
 //! own shape predicates ([`PathPattern::needs_gpm`],
-//! [`Expr::is_scope_bearing`]) rather than a parallel classifier: one
-//! free function over `&LogicalPlan`, the shape of the planner's other
-//! classifiers (`is_database_admin_command`, `query_type`).
+//! [`Expr::is_scope_bearing`]) rather than a parallel classifier: the
+//! shape of the planner's other classifiers
+//! (`is_database_admin_command`, `query_type`).
+//!
+//! The same module is also the home of the cache-hit inline route's
+//! containment rule (ADR-0663): [`hit_is_inline_safe`], the composer
+//! over the depth bound that decides whether a raw-string cache hit may
+//! run on a thread that never asserted the worker's stack budget.
 
-use relate_ir::{Clause, Expr, PathPattern};
+use relate_ir::{Clause, Expr, PathPattern, Query};
 
 use crate::clause_kind::clause_mutates_store;
 use crate::names::{projected_scope, stage_output_names};
@@ -48,10 +53,132 @@ use crate::plan::{plan_any_clause, plan_any_expr, LogicalPlan};
 /// engines (`CALL {}`, `WHEN`/`ELSE`, `FOREACH`), or procedure calls
 /// escalates to the query worker, whose wait keeps ADR-0312's NOOP
 /// keep-alive ticking for the statements that can actually outlive it.
+///
+/// Conjunct order is load-bearing: the clause walk runs first and owns the
+/// write refusal, so the cartesian walk ([`part_products`]) never sees a
+/// mutating clause as anything but a no-op. The `writes_never_run_inline`
+/// test pins that a write-bearing plan is refused whatever its pattern
+/// shape.
 pub fn plan_is_bounded_work(plan: &LogicalPlan) -> bool {
     !plan_any_clause(plan, &mut clause_escalates)
         && !plan_any_expr(plan, &mut Expr::is_scope_bearing)
         && !cartesian_join_graph(plan)
+}
+
+/// The maximum expression depth a shallow bounded plan may carry
+/// ([`plan_is_shallow_bounded_work`]): deep enough for every realistic
+/// projection or fold of the point-lookup family (a property read with
+/// arithmetic, a CASE, a function call), shallow enough that evaluating
+/// or packing any expression of the plan recurses a fixed handful of
+/// frames — the depth-bound half of the cache-hit inline route's
+/// stack-safety fact (ADR-0663). A deeply nested but bounded-work
+/// statement (the parser's nesting cap is far higher) stays on the
+/// query worker.
+const MAX_SHALLOW_EXPRESSION_DEPTH: usize = 16;
+
+/// Whether `expr`'s tree nests deeper than `bound` nodes along any one
+/// path — measured iteratively, over [`Expr::each_child`] with an
+/// explicit work stack: measuring nesting must never itself recurse
+/// with it (ADR-0663), because the measurement runs on the calling
+/// thread of a cache hit, whatever its stack budget. The flat child
+/// walk is complete here: every scope-bearing variant already
+/// escalated the plan ([`plan_is_bounded_work`]'s expression walk), so
+/// no expression-subquery body can appear beneath a bounded plan.
+fn deeper_than(expr: &Expr, bound: usize) -> bool {
+    let mut stack = vec![(expr, 1)];
+    while let Some((expr, depth)) = stack.pop() {
+        if depth > bound {
+            return true;
+        }
+        expr.each_child(&mut |child| stack.push((child, depth + 1)));
+    }
+    false
+}
+
+/// Whether every expression of the plan nests within
+/// [`MAX_SHALLOW_EXPRESSION_DEPTH`] — the stack-safety half of the
+/// cache-hit inline route's plan fact (ADR-0663), measured FIRST: the
+/// walks the bounded-work classification rides recurse one frame per
+/// expression level, so a plan within the bound is the only plan whose
+/// walks run on an unasserted thread.
+pub(crate) fn plan_is_shallow(plan: &LogicalPlan) -> bool {
+    !plan_any_expr(plan, &mut |expr| {
+        deeper_than(expr, MAX_SHALLOW_EXPRESSION_DEPTH)
+    })
+}
+
+/// Whether a plan is bounded work ([`plan_is_bounded_work`]) whose every
+/// expression also nests within [`MAX_SHALLOW_EXPRESSION_DEPTH`] — the
+/// plan fact the cache-hit inline route (ADR-0663) routes on. Bounded
+/// work alone is a *runtime*-boundedness classification, not a
+/// stack-safety one; the depth bound adds the missing half for a thread
+/// that never asserted the query worker's stack budget, and bounded
+/// work's own rules already cap the plan at one fixed-length hop per
+/// pipeline and exclude every nested engine and var-length shape. The
+/// depth conjunct runs first (see [`plan_is_shallow`]).
+pub(crate) fn plan_is_shallow_bounded_work(plan: &LogicalPlan) -> bool {
+    plan_is_shallow(plan) && plan_is_bounded_work(plan)
+}
+
+/// Whether a cache entry's carried lowered AST — the replan's input
+/// when the stats generation drifted (ADR-0503 stage 3) — is a single
+/// stage whose every expression nests within
+/// [`MAX_SHALLOW_EXPRESSION_DEPTH`]. The AST can nest deeper than the
+/// plan compiled from it (shapes the planner collapses — nested
+/// parentheses plan to their innermost expression), and a `NEXT` chain
+/// escapes the parser's nesting cap entirely (loop-built): a replan
+/// from such an AST is the same input-proportional recursion the query
+/// worker's stack exists for, so the cache-hit inline route (ADR-0663)
+/// declines it even when the compiled plan is shallow.
+pub(crate) fn query_is_shallow(query: &Query) -> bool {
+    // The structural pre-bound, measured iteratively: a `NEXT` chain is
+    // built by a loop in the parser, not by recursion, so the parser's
+    // nesting cap does not bound it — a cached statement can carry
+    // thousands of stages within the 64 KiB cache cap, and the walk
+    // that measures expressions recurses one frame per stage. The stage
+    // count is bounded FIRST, with a loop; the expression trees that
+    // remain are parser-recursion-built and capped at the nesting
+    // limit, whose walk fits a small stack (pinned by the route's
+    // suite).
+    if query.next.is_some() {
+        return false;
+    }
+    !crate::plan::query_any_expr(query, &mut |expr| {
+        deeper_than(expr, MAX_SHALLOW_EXPRESSION_DEPTH)
+    })
+}
+
+/// Whether any expression of the plan references an auto-extracted
+/// placeholder parameter (ADR-0503's `__AUTO_*__` names). Public for its
+/// consumers (columns restoration in `columns.rs` and tests).
+pub fn plan_references_auto_parameter(plan: &LogicalPlan) -> bool {
+    plan_any_expr(plan, &mut |expr| {
+        matches!(expr, Expr::Parameter(name)
+            if relate_parser::name_is_auto_parameter(name))
+    })
+}
+
+/// The cache-hit inline route's containment rule (ADR-0663), in its one
+/// home: whether a raw-string cache hit may run its statement on a
+/// thread that never asserted the query worker's stack budget. Every
+/// conjunct must hold —
+///
+/// - [`plan_is_shallow_bounded_work`]: the entry's compiled plan is
+///   bounded work whose every expression nests within the depth bound —
+///   execution then recurses only over depth-bounded trees;
+/// - [`query_is_shallow`]: the entry's carried lowered AST nests within
+///   the same bound — it is the replan's input on a stats-generation
+///   mismatch, and it can nest deeper than the plan compiled from it
+///   (the planner collapses shapes).
+///
+/// ADR-0718 retired the third conjunct (`!plan_references_auto_parameter`):
+/// authored column restore is now a non-recursive string substitution, so
+/// auto-parameterized shallow bounded plans are inline-safe.
+///
+/// A hit that fails any conjunct is the probe's cold: the query worker
+/// serves it on the stack the parser's nesting cap is tuned for.
+pub fn hit_is_inline_safe(plan: &LogicalPlan, query: &Query) -> bool {
+    plan_is_shallow_bounded_work(plan) && query_is_shallow(query)
 }
 
 /// The clause shapes that escalate beyond the mutation table's answer
@@ -133,10 +260,6 @@ fn clause_escalates(clause: &Clause) -> bool {
 /// variables connect. Nested bodies (subqueries, branches, `FOREACH`)
 /// need no descent here: their clauses already escalate by arm above.
 fn cartesian_join_graph(plan: &LogicalPlan) -> bool {
-    // Whether any stage still follows the one being walked — only then is
-    // the stage's seed needed; the final stage's output names are
-    // discarded otherwise.
-    let stages: Vec<&LogicalPlan> = plan.stages().collect();
     // The deepest pipeline hop count through the previous stage — a later
     // stage's patterns expand every row the earlier stages produced, so
     // the compounding depth carries forward (the maximum over the stage's
@@ -148,11 +271,11 @@ fn cartesian_join_graph(plan: &LogicalPlan) -> bool {
     // dropped name is a fresh binding). Empty for the first stage:
     // nothing flows in yet.
     let mut seed_names: Vec<String> = Vec::new();
-    for (index, stage) in stages.iter().enumerate() {
+    for stage in plan.stages() {
         let seed_variables: Vec<&str> = seed_names.iter().map(String::as_str).collect();
         let mut stage_hops: usize = 0;
         for part in &stage.parts {
-            let (product, hops) = part_products(part, &seed_variables, carried_hops);
+            let (product, hops) = part_products(&part.clauses, &seed_variables, carried_hops);
             if product || hops >= MULTI_HOP_ESCALATION_HOPS {
                 return true;
             }
@@ -161,13 +284,15 @@ fn cartesian_join_graph(plan: &LogicalPlan) -> bool {
         carried_hops = stage_hops;
         // This stage's projection is the next stage's seed: the exported
         // column names. Computed only when a next stage exists — the
-        // final stage's names are never read. A planned statement's
+        // final stage's names are never read; the model carries the
+        // does-a-successor-exist fact as `stage.next`, so the walk never
+        // collects the stages to count them. A planned statement's
         // per-stage names always derive (the UNION column-agreement check
         // ran in `plan`), the same expect policy
         // `plan_output_names_expect` states.
-        if index + 1 < stages.len() {
+        if stage.next.is_some() {
             seed_names = stage_output_names(
-                stage.parts.iter().map(Vec::as_slice),
+                stage.parts.iter().map(|part| part.clauses.as_slice()),
                 std::mem::take(&mut seed_names),
                 &std::collections::HashSet::new(),
             )
@@ -273,11 +398,7 @@ const MULTI_HOP_ESCALATION_HOPS: usize = 2;
 /// traversal whose work grows with the graph, `DEFAULT_MAX_HOPS` per
 /// candidate).
 fn pattern_escalates(pattern: &PathPattern) -> bool {
-    pattern.needs_gpm()
-        || pattern
-            .rels
-            .iter()
-            .any(|rel| rel.var_length || rel.quantified)
+    pattern.needs_gpm() || !pattern.all_rels_plain_single()
 }
 
 #[cfg(test)]
@@ -288,6 +409,20 @@ mod tests {
     /// `query_type` tests' `type_of`.
     fn bounded_work(cypher: &str) -> bool {
         plan_is_bounded_work(&crate::plan_of(cypher))
+    }
+
+    #[test]
+    fn writes_never_run_inline() {
+        // Disjoint-free single patterns (no product) beside a write: the
+        // refusal comes from the clause walk, not the cartesian walk.
+        for cypher in [
+            "MATCH (a:User {id: $i}) CREATE (a)-[:T]->(:N)",
+            "MATCH (a:User {id: $i}) SET a.x = 1",
+            "MATCH (a:User {id: $i}) DELETE a",
+            "MERGE (a:User {id: $i})",
+        ] {
+            assert!(!bounded_work(cypher), "{cypher}");
+        }
     }
 
     #[test]
@@ -328,6 +463,107 @@ mod tests {
     }
 
     #[test]
+    fn shallow_bounded_work_tracks_the_depth_bound() {
+        // The point-lookup family: shallow and bounded.
+        for cypher in [
+            "MATCH (n:User {id: $i}) RETURN n.id",
+            "MATCH (n:User {id: $i}) RETURN n.id + 1 AS next",
+            "MATCH (a:User {id: $i})-[:T]->(b) RETURN count(b.id)",
+            "RETURN 1 AS n",
+        ] {
+            let plan = crate::plan_of(cypher);
+            assert!(
+                plan_is_shallow_bounded_work(&plan),
+                "must be shallow bounded work: {cypher}"
+            );
+        }
+        // A bounded-work statement whose expression nests past the bound
+        // escalates: the depth bound is the stack-safety half, and the
+        // parser's own nesting cap (500) is far above it. Nested
+        // parameter arithmetic — the one spelling that neither collapses
+        // at lowering (parentheses do) nor constant-folds (literals do).
+        let deep = format!("RETURN {}$x{} AS n", "$x+(".repeat(20), ")".repeat(20));
+        let plan = crate::plan_of(&deep);
+        assert!(
+            plan_is_bounded_work(&plan),
+            "the fixture stays bounded work: {deep}"
+        );
+        assert!(
+            !plan_is_shallow_bounded_work(&plan),
+            "a deep expression must not run inline on an unasserted thread: {deep}"
+        );
+        // Everything bounded work refuses is refused here too — the
+        // var-length and multi-hop classes, each one representative.
+        for cypher in [
+            "MATCH (n)-[r:T*1..3]->(m) RETURN n",
+            "MATCH (a:User {id: $i})-[:T]->(b)-[:U]->(c) RETURN b",
+            "UNWIND range(1, 10) AS x RETURN x",
+        ] {
+            let plan = crate::plan_of(cypher);
+            assert!(
+                !plan_is_shallow_bounded_work(&plan),
+                "must escalate: {cypher}"
+            );
+        }
+    }
+
+    /// The containment rule's own pins (ADR-0663, widened with ADR-0718):
+    /// shallow bounded auto-parameterized plans are inline-safe, as is the
+    /// explicit-parameter family, while deep plans and NEXT chains decline.
+    #[test]
+    fn the_containment_rule_composes_its_conjuncts() {
+        // A plan whose expression is a placeholder parameter (the
+        // rewritten form a cached entry carries) passes the rule when
+        // the plan itself is shallow bounded work (ADR-0718 retired
+        // the per-result re-parse).
+        let placeholder = crate::plan_of("MATCH (n:User {id: $__AUTO_INT_0__}) RETURN n.id");
+        assert!(
+            plan_is_shallow_bounded_work(&placeholder),
+            "the fixture is shallow bounded work"
+        );
+        assert!(
+            plan_references_auto_parameter(&placeholder),
+            "the placeholder reference is confirmed"
+        );
+        assert!(
+            hit_is_inline_safe(
+                &placeholder,
+                &crate::query_of("MATCH (n:User {id: 1}) RETURN n.id")
+            ),
+            "shallow bounded auto-parameterized plan is inline-safe"
+        );
+        // And the explicit-parameter family passes the whole rule.
+        let plan = crate::plan_of("MATCH (n:User {id: $i}) RETURN n.id");
+        assert!(
+            hit_is_inline_safe(
+                &plan,
+                &crate::query_of("MATCH (n:User {id: $i}) RETURN n.id")
+            ),
+            "the point-lookup family is inline-safe"
+        );
+        // A deep expression plan still declines.
+        let mut deep = "RETURN 1".to_string();
+        for _ in 0..20 {
+            deep = format!("{deep} + 1");
+        }
+        let deep_plan = crate::plan_of(&deep);
+        let deep_query = crate::query_of(&deep);
+        assert!(
+            !hit_is_inline_safe(&deep_plan, &deep_query),
+            "deep plan declines inline execution"
+        );
+        // A NEXT-chained AST declines structurally: the chain is
+        // loop-built in the parser, outside the nesting cap, and the
+        // depth-measuring walk recurses one frame per stage.
+        let chained =
+            crate::query_of("MATCH (a:User {id: $i}) RETURN a AS n UNION ALL MATCH (c:User {id: $i}) RETURN c AS n NEXT MATCH (b:City) RETURN b AS m");
+        assert!(
+            !query_is_shallow(&chained),
+            "a NEXT chain declines structurally"
+        );
+    }
+
+    #[test]
     fn data_proportional_and_unbounded_shapes_escalate() {
         for cypher in [
             // Unbounded row potential.
@@ -363,7 +599,7 @@ mod tests {
             // A NEXT stage is seeded with the earlier stage's exported
             // rows: a fresh MATCH sharing no exported name products
             // against the seed.
-            "MATCH (a:User {id: $i}) RETURN a AS n NEXT MATCH (b:City) RETURN b AS m",
+            "MATCH (a:User {id: $i}) RETURN a AS n UNION ALL MATCH (c:User {id: $i}) RETURN c AS n NEXT MATCH (b:City) RETURN b AS m",
             // An aliased-away name does not flow: stage 2's `a` is a
             // fresh binding, so the product is real even though stage 1
             // bound `a`.
@@ -380,7 +616,9 @@ mod tests {
             // materialized at the second MATCH, and the third's join
             // cannot undo it — detected where it happens, not by a
             // final component count.
-            "MATCH (a) MATCH (b) MATCH (a)-[:T]->(b) RETURN b",
+            // (the second MATCH carries an inline WHERE so the leading-node
+            // merge leaves it a product)
+            "MATCH (a) MATCH (b WHERE b.x > 1) MATCH (a)-[:T]->(b) RETURN b",
             // Fixed-length multi-hop compounds multiplicatively
             // (degree^hops per row) — the same data-proportional class
             // as var-length, connected or not, wherever the hops are
@@ -405,8 +643,11 @@ mod tests {
             "MATCH ANY SHORTEST (n)-[r:T]->(m) RETURN n",
             "MATCH (n WHERE n.id = $i)-[r:T]->(m) RETURN n",
             "MATCH p = (n)-[r:T WHERE r.w > 1]->(m) RETURN p",
-            // Nested engines.
-            "CALL { MATCH (n) RETURN n }",
+            // Nested engines. (The CALL fixture keeps a unit body: a
+            // result-returning subquery call can no longer conclude a
+            // query, REL8-2594 — the wrapper escalates whatever the
+            // body, so the unit spelling proves the same arm.)
+            "CALL { MATCH (n) CREATE (:C) }",
             "FOREACH (x IN [1, 2] | CREATE (:N))",
             "WHEN true THEN { RETURN 1 AS x } ELSE { RETURN 2 AS x }",
             // Procedures.

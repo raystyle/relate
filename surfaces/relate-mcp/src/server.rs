@@ -7,8 +7,10 @@ use std::fmt;
 
 use relate::Database;
 use relate_auth::AuthConfig;
-use relate_wire::mcp::{decode_request, Response, RpcError, INVALID_PARAMS, METHOD_NOT_FOUND};
+use relate_wire::mcp::{decode_request, Response, RpcError, METHOD_NOT_FOUND};
 use serde_json::{json, Value};
+
+use crate::exposure::{OntologyExposure, OntologyToolsMode};
 
 /// Which wire the server listens on (ADR-0232 §4: both stdio and streamable
 /// HTTP; legacy SSE is deliberately absent).
@@ -38,13 +40,15 @@ pub struct McpServerConfig {
     /// consults it; stdio skips the challenge entirely.
     pub auth: AuthConfig,
     /// Optional tool-name prefix: with namespace `"db"`, the tools list as
-    /// `db-get-schema`, `db-read-cypher`, `db-write-cypher` (mirrors the
+    /// `db-get_schema`, `db-read_cypher`, `db-write_cypher` (mirrors the
     /// reference server's namespacing).
     pub namespace: String,
-    /// When true, `write-cypher` is not listed and cannot be called (the
-    /// reference server's `--read-only`).
+    /// When true, only tools declared read-only are listed and callable:
+    /// `write_cypher`, `run_write_tool`, and every `CANONICAL_WRITE_QUERY`
+    /// ontology catalog tool are hidden and refused (the reference server's
+    /// `--read-only`).
     pub read_only: bool,
-    /// Default per-label sample size for `get-schema`; `None` scans every
+    /// Default per-label sample size for `get_schema`; `None` scans every
     /// node (the `-1` of the wire/CLI edge, converted on the way in). A
     /// call's `sample_size` argument overrides it.
     pub schema_sample_size: Option<u64>,
@@ -73,6 +77,20 @@ pub struct McpServerConfig {
     /// declared body cannot hold a worker. `Duration::ZERO` disables it.
     /// The stdio transport has no sockets and ignores it.
     pub body_deadline: std::time::Duration,
+    /// The statement deadline policy (ADR-0692): the default budget of a
+    /// tool call's statement, and the optional ceiling over it and over
+    /// the call's `timeout_seconds`. Default
+    /// [`relate::TimeoutPolicy::SERVED`] (30 s, no ceiling).
+    pub statement_timeout: relate::TimeoutPolicy,
+    /// The default result cap of `read_cypher` / `write_cypher` (ADR-0880):
+    /// 100 rows or 64 KiB of rendered rows, whichever binds first. A call's
+    /// own `max_rows` can only lower it.
+    pub result_cap: crate::result_cap::ResultCap,
+    /// Exposure mode for Ontology Graph Spec 2.0.0 tools (ADR-0912). `None`
+    /// defaults to `List` when the `ontology-tools` preview feature is enabled,
+    /// and `Off` otherwise. Explicit `List` or `Search` fails startup when
+    /// `ontology-tools` preview is disabled.
+    pub ontology_tools: Option<OntologyToolsMode>,
 }
 
 impl McpServerConfig {
@@ -97,6 +115,9 @@ impl Default for McpServerConfig {
             header_deadline: relate_serve::DEFAULT_HEADER_DEADLINE,
             connection_cap: None,
             body_deadline: relate_serve::DEFAULT_BODY_DEADLINE,
+            statement_timeout: relate::TimeoutPolicy::SERVED,
+            result_cap: crate::result_cap::ResultCap::shipped(),
+            ontology_tools: None,
         }
     }
 }
@@ -159,23 +180,50 @@ pub fn sample_size_at_edge(value: i64) -> Result<Option<u64>, String> {
 /// `tools/call`.
 pub struct McpServer {
     db: std::sync::Arc<Database>,
-    /// The configuration as resolved by the caller; accessors delegate so
-    /// the knobs are stored and read in one place (the connection cap
-    /// included).
+    /// The validated configuration as handed in at construction; every
+    /// pass-through knob is stored and read in one place.
     config: McpServerConfig,
+    /// Pre-normalized tool-name prefix (`""` or `"<namespace>-"`) resolved once
+    /// at construction so `tools/list` and `tools/call` borrow without re-deriving.
+    namespace_prefix: String,
+    /// Resolved ontology surface exposure (`get_ontology` + `--tools`, ADR-0912).
+    ontology_exposure: OntologyExposure,
 }
 
 impl McpServer {
-    /// Build a server over `db` from its configuration.
-    pub fn new(db: Database, config: McpServerConfig) -> Self {
+    /// Build a server over `db` from its configuration, validating both
+    /// admission deadlines (ADR-0451) and `--tools` preview gating (ADR-0912).
+    pub fn new(db: Database, config: McpServerConfig) -> Result<Self, ServeError> {
         Self::new_shared(std::sync::Arc::new(db), config)
     }
 
     /// Build a server over a shared `db` handle: the embedding CLI
     /// (`relate serve`) opens one store and hands an `Arc` of it to
     /// every network surface it hosts (ADR-0232 Consequences).
-    pub fn new_shared(db: std::sync::Arc<Database>, config: McpServerConfig) -> Self {
-        Self { db, config }
+    pub fn new_shared(
+        db: std::sync::Arc<Database>,
+        config: McpServerConfig,
+    ) -> Result<Self, ServeError> {
+        config.validate().map_err(ServeError::invalid_config)?;
+        let ontology_exposure =
+            OntologyExposure::resolve(db.preview_features(), config.ontology_tools)
+                .map_err(|err| ServeError::invalid_config(err.to_string()))?;
+        let namespace_prefix = if config.namespace.is_empty() || config.namespace.ends_with('-') {
+            config.namespace.clone()
+        } else {
+            format!("{}-", config.namespace)
+        };
+        Ok(Self {
+            db,
+            config,
+            namespace_prefix,
+            ontology_exposure,
+        })
+    }
+
+    /// The configured transport (read by [`serve_shared`] after construction).
+    pub(crate) fn transport(&self) -> &Transport {
+        &self.config.transport
     }
 
     /// The resolved auth configuration (the HTTP transport checks it).
@@ -189,27 +237,36 @@ impl McpServer {
     }
 
     /// The tool-name namespace prefix (`""` or `"<namespace>-"`).
-    pub fn namespace_prefix(&self) -> String {
-        if self.config.namespace.is_empty() || self.config.namespace.ends_with('-') {
-            self.config.namespace.clone()
-        } else {
-            format!("{}-", self.config.namespace)
-        }
+    pub fn namespace_prefix(&self) -> &str {
+        &self.namespace_prefix
     }
 
-    /// Whether `write-cypher` is disabled.
+    /// Whether only read-only tools are admitted (when true, `write_cypher`,
+    /// `run_write_tool`, and `CANONICAL_WRITE_QUERY` catalog tools are hidden
+    /// and refused).
     pub fn read_only(&self) -> bool {
         self.config.read_only
     }
 
-    /// The default `get-schema` sample size (`None` = full scan).
-    pub fn schema_sample_size(&self) -> Option<u64> {
-        self.config.schema_sample_size
+    pub(crate) fn ontology_exposure(&self) -> OntologyExposure {
+        self.ontology_exposure
     }
 
-    /// Validate this server's admission deadlines (ADR-0451).
-    pub fn validate(&self) -> Result<(), String> {
-        self.config.validate()
+    pub(crate) fn advertises_tools_list_changed(&self) -> bool {
+        matches!(self.transport(), Transport::Stdio)
+            && self.ontology_exposure.exposes_catalog_tools()
+    }
+
+    /// Monotonic revision of the store's ontology document — drives stdio
+    /// `notifications/tools/list_changed` (ADR-0912) because the ontology
+    /// catalog is the only dynamic input to `tools/list`.
+    pub(crate) fn ontology_revision(&self) -> u64 {
+        self.db.ontology_revision()
+    }
+
+    /// The default `get_schema` sample size (`None` = full scan).
+    pub fn schema_sample_size(&self) -> Option<u64> {
+        self.config.schema_sample_size
     }
 
     // The admission-accessor family (cap, per-read timeout, both deadlines)
@@ -238,6 +295,17 @@ impl McpServer {
         self.config.header_deadline
     }
 
+    /// The statement deadline policy tool calls resolve their budget
+    /// against (ADR-0692): default budget and optional ceiling.
+    pub(crate) fn statement_timeout(&self) -> relate::TimeoutPolicy {
+        self.config.statement_timeout
+    }
+
+    /// The result cap tool calls run under (ADR-0880).
+    pub(crate) fn result_cap(&self) -> crate::result_cap::ResultCap {
+        self.config.result_cap
+    }
+
     /// The absolute body deadline on HTTP connections (zero = disabled).
     pub(crate) fn body_deadline(&self) -> std::time::Duration {
         self.config.body_deadline
@@ -257,9 +325,14 @@ impl McpServer {
                 );
             }
         };
-        let outcome = match &request.params {
-            Some(params) => self.dispatch(&request.method, params),
-            None => self.dispatch(&request.method, &Value::Null),
+        // ADR-0860: the integer check needs the text, so it runs on the raw
+        // body once the envelope decoded, and answers under the request's id.
+        let outcome = match relate_model::serde_value::check_integer_tokens(body.as_bytes()) {
+            Err(message) => Err(RpcError {
+                code: relate_wire::mcp::INVALID_PARAMS,
+                message: message.to_string(),
+            }),
+            Ok(()) => self.dispatch(&request.method, request.params.as_ref()),
         };
         // The notification rule frames the whole response: no id, no answer.
         request.id.map(|id| match outcome {
@@ -268,13 +341,16 @@ impl McpServer {
         })
     }
 
-    fn dispatch(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
+    fn dispatch(&self, method: &str, params: Option<&Value>) -> Result<Value, RpcError> {
+        use relate_wire::mcp::{
+            METHOD_INITIALIZE, METHOD_PING, METHOD_TOOLS_CALL, METHOD_TOOLS_LIST,
+        };
         match method {
-            "initialize" => Ok(self.initialize_result(params)),
-            "ping" => Ok(json!({})),
+            METHOD_INITIALIZE => Ok(self.initialize_result(params)),
+            METHOD_PING => Ok(json!({})),
             m if relate_wire::mcp::is_notification(m) => Ok(Value::Null),
-            "tools/list" => Ok(crate::tools::tool_specs(self)),
-            "tools/call" => self.call_tool(params),
+            METHOD_TOOLS_LIST => crate::product::tool_specs(self),
+            METHOD_TOOLS_CALL => self.call_tool(params),
             other => Err(RpcError {
                 code: METHOD_NOT_FOUND,
                 message: format!("Method not found: {other}"),
@@ -282,16 +358,16 @@ impl McpServer {
         }
     }
 
-    fn initialize_result(&self, params: &Value) -> Value {
+    fn initialize_result(&self, params: Option<&Value>) -> Value {
         let requested = params
-            .get("protocolVersion")
+            .and_then(|p| p.get("protocolVersion"))
             .and_then(Value::as_str)
             .filter(|v| !v.is_empty());
         json!({
             // Echo the client's version when it sent one: the tool surface
             // is identical across the protocol versions in the field.
-            "protocolVersion": requested.unwrap_or("2024-11-05"),
-            "capabilities": {"tools": {}},
+            "protocolVersion": requested.unwrap_or(relate_wire::mcp::PRODUCT_DEFAULT_PROTOCOL_VERSION),
+            "capabilities": {"tools": {"listChanged": self.advertises_tools_list_changed()}},
             "serverInfo": {
                 "name": "relate-mcp",
                 "version": env!("CARGO_PKG_VERSION"),
@@ -299,21 +375,20 @@ impl McpServer {
         })
     }
 
-    fn call_tool(&self, params: &Value) -> Result<Value, RpcError> {
-        let Some(name) = params.get("name").and_then(Value::as_str) else {
-            return Err(RpcError {
-                code: INVALID_PARAMS,
-                message: "Invalid params: tools/call needs a string \"name\"".to_string(),
-            });
-        };
-        let empty = json!({});
-        let arguments = params.get("arguments").unwrap_or(&empty);
+    fn call_tool(&self, params: Option<&Value>) -> Result<Value, RpcError> {
+        // The one extraction both surfaces run: a malformed payload is
+        // refused in the shared vocabulary, with the same words the
+        // extension mount answers.
+        let (name, arguments) = crate::tools::call_parts(params).map_err(|error| RpcError {
+            code: error.code(),
+            message: error.to_string(),
+        })?;
         // One envelope shape; the call's outcome only picks the flag.
-        let (text, is_error) = match crate::tools::call_tool(self, name, arguments) {
+        let (text, is_error) = match crate::product::call_tool(self, name, arguments) {
             Ok(text) => (text, false),
-            Err(text) => (text, true),
+            Err(error) => (crate::product::product_tool_text(&error), true),
         };
-        Ok(json!({"content": [{"type": "text", "text": text}], "isError": is_error}))
+        Ok(relate_wire::mcp::tool_result(&text, is_error))
     }
 }
 
@@ -331,10 +406,8 @@ pub fn serve_shared(
     db: std::sync::Arc<Database>,
     config: McpServerConfig,
 ) -> Result<(), ServeError> {
-    config.validate().map_err(ServeError::invalid_config)?;
-    let transport = config.transport.clone();
-    let server = McpServer::new_shared(db, config);
-    match transport {
+    let server = McpServer::new_shared(db, config)?;
+    match server.transport() {
         Transport::Stdio => {
             let stdin = std::io::stdin();
             let stdout = std::io::stdout();
@@ -343,7 +416,7 @@ pub fn serve_shared(
         Transport::Http { host, port } => {
             // Bind here so a taken port is a loud startup error before the
             // (diverging) serve loop starts.
-            let listener = std::net::TcpListener::bind((host.as_str(), port))?;
+            let listener = std::net::TcpListener::bind((host.as_str(), *port))?;
             crate::http::serve_http_on(server, listener)
         }
     }
@@ -355,7 +428,7 @@ mod tests {
 
     fn memory_server() -> McpServer {
         let db = Database::open(":memory:").unwrap();
-        McpServer::new(db, McpServerConfig::default())
+        McpServer::new(db, McpServerConfig::default()).unwrap()
     }
 
     #[test]
@@ -418,6 +491,25 @@ mod tests {
     }
 
     #[test]
+    fn an_integer_outside_i64_is_refused_with_invalid_params() {
+        let server = memory_server();
+        let response = server
+            .handle_message(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x","arguments":{"parameters":{"n":18446744073709551616}}}}"#,
+            )
+            .unwrap();
+        let value: Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(
+            value["error"]["code"],
+            json!(relate_wire::mcp::INVALID_PARAMS)
+        );
+        assert!(value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("integer exceeds i64 range"));
+    }
+
+    #[test]
     fn garbage_gets_parse_error_with_null_id() {
         let server = memory_server();
         let response = server.handle_message("{ not json").unwrap();
@@ -433,7 +525,7 @@ mod tests {
             namespace: "db1".to_string(),
             ..McpServerConfig::default()
         };
-        let server = McpServer::new(db, config);
+        let server = McpServer::new(db, config).unwrap();
         assert_eq!(server.namespace_prefix(), "db1-");
     }
 }

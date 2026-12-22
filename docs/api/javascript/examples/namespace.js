@@ -7,15 +7,16 @@ const conn = db.connect();
 conn.query("CREATE (n:Person {name: 'Ada'})");
 
 // Connect straight into another fixed namespace; names match
-// case-insensitively. system_ontologies is listed but not queryable
-// (ADR-0229): selecting it works, but every non-administration statement
-// routed to it fails with 42N17 — SHOW DATABASES still runs there.
-const ontologies = db.connect("system_ontologies");
-ontologies.query("SHOW DATABASES");
+// case-insensitively. system runs the administration set (SHOW
+// DATABASES), and the result reports the namespace it ran in.
+const system = db.connect("SYSTEM");
+if (system.query("SHOW DATABASES").namespace !== "system") {
+  throw new Error("unexpected");
+}
 
 // Switch an open connection's namespace between transactions.
-ontologies.setNamespace("neo4j");
-const result = ontologies.query("MATCH (n:Person) RETURN n.name AS name");
+system.setNamespace("neo4j");
+const result = system.query("MATCH (n:Person) RETURN n.name AS name");
 if (result.rows[0].name !== "Ada") {
   throw new Error("unexpected");
 }

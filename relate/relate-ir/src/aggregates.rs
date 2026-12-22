@@ -55,13 +55,36 @@ impl AggregateArity {
         }
     }
 
-    /// The rejection message for a call spelled `name` with `got`
-    /// arguments.
-    pub fn rejection(self, name: &str, got: usize) -> String {
+    /// The typed rejection for a call spelled `name` with `got`
+    /// arguments: the class owns the error kind and sentence — a
+    /// misspelled single-input call is the 42I13-shaped rejection through
+    /// the one `InvalidNumberOfArguments` composer, a short-handed
+    /// percentile call the type rejection — so callers build the whole
+    /// error from the contract.
+    pub fn error(self, name: &str, got: usize) -> relate_core::Error {
+        let clause = self.clause(name, got);
         match self {
-            AggregateArity::SingleInput => format!(
-                "InvalidNumberOfArguments: {name}(input) requires exactly one argument, got {got}"
-            ),
+            AggregateArity::SingleInput => relate_core::Error::invalid_number_of_arguments(clause),
+            AggregateArity::PercentilePair => relate_core::Error::ty(clause),
+        }
+    }
+
+    /// The typed error kind the class rejects with — what a typed
+    /// front-channel error carries beside [`Self::clause`].
+    pub fn error_kind(self) -> relate_core::ErrorKind {
+        match self {
+            AggregateArity::SingleInput => relate_core::ErrorKind::InvalidNumberOfArguments,
+            AggregateArity::PercentilePair => relate_core::ErrorKind::TypeError,
+        }
+    }
+
+    /// The rejection sentence for a call spelled `name` with `got`
+    /// arguments, without any kind token.
+    pub fn clause(self, name: &str, got: usize) -> String {
+        match self {
+            AggregateArity::SingleInput => {
+                format!("{name}(input) requires exactly one argument, got {got}")
+            }
             AggregateArity::PercentilePair => "percentile needs two arguments".to_string(),
         }
     }

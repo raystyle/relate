@@ -10,7 +10,7 @@ use relate_core::NodeId;
 use relate_ir::Direction;
 
 use super::{live_version, Graph};
-use crate::adjacency::AdjHop;
+use crate::adjacency::Hop;
 use crate::store::{hop_other, LiveNode};
 
 /// Run `f` on `node`'s live record under one short `nodes` guard — the
@@ -30,7 +30,7 @@ pub(super) fn with_node<R>(
 /// match `node` — the liveness and endpoint checks the executor's
 /// `hop` applies to a superset-list hop, the endpoint half delegated
 /// to the canonical `store::hop_other`.
-fn live_other(graph: &Graph, hop: &AdjHop, node: NodeId, dir: Direction) -> Option<NodeId> {
+fn live_other(graph: &Graph, hop: &Hop, node: NodeId, dir: Direction) -> Option<NodeId> {
     let vers = graph.rels.get(&hop.id)?;
     let v = live_version(&vers)?;
     hop_other(node, v.live.start, v.live.end, dir)
@@ -48,7 +48,7 @@ fn live_other(graph: &Graph, hop: &AdjHop, node: NodeId, dir: Direction) -> Opti
 pub(super) fn live_neighbors(
     graph: &Graph,
     node: NodeId,
-    tid: u32,
+    tid: relate_names::RelTypeId,
     dir: Direction,
     buf: &mut Vec<NodeId>,
 ) {
@@ -56,23 +56,13 @@ pub(super) fn live_neighbors(
     // The live read's merged delta+sealed hop stream (ADR-0551), at the
     // live read ts so a tombstoned sealed position is dropped.
     let ts = graph.read_ts();
-    // the pairing bound once: each adjacency map with its scan
-    // direction in the same row; Both walks both rows
-    for (map, sealed, scan_dir) in [
-        (&graph.out_adj, &graph.sealed_out, Direction::Outgoing),
-        (&graph.in_adj, &graph.sealed_in, Direction::Incoming),
-    ] {
-        if dir != Direction::Both && dir != scan_dir {
-            continue;
-        }
-        let Some(adj) = map.get(&node) else {
-            continue;
-        };
-        let region = sealed.get(&node);
-        adj.for_each_hop_of(region.as_deref(), tid, ts, |hop| {
-            if let Some(other) = live_other(graph, &hop, node, scan_dir) {
-                buf.push(other);
-            }
+    for (side, scan_dir) in graph.sides(dir) {
+        side.with_adj(node, |adj, region| {
+            adj.for_each_hop_of(region, tid, ts, |hop| {
+                if let Some(other) = live_other(graph, &hop, node, scan_dir) {
+                    buf.push(other);
+                }
+            });
         });
     }
 }
@@ -89,7 +79,10 @@ mod tests {
         let g = Graph::default();
         let (a, b, _, type_id) = crate::graph::test_support::folded_floor_chunk(&g);
         let floor = crate::adjacency::COMPACTION_DELTA_FLOOR;
-        assert_eq!(g.sealed_out.get(&a).unwrap().chunk_len(type_id), floor);
+        assert_eq!(
+            crate::graph::test_support::sealed_chunk_len(&g.out_side(), a, type_id),
+            floor
+        );
 
         let mut buf = Vec::new();
         live_neighbors(&g, a, type_id, Direction::Outgoing, &mut buf);

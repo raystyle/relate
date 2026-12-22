@@ -18,6 +18,8 @@
 //!
 //! This crate depends on the engine only; it never depends on the CLI.
 
+#![forbid(unsafe_code)]
+
 pub mod canvas;
 mod cowsay;
 mod explain_art;
@@ -31,6 +33,8 @@ mod matrix;
 mod rng;
 pub mod sprite;
 mod statement;
+#[cfg(test)]
+pub(crate) mod test_support;
 mod text_arg;
 
 use std::io::{IsTerminal, Write};

@@ -58,7 +58,7 @@ use serde_json::Value;
 use crate::body::{parse_body_properties, render_body_properties, representable_as_body};
 use crate::link::{parse_link, render_wikilink, LinkTarget};
 use crate::vault_error;
-use crate::yaml::{emit_yaml_entries, join_frontmatter, parse_yaml_value, split_frontmatter};
+use crate::yaml::{emit_yaml_entries, join_frontmatter};
 
 /// Frontmatter key carrying the primary label (OKF's required `type`).
 pub(crate) const KEY_TYPE: &str = "type";
@@ -103,28 +103,47 @@ pub struct LinkEntry {
     pub properties: BTreeMap<String, Value>,
 }
 
+/// The properties' canonical JSON: object keys sorted through the one
+/// primitive (`sort_all_objects`), so the string is stable whatever
+/// produced the value — a hand-edited file's spelling dies at the parse
+/// boundary, and a value built in code sorts here (ADR-0406 §2,
+/// ADR-0634). The one spelling of the policy every value-identity
+/// consumer consults: the link entry identity below and the storage
+/// codec's relationship identity.
+pub fn canonical_props_json(properties: &BTreeMap<String, Value>) -> String {
+    let mut props = serde_json::to_value(properties).expect("a JSON value is infallible");
+    props.sort_all_objects();
+    serde_json::to_string(&props).expect("serializing a JSON value is infallible")
+}
+
 impl LinkEntry {
-    /// The deterministic sort key: target, then the properties'
-    /// canonical JSON (`serde_json::Map` is key-sorted, so the string
-    /// ordering is stable) — the one spelling of entry identity that
-    /// the sort and the duplicate removal below both consult.
-    fn sort_key(entry: &LinkEntry) -> (&LinkTarget, String) {
+    /// The entry's identity: target, then the properties' canonical
+    /// JSON ([`canonical_props_json`]). Computed once per entry by
+    /// [`sorted_dedup`]'s decorate-sort, never per comparison.
+    fn identity(entry: &LinkEntry) -> (LinkTarget, String) {
         (
-            &entry.target,
-            serde_json::to_string(&entry.properties)
-                .expect("serializing a JSON value is infallible"),
+            entry.target.clone(),
+            canonical_props_json(&entry.properties),
         )
     }
 
-    /// The canonical link-list form: sorted by the `sort_key` entry
-    /// identity above, with exact duplicates removed (set semantics,
-    /// ADR-0406 §2) — the
+    /// The canonical link-list form: sorted by the entries' identity
+    /// above, with exact duplicates removed (set semantics, ADR-0406
+    /// §2) — the
     /// one ordering every writer of a link list consults: the parser,
     /// the renderer, and the storage codec's checkpoint planner.
-    pub fn sorted_dedup(mut entries: Vec<LinkEntry>) -> Vec<LinkEntry> {
-        entries.sort_by(|a, b| LinkEntry::sort_key(a).cmp(&LinkEntry::sort_key(b)));
-        entries.dedup_by(|a, b| LinkEntry::sort_key(a) == LinkEntry::sort_key(b));
-        entries
+    /// Decorate-sort-undecorate: each entry's identity is built once,
+    /// and the sort and the duplicate removal read the same decorated
+    /// value — the canonical serialization is not recomputed per
+    /// comparison.
+    pub fn sorted_dedup(entries: Vec<LinkEntry>) -> Vec<LinkEntry> {
+        let mut decorated: Vec<((LinkTarget, String), LinkEntry)> = entries
+            .into_iter()
+            .map(|entry| (LinkEntry::identity(&entry), entry))
+            .collect();
+        decorated.sort_by(|a, b| a.0.cmp(&b.0));
+        decorated.dedup_by(|a, b| a.0 == b.0);
+        decorated.into_iter().map(|(_, entry)| entry).collect()
     }
 }
 
@@ -158,27 +177,6 @@ impl NodeDoc {
             })
             .collect()
     }
-
-    /// Set one body property (a builder for the body-only load path —
-    /// the raw-file tolerance names the label's first body property).
-    /// [`body_property`]'s rule is the contract: text that cannot be
-    /// the body (blank, outer whitespace) inserts no property — the
-    /// tolerance's own semantics for a raw file with no usable body,
-    /// not a silent drop a caller could miss.
-    pub fn with_body_property(mut self, name: &str, body: String) -> Self {
-        if let Some(value) = body_property(body) {
-            self.properties.insert(name.to_string(), value);
-        }
-        self
-    }
-}
-
-/// The body property's value: text that can be the bare body (non-empty,
-/// no outer whitespace) is the file body; any other text is no property
-/// at all — the construction half of the body rule, shared by the parser
-/// and the builder.
-fn body_property(body: String) -> Option<Value> {
-    representable_as_body(&body).then_some(Value::String(body))
 }
 
 /// The reserved frontmatter vocabulary, classified once: the parser's
@@ -202,36 +200,64 @@ fn reserved_key(key: &str) -> Option<ReservedKey> {
     }
 }
 
-/// The reserved-key, rel-type, and body-property vocabularies must stay
-/// disjoint: a relationship type spelled like a reserved frontmatter key
-/// or a body property would be classified as links at parse (swallowing
-/// the structural key or the section) and double-emitted at render — a
-/// file the next open misreads. One guard wherever the vocabularies
-/// enter: both entry points below consult it.
-fn reject_vocabulary_collisions(rel_types: &BTreeSet<String>, body_props: &[String]) -> Result<()> {
-    for name in rel_types {
-        if reserved_key(name).is_some() {
-            return Err(vault_error(format!(
-                "relationship type '{name}' is reserved by the markdown vault frontmatter"
-            )));
-        }
-        if body_props.iter().any(|prop| prop == name) {
-            return Err(vault_error(format!(
-                "relationship type '{name}' is a body property of this label; the vault \
-                 would misread its section heading as links"
-            )));
-        }
-    }
-    Ok(())
+/// The grammar's two caller-supplied vocabularies, named once and
+/// borrowed: the relationship-type vocabulary the classification
+/// consults (ADR-0406 §4) and the label's ordered body-property list
+/// (ADR-0460). An internal carrier: the public entry points still take
+/// the two slices (migrating them is a deferred follow-up) and build
+/// this once at the top through [`VaultGrammar::new`], which runs the
+/// entry guards; the private parse/render helpers take `&VaultGrammar`,
+/// so a further grammar dimension extends the struct instead of
+/// widening every helper signature.
+#[derive(Clone, Copy)]
+struct VaultGrammar<'a> {
+    rel_types: &'a BTreeSet<String>,
+    body_props: &'a [String],
 }
 
-/// The grammar's one entry guard, both halves together: the
-/// body-property list's own validation and the vocabulary disjointness.
-/// Each grammar entry point (parse, render) calls this — never one
-/// validator without the other.
-fn check_body_grammar(rel_types: &BTreeSet<String>, body_props: &[String]) -> Result<()> {
-    validate_body_properties(body_props)?;
-    reject_vocabulary_collisions(rel_types, body_props)
+impl<'a> VaultGrammar<'a> {
+    /// Build the carrier where the vocabularies enter, running the
+    /// grammar's one entry guard (see [`VaultGrammar::check`]) exactly
+    /// once: a value of this type is a checked grammar.
+    fn new(rel_types: &'a BTreeSet<String>, body_props: &'a [String]) -> Result<Self> {
+        let grammar = Self {
+            rel_types,
+            body_props,
+        };
+        grammar.check()?;
+        Ok(grammar)
+    }
+
+    /// The reserved-key, rel-type, and body-property vocabularies must
+    /// stay disjoint: a relationship type spelled like a reserved
+    /// frontmatter key or a body property would be classified as links
+    /// at parse (swallowing the structural key or the section) and
+    /// double-emitted at render — a file the next open misreads.
+    fn reject_vocabulary_collisions(&self) -> Result<()> {
+        for name in self.rel_types {
+            if reserved_key(name).is_some() {
+                return Err(vault_error(format!(
+                    "relationship type '{name}' is reserved by the markdown vault frontmatter"
+                )));
+            }
+            if self.body_props.iter().any(|prop| prop == name) {
+                return Err(vault_error(format!(
+                    "relationship type '{name}' is a body property of this label; the vault \
+                     would misread its section heading as links"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The grammar's one entry guard, both halves together: the
+    /// body-property list's own validation and the vocabulary
+    /// disjointness. Only [`VaultGrammar::new`] calls it — never one
+    /// validator without the other.
+    fn check(&self) -> Result<()> {
+        validate_body_properties(self.body_props)?;
+        self.reject_vocabulary_collisions()
+    }
 }
 
 /// The canonical string-set form: sorted and deduplicated — the vault's
@@ -268,7 +294,7 @@ pub fn validate_body_properties(props: &[String]) -> Result<()> {
                 "body property name {name:?} is not a single word"
             )));
         }
-        if !seen.insert(crate::body::fold_case(name)) {
+        if !seen.insert(crate::fold_case(name)) {
             return Err(vault_error(format!(
                 "body property '{name}' appears twice in the list (case-insensitively)"
             )));
@@ -285,7 +311,11 @@ pub fn validate_body_properties(props: &[String]) -> Result<()> {
 /// Parse one node file. `label` is the label directory; `file` names
 /// the file in error messages; `rel_types` is the relationship-type
 /// vocabulary the classification consults (ADR-0406 §4); `body_props`
-/// is the label's ordered body-property list (ADR-0460).
+/// is the label's ordered body-property list (ADR-0460). A frontmatter
+/// block that does not parse is an error naming the file and the
+/// parser's message with its line (ADR-0746) — parsed before the
+/// grammar guard, the load path's own order — through the one
+/// split-and-parse boundary ([`parse_frontmatter`]).
 pub fn parse_node_doc(
     label: &str,
     file: &str,
@@ -293,17 +323,18 @@ pub fn parse_node_doc(
     rel_types: &BTreeSet<String>,
     body_props: &[String],
 ) -> Result<NodeDoc> {
-    let (frontmatter, body_text) = split_frontmatter(text);
-    let root = frontmatter.map(parse_yaml_value).transpose()?;
+    let (root, body_text) = crate::parse_frontmatter(text, file)?;
+    // The already-parsed entry point owns the one grammar-entry
+    // sequence — the text form never re-composes the guard pair.
     parse_node_doc_root(label, file, root, body_text, rel_types, body_props)
 }
 
 /// The already-parsed form of [`parse_node_doc`]: the caller that has
-/// classified the frontmatter tri-state (absent, parsed,
-/// present-but-unparseable) hands the parsed root over, so a file's
-/// yaml is parsed exactly once per open — the classification pass and
-/// the node parse share the one parse. `root: None` is absent
-/// frontmatter.
+/// split the frontmatter — and refused a present-but-unparseable
+/// block, the open's own boundary (ADR-0746) — hands the parsed root
+/// over, so a file's yaml is parsed exactly once per open — the
+/// classification pass and the node parse share the one parse.
+/// `root: None` is absent frontmatter.
 pub fn parse_node_doc_root(
     label: &str,
     file: &str,
@@ -312,7 +343,19 @@ pub fn parse_node_doc_root(
     rel_types: &BTreeSet<String>,
     body_props: &[String],
 ) -> Result<NodeDoc> {
-    check_body_grammar(rel_types, body_props)?;
+    let grammar = VaultGrammar::new(rel_types, body_props)?;
+    parse_root(label, file, root, body_text, &grammar)
+}
+
+/// The parse body both public parse entry points share, over a grammar
+/// already checked at construction.
+fn parse_root(
+    label: &str,
+    file: &str,
+    root: Option<Value>,
+    body_text: &str,
+    grammar: &VaultGrammar<'_>,
+) -> Result<NodeDoc> {
     // An empty block (`---\n---`) is absent frontmatter in disguise:
     // `parse_yaml_value`'s tail normalizes empty and whitespace-only
     // input to the empty mapping — the one home of that rule. Every
@@ -332,7 +375,7 @@ pub fn parse_node_doc_root(
         ..NodeDoc::default()
     };
     for (key, value) in entries {
-        if rel_types.contains(&key) {
+        if grammar.rel_types.contains(&key) {
             let entries = parse_link_list(&key, &value, file)?;
             doc.links.insert(key, entries);
             continue;
@@ -342,23 +385,23 @@ pub fn parse_node_doc_root(
                 if value != Value::String(label.to_string()) {
                     // A non-structural `type` (Obsidian metadata) stays a
                     // node property; the directory names the label.
-                    insert_property(&mut doc, KEY_TYPE, value, file)?;
+                    insert_property(&mut doc, KEY_TYPE, value, Arrival::Frontmatter, file)?;
                 }
             }
             Some(ReservedKey::TypeProperty) => {
-                insert_property(&mut doc, KEY_TYPE, value, file)?;
+                insert_property(&mut doc, KEY_TYPE, value, Arrival::Frontmatter, file)?;
             }
             Some(ReservedKey::Labels) => {
                 doc.extra_labels = parse_extra_labels(&value, label, file)?
             }
             Some(ReservedKey::LabelsProperty) => {
-                insert_property(&mut doc, KEY_LABELS, value, file)?;
+                insert_property(&mut doc, KEY_LABELS, value, Arrival::Frontmatter, file)?;
             }
             // A body-property key in frontmatter is a plain property
             // here; the file body below the fence is inserted after the
             // loop, and a collision between the two fails closed there.
             None => {
-                insert_property(&mut doc, &key, value, file)?;
+                insert_property(&mut doc, &key, value, Arrival::Frontmatter, file)?;
             }
         }
     }
@@ -366,21 +409,54 @@ pub fn parse_node_doc_root(
     // The body properties (ADR-0460): the preamble is the first list
     // entry's segment, each `## <name>`-headed section a later entry's
     // — a frontmatter key of the same name collides and fails closed
-    // in insert_property below.
-    for (name, text) in parse_body_properties(body_text, body_props, file)? {
-        insert_property(&mut doc, &name, Value::String(text), file)?;
+    // in insert_property below (naming both carriers).
+    for (name, text) in parse_body_properties(body_text, grammar.body_props, file)? {
+        insert_property(
+            &mut doc,
+            &name,
+            Value::String(text),
+            Arrival::BodySection,
+            file,
+        )?;
     }
     Ok(doc)
 }
 
+/// Where a property being inserted came from, so a collision names the
+/// carrier that met an existing one.
+#[derive(Clone, Copy)]
+enum Arrival {
+    /// A frontmatter key (or a mirror key).
+    Frontmatter,
+    /// A body section or the bare body slot (ADR-0460).
+    BodySection,
+}
+
 /// Insert a property, failing closed when the same name arrives twice
 /// (frontmatter and body colliding, or a mirror-key collision) instead
-/// of letting one win silently.
-fn insert_property(doc: &mut NodeDoc, key: &str, value: Value, file: &str) -> Result<()> {
+/// of letting one win silently. A body section meeting a frontmatter key
+/// is the collision a person reaches by hand — an empty body property
+/// renders to frontmatter (a blank section re-parses as absent), and a
+/// section written for it afterwards meets that key — so its refusal
+/// names both carriers and the key to remove.
+fn insert_property(
+    doc: &mut NodeDoc,
+    key: &str,
+    value: Value,
+    arrival: Arrival,
+    file: &str,
+) -> Result<()> {
     if doc.properties.contains_key(key) {
-        return Err(vault_error(format!(
-            "{file}: property '{key}' arrives twice (frontmatter and body, or a mirror-key collision)"
-        )));
+        return Err(vault_error(match arrival {
+            Arrival::Frontmatter => format!(
+                "{file}: property '{key}' arrives twice (frontmatter and body, or a mirror-key collision)"
+            ),
+            Arrival::BodySection => format!(
+                "{file}: property '{key}' arrives twice: both the frontmatter key `{key}` and a body \
+                 section carry it; remove the `{key}` frontmatter key (an empty body property is \
+                 kept there as `{key}: \"\"`) or remove the section"
+            ),
+        }));
     }
     doc.properties.insert(key.to_string(), value);
     Ok(())
@@ -476,7 +552,12 @@ pub fn render_node_doc(
     rel_types: &BTreeSet<String>,
     body_props: &[String],
 ) -> Result<String> {
-    check_body_grammar(rel_types, body_props)?;
+    let grammar = VaultGrammar::new(rel_types, body_props)?;
+    render_with(doc, &grammar)
+}
+
+/// The render body, over a grammar already checked at construction.
+fn render_with(doc: &NodeDoc, grammar: &VaultGrammar<'_>) -> Result<String> {
     let mut entries: Vec<(String, Value)> = Vec::new();
     entries.push((
         KEY_TYPE.to_string(),
@@ -497,13 +578,13 @@ pub fn render_node_doc(
         ));
     }
 
-    let body = doc.body_values(body_props);
+    let body = doc.body_values(grammar.body_props);
     // The rendered body names, one set built once — the property loop's
     // membership question is a lookup, not a scan.
     let body_names: BTreeSet<&str> = body.iter().map(|(name, _)| *name).collect();
 
     for (key, value) in &doc.properties {
-        if rel_types.contains(key) {
+        if grammar.rel_types.contains(key) {
             return Err(vault_error(format!(
                 "property '{key}' collides with a relationship type of the same name; \
                  the vault would misread it as links"
@@ -534,7 +615,7 @@ pub fn render_node_doc(
         // classifies a key as a link list iff it names a vocabulary
         // rel type, so a link key outside the vocabulary would emit a
         // link-shaped key the next open misreads as a property.
-        if !rel_types.contains(rel_type) {
+        if !grammar.rel_types.contains(rel_type) {
             return Err(vault_error(format!(
                 "link key '{rel_type}' is not a relationship type in the vocabulary; \
                  the vault would misread it as a property"
@@ -566,8 +647,8 @@ pub fn render_node_doc(
         entries.push((rel_type.clone(), Value::Array(items)));
     }
 
-    let yaml = emit_yaml_entries(&entries);
-    let body_text = render_body_properties(body_props, &body)?;
+    let yaml = emit_yaml_entries(entries);
+    let body_text = render_body_properties(grammar.body_props, &body)?;
     Ok(join_frontmatter(&yaml, &body_text))
 }
 

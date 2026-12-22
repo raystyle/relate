@@ -22,7 +22,7 @@ use relate_ir::{NodePattern, PathPattern};
 use crate::overlay::ExecGraph;
 use crate::row::{Row, RowRung};
 
-use super::{bind_trail, binding, pattern_node_ok, rel_edge_ok, Binding};
+use super::{bind_trail, binding, pattern_node_ok, rel_edge_ok, rel_variable_row_bound, Binding};
 
 /// LABS-193/LABS-249: existence probe for a pattern predicate (or an
 /// EXISTS { MATCH } body) with at least one row-bound endpoint: anchors
@@ -42,14 +42,11 @@ pub(crate) fn resolved_endpoints_exist(
     row: &Row,
     path: &PathPattern,
     params: &BTreeMap<String, Value>,
-    cypher_version: Option<u32>,
 ) -> Result<Option<bool>> {
     match probe_plan(graph, row, path) {
         ProbePlan::Ineligible => Ok(None),
         ProbePlan::NoMatch => Ok(Some(false)),
-        ProbePlan::Anchored(anchor) => {
-            anchored_exists(graph, row, path, params, cypher_version, anchor).map(Some)
-        }
+        ProbePlan::Anchored(anchor) => anchored_exists(graph, row, path, params, anchor).map(Some),
     }
 }
 
@@ -112,7 +109,7 @@ fn probe_plan(graph: &ExecGraph<'_>, row: &Row, path: &PathPattern) -> ProbePlan
     if path.has_path_name()
         || path.nodes.len() != 2
         || path.rels.len() != 1
-        || path.rels[0].var_length
+        || path.rels[0].quantification.is_var_length()
         // GPM shapes (element predicates, selectors) take the walked path
         || path.needs_gpm()
     {
@@ -123,10 +120,8 @@ fn probe_plan(graph: &ExecGraph<'_>, row: &Row, path: &PathPattern) -> ProbePlan
     // bind_trail before the destination's node checks run — a binding
     // the walked trail must equal, not a fresh slot — so the probe
     // cannot skip it; walk it.
-    if let Some(v) = &rp.variable {
-        if row.get_name(v).is_some() {
-            return ProbePlan::Ineligible;
-        }
+    if rel_variable_row_bound(rp, row) {
+        return ProbePlan::Ineligible;
     }
     let e0 = binding(&path.nodes[0], row);
     let e1 = binding(&path.nodes[1], row);
@@ -184,7 +179,6 @@ fn anchored_exists(
     row: &Row,
     path: &PathPattern,
     params: &BTreeMap<String, Value>,
-    cypher_version: Option<u32>,
     anchor: AnchoredPlan,
 ) -> Result<bool> {
     let AnchoredPlan {
@@ -196,7 +190,7 @@ fn anchored_exists(
     let rp = &path.rels[0];
     // The anchor's seat: its own pattern, pre-rel row.
     let (anchor_np, far_np) = seats.patterns(path);
-    if !pattern_node_ok(graph, from, anchor_np, row, params, cypher_version)? {
+    if !pattern_node_ok(graph, from, anchor_np, row, params)? {
         return Ok(false);
     }
     // The rel bind's rung, one per probe: every probed row holds the
@@ -220,7 +214,7 @@ fn anchored_exists(
                 pattern: rp,
                 filter: &filter,
             };
-            if !rel_edge_ok(graph, rid, hop, row, params, cypher_version)? {
+            if !rel_edge_ok(graph, rid, hop, row, params)? {
                 return Ok(false);
             }
             let Some(reached) = graph.hop(from, rid, dir) else {
@@ -246,7 +240,7 @@ fn anchored_exists(
             // The far seat: positionally checked — with the rel bound when it
             // is `nodes[1]`'s pattern, with the pre-rel row when flipped.
             let far_row = seats.far_row(row, &row2);
-            pattern_node_ok(graph, reached, far_np, far_row, params, cypher_version)
+            pattern_node_ok(graph, reached, far_np, far_row, params)
         },
     )?;
     Ok(found.is_some())

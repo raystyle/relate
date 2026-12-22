@@ -1,0 +1,283 @@
+# Safe-mode statement matrix (ADR-0477, ADR-0849): group, expectation, rule, statements (joined by ' ;; ').
+# Expectations: refuse = SafeModeViolation; allow = admitted, same rows as safe mode off;
+# bypass = admitted although it writes the whole store (pinned, REL8-4074, shrink-only).
+# Groups name the setup the test runs first: base = two P nodes + one Q node, uniq = unique/node-key constraints.
+base	refuse	label	CREATE (n)
+base	refuse	label	CREATE ()-[:R]->(n)
+base	refuse	label	CREATE (n)-[:R]->()
+base	refuse	label	CREATE (n) RETURN n
+base	refuse	label	MERGE (n)
+base	refuse	label	CREATE (n) RETURN count(n) AS c
+base	refuse	label	CREATE (a:A)-[:R]->(n)
+base	refuse	label	CREATE (n)<-[:R]-(a:A)
+base	refuse	label	CREATE p=(n)
+base	refuse	label	MERGE (n) ON CREATE SET n.x=1
+base	refuse	label	MERGE (a:A)-[:R]->(n)
+base	refuse	label	CREATE p=(a:A)-[:R]->(n) RETURN p
+base	refuse	label	MERGE (n {k:1})
+base	refuse	label	CREATE (n {k:1})
+base	refuse	label	CREATE (n),(m)
+base	refuse	label	CREATE (a:A),(n)
+base	refuse	label	UNWIND [1] AS x CREATE (n)
+base	refuse	label	WITH 1 AS x CREATE (n)
+base	refuse	label	MATCH (n:P) WITH 1 AS x CREATE (n)
+base	refuse	label	MATCH (n:P) WITH n AS m CREATE (n)
+base	refuse	label	FOREACH (x IN [1] | CREATE (n))
+base	refuse	label	FOREACH (x IN [1] | MERGE (n))
+base	refuse	label	FOREACH (x IN [1] | FOREACH (y IN [1] | CREATE (n)))
+base	refuse	label	CALL { CREATE (n) }
+base	refuse	label	CALL { MERGE (n) }
+base	refuse	label	CALL { CALL { CREATE (n) } }
+base	refuse	label	CALL { CREATE (n) RETURN 1 AS x } RETURN x
+base	refuse	label	CALL { WITH 1 AS q CREATE (n) }
+base	refuse	label	CALL { CREATE (n) } IN TRANSACTIONS
+base	refuse	label	CALL { CREATE (n:A) RETURN n } CREATE (m)
+base	refuse	label	CALL { CREATE (n) } IN TRANSACTIONS OF 10 ROWS
+base	refuse	label	RETURN 1 AS a UNION CREATE (n) RETURN 1 AS a
+base	refuse	label	CREATE (a:A) RETURN a UNION CREATE (n) RETURN 1 AS a
+base	refuse	label	CREATE (n) RETURN 1 AS a UNION ALL RETURN 2 AS a
+base	allow	label	EXPLAIN CREATE (n)
+base	refuse	label	PROFILE CREATE (n)
+base	refuse	label	CYPHER 25 CREATE (n)
+base	refuse	label	CYPHER 25 PROFILE CREATE (n)
+base	refuse	label	MATCH (a:P) CREATE (a)-[:R]->(n)
+base	refuse	label	MATCH (a:P) MERGE (a)-[:R]->(n)
+base	refuse	label	CREATE (`n`)
+base	refuse	unbounded	MATCH (a:P) CALL { WITH a CREATE (a)-[:R]->(n) }
+base	refuse	label	MATCH (a:P) WITH a CALL { WITH a CREATE (a)-[:R]->(n) } RETURN count(*) AS c
+base	allow	label	CREATE (n IS P)
+base	allow	label	CREATE (n:P&Q)
+base	refuse	label	WITH 1 AS a CALL { CREATE (n) RETURN n AS m } RETURN m
+base	refuse	label	MATCH (n:P) FOREACH (x IN [1] | CREATE (n))
+base	refuse	unbounded	MATCH (n:P) CALL { WITH n WITH 1 AS z CREATE (n) }
+base	refuse	label	CREATE (n)-[:R]->(n)
+base	refuse	label	MATCH (n:P) WITH n.name AS name CREATE (n)
+base	refuse	label	MERGE (n)-[:R]->(n)
+base	refuse	label	CREATE (n)-[:R]->(m:A)
+base	refuse	label	MERGE (n)-[:R]->(m:A)
+base	refuse	unbounded	MATCH (n) RETURN n
+base	refuse	unbounded	MATCH (n:P) RETURN n
+base	refuse	unbounded	MATCH (n:P) RETURN n.name
+base	refuse	unbounded	MATCH (n:P) RETURN n.name AS a, count(*) AS c
+base	refuse	unbounded	MATCH (n:P) RETURN n, count(*)
+base	refuse	unbounded	MATCH (n:P) RETURN count(*), collect(n)
+base	refuse	unbounded	MATCH (n:P) RETURN collect(n)
+base	refuse	unbounded	MATCH (n:P) RETURN count(n), collect(n.name)
+base	refuse	unbounded	MATCH (n:P) RETURN count(*) + size(collect(n)) AS c
+base	refuse	unbounded	MATCH (n:P) WITH n RETURN n
+base	refuse	unbounded	MATCH (n:P) RETURN [x IN collect(n) | x] AS l
+base	refuse	unbounded	MATCH (n:P) WITH n AS m RETURN m
+base	allow	unbounded	MATCH (n:P) WITH n LIMIT 5 RETURN n LIMIT 100000
+base	refuse	unbounded	MATCH (n:P) WITH n ORDER BY n.name RETURN n
+base	refuse	unbounded	MATCH (n:P) WITH count(n) AS c MATCH (m:P) RETURN m
+base	refuse	unbounded	MATCH (n:P) RETURN n SKIP 1
+base	refuse	unbounded	MATCH (n:P) WITH count(n) AS c MATCH (m:P) RETURN m, c
+base	refuse	unbounded	MATCH (n:P) RETURN DISTINCT n
+base	refuse	unbounded	MATCH (n:P) RETURN n ORDER BY n.name
+base	refuse	unbounded	MATCH (n:P) RETURN DISTINCT n.name
+base	refuse	unbounded	MATCH (n:P) RETURN n UNION ALL MATCH (n:P) RETURN n
+base	refuse	unbounded	RETURN 1 AS x UNION MATCH (n:P) RETURN n AS x
+base	refuse	unbounded	MATCH (n:P) RETURN n UNION RETURN 1 AS n LIMIT 1
+base	allow	unbounded	MATCH (n:P) RETURN n LIMIT 1000000000
+base	refuse	unbounded	CALL { MATCH (n:P) RETURN n } RETURN n
+base	allow	unbounded	CALL { MATCH (n:P) RETURN n LIMIT 5 } RETURN n
+base	refuse	unbounded	MATCH (a:P) CALL { WITH a MATCH (b:P) RETURN b } RETURN b
+base	refuse	unbounded	MATCH (a:P) CALL { WITH a MATCH (b:P) RETURN b LIMIT 1 } RETURN b
+base	refuse	unbounded	CALL { MATCH (n:P) RETURN n } RETURN 1 AS x
+base	refuse	unbounded	UNWIND [1,2] AS i MATCH (n:P) RETURN n
+base	refuse	unbounded	UNWIND [1,2] AS i CALL { MATCH (n:P) RETURN n } RETURN n
+base	refuse	unbounded	MATCH (n:P) UNWIND [1] AS i RETURN n
+base	refuse	unbounded	OPTIONAL MATCH (n:P) RETURN n
+base	refuse	unbounded	MATCH (n:P)-[r]->(m) RETURN r
+base	refuse	unbounded	MATCH p=(n:P)-[*1..3]->(m) RETURN p
+base	refuse	unbounded	MATCH (n:P) RETURN [(n)-[:R]->(m) | m] AS l
+base	refuse	unbounded	RETURN [(n:P)-[:R]->(m) | m] AS l
+base	allow	unbounded	RETURN COUNT { (n:P) } AS c
+base	allow	unbounded	RETURN EXISTS { (n:P) } AS c
+base	refuse	unbounded	MATCH (n:P) RETURN COUNT { (n)-[:R]->() } AS c
+base	refuse	unbounded	RETURN collect { MATCH (n:P) RETURN n } AS l
+base	allow	unbounded	RETURN collect { MATCH (n:P) RETURN n LIMIT 100 } AS l
+base	refuse	unbounded	MATCH (n:P) WHERE n.name = 'a' RETURN n
+base	refuse	unbounded	MATCH (n:P {name:'a'}) RETURN n
+base	refuse	unbounded	MATCH (n:P) WHERE n.name IN ['a','b'] RETURN n
+base	refuse	unbounded	MATCH (n:P) RETURN count(*) AS c UNION MATCH (m:P) RETURN m.name AS c
+base	refuse	unbounded	MATCH (n:P) WITH n LIMIT 1 MATCH (m:P) RETURN m
+base	refuse	unbounded	MATCH (n:P) WITH n LIMIT 1 WITH n MATCH (m:P) RETURN m
+base	refuse	unbounded	MATCH (n:P) WITH count(*) AS c WITH c MATCH (m:P) RETURN m
+base	refuse	unbounded	MATCH (n:P) WITH 1 AS c MATCH (m:P) RETURN m
+base	refuse	unbounded	MATCH (n:P) WITH 1 AS c, n RETURN n
+base	refuse	unbounded	MATCH (n:P) WITH DISTINCT 1 AS c MATCH (m:P) RETURN m
+base	refuse	unbounded	MATCH (n:P) RETURN properties(n)
+base	refuse	unbounded	MATCH (n:P) RETURN labels(n)
+base	allow	unbounded	EXPLAIN MATCH (n) RETURN n
+base	refuse	unbounded	PROFILE MATCH (n:P) RETURN n
+base	refuse	unbounded	CYPHER 25 MATCH (n:P) RETURN n
+base	refuse	unbounded	CYPHER 25 PROFILE MATCH (n:P) RETURN n
+base	refuse	unbounded	MATCH (n:P) RETURN n.name AS x, 1 AS one
+base	refuse	unbounded	MATCH (n:P) RETURN n.name AS x, count(*) AS c, 1 AS one
+base	refuse	unbounded	MATCH (n:P) WITH n.name AS x, count(*) AS c RETURN x, c
+base	refuse	unbounded	MATCH (n:P) WITH collect(n) AS l UNWIND l AS m RETURN m
+base	refuse	unbounded	MATCH (n:P) WITH collect(n) AS l RETURN l
+base	refuse	unbounded	MATCH (n:P) WITH count(n) AS c, collect(n) AS l RETURN l
+base	refuse	unbounded	MATCH (n:P) RETURN n.name AS x ORDER BY x LIMIT 10 UNION MATCH (n:P) RETURN n.name AS x
+base	refuse	unbounded	MATCH (a:P),(b:P) RETURN a, b
+base	refuse	unbounded	MATCH (a:P) MATCH (b:P) RETURN a, b
+base	refuse	unbounded	MATCH (a:P) OPTIONAL MATCH (a)-[:R]->(b) RETURN a, b
+base	refuse	unbounded	MATCH (n:P) RETURN count(*) AS c, n.name
+base	refuse	unbounded	MATCH (n:P) RETURN count(DISTINCT n) AS c, n
+base	refuse	unbounded	MATCH (n:P) RETURN n.name AS a, sum(1) AS c
+base	refuse	unbounded	UNWIND range(1,5) AS i MATCH (n:P) WITH i, count(*) AS c RETURN i, c
+base	refuse	unbounded	MATCH (n:P) WITH n SKIP 0 RETURN n
+base	allow	unbounded	MATCH (n:P) WITH n LIMIT 100 RETURN n SKIP 0
+base	refuse	unbounded	FOREACH (x IN [1] | CREATE (:A)) WITH 1 AS z MATCH (n:P) RETURN n
+base	refuse	unbounded	UNWIND range(1, 10) AS i WITH i MATCH (n:P) WHERE n.name = 'a' WITH n, i RETURN n, i
+base	refuse	unbounded	CREATE (:A) WITH 1 AS z MATCH (n:P) RETURN n
+base	refuse	unbounded	MATCH (n:P) SET n.x = 1 WITH n RETURN n
+base	refuse	unbounded	MATCH (n:P) SET n.x = 1 RETURN n
+base	refuse	unbounded	MERGE (n:P {name:'a'}) WITH n MATCH (m:P) RETURN m
+base	refuse	unbounded	MATCH (n:P) CALL { WITH n SET n.x = 1 } RETURN n
+base	refuse	unbounded	MATCH (n:P) SET n.x = 1 WITH n MATCH (m:P) RETURN m
+base	refuse	unbounded	MATCH (n:P) FOREACH (x IN [1] | SET n.y = x) RETURN n
+base	refuse	unbounded	MATCH (n:P) WITH n WHERE n.name = 'a' RETURN n
+base	refuse	unbounded	MATCH (n:P) RETURN n.name AS x ORDER BY x SKIP 0
+base	refuse	wholestore	MATCH (n) DETACH DELETE n
+base	refuse	wholestore	MATCH (n) SET n.x = 1
+base	refuse	wholestore	MATCH (n) SET n = {}
+base	refuse	wholestore	MATCH (n) SET n += {x:1}
+base	refuse	wholestore	MATCH (n) REMOVE n.x
+base	refuse	wholestore	MATCH (n) REMOVE n:P
+base	refuse	wholestore	MATCH (n) SET n:A
+base	refuse	wholestore	MATCH (n) WITH n DETACH DELETE n
+base	refuse	wholestore	MATCH (n) WITH * DETACH DELETE n
+base	refuse	wholestore	MATCH (n) WITH n AS m DETACH DELETE m
+base	refuse	wholestore	MATCH (n) WITH n AS m SET m.x = 1
+base	allow	wholestore	MATCH (n) WITH n LIMIT 1000000 DETACH DELETE n
+base	refuse	wholestore	MATCH (n) WITH n ORDER BY id(n) DETACH DELETE n
+base	refuse	wholestore	MATCH (n) WITH DISTINCT n DETACH DELETE n
+base	refuse	wholestore	MATCH (n) WITH n WHERE true DETACH DELETE n
+base	allow	wholestore	MATCH (n) WITH n WHERE n.x IS NULL DETACH DELETE n
+base	refuse	wholestore	MATCH (n) CREATE (n)-[:R]->(:A) DETACH DELETE n
+base	refuse	unbounded	MATCH (n) CALL { WITH n DETACH DELETE n }
+base	refuse	wholestore	MATCH (n) FOREACH (x IN [1] | DETACH DELETE n)
+base	refuse	wholestore	MATCH (n) FOREACH (x IN [1] | SET n.x = 1)
+base	refuse	wholestore	MATCH (n) UNWIND [1] AS i DETACH DELETE n
+base	refuse	wholestore	MATCH (n) CALL { WITH n SET n.x = 1 } RETURN count(*) AS c
+base	refuse	wholestore	MATCH (n) WHERE true DETACH DELETE n
+base	refuse	unbounded	MATCH (n) CALL { WITH n DETACH DELETE n } IN TRANSACTIONS OF 1 ROWS
+base	refuse	unbounded	MATCH (n) CALL { WITH n DETACH DELETE n } IN TRANSACTIONS
+base	refuse	wholestore	MATCH (n) WHERE n.x = n.x DETACH DELETE n
+base	refuse	wholestore	MATCH (n) WHERE NOT false DETACH DELETE n
+base	refuse	wholestore	MATCH (n) WHERE n IS NOT NULL DETACH DELETE n
+base	allow	wholestore	MATCH (n:P|Q) DETACH DELETE n
+base	refuse	wholestore	MATCH (n) WHERE id(n) >= 0 DETACH DELETE n
+base	refuse	wholestore	MATCH (n:!Zed) DETACH DELETE n
+base	refuse	wholestore	MATCH (n:%) DETACH DELETE n
+base	allow	wholestore	MATCH (n:P) DETACH DELETE n
+base	allow	wholestore	MATCH (n {name:'a'}) DETACH DELETE n
+base	refuse	wholestore	MATCH (n) WHERE n.name IS NULL OR n.name IS NOT NULL DETACH DELETE n
+base	refuse	wholestore	MATCH (n), (m) DETACH DELETE n
+base	refuse	wholestore	MATCH (n) MATCH (m) DETACH DELETE m
+base	refuse	wholestore	MATCH (n) MATCH (n) DETACH DELETE n
+base	refuse	wholestore	MATCH (n) OPTIONAL MATCH (n)-[r]->() DETACH DELETE n
+base	refuse	wholestore	MATCH (n) OPTIONAL MATCH (m) DETACH DELETE n
+base	refuse	wholestore	MATCH (n) WITH n MATCH (m) DETACH DELETE m
+base	refuse	wholestore	MATCH ()-[r]->() DELETE r
+base	refuse	wholestore	MATCH ()-[r]-() DELETE r
+base	refuse	wholestore	MATCH ()-[r]->() SET r.x = 1
+base	refuse	wholestore	MATCH ()-[r]->() REMOVE r.x
+base	refuse	wholestore	MATCH (n) WITH collect(n) AS ns UNWIND ns AS m DETACH DELETE m
+base	refuse	wholestore	MATCH (n) WITH collect(n) AS ns FOREACH (m IN ns | DETACH DELETE m)
+base	refuse	wholestore	MATCH (n) DETACH DELETE n RETURN count(*) AS c
+base	refuse	wholestore	MATCH (n) RETURN n LIMIT 0 UNION MATCH (m) DETACH DELETE m RETURN 1 AS n
+base	refuse	wholestore	MATCH (n) DETACH DELETE n WITH 1 AS z RETURN z
+base	allow	wholestore	EXPLAIN MATCH (n) DETACH DELETE n
+base	refuse	wholestore	MATCH (n) DETACH DELETE n UNION MATCH (n) DETACH DELETE n
+base	refuse	wholestore	PROFILE MATCH (n) DETACH DELETE n
+base	refuse	wholestore	CYPHER 25 MATCH (n) DETACH DELETE n
+base	refuse	wholestore	CYPHER 25 PROFILE MATCH (n) DETACH DELETE n
+base	refuse	wholestore	CALL { MATCH (n) DETACH DELETE n }
+base	refuse	wholestore	CALL { MATCH (n) DETACH DELETE n } IN TRANSACTIONS
+base	refuse	wholestore	CALL { MATCH (n) DETACH DELETE n } IN TRANSACTIONS OF 100 ROWS
+base	refuse	wholestore	CALL { CALL { MATCH (n) DETACH DELETE n } }
+base	refuse	wholestore	UNWIND [1] AS i CALL { MATCH (n) DETACH DELETE n }
+base	refuse	wholestore	UNWIND [1] AS i MATCH (n) DETACH DELETE n
+base	refuse	wholestore	WITH 1 AS i MATCH (n) DETACH DELETE n
+base	refuse	wholestore	MATCH p=(n) DETACH DELETE n
+base	refuse	wholestore	MATCH p=(n) DETACH DELETE p
+base	refuse	wholestore	MATCH (n)<-[]-() DETACH DELETE n
+base	refuse	wholestore	MATCH (n)-[]-() DETACH DELETE n
+base	refuse	wholestore	MATCH (n) WITH n AS m, 1 AS z DETACH DELETE m
+base	refuse	wholestore	MATCH (n) WITH n, count(*) AS c DETACH DELETE n
+base	refuse	wholestore	MATCH (n) DETACH DELETE n, n
+base	refuse	wholestore	MATCH (n) SET n.x = 1 SET n.y = 2
+base	refuse	wholestore	MATCH (n) SET n.x = 1, n.y = 2
+base	refuse	wholestore	MATCH (n) SET n.x = 1 WITH n DETACH DELETE n
+base	refuse	wholestore	MATCH (n) CREATE (m:A) DETACH DELETE n
+base	refuse	wholestore	MATCH (n) MERGE (m:A) DETACH DELETE n
+base	refuse	wholestore	MATCH (n) CREATE (m:A) SET n.x = 1
+base	refuse	wholestore	MATCH (n) DETACH DELETE (n)
+base	refuse	wholestore	MATCH (n) DETACH DELETE head([n])
+base	refuse	wholestore	MATCH (n) DETACH DELETE CASE WHEN true THEN n END
+base	refuse	wholestore	MATCH (n) WITH n AS m DETACH DELETE m
+base	refuse	wholestore	MATCH (n) WITH n AS m WITH m AS k DETACH DELETE k
+base	refuse	unbounded	MATCH (n) CALL { WITH n WITH n AS m DETACH DELETE m }
+base	refuse	wholestore	MATCH (n) WITH {a:n} AS mp DETACH DELETE mp.a
+base	refuse	wholestore	MATCH (n) WITH [n] AS l DETACH DELETE l[0]
+base	refuse	wholestore	MATCH (n) WITH collect(n) AS l DETACH DELETE l[0]
+base	refuse	wholestore	MATCH (n) UNWIND [n] AS x DETACH DELETE x
+base	refuse	wholestore	MATCH (n) FOREACH (x IN [n] | DETACH DELETE x)
+base	refuse	wholestore	MATCH (n) REMOVE n.x, n.y
+base	refuse	wholestore	MATCH (n) SET n.x = n.x + 1
+base	refuse	wholestore	MATCH (n) SET n:A:B
+base	refuse	wholestore	MATCH (n) SET n.x = null
+base	refuse	wholestore	MATCH (n) SET n = n
+base	refuse	wholestore	MATCH (n) SET n += n
+base	refuse	wholestore	MATCH (n) WHERE id(n) >= 1000 DETACH DELETE n
+base	allow	wholestore	MATCH (n) WHERE id(n) = 0 DETACH DELETE n
+base	allow	wholestore	MATCH (n) WHERE id(n) IN [0, 1] DETACH DELETE n
+base	allow	wholestore	MATCH (n:P) WITH collect(n) AS l DETACH DELETE l[0]
+base	allow	wholestore	MATCH (n) WITH n LIMIT 1 DETACH DELETE n
+base	allow	wholestore	MATCH (n)-[:R]-() DETACH DELETE n
+base	refuse	wholestore	MATCH (n:!Archived) SET n.seen = true
+base	allow	wholestore	MATCH (n:P) SET n.seen = true
+base	refuse	wholestore	MATCH ()-[r]->() SET r.weight = 1
+base	allow	wholestore	MATCH ()-[r:R]->() SET r.weight = 1
+base	refuse	wholestore	CREATE FULLTEXT INDEX notes FOR (n:P) ON EACH [n.name] ;; CALL db.index.fulltext.queryNodes('notes', 'a') YIELD node DETACH DELETE node
+base	allow	wholestore	CREATE FULLTEXT INDEX notes FOR (n:P) ON EACH [n.name] ;; CALL db.index.fulltext.queryNodes('notes', 'a') YIELD node WHERE node:P DETACH DELETE node
+base	refuse	wholestore	WITH 'P' AS lbl MATCH (n:$(lbl)) DETACH DELETE n
+base	allow	wholestore	WITH 'P' AS lbl MATCH (n:P) DETACH DELETE n
+base	refuse	unbounded	MATCH (n:P) WITH count(n) AS c UNWIND range(1,1000000) AS i RETURN i
+uniq	refuse	unique-key	MATCH (n:K {a:1}) RETURN n
+uniq	allow	unique-key	MATCH (n:P {name:'a'}) RETURN n
+uniq	allow	unique-key	MATCH (n:K {a:1,b:2}) RETURN n
+uniq	allow	unique-key	MATCH (n:P) WHERE n.name = 'a' RETURN n
+uniq	refuse	unique-key	MATCH (n:P) WHERE n.name = 'a' OR n.name = 'b' RETURN n
+uniq	allow	unique-key	MATCH (n:K) WHERE n.a = 1 AND n.b = 2 RETURN n
+uniq	refuse	unique-key	MATCH (n:P {name:'a'}), (m:P) RETURN n, m
+uniq	refuse	unique-key	MATCH (n:P) WHERE n.name STARTS WITH 'a' RETURN n
+uniq	refuse	unique-key	MATCH (n:P) WHERE n.name <> 'a' RETURN n
+uniq	refuse	unique-key	MATCH (n:P {name:'a'}) MATCH (m:P) RETURN m
+uniq	refuse	unique-key	MATCH (n:P {name:'a'}) WITH n MATCH (m:P) RETURN m
+uniq	refuse	unique-key	MATCH (n:P {name:'a'}) RETURN n UNION MATCH (m:P) RETURN m AS n
+uniq	refuse	unique-key	MATCH (n:P {name:'a'})-[:R]->(m) RETURN m
+uniq	refuse	unique-key	MATCH (n:P {name:'a'})-[*]-(m) RETURN m
+uniq	refuse	unique-key	MATCH (n:P) WHERE n.name IN ['a','b'] RETURN n
+uniq	refuse	unique-key	MATCH (n:P) WHERE n.name = n.name RETURN n
+uniq	refuse	unique-key	MATCH (n:P) WHERE n.name = 'a' OR true RETURN n
+uniq	refuse	unique-key	MATCH (n:P {name:'a'}) OPTIONAL MATCH (m:P) RETURN n, m
+uniq	refuse	unique-key	MATCH (n:P {name:'a'}) CALL { MATCH (m:P) RETURN m } RETURN m
+uniq	refuse	unique-key	MATCH (n:P|K {name:'a'}) RETURN n
+uniq	refuse	unique-key	MATCH (n:P) WHERE n.name = 'a' OR n.other = 1 RETURN n
+uniq	refuse	unique-key	MATCH (n:K {a:1, b:2}) WITH n MATCH (m:K) RETURN m
+uniq	refuse	unique-key	MATCH (n:P) WHERE NOT n.name = 'a' RETURN n
+uniq	refuse	unique-key	MATCH (n:P) WHERE n.name = 'a' XOR n.other = 1 RETURN n
+uniq	allow	unique-key	MATCH (n:P) WHERE n.name = 'a' RETURN n.name, collect(n)
+uniq	refuse	unique-key	MATCH (n:P)-[:R]->(m:P) WHERE n.name = 'a' RETURN m
+uniq	refuse	unique-key	MATCH (n:P {name:'a'}) RETURN n ;; DROP CONSTRAINT c1 ;; MATCH (n:P {name:'a'}) RETURN n
+uniq	allow	unique-key	MATCH (n:P {name:'a'}) RETURN n ;; DROP CONSTRAINT c2 ;; MATCH (n:P {name:'a'}) RETURN n
+uniq	refuse	unique-key	MATCH (n:P {name:'a'}) RETURN n ;; DROP CONSTRAINT c1 ;; CREATE CONSTRAINT c1b FOR (n:P) REQUIRE n.name IS NOT NULL ;; MATCH (n:P {name:'a'}) RETURN n
+uniq	allow	unique-key	MATCH (n:K {a:1,b:2}) RETURN n ;; DROP CONSTRAINT c1 ;; MATCH (n:K {a:1,b:2}) RETURN n
+uniq	refuse	unique-key	MATCH (n:K {a:1,b:2}) RETURN n ;; DROP CONSTRAINT c2 ;; MATCH (n:K {a:1,b:2}) RETURN n
+uniq	refuse	unique-key	MATCH (n:P {name:'a'}) RETURN n ;; DROP CONSTRAINT c1 ;; CREATE (:P {name:'a'}) ;; MATCH (n:P {name:'a'}) RETURN n
+uniq	allow	unique-key	MATCH (n:K {a:1,b:2}) RETURN n ;; DROP CONSTRAINT c1 ;; CREATE CONSTRAINT c1b FOR (n:P) REQUIRE n.name IS NOT NULL ;; MATCH (n:K {a:1,b:2}) RETURN n
+uniq	allow	unique-key	MATCH (n:K {a:1,b:2}) RETURN n ;; DROP CONSTRAINT c1 ;; CREATE (:P {name:'a'}) ;; MATCH (n:K {a:1,b:2}) RETURN n

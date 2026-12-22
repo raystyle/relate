@@ -1,14 +1,34 @@
 # Dot-Commands Reference
 
-The interactive shell implements exactly **eight** dot-commands. Dot-commands
+The interactive shell implements exactly **ten** dot-commands. Dot-commands
 are entered at the `cypher>` prompt and are **line-based**: they submit on
 Enter and do not require a trailing `;` (a `;` is tolerated). Any other
 command starting with `.` fails with `Error: unknown command <name>` (exit 1
 in non-interactive mode).
 
+### The `:` spelling
+
+Every dot-command also answers to its `cypher-shell` spelling, a leading `:`
+in place of the `.` (ADR-0946): `:begin`, `:commit`, `:rollback`, `:param`,
+`:history`, `:help`, `:exit`, `:info`, `:timer`, `:timeout`, `:checkpoint`
+and `:quit`. A colon line is the dot command of the same name, with its
+arguments, output and exit codes, and takes an optional trailing `;`. There is
+one command table: a colon line is rewritten to its dot spelling before the
+lookup, so a command added later has its colon spelling by construction. Only
+a statement-initial `:` is a command; a `:` inside a Cypher statement is
+Cypher. A script written for `cypher-shell` therefore runs unchanged.
+
+The `cypher-shell` commands with no counterpart here (`:use`, `:source`,
+`:connect`, `:disconnect`, `:impersonate`, `:access-mode`, `:sysinfo`) print
+an error naming the command and why, exit 1, and stop a piped or `-c` run, so
+a script never runs half-translated. An unknown name fails with
+`Error: unknown command :name`.
+
 On a TTY the prompt is a rustyline editor (ADR-0073): arrow keys, Home/End,
-and emacs bindings edit the current line, and up/down walk in-session
-history. There is no tab completion or persistent history file. Piped
+and emacs bindings edit the current line, and up/down and Ctrl-R walk the
+session history (ADR-0945), which persists in `.relate/history` or
+`$HOME/.relate/history` (`--history` / `RELATE_HISTORY`). There is no tab
+completion. Piped
 stdin stays a plain reader. Cypher statements submit on a terminating
 top-level `;`; until then the continuation prompt `   ...> ` keeps reading.
 A blank line does not submit a pending statement. Ctrl-C clears the
@@ -26,8 +46,10 @@ pending buffer and returns to `cypher>`.
 | `.checkpoint` | Force an immediate checkpoint (snapshot + WAL recycle) |
 | `.info` | Store metadata, live counts, and the current catalog |
 | `.timer on\|off` | Toggle per-statement wall-clock timing (default off) |
+| `.param` / `.params` | Set, list and clear query parameters ([below](#param--params)) |
+| `.history [N] [TEXT]` / `.history clear` | List, filter or clear the shell's statement history (interactive only) |
 
-All eight commands work identically in the interactive shell and in piped
+All ten commands work identically in the interactive shell and in piped
 stdin. In piped stdin the batch is fail-fast: the first failing statement
 stops the run and the process exits with that statement's code: `6` for a
 rejected statement (syntax, semantic or type error), `5` for a conflict, `1`
@@ -44,9 +66,78 @@ cypher> .help
   Cypher statement ending with ;
   .begin / .commit / .rollback / .checkpoint
   .info
+  .history [N] [TEXT] | .history clear
   .timer on|off
-  .quit
+  .timeout [DURATION|off]
+  .param {map} | NAME => expr | [list] | clear   (also .params)
+  .quit   (also .exit)
+  Every command also answers to a leading : (:begin, :param, :exit)
 ```
+
+### `.history`
+
+Lists, filters or clears the interactive shell's statement history
+(ADR-0945). One entry is one submitted input, a multi-line statement staying
+one entry; `.history` commands are never recorded and a repeated entry moves
+to the end.
+
+| Form | Effect |
+|------|--------|
+| `.history` | Print the last 5 entries |
+| `.history N` | Print the last `N` entries |
+| `.history [N] TEXT` | Print the last 5 (or `N`) entries containing `TEXT` (case-sensitive) |
+| `.history clear` | Drop every entry and truncate the history file |
+
+Entries print oldest first, numbered by position in the whole history, so a
+filtered listing keeps each entry's own number. A zero or oversized `N`
+prints `Usage: .history [N] [TEXT] | .history clear` (exit 1). Piped and
+`-c` runs keep no history, so `.history` prints nothing there. See
+[`--history`](../api/cli/spec.md) for the file, its location and
+`RELATE_HISTORY`.
+
+```
+cypher> RETURN 1;
+cypher> MATCH (n) RETURN count(n);
+cypher> .history 2
+  1  RETURN 1;
+  2  MATCH (n) RETURN count(n);
+cypher> .history count
+  2  MATCH (n) RETURN count(n);
+```
+
+### `.param` / `.params`
+
+Sets, lists and clears the session's query parameters (ADR-0944).
+
+| Form | Effect |
+| --- | --- |
+| `.param {k: expr, ...}` | evaluate the map expression once, merge every entry |
+| `.param NAME => expr` | evaluate `expr` once, bind it to `NAME` |
+| `.param` / `.param list` / `.params` | print the current parameters |
+| `.param clear` / `.params clear` | drop every parameter |
+
+```
+cypher> .param {n: 3, day: date('2024-03-14')}
+cypher> .param next => $n + 1
+cypher> .param
+{day: date('2024-03-14'), n: 3, next: 4}
+cypher> RETURN $next AS next;
+```
+
+The expression is evaluated by the engine, once, with the current
+parameters in scope, so `datetime()`, `date()`, `point()`, `duration()`,
+lists and maps give typed values and an earlier parameter can feed a later
+one; a value is frozen when set. Evaluation is read-only and runs inside an
+open transaction when there is one. Every entry is evaluated before any is
+merged: a failure prints the engine's error, exits 1 and leaves the set as
+it was. A value with no Cypher literal form (a node, relationship, path, vector or byte array) is refused. Launch-time
+`--param` / `--fetch-params` values are the same set: a `.param` entry
+replaces one of the same name and `.param clear` drops them too. The set is
+session state: `.rollback` does not undo a `.param`. The listing is one
+sorted Cypher map on one line, values in constructor form, whatever
+`--mode` says. A malformed command prints
+`Usage: .param {map} | .param NAME => expr | .param [list] | .param clear`
+on stderr and exits 1.
 
 ### `.quit` / `.exit`
 

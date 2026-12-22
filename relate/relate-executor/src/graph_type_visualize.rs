@@ -1,4 +1,4 @@
-//! CIP-257: `SHOW CURRENT GRAPH TYPE AS GRAPH` -- renders the current graph
+//! `SHOW CURRENT GRAPH TYPE AS GRAPH` -- renders the current graph
 //! type as a set of virtual nodes/relationships suitable for visualization
 //! (mirroring `db.schema.visualization`), rather than the CIP-180 canonical
 //! specification string plain `SHOW CURRENT GRAPH TYPE` reports (see
@@ -43,8 +43,7 @@ use relate_parser::{
 
 use crate::catalog_meta::string_list;
 use crate::graph_type::{
-    alias_tables, edge_id_label_set, endpoint_identity, node_id_label_set, storage_constraint_rank,
-    EndpointIdentity,
+    alias_tables, edge_id_label_set, endpoint_identity, node_id_label_set, EndpointIdentity,
 };
 use crate::overlay::register_virtual_node;
 
@@ -66,8 +65,8 @@ fn vis_property_text(p: &GraphTypePropertyType) -> Result<String, relate_core::E
         p.name.with_str(quote_identifier_shaped),
         render_canon(&type_expr_to_canon(&p.value_type))
     );
-    // CIP-262: the property string carries the default value (ME5's
-    // `id :: UUID NOT NULL DEFAULT ON COMMIT uuid()`), through the one
+    // The property string carries the default value
+    // (`id :: UUID NOT NULL DEFAULT ON COMMIT uuid()`), through the one
     // canonical default-value rendering the graph-type body form uses.
     if let Some(expr) = &p.default_value {
         // The same persisted-bytes rule as every stored-spec consumer
@@ -183,35 +182,55 @@ fn next_id(counter: &mut i64) -> i64 {
     id
 }
 
-/// Resolves (allocating if needed) the any-node id for one unconstrained
-/// relationship endpoint, honoring `mode`: `Single` shares exactly one
-/// any-node across the whole graph type; `Separate` (the default) shares
-/// one any-node per relationship (both its own endpoints, if both are
-/// unconstrained) but never across different relationships.
-fn any_node_id(
-    mode: AnyNodeMode,
-    counter: &mut i64,
-    single_any_id: &mut Option<i64>,
-    this_rel_any: &mut Option<i64>,
-    any_node_ids: &mut Vec<i64>,
-) -> i64 {
-    let slot = match mode {
-        AnyNodeMode::Single => single_any_id,
-        AnyNodeMode::Separate => this_rel_any,
-    };
-    if let Some(id) = slot {
-        *id
-    } else {
-        let id = next_id(counter);
-        *slot = Some(id);
-        any_node_ids.push(id);
-        id
+enum AnyNodeSlot {
+    Single(Option<i64>),
+    Separate(Option<i64>),
+}
+
+struct AnyNodeAlloc<'a> {
+    counter: &'a mut i64,
+    slot: AnyNodeSlot,
+    any_node_ids: Vec<i64>,
+}
+
+impl<'a> AnyNodeAlloc<'a> {
+    fn new(mode: AnyNodeMode, counter: &'a mut i64) -> Self {
+        let slot = match mode {
+            AnyNodeMode::Single => AnyNodeSlot::Single(None),
+            AnyNodeMode::Separate => AnyNodeSlot::Separate(None),
+        };
+        Self {
+            counter,
+            slot,
+            any_node_ids: Vec::new(),
+        }
+    }
+
+    fn begin_rel(&mut self) -> i64 {
+        if let AnyNodeSlot::Separate(slot) = &mut self.slot {
+            *slot = None;
+        }
+        next_id(self.counter)
+    }
+
+    fn resolve(&mut self) -> i64 {
+        let slot = match &mut self.slot {
+            AnyNodeSlot::Single(slot) | AnyNodeSlot::Separate(slot) => slot,
+        };
+        if let Some(id) = *slot {
+            id
+        } else {
+            let id = next_id(self.counter);
+            *slot = Some(id);
+            self.any_node_ids.push(id);
+            id
+        }
     }
 }
 
 /// `extra_constraints` of one entity kind, in live Neo4j's graph-view
 /// order: by the constraint's property list, then its kind (KEY, UNIQUE,
-/// EXISTS, property type -- [`storage_constraint_rank`]), then name. A fresh
+/// EXISTS, property type -- [`storage_constraint_order`](crate::graph_type::storage_constraint_order)), then name. A fresh
 /// 2026.10.1 store renders a label's store-only constraints this way
 /// whatever their creation order. The body's own constraints keep their
 /// declared order -- they are the graph type, not catalog rows.
@@ -220,18 +239,7 @@ fn ordered_extras(extra_constraints: &[Constraint], kind: EntityKind) -> Vec<&Co
         .iter()
         .filter(|c| c.entity_kind() == Ok(kind))
         .collect();
-    extras.sort_by(|a, b| {
-        (
-            &a.properties,
-            storage_constraint_rank(a.constraint_type),
-            &a.name,
-        )
-            .cmp(&(
-                &b.properties,
-                storage_constraint_rank(b.constraint_type),
-                &b.name,
-            ))
-    });
+    extras.sort_by(|a, b| crate::graph_type::storage_constraint_order(a, b));
     extras
 }
 
@@ -291,12 +299,18 @@ struct EdgeSide<'a> {
 /// reads (the pre-split code carried this as a 7-tuple).
 struct RelSpec {
     label: String,
-    is_element: bool,
+    kind: RelKind,
     rel_id: i64,
     src_id: i64,
     tgt_id: i64,
-    properties: Vec<String>,
     constraints: Vec<String>,
+}
+
+/// Which relationship form a spec renders as: an element type carries its
+/// declared properties, a plain relationship type has none to carry.
+enum RelKind {
+    Element { properties: Vec<String> },
+    Plain,
 }
 
 /// Stage: classify the node side -- every node element type's entry, the
@@ -328,7 +342,7 @@ fn collect_node_side(
             // element type targets that type's own `NodeElementType`
             // node (it is already in `element_types` from its own
             // declaration) -- only a non-identifying implied label gets
-            // a `NodeLabel` node (SGTE2).
+            // a `NodeLabel` node.
             if node_id_labels.contains(implied) {
                 continue;
             }
@@ -337,7 +351,7 @@ fn collect_node_side(
     }
     // A bare (non-`=>`) node endpoint reference on an edge type introduces
     // a plain label too, even with no other declaration or constraint of
-    // its own (CIP-257 relationships[3]).
+    // its own.
     for et in &body.edge_types {
         for endpoint in [&et.source, &et.target] {
             if let GraphTypeElementRef::InSitu {
@@ -487,39 +501,16 @@ fn classified_node_id(
     })
 }
 
-/// The endpoint resolution's per-run state: the shared any-node allocation
-/// plus the label→id map -- one spelling of resolve-or-allocate, used by
-/// both endpoints of every edge element type and (as any-endpoints) by the
-/// plain relationship types.
 struct EndpointResolver<'a> {
     node_alias_label: &'a HashMap<&'a SmallName, &'a SmallName>,
     label_node_id: &'a HashMap<String, i64>,
-    mode: AnyNodeMode,
-    counter: &'a mut i64,
-    single_any_id: Option<i64>,
-    any_node_ids: Vec<i64>,
+    any_alloc: AnyNodeAlloc<'a>,
 }
 
 impl EndpointResolver<'_> {
-    /// One endpoint's node id: a labeled endpoint reads its allocated id
-    /// ([`classified_node_id`]); an unconstrained endpoint allocates
-    /// through [`any_node_id`], shared per `mode`.
-    fn resolve(
-        &mut self,
-        endpoint: &GraphTypeElementRef,
-        this_rel_any: &mut Option<i64>,
-    ) -> Result<i64, relate_core::Error> {
-        // The three-state identity keeps "the any type" distinct from a
-        // dangling alias: unvalidated persisted bytes naming no declared
-        // type fail typed here instead of silently matching `()`.
+    fn resolve(&mut self, endpoint: &GraphTypeElementRef) -> Result<i64, relate_core::Error> {
         match endpoint_identity(endpoint, self.node_alias_label) {
-            EndpointIdentity::Any => Ok(any_node_id(
-                self.mode,
-                self.counter,
-                &mut self.single_any_id,
-                this_rel_any,
-                &mut self.any_node_ids,
-            )),
+            EndpointIdentity::Any => Ok(self.any_alloc.resolve()),
             EndpointIdentity::Unresolved => Err(relate_core::Error::storage(
                 "persisted graph type endpoint reference names no declared node type",
             )),
@@ -527,6 +518,27 @@ impl EndpointResolver<'_> {
                 label.with_str(|text| classified_node_id(text, self.label_node_id))
             }
         }
+    }
+
+    fn resolve_rel(
+        &mut self,
+        label: &str,
+        kind: RelKind,
+        source: &GraphTypeElementRef,
+        target: &GraphTypeElementRef,
+        constraints: &[String],
+    ) -> Result<RelSpec, relate_core::Error> {
+        let rel_id = self.any_alloc.begin_rel();
+        let src_id = self.resolve(source)?;
+        let tgt_id = self.resolve(target)?;
+        Ok(RelSpec {
+            label: label.to_string(),
+            kind,
+            rel_id,
+            src_id,
+            tgt_id,
+            constraints: constraints.to_vec(),
+        })
     }
 }
 
@@ -543,43 +555,30 @@ fn resolve_rel_specs(
     let mut resolver = EndpointResolver {
         node_alias_label,
         label_node_id,
-        mode,
-        counter,
-        single_any_id: None,
-        any_node_ids: Vec::new(),
+        any_alloc: AnyNodeAlloc::new(mode, counter),
     };
 
     for (label, entry) in &edge_side.edge_elements {
-        let rel_id = next_id(resolver.counter);
-        let mut this_rel_any: Option<i64> = None;
-        let src_id = resolver.resolve(entry.source, &mut this_rel_any)?;
-        let tgt_id = resolver.resolve(entry.target, &mut this_rel_any)?;
-        rel_specs.push(RelSpec {
-            label: label.clone(),
-            is_element: true,
-            rel_id,
-            src_id,
-            tgt_id,
-            properties: entry.properties.clone(),
-            constraints: entry.constraints.clone(),
-        });
+        rel_specs.push(resolver.resolve_rel(
+            label,
+            RelKind::Element {
+                properties: entry.properties.clone(),
+            },
+            entry.source,
+            entry.target,
+            &entry.constraints,
+        )?);
     }
     for (label, constraints) in &edge_side.plain_rel_types {
-        let rel_id = next_id(resolver.counter);
-        let mut this_rel_any: Option<i64> = None;
-        let src_id = resolver.resolve(&GraphTypeElementRef::Any, &mut this_rel_any)?;
-        let tgt_id = resolver.resolve(&GraphTypeElementRef::Any, &mut this_rel_any)?;
-        rel_specs.push(RelSpec {
-            label: label.clone(),
-            is_element: false,
-            rel_id,
-            src_id,
-            tgt_id,
-            properties: Vec::new(),
-            constraints: constraints.clone(),
-        });
+        rel_specs.push(resolver.resolve_rel(
+            label,
+            RelKind::Plain,
+            &GraphTypeElementRef::Any,
+            &GraphTypeElementRef::Any,
+            constraints,
+        )?);
     }
-    Ok((rel_specs, resolver.any_node_ids))
+    Ok((rel_specs, resolver.any_alloc.any_node_ids))
 }
 
 /// Stage: assemble the `nodes` list -- any-nodes, then NodeElementType, then
@@ -657,21 +656,20 @@ fn assemble_relationships(
             "relationshipType".to_string(),
             CypherValue::Str(spec.label.clone()),
         );
-        if spec.is_element {
-            props.insert(
-                "properties".to_string(),
-                string_list(spec.properties.iter().cloned()),
-            );
-        }
+        let rel_type = match &spec.kind {
+            RelKind::Element { properties } => {
+                props.insert(
+                    "properties".to_string(),
+                    string_list(properties.iter().cloned()),
+                );
+                "RELATIONSHIP_ELEMENT_TYPE"
+            }
+            RelKind::Plain => "RELATIONSHIP_TYPE",
+        };
         props.insert(
             "constraints".to_string(),
             string_list(spec.constraints.iter().cloned()),
         );
-        let rel_type = if spec.is_element {
-            "RELATIONSHIP_ELEMENT_TYPE"
-        } else {
-            "RELATIONSHIP_TYPE"
-        };
         relationships.push(CypherValue::Relationship {
             id: spec.rel_id,
             start_id: spec.src_id,
@@ -728,4 +726,32 @@ pub fn render_graph_type_as_graph(
     let nodes = assemble_nodes(&node_side, &any_node_ids, &label_node_id)?;
     let relationships = assemble_relationships(&rel_specs, body, &label_node_id, &mut counter)?;
     Ok((nodes, relationships))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn any_node_alloc_shares_by_mode() {
+        let mut counter = -1;
+        {
+            let mut single = AnyNodeAlloc::new(AnyNodeMode::Single, &mut counter);
+            let _ = single.begin_rel();
+            let a = single.resolve();
+            let _ = single.begin_rel();
+            let b = single.resolve();
+            assert_eq!(a, b);
+            assert_eq!(single.any_node_ids.len(), 1);
+        }
+
+        let mut sep = AnyNodeAlloc::new(AnyNodeMode::Separate, &mut counter);
+        let _ = sep.begin_rel();
+        let s1 = sep.resolve();
+        let s2 = sep.resolve();
+        let _ = sep.begin_rel();
+        let s3 = sep.resolve();
+        assert_eq!(s1, s2);
+        assert_ne!(s1, s3);
+    }
 }

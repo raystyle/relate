@@ -5,6 +5,8 @@
 //! never touches a store (ADR-0447 §4): the host owns the store, the
 //! commit policy, the caps and the exit codes.
 
+#![forbid(unsafe_code)]
+
 use relate_ideas::{run, Envelope};
 use relate_wire::mcp::serve;
 

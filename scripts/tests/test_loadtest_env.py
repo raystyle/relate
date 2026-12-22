@@ -55,6 +55,78 @@ class LoadtestEnvModelTests(unittest.TestCase):
         self.assertEqual(env["class"], env_mod.CLASS)
         self.assertEqual(tuple(env), env_mod.CLASS_FIELDS)
 
+    def test_environment_from_optional_cpu_model(self) -> None:
+        env = env_mod.environment_from(
+            **BASE_ENV_KWARGS,
+            ops=None,
+            warmup=None,
+            workers=None,
+            runner="local",
+            cpu_model="AMD EPYC 7763 64-Core Processor",
+        )
+        self.assertEqual(env["cpu_model"], "AMD EPYC 7763 64-Core Processor")
+        # CLASS_FIELDS must not be broken by the optional cpu_model
+        self.assertEqual(
+            [k for k in env if k != "cpu_model"], list(env_mod.CLASS_FIELDS)
+        )
+
+
+class CpuModelTests(unittest.TestCase):
+    """Normalization, extraction, and comparison of hardware CPU models."""
+
+    def test_normalize_cpu_model_collapses_whitespace_and_rejects_non_str(self) -> None:
+        self.assertIsNone(env_mod.normalize_cpu_model(None))
+        self.assertIsNone(env_mod.normalize_cpu_model(123))
+        self.assertIsNone(env_mod.normalize_cpu_model("   "))
+        self.assertEqual(
+            env_mod.normalize_cpu_model("  AMD  EPYC   7763  64-Core Processor  "),
+            "AMD EPYC 7763 64-Core Processor",
+        )
+
+    def test_cpu_model_from_extracts_from_env_or_report(self) -> None:
+        self.assertIsNone(env_mod.cpu_model_from(None))
+        self.assertIsNone(env_mod.cpu_model_from({}))
+        self.assertEqual(
+            env_mod.cpu_model_from(
+                {"environment": {"cpu_model": " Intel Xeon Platinum 8370C "}}
+            ),
+            "Intel Xeon Platinum 8370C",
+        )
+        self.assertEqual(
+            env_mod.cpu_model_from({"cpu_model": " Apple M4 Max "}),
+            "Apple M4 Max",
+        )
+
+    def test_compare_cpu_models_mismatch_only_when_both_present_and_differ(self) -> None:
+        # Same CPU -> match
+        m = env_mod.compare_cpu_models(
+            {"cpu_model": "AMD EPYC 7763"}, {"cpu_model": "AMD EPYC 7763"}
+        )
+        self.assertFalse(m.is_mismatch)
+        self.assertEqual(m.base_cpu, "AMD EPYC 7763")
+        self.assertEqual(m.cur_cpu, "AMD EPYC 7763")
+
+        # Different CPUs -> mismatch
+        m = env_mod.compare_cpu_models(
+            {"cpu_model": "AMD EPYC 7763"}, {"cpu_model": "AMD EPYC 9V74"}
+        )
+        self.assertTrue(m.is_mismatch)
+        self.assertIn("different CPUs", m.warning_message)
+        self.assertIn("AMD EPYC 7763", m.warning_message)
+        self.assertIn("AMD EPYC 9V74", m.warning_message)
+
+        # Legacy baseline without cpu_model -> no mismatch
+        m = env_mod.compare_cpu_models({}, {"cpu_model": "AMD EPYC 9V74"})
+        self.assertFalse(m.is_mismatch)
+        self.assertIsNone(m.base_cpu)
+        self.assertEqual(m.cur_cpu, "AMD EPYC 9V74")
+
+        # Target without cpu_model -> no mismatch
+        m = env_mod.compare_cpu_models({"cpu_model": "AMD EPYC 7763"}, {})
+        self.assertFalse(m.is_mismatch)
+        self.assertEqual(m.base_cpu, "AMD EPYC 7763")
+        self.assertIsNone(m.cur_cpu)
+
 
 class RunnerLabelTests(unittest.TestCase):
     """loadtest_env's runner_label() resolves BASELINE_RUNNER through the

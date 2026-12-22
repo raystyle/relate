@@ -1,7 +1,19 @@
-# ADR-0489: DDL validation errors carry Neo4j's error classes
+---
+type: adr
+area: engine
+claim: 1eb6fd3a0b7b909a709e6816af5b6cee03e57671
+name: 0489-ddl-validation-error-classes
+status: proposed
+tags:
+  - catalog
+  - conformance
+  - errors
+title: DDL validation errors carry Neo4j's error classes
+REFERENCES:
+  - "[[adr/0307-bolt-failure-carries-neo4j-status-codes]]"
+---
 
-Status: Proposed
-Claim: 1eb6fd3a0b7b909a709e6816af5b6cee03e57671
+# ADR-0489: DDL validation errors carry Neo4j's error classes
 
 ## Context
 
@@ -60,7 +72,7 @@ classified once at its construction site.**
    HTTP → 400. No surface scans a message prefix.
 2. Statement-shape rules become `Error::syntax`: the property-type
    restrictions, a non-`indexConfig` `OPTIONS` key, the single-property index
-   kinds' property count, and the whole CIP-178 graph-type body-validation
+   kinds' property count, and the whole graph-type body-validation
    family (`CREATE`/`ALTER`/`SET`/`ADD`/`DROP` reference and shape rules,
    mapped through `Error::syntax` from every `validate_graph_type_body` call
    site).
@@ -90,7 +102,7 @@ classified once at its construction site.**
 - **A `"ArgumentError: "` message prefix scanned by the bindings.** Rejected:
   stringly-typed discrimination; AGENTS.md's code-shape rule forbids matching
   error classes by scanning rendered text, and the repo's typed-variant
-  migration (ADR-0307) exists to remove exactly that.
+ migration ([ADR-0307](./0307-bolt-failure-carries-neo4j-status-codes.md)) exists to remove exactly that.
 - **Reclassify in the Python binding only.** Rejected: Bolt, HTTP and the CLI
   would keep sending `SemanticError`, and the next client would re-derive the
   mapping.
@@ -104,7 +116,7 @@ classified once at its construction site.**
 ## Consequences
 
 - **Public error contract:** `cypherlite::Error` gains a variant (every
-  exhaustive match is compiler-checked, as with ADR-0307); the Python
+ exhaustive match is compiler-checked, as with [ADR-0307](./0307-bolt-failure-carries-neo4j-status-codes.md)); the Python
   `tck_class`, the Bolt failure code and the CLI JSON `kind` gain
   `ArgumentError` / `InvalidArguments` / `"argument"` values.
 - The affected DDL errors' Display text keeps its detail; graph-type
@@ -117,7 +129,7 @@ classified once at its construction site.**
   residual below (the remaining failures are SHOW-output shapes and missing
   validations, tracked separately).
 - The graph-type body-validation family's preview-gate failures inherit the
-  family's `SyntaxError` class (they are part of the same CIP-178 body
+  family's `SyntaxError` class (they are part of the same body
   validation); preview gates outside that family keep their existing class.
 - Out of scope, reported rather than forced: the 20 `CREATE CONSTRAINT …
   OPTIONS $param` scenarios, which fail at the parser before any class could

@@ -11,34 +11,34 @@ use crate::redo::RedoOp;
 fn node(id: NodeId, labels: &[&str], props: &[(&str, Value)]) -> (NodeId, Node) {
     (
         id,
-        Node {
+        Node::new(
             id,
-            labels: Arc::new(labels.iter().map(|l| l.to_string()).collect()),
-            properties: relate_core::PropertyMap::share(
+            Arc::new(labels.iter().map(|l| l.to_string()).collect()),
+            relate_core::PropertyMap::share(
                 props
                     .iter()
                     .map(|(k, v)| (k.to_string(), v.clone()))
                     .collect::<BTreeMap<_, _>>(),
             ),
-        },
+        ),
     )
 }
 
 fn rel(id: RelId, rel_type: &str, props: &[(&str, Value)]) -> (RelId, Relationship) {
     (
         id,
-        Relationship {
+        Relationship::new(
             id,
-            start: 0,
-            end: 1,
-            rel_type: rel_type.to_string(),
-            properties: relate_core::PropertyMap::share(
+            0,
+            1,
+            rel_type.to_string(),
+            relate_core::PropertyMap::share(
                 props
                     .iter()
                     .map(|(k, v)| (k.to_string(), v.clone()))
                     .collect::<BTreeMap<_, _>>(),
             ),
-        },
+        ),
     )
 }
 
@@ -136,14 +136,11 @@ fn push_redo_posts_a_create_node_from_the_scratch_copy() {
     assert!(seek(&mut s).is_empty());
     s.batch.nodes.insert(
         7,
-        Node {
-            id: 7,
-            labels: Arc::new(vec!["A".into()]),
-            properties: relate_core::PropertyMap::share(BTreeMap::from([(
-                "x".into(),
-                Value::Int(1),
-            )])),
-        },
+        Node::new(
+            7,
+            Arc::new(vec!["A".into()]),
+            relate_core::PropertyMap::share(BTreeMap::from([("x".into(), Value::Int(1))])),
+        ),
     );
     s.push_redo(RedoOp::create_node(
         7,
@@ -244,13 +241,13 @@ fn push_redo_posts_a_non_null_set_rel_prop_and_skips_null() {
     let mut s = WriteScratch::new(0, Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
     s.batch.rels.insert(
         7,
-        Relationship {
-            id: 7,
-            start: 0,
-            end: 1,
-            rel_type: "R".into(),
-            properties: relate_core::PropertyMap::share(BTreeMap::new()),
-        },
+        Relationship::new(
+            7,
+            0,
+            1,
+            "R".into(),
+            relate_core::PropertyMap::share(BTreeMap::new()),
+        ),
     );
     // Build both pairs before the writes so the posts have somewhere to go.
     assert!(s

@@ -5,11 +5,20 @@ from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional
 from relate.exceptions import ProgrammingError, ResultNotSingleError
 from relate.record import Record
 from relate.result_graph import ResultGraph, collect_graph_entities
-from relate.result_summary import ResultSummary
+from relate.result_summary import ResultSummary, _summary_of
 from relate.types import engine_type_code
 
 if TYPE_CHECKING:
     from relate.connection import Connection
+
+
+def _pad_column_types(
+    column_types: List[Optional[str]], count: int
+) -> List[Optional[str]]:
+    """Pad a short ``column_types`` list with ``None`` to match ``count``."""
+    if len(column_types) == count:
+        return column_types
+    return column_types + [None] * (count - len(column_types))
 
 
 class Cursor:
@@ -22,6 +31,18 @@ class Cursor:
     / ``fetchall`` and iteration, which advance a shared fetch position.
     """
 
+    __slots__ = (
+        "_connection",
+        "_stats",
+        "_columns",
+        "_column_types",
+        "_rows",
+        "_summary",
+        "_native_result",
+        "_position",
+        "arraysize",
+    )
+
     def __init__(
         self,
         connection: Optional["Connection"] = None,
@@ -31,44 +52,122 @@ class Cursor:
     ):
         self._connection = connection
         self._stats = dict(stats) if stats else {}  # pre-filled path only
-        # _apply_result is the single write site for _columns/_column_types/
-        # _rows/_summary/_position; None summary = no statement ran.
         self._apply_result(
-            list(columns) if columns else [],
+            columns or [],
             [],
-            list(rows) if rows else [],
+            rows or [],
             None,
+            native_result=None,
         )
         #: DB-API: default number of rows ``fetchmany`` returns.
         self.arraysize = 1
 
+    @classmethod
+    def _from_native(
+        cls,
+        connection: "Connection",
+        native_result: Any,
+    ) -> "Cursor":
+        """Construct a bound Cursor directly from a native QueryResult."""
+        cur = cls.__new__(cls)
+        cur._connection = connection
+        cur._stats = {}
+        cur.arraysize = 1
+        cur._apply_native_result(native_result)
+        return cur
+
     # --- Execution (bound cursors) ---------------------------------------
 
-    def _apply_result(self, columns, column_types, rows, summary):
-        """Install one execution's result state — the single write site for
-        ``_columns`` / ``_column_types`` / ``_rows`` / ``_summary`` / the
-        fetch position. A short ``column_types`` (the pre-filled path passes
-        none) is padded with ``None`` here so ``_columns`` and
-        ``_column_types`` are always the same length."""
-        self._columns = columns
-        self._column_types = list(column_types) + [None] * (
-            len(columns) - len(column_types)
-        )
-        self._rows = rows
-        self._summary = summary
+    def _apply_native_result(self, native_result: Any) -> None:
+        """Install a native QueryResult lazily."""
+        self._native_result = native_result
+        self._summary = None
+        self._rows = native_result.data
+        self._columns = None
+        self._column_types = None
         self._position = 0
 
-    def execute(self, query: str, params: Optional[Dict[str, Any]] = None) -> "Cursor":
+    def _apply_result(
+        self,
+        columns: List[str],
+        column_types: List[str],
+        rows: List[Dict[str, Any]],
+        summary: Optional[ResultSummary],
+        native_result: Any = None,
+    ) -> None:
+        """Install a pre-filled or empty result set."""
+        cols = list(columns)
+        self._columns = cols
+        self._column_types = _pad_column_types(list(column_types), len(cols))
+        self._rows = list(rows)
+        self._summary = summary
+        self._native_result = native_result
+        self._position = 0
+
+    def _has_result_columns(self) -> bool:
+        """Whether the statement produced result columns without materializing them."""
+        return (
+            self._native_result.has_columns
+            if self._columns is None
+            else bool(self._columns)
+        )
+
+    def _get_columns(self) -> List[str]:
+        """Return the column names, lazily pulling from native_result on first access."""
+        if self._columns is None:
+            if self._native_result is not None:
+                self._columns = list(self._native_result.columns)
+            else:
+                self._columns = []
+        return self._columns
+
+    def _get_column_types(self) -> List[Optional[str]]:
+        """Return the column types, lazily pulling from native_result on first access."""
+        if self._column_types is None:
+            cols = self._get_columns()
+            raw_types = (
+                list(self._native_result.column_types)
+                if self._native_result is not None
+                else []
+            )
+            self._column_types = _pad_column_types(raw_types, len(cols))
+        return self._column_types
+
+    def _ensure_summary(self) -> Optional[ResultSummary]:
+        """Lazily materialize ResultSummary from the native result snapshot."""
+        if self._summary is None and self._native_result is not None:
+            self._get_columns()
+            self._get_column_types()
+            self._summary = _summary_of(self._native_result)
+            self._native_result = None
+        return self._summary
+
+    def execute(
+        self,
+        query: str,
+        params: Optional[Dict[str, Any]] = None,
+        *,
+        read_only: bool = False,
+    ) -> "Cursor":
         """Execute a Cypher query, replacing this cursor's result set.
 
         Returns ``self`` so calls can be chained (``cur.execute(q).fetchall()``).
+
+        With ``read_only=True`` the statement runs under the engine's read
+        access mode (ADR-0887, ADR-0742): a statement that would change the
+        graph or the catalog is refused at admission with the AccessMode
+        error (``OperationalError``) and nothing is written. The flag covers
+        this statement alone and narrows only -- it never widens a
+        read-only connection.
         """
         if self._connection is None:
             raise ProgrammingError(
                 "cursor is not bound to a connection; use connection.cursor()"
             )
-        columns, column_types, rows, summary = self._connection._raw_execute(query, params)
-        self._apply_result(columns, column_types, rows, summary)
+        result = self._connection._raw_execute(
+            query, params, read_only=read_only
+        )
+        self._apply_native_result(result)
         return self
 
     def executemany(
@@ -89,7 +188,7 @@ class Cursor:
     @property
     def columns(self) -> List[str]:
         """Column names from the RETURN clause."""
-        return list(self._columns)
+        return list(self._get_columns())
 
     @property
     def description(self) -> Optional[List[tuple]]:
@@ -105,36 +204,36 @@ class Cursor:
         (graph, spatial, list/map, duration types and ``ANY``, the empty or
         Null stamp) has no DB-API counterpart and reports ``None``.
         """
-        if not self._columns:
+        if not self._has_result_columns():
             return None
-        # _column_types is padded to _columns' length at the write site
-        # (_apply_result); a pre-filled cursor's None pads report no
-        # DB-API type code.
+        # _column_types is padded to _columns' length by _pad_column_types;
+        # a pre-filled cursor's None pads report no DB-API type code.
         return [
             (col, engine_type_code(engine_type), None, None, None, None, None)
-            for col, engine_type in zip(self._columns, self._column_types)
+            for col, engine_type in zip(self._get_columns(), self._get_column_types())
         ]
 
     @property
     def rowcount(self) -> int:
         """Number of rows returned by a read query, or ``-1`` for a write query
         (whose effect is reported via :attr:`stats`) per the DB-API."""
-        if self._columns:
+        if self._has_result_columns():
             return len(self._rows)
         return -1
 
     @property
     def stats(self) -> Dict[str, int]:
         """Mutation statistics from the last executed query (all 11 counters)."""
-        if self._summary is not None:
-            return self._summary.counters
+        summary = self._ensure_summary()
+        if summary is not None:
+            return summary.counters
         return dict(self._stats)  # pre-filled cursor (no statement ran)
 
     # --- Fetching --------------------------------------------------------
 
     def _wrap(self, row: Dict[str, Any]) -> Record:
         """One engine row as a :class:`~relate.Record` (dict subclass)."""
-        return Record._wrap(self._columns, row)
+        return Record._wrap(self._get_columns(), row)
 
     def fetchone(self) -> Optional[Record]:
         """Fetch the next row, or ``None`` if exhausted."""
@@ -151,13 +250,15 @@ class Cursor:
         end = min(self._position + size, len(self._rows))
         rows = self._rows[self._position : end]
         self._position = end
-        return [self._wrap(r) for r in rows]
+        cols = self._get_columns()
+        return [Record._wrap(cols, r) for r in rows]
 
     def fetchall(self) -> List[Record]:
         """Fetch all remaining rows."""
-        rows = self._rows[self._position :]
+        rows = self._rows if self._position == 0 else self._rows[self._position :]
         self._position = len(self._rows)
-        return [self._wrap(r) for r in rows]
+        cols = self._get_columns()
+        return [Record._wrap(cols, r) for r in rows]
 
     # --- Driver-style conveniences (ADR-0213) ---------------------------
 
@@ -207,10 +308,11 @@ class Cursor:
         call returns the same summary. Raises ``ProgrammingError`` when
         no statement has run on this cursor.
         """
-        if self._summary is None:
+        summary = self._ensure_summary()
+        if summary is None:
             raise ProgrammingError("no statement has been executed on this cursor")
         self._position = len(self._rows)
-        return self._summary
+        return summary
 
     def graph(self) -> "ResultGraph":
         """The unique graph entities of this result as a
@@ -240,7 +342,9 @@ class Cursor:
                 "to_df() needs pandas: pip install 'relate-db[pandas]'"
             ) from None
         rows = self.fetchall()
-        return pd.DataFrame([r.data() for r in rows], columns=self._columns, **kwargs)
+        return pd.DataFrame(
+            [r.data() for r in rows], columns=self._get_columns(), **kwargs
+        )
 
     def to_arrow(self, **kwargs):
         """The remaining rows as a ``pyarrow.Table`` (consumes them).
@@ -258,13 +362,14 @@ class Cursor:
             ) from None
         rows = self.fetchall()
         data = [r.data() for r in rows]
+        cols = self._get_columns()
         if data:
             return pa.Table.from_pylist(data, **kwargs)
         # No rows: keep the column shape with a null-typed column each, so
         # .to_pandas() / pl.from_arrow() still see the right column names.
-        schema = pa.schema([(name, pa.null()) for name in self._columns])
+        schema = pa.schema([(name, pa.null()) for name in cols])
         return pa.Table.from_arrays(
-            [pa.array([], type=pa.null()) for _ in self._columns], schema=schema
+            [pa.array([], type=pa.null()) for _ in cols], schema=schema
         )
 
     # --- Iteration (DB-API: advances the fetch position) -----------------

@@ -20,18 +20,15 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import contextlib
 import json
 import os
-import shutil
 import sys
-import tempfile
 from collections.abc import Mapping
 from typing import NoReturn
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import briefs  # noqa: E402
-from fileout import ensure_parent  # noqa: E402
+from fileout import ensure_parent, write_text_atomic  # noqa: E402
 
 DEFAULT_CONFIG = "~/.config/opencode/opencode.json"
 
@@ -88,19 +85,7 @@ def merged_config(path: str, applied: Mapping[str, str]) -> dict:
 
 
 def write_atomic(path: str, doc: dict) -> None:
-    """Temp file in the target's directory, then os.replace — a reader
-    never sees a half-written config. Keeps an existing file's mode."""
-    parent = os.path.dirname(ensure_parent(path))
-    fd, tmp = tempfile.mkstemp(dir=parent, prefix=".pass_models-", suffix=".json")
-    try:
-        with os.fdopen(fd, "w") as fh:
-            fh.write(json.dumps(doc, indent=2) + "\n")
-        with contextlib.suppress(FileNotFoundError):
-            shutil.copymode(path, tmp)
-        os.replace(tmp, path)
-    except BaseException:
-        os.remove(tmp)
-        raise
+    write_text_atomic(path, json.dumps(doc, indent=2) + "\n")
 
 
 def main() -> None:

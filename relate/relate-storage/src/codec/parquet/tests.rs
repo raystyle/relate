@@ -1,13 +1,14 @@
 use super::envelope::{compact_integer, page_header, Compact};
 use super::fixtures::{commit_ops, load_part, write_bare_table, write_rel_table, write_table};
 use super::*;
-use arrow::array::{RecordBatch, StringArray};
+use arrow::array::{Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use bytes::Bytes;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
+use relate_core::Value;
 use relate_executor::Graph;
 use std::sync::Arc;
 
@@ -35,8 +36,8 @@ fn load_rels_roundtrip() {
     let loaded = Graph::default();
     load_part(load_rels, &loaded, &bytes).unwrap();
     let rel = loaded.rel_at(rid, 1).unwrap();
-    assert_eq!(rel.rel_type, "KNOWS");
-    assert_eq!(rel.properties["since"], Value::Int(1843));
+    assert_eq!(rel.rel_type(), "KNOWS");
+    assert_eq!(rel.properties()["since"], Value::Int(1843));
     drop(g);
 }
 
@@ -47,9 +48,9 @@ fn node_and_relationship_shards_roundtrip() {
     let loaded = Graph::default();
     load_part(load_nodes, &loaded, &node_bytes).unwrap();
     load_part(load_rels, &loaded, &rel_bytes).unwrap();
-    assert_eq!(loaded.node_at(0, 1).unwrap().labels.as_slice(), ["A"]);
-    assert_eq!(loaded.node_at(1, 1).unwrap().labels.as_slice(), ["B"]);
-    assert_eq!(loaded.rel_at(rid, 1).unwrap().rel_type, "KNOWS");
+    assert_eq!(loaded.node_at(0, 1).unwrap().labels(), ["A"]);
+    assert_eq!(loaded.node_at(1, 1).unwrap().labels(), ["B"]);
+    assert_eq!(loaded.rel_at(rid, 1).unwrap().rel_type(), "KNOWS");
 }
 
 #[test]
@@ -77,7 +78,7 @@ fn large_property_shard_omits_page_statistics() {
     let loaded = Graph::default();
     load_part(load_nodes, &loaded, &bytes).unwrap();
     assert_eq!(
-        loaded.node_at(0, ts).unwrap().properties["content"],
+        loaded.node_at(0, ts).unwrap().properties()["content"],
         Value::String(content.into())
     );
 }
@@ -127,6 +128,22 @@ fn max_node_relationship_and_endpoint_ids_fail_before_graph_restore() {
     )
     .unwrap();
     assert_eq!(graph.next_rel_id(), i64::MAX);
+}
+
+/// The decode does not check a row's persisted id: the bulk installer is
+/// the one home, and it still refuses a bad restore row — exactly one
+/// storage error, in the installer's own phrase, nothing installed.
+#[test]
+fn bad_persisted_id_is_refused_once_by_the_bulk_installer() {
+    let bytes = write_table(vec![-1], vec![Some(vec![])], vec![Some("{}".into())]).unwrap();
+    let graph = Graph::default();
+    let err = load_nodes(&graph, bytes, Origin::Monolith).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "storage error: node ID -1 is outside 0..i64::MAX"
+    );
+    assert_eq!(graph.next_node_id(), 0);
+    assert_eq!(graph.live_node_count(), 0);
 }
 
 #[test]
@@ -188,7 +205,7 @@ fn split_into_two_row_groups(original: Vec<u8>) -> Vec<u8> {
     let mut bytes = Vec::new();
     {
         let props = WriterProperties::builder()
-            .set_max_row_group_size(1)
+            .set_max_row_group_row_count(Some(1))
             .build();
         let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), Some(props)).unwrap();
         writer.write(&batch).unwrap();
@@ -286,7 +303,7 @@ fn crafted_high_ratio_snappy_page_is_rejected_before_decode() {
         false,
     )]));
     let batch = RecordBatch::try_new(
-        schema.clone(),
+        Arc::clone(&schema),
         vec![Arc::new(StringArray::from(vec![
             "a".repeat(MAX_PAGE as usize)
         ]))],
@@ -343,7 +360,7 @@ fn footer_metadata_and_actual_rows_have_independent_limits() {
     let err = load_part(load_rels, &Graph::default(), &bytes).unwrap_err();
     assert!(err.to_string().contains("footer metadata"), "{err}");
 
-    let mut decoded = Decoded::default();
+    let decoded = Decoded::new();
     decoded.batch(600_000).unwrap();
     decoded.row(100).unwrap();
     decoded.batch(400_000).unwrap();
@@ -361,7 +378,7 @@ fn footer_metadata_and_actual_rows_have_independent_limits() {
         .unwrap_err()
         .to_string()
         .contains("actual decoded bytes"));
-    assert!(Decoded::default().row(MAX_ROW_BYTES + 1).is_err());
+    assert!(Decoded::new().row(MAX_ROW_BYTES + 1).is_err());
 }
 
 #[test]
@@ -449,9 +466,9 @@ fn isolated_page_and_row_limits_are_inclusive() {
         .to_string()
         .contains("page uncompressed size"));
 
-    let mut decoded = Decoded::default();
+    let decoded = Decoded::new();
     decoded.row(MAX_ROW_BYTES).unwrap();
-    assert!(Decoded::default()
+    assert!(Decoded::new()
         .row(MAX_ROW_BYTES + 1)
         .unwrap_err()
         .to_string()
@@ -461,7 +478,7 @@ fn isolated_page_and_row_limits_are_inclusive() {
     // decoded envelope by itself misses that one.
     with_test_envelope(MAX_PAGE, 100, 50, || {
         assert!(row_fits(50) && !row_fits(51));
-        let err = check_row(51).unwrap_err();
+        let err = check_row(51, envelope()).unwrap_err();
         assert!(err.to_string().contains("actual decoded bytes"), "{err}");
     });
 }
@@ -502,8 +519,8 @@ fn nested_test_overrides_restore_the_outer_value() {
 fn page_envelope_rows_fill_max_pages_at_the_row_group_cap() {
     // The wide worst case (ADR-0534): reserved leaves + the column cap —
     // every written part is wide (ADR-0553).
-    assert_eq!(Kind::Node.page_envelope_rows(), 958_464);
-    assert_eq!(Kind::Rel.page_envelope_rows(), 906_240);
+    assert_eq!(Kind::Node.page_envelope_rows(MIN_COLUMN_CAP), 958_464);
+    assert_eq!(Kind::Rel.page_envelope_rows(MIN_COLUMN_CAP), 906_240);
 }
 
 #[test]
@@ -539,5 +556,130 @@ fn small_rows_write_a_dictionary_and_a_data_page_per_leaf_per_group() {
                 assert_eq!(pages as u64, PAGES_PER_LEAF, "{kind:?} column {column}");
             }
         }
+    }
+}
+
+/// ADR-0864: the column cap a kind derives from its size — as many columns
+/// as keep a file of the smaller of the kind's rows and the file-rows floor
+/// within the page envelope, never under the old fixed 32 nor over the
+/// ceiling.
+#[test]
+fn the_column_cap_follows_the_kinds_size() {
+    for kind in [Kind::Node, Kind::Rel] {
+        // A tiny kind (one file, one row group) takes the ceiling.
+        assert_eq!(kind.column_cap(1), COLUMN_CEILING);
+        assert_eq!(kind.column_cap(0), COLUMN_CEILING);
+        // At and past the floor of 250,000 rows the cap stops shrinking.
+        let floor = kind.column_cap(250_000);
+        assert_eq!(kind.column_cap(10_000_000), floor);
+        assert!(
+            (100..=140).contains(&floor),
+            "{kind:?}: about 130, got {floor}"
+        );
+        // Non-increasing in size, always within the bounds.
+        let mut last = usize::MAX;
+        for rows in [1, 1_000, 10_000, 64_000, 100_000, 250_000, 5_000_000] {
+            let cap = kind.column_cap(rows);
+            assert!(cap <= last, "{kind:?} {rows}");
+            assert!((MIN_COLUMN_CAP..=COLUMN_CEILING).contains(&cap));
+            last = cap;
+        }
+        // The promise the cap makes: a file of the kind's rows, or of the
+        // floor's whole row groups when the kind is larger, with that many
+        // columns stays within the page envelope.
+        for rows in [1_000usize, 100_000, 250_000, 5_000_000] {
+            let cap = kind.column_cap(rows);
+            let floor_rows = super::FILE_ROWS_FLOOR / ROW_GROUP_CAP * ROW_GROUP_CAP;
+            let sized = rows.min(floor_rows).div_ceil(ROW_GROUP_CAP) * ROW_GROUP_CAP;
+            assert!(
+                kind.page_envelope_rows(cap) >= sized,
+                "{kind:?} {rows}: cap {cap}"
+            );
+        }
+    }
+}
+
+/// The page envelope shrinks as a file carries more promoted columns, and
+/// never passes the reader's row bound however few it carries.
+#[test]
+fn the_page_envelope_rows_follow_the_column_count() {
+    for kind in [Kind::Node, Kind::Rel] {
+        let mut last = usize::MAX;
+        for columns in [0usize, 8, 32, 131, 512] {
+            let rows = kind.page_envelope_rows(columns);
+            assert!(rows <= last, "{kind:?} {columns}");
+            assert!(rows <= MAX_ROWS as usize, "{kind:?} {columns}");
+            assert_eq!(rows % ROW_GROUP_CAP, 0);
+            // Within ADR-0086's page count: the groups of the file, two
+            // pages per leaf column each.
+            let leaves = kind.leaf_columns() + columns as u64;
+            assert!((rows / ROW_GROUP_CAP) as u64 * PAGES_PER_LEAF * leaves <= MAX_PAGES);
+            last = rows;
+        }
+    }
+    // Unchanged at the old fixed cap (ADR-0563).
+    assert_eq!(Kind::Node.page_envelope_rows(MIN_COLUMN_CAP), 958_464);
+}
+
+/// ADR-0864 measurement (not a regression test — run it with `cargo test
+/// --release -p relate-storage --lib -- --ignored --nocapture
+/// measure_all_null_promoted_columns`): the same 100,000-node part written
+/// with 0, 8, 32 and 128 extra promoted columns that no row carries. A
+/// promoted key that is mostly null should cost almost nothing, which is what
+/// makes a loose promotion decision cheap.
+#[test]
+#[ignore = "measurement"]
+fn measure_all_null_promoted_columns() {
+    use std::time::Instant;
+
+    let graph = relate_executor::Graph::default();
+    graph.begin_write().unwrap();
+    for id in 0..100_000i64 {
+        let mut props = std::collections::BTreeMap::new();
+        props.insert("n".to_owned(), Value::Int(id));
+        props.insert(
+            "s".to_owned(),
+            Value::String(format!("name-{}", id % 997).into()),
+        );
+        props.insert("f".to_owned(), Value::Float(id as f64 * 0.5));
+        graph.create_node(vec!["Item".into()], props).unwrap();
+    }
+    let ts = commit_ops(&graph);
+    let ids: Vec<i64> = (0..100_000).collect();
+    let real = [
+        ("f".to_owned(), ColumnType::Float),
+        ("n".to_owned(), ColumnType::Int),
+        ("s".to_owned(), ColumnType::Str),
+    ];
+    println!(
+        "{:>12} {:>14} {:>12} {:>12}",
+        "null columns", "bytes", "vs 0", "write ms"
+    );
+    let mut base = 0u64;
+    for nulls in [0usize, 8, 32, 128] {
+        let mut columns: Vec<(String, ColumnType)> = real.to_vec();
+        columns.extend((0..nulls).map(|i| (format!("zz{i:03}"), ColumnType::Int)));
+        columns.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut times = Vec::new();
+        let mut size = 0u64;
+        for _ in 0..5 {
+            let started = Instant::now();
+            let (bytes, rows) = with_wide_shard_writer(Kind::Node, &columns, u64::MAX, |writer| {
+                encode_wide_rows(writer, &graph, ts, Kind::Node, &ids, &columns)
+            })
+            .unwrap();
+            times.push(started.elapsed().as_secs_f64() * 1000.0);
+            size = bytes.len() as u64;
+            assert_eq!(rows, ids.len());
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        if nulls == 0 {
+            base = size;
+        }
+        println!(
+            "{nulls:>12} {size:>14} {:>11.3}x {:>12.1}",
+            size as f64 / base as f64,
+            times[times.len() / 2]
+        );
     }
 }

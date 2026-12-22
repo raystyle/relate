@@ -1,7 +1,11 @@
 use super::super::*;
-use super::host_page;
+use super::{host_page, raw_read_page};
 
 #[test]
+#[expect(
+    clippy::clone_on_ref_ptr,
+    reason = "unsizing coercion blocks Arc::clone"
+)]
 fn bundle_failed_manifest_publication_preserves_selected_manifest_and_wal() {
     for failure in ["contents_sync", "super_write"] {
         let dir = tempfile::tempdir().unwrap();
@@ -25,9 +29,9 @@ fn bundle_failed_manifest_publication_preserves_selected_manifest_and_wal() {
             let b = vfs.lock();
             let manifest_page = b.inodes["manifest.json"].extents[0].page;
             let wal_page = b.inodes["wal/00000001.log"].extents[0].page;
-            let mut file = b.file.try_clone().unwrap();
-            [manifest_page, wal_page, b.catalog_root]
-                .map(|page| (page, read_page(&mut file, page).unwrap()))
+            let mut file = b.access.host().try_clone().unwrap();
+            [manifest_page, wal_page, b.catalog.unwrap().root()]
+                .map(|page| (page, raw_read_page(&mut file, page)))
         };
         vfs.lock().fail_at = Some(failure);
         let error = vfs.rename("next-manifest", "manifest.json").unwrap_err();
@@ -72,14 +76,13 @@ fn bundle_failed_remove_preserves_selected_inode_and_ambiguous_barrier_fences_wr
         vfs.lock().fail_at = Some(failure);
         assert!(vfs.remove_file("manifest.json").is_err());
         let b = vfs.lock();
-        assert!(b.publication_failed);
-        assert!(b.retired.iter().any(|e| e.page == page));
+        assert!(b.access.is_publication_failed());
         assert!(!b.freelist.iter().any(|e| e.page == page));
         drop(b);
         assert!(file.write_all(b"blocked").is_err());
         drop((file, vfs));
         let mut host = OpenOptions::new().read(true).open(&path).unwrap();
-        assert_eq!(read_page(&mut host, page).unwrap(), old_bytes);
+        assert_eq!(raw_read_page(&mut host, page), old_bytes);
 
         // An error before the superblock write selects the old catalog;
         // an error after writing it is ambiguous, so reopen selects the
@@ -123,7 +126,7 @@ fn bundle_repeated_manifest_replacement_recycles_pages_and_grows_catalog() {
     );
     drop((manifest, vfs));
     let reopened = BundleVfs::open_or_create(&path).unwrap();
-    assert!(reopened.lock().catalog_len as usize > PAGE);
+    assert!(reopened.lock().catalog.unwrap().len() as usize > PAGE);
     assert_eq!(
         super::super::super::read_to_vec(&reopened, "manifest.json").unwrap(),
         vec![b'0' + 24; PAGE * 2]
@@ -179,4 +182,49 @@ fn bundle_catalog_writer_limit_keeps_old_generation() {
         super::super::super::read_to_vec(&reopened, "old").unwrap(),
         b"committed"
     );
+}
+
+/// ADR-0933: the writable open's removal of a schema-mirror leftover is
+/// best effort. When the bundle's publication fails during that removal the
+/// error is discarded, nothing panics, the committed contents are intact,
+/// and the handle is fenced against later writes until a reopen selects the
+/// durable generation — the same fence every failed bundle publication
+/// takes, documented rather than surfaced from the open.
+#[test]
+#[expect(
+    clippy::clone_on_ref_ptr,
+    reason = "unsizing coercion blocks Arc::clone"
+)]
+fn a_failed_leftover_removal_fences_the_bundle_handle_and_keeps_the_committed_data() {
+    for failure in ["super_write", "super_sync"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sweep.rl");
+        let vfs = Arc::new(BundleVfs::open_or_create(&path).unwrap());
+        let target = crate::on_vfs(vfs.clone(), crate::SnapshotCodecKind::default());
+        let contract = crate::schema_files::SCHEMA_DDL_FILE;
+        crate::snapshot::put_object(&target, contract, b"CREATE INDEX x;\n").unwrap();
+        let leftover = crate::vfs::temp_path(contract).unwrap();
+        crate::snapshot::put_object(&target, &leftover, b"half-written").unwrap();
+
+        vfs.lock().fail_at = Some(failure);
+        crate::schema_files::sweep_own_temps(&target);
+
+        // The discarded error left the committed contents readable ...
+        assert_eq!(
+            crate::snapshot::get_object(&target, contract).unwrap(),
+            b"CREATE INDEX x;\n"
+        );
+        // ... and the handle fenced against further writes.
+        assert!(crate::snapshot::put_object(&target, "after", b"x").is_err());
+        drop((target, vfs));
+
+        // A reopen selects the durable generation and writes again.
+        let reopened = Arc::new(BundleVfs::open_or_create(&path).unwrap());
+        let target = crate::on_vfs(reopened, crate::SnapshotCodecKind::default());
+        assert_eq!(
+            crate::snapshot::get_object(&target, contract).unwrap(),
+            b"CREATE INDEX x;\n"
+        );
+        crate::snapshot::put_object(&target, "after", b"x").unwrap();
+    }
 }

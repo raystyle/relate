@@ -12,11 +12,15 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::overlay::ExecGraph;
 
-use super::super::string::{
-    char_range, charge_unicode_expansion, str_unary_charged, string_arg, trim_function,
-    trim_spec_function, TrimMode,
-};
-use super::render_scalar;
+use super::super::charge_unicode_expansion;
+use super::super::string::{char_range, string_arg, trim_function, trim_spec_function, TrimMode};
+use super::{classify_value_text, ValueText};
+use crate::eval::regex_cache::with_program;
+use crate::eval::regex_dialect::Mode;
+
+mod regex_replace;
+
+use regex_replace::replace_all_java;
 
 pub(super) fn bi_string_interp(graph: &ExecGraph<'_>, _n: &str, vals: Vec<Value>) -> Result<Value> {
     // A lone STRING part (`f"{s}"`) is the result itself, shared.
@@ -28,18 +32,16 @@ pub(super) fn bi_string_interp(graph: &ExecGraph<'_>, _n: &str, vals: Vec<Value>
     // running total (each part is built and retained) and the cap check.
     let mut retained = graph.retain_bytes(0)?;
     for v in &vals {
-        // The scalar renderer shares its `Arc<str>` payload; keep the borrow
+        // The scalar text shares its `Arc<str>` payload; keep the borrow
         // instead of copying it per part.
-        let rendered: Arc<str> = match v {
-            Value::Null => return Ok(Value::Null),
-            Value::Vector { .. } => Arc::from(v.to_display_string()),
-            other => {
-                let Some(rendered) = render_scalar(other) else {
-                    return Err(Error::ty(
-                        "InvalidArgumentValue: string interpolation cannot coerce value to STRING",
-                    ));
-                };
-                rendered
+        let rendered = match classify_value_text(v) {
+            ValueText::Scalar(text) => text,
+            // A null part nulls the whole interpolation.
+            ValueText::Null => return Ok(Value::Null),
+            ValueText::Bytes | ValueText::Container => {
+                return Err(Error::ty(
+                    "InvalidArgumentValue: string interpolation cannot coerce value to STRING",
+                ));
             }
         };
         retained.add_allocation(graph, relate_core::str_logical_bytes(&rendered))?;
@@ -87,14 +89,6 @@ pub(super) fn bi_octet_length(_graph: &ExecGraph<'_>, _n: &str, vals: Vec<Value>
         Some(Value::Null) | None => Value::Null,
         _ => return Err(Error::ty("octet_length() needs a string")),
     })
-}
-
-pub(super) fn bi_lower(graph: &ExecGraph<'_>, _n: &str, vals: Vec<Value>) -> Result<Value> {
-    str_unary_charged(graph, &vals, |s| s.to_lowercase())
-}
-
-pub(super) fn bi_upper(graph: &ExecGraph<'_>, _n: &str, vals: Vec<Value>) -> Result<Value> {
-    str_unary_charged(graph, &vals, |s| s.to_uppercase())
 }
 
 pub(super) fn bi_trim(_graph: &ExecGraph<'_>, _n: &str, vals: Vec<Value>) -> Result<Value> {
@@ -282,8 +276,10 @@ fn split_per_code_point(graph: &ExecGraph<'_>, source: &str) -> Result<Vec<Value
 /// - otherwise the input is cut at the earliest occurrence of any
 ///   delimiter, keeping empty parts.
 ///
-/// Empty input never takes the whole-input rule: `split('', [''])` and
-/// `split('', '')` both yield `[]`.
+/// The input is never empty here: `bi_split` answers an empty input with
+/// one empty part before a mode is selected, so the whole-input rule above
+/// cannot fire on it (Neo4j answers the empty input in its Cypher layer,
+/// above `StringValue.split`, for the same reason).
 enum SplitMode<'a> {
     /// The whole input equals one delimiter.
     WholeInput,
@@ -307,7 +303,7 @@ fn split_mode<'a>(source: &str, delimiters: Vec<&'a str>) -> SplitMode<'a> {
             distinct.push(delimiter);
         }
     }
-    if !source.is_empty() && distinct.contains(&source) {
+    if distinct.contains(&source) {
         SplitMode::WholeInput
     } else if distinct.iter().any(|delimiter| delimiter.is_empty()) {
         SplitMode::PerCodePoint {
@@ -366,10 +362,29 @@ pub(super) fn bi_split(graph: &ExecGraph<'_>, _n: &str, vals: Vec<Value>) -> Res
     let Value::String(source) = source else {
         return Err(Error::invalid_argument_type("split input must be STRING"));
     };
+    // A null separator is null before anything else, empty input included
+    // (`split('', null)` is null); a null inside a separator list is only
+    // checked when the list is decoded, after the empty-input answer below.
+    if vals[1].is_null() {
+        return Ok(Value::Null);
+    }
+    // An empty input is one empty part, whatever the separator shape:
+    // Neo4j's split answers it before the separators are decoded, so
+    // `split('', '')` and `split('', [''])` are both `['']` — not `[]` —
+    // and the separator is never examined: even a wrongly typed one is
+    // accepted, as in the reference runtime, whose compile-time signature
+    // check is the only rejection and whose runtime path answers the
+    // empty input first. The one-part bound is charged (ADR-0463)
+    // through the same helper: an empty source scans no delimiter bytes.
+    if source.is_empty() {
+        charge_split_bound(graph, source, 0)?;
+        return Ok(Value::List(
+            vec![Value::String(String::new().into())].into(),
+        ));
+    }
     // Decode and validate the delimiter shape before charging, so a bad
     // shape never pays for the split bound.
     let delimiters: Vec<&str> = match &vals[1] {
-        Value::Null => return Ok(Value::Null),
         Value::String(delimiter) => vec![&**delimiter],
         Value::List(delimiters) => {
             if delimiters.iter().any(Value::is_null) {
@@ -463,120 +478,42 @@ pub(super) fn bi_string_regexreplace(
             Some(Value::String(pattern)),
             Some(Value::String(replacement)),
         ) => {
-            // ADR-0463: the replacement allocation happens inside the
-            // regex crate and has no interception point, so charge a
-            // conservative pre-bound before the call. `(input.len() + 1)`
-            // covers an empty-matching pattern (`""`, `a*`), which can
-            // match at the end of every input position (n + 1 matches);
-            // `(replacement.len() + 1)` covers the inserted text and a
-            // separator. The product is saturating, so an extreme pair
-            // saturates to the refusal instead of wrapping. This is an
-            // upper bound, not an exact size: a pattern that matches
-            // nothing still pays it (documented imprecision, ADR-0463).
-            graph.charge_expression(
-                (input.len() as u64)
-                    .saturating_add(1)
-                    .saturating_mul((replacement.len() as u64).saturating_add(1)),
-            )?;
-            let pattern = regex::Regex::new(pattern)
-                .map_err(|error| Error::execution(format!("InvalidRegex: {error}")))?;
-            Value::String(replace_all_java(&pattern, input, replacement)?.into())
+            charge_replace_bound(graph, input, replacement)?;
+            // The compiled program comes from the per-thread pattern cache
+            // (REL8-618), on whichever engine the pattern's constructs
+            // need (ADR-0763): a constant pattern over many rows compiles
+            // once.
+            let replaced = with_program(pattern, Mode::Search, |program| {
+                replace_all_java(graph, program, input, replacement)
+            })
+            .map_err(|failure| failure.into_replace_error())?;
+            Value::String(replaced.into())
         }
         _ => return Err(Error::invalid_argument_type("string.regexReplace")),
     })
 }
-/// Applies `replacement` to every match of `pattern` in `input` with Java
-/// `Matcher.replaceAll` semantics, which Neo4j's `string.regexReplace` uses.
-/// The regex crate's own replacement syntax differs — there `\$` has no
-/// meaning and only `$$` is a literal dollar — so expansion is done here.
-fn replace_all_java(pattern: &regex::Regex, input: &str, replacement: &str) -> Result<String> {
-    let mut out = String::with_capacity(input.len());
-    let mut last = 0;
-    for captures in pattern.captures_iter(input) {
-        let whole = captures.get(0).expect("a match always has capture group 0");
-        out.push_str(&input[last..whole.start()]);
-        expand_java_replacement(replacement, &captures, &mut out)?;
-        last = whole.end();
-    }
-    out.push_str(&input[last..]);
-    Ok(out)
+/// The replace call's pre-allocation charge (ADR-0463): the common
+/// amplification up front — `(input.len() + 1)` covers an empty-matching
+/// pattern (`""`, `a*`), which can match at the end of every input
+/// position (n + 1 matches), and `(replacement.len() + 1)` covers the
+/// inserted text and a separator. The product is saturating, so an
+/// extreme pair saturates to the refusal instead of wrapping. This is
+/// an upper bound for match-contained captures, not an exact size: the
+/// loop in `regex_replace` charges each match's actual emission — a
+/// lookaround capture can hold text its match does not span
+/// (ADR-0763) — and a pattern that matches nothing still pays this
+/// pre-bound (documented imprecision, ADR-0463).
+fn charge_replace_bound(graph: &ExecGraph<'_>, input: &str, replacement: &str) -> Result<()> {
+    // The header term is `str_logical_bytes("")` for the one result
+    // string; the payload composition mirrors `charge_split_bound`.
+    graph.charge_expression(
+        relate_core::str_logical_bytes("").saturating_add(
+            (input.len() as u64)
+                .saturating_add(1)
+                .saturating_mul((replacement.len() as u64).saturating_add(1)),
+        ),
+    )
 }
-
-/// Java `Matcher.appendReplacement`'s replacement syntax: a backslash
-/// escapes the next character (so `\$` is a literal dollar), and an
-/// unescaped `$` starts a group reference — `$1` or `${name}`. Anything
-/// else after `$` is an illegal group reference. A group number past the
-/// pattern's group count is an error; a group that exists but did not
-/// participate in this match appends Java's literal text `null`.
-fn expand_java_replacement(
-    replacement: &str,
-    captures: &regex::Captures<'_>,
-    out: &mut String,
-) -> Result<()> {
-    let invalid = |reason: String| Error::execution(format!("InvalidArgumentValue: {reason}"));
-    let mut chars = replacement.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\\' => match chars.next() {
-                Some(escaped) => out.push(escaped),
-                None => return Err(invalid("character to be escaped is missing".into())),
-            },
-            '$' => {
-                let group = match chars.peek().copied() {
-                    Some('{') => {
-                        chars.next();
-                        let mut name = String::new();
-                        let mut closed = false;
-                        for ch in chars.by_ref() {
-                            if ch == '}' {
-                                closed = true;
-                                break;
-                            }
-                            name.push(ch);
-                        }
-                        if !closed {
-                            return Err(invalid(
-                                "named capturing group is missing trailing '}'".into(),
-                            ));
-                        }
-                        captures
-                            .name(&name)
-                            .map(|matched| matched.as_str())
-                            .ok_or_else(|| invalid(format!("no group with name {name}")))?
-                    }
-                    Some(next) if next.is_ascii_digit() => {
-                        let mut digits = String::new();
-                        while let Some(next) = chars.peek() {
-                            if !next.is_ascii_digit() {
-                                break;
-                            }
-                            digits.push(*next);
-                            chars.next();
-                        }
-                        let index: usize = digits
-                            .parse()
-                            .map_err(|_| invalid(format!("capturing group too large: {digits}")))?;
-                        // `Captures::get` is `None` both for a group number
-                        // past the pattern and for a group that merely did
-                        // not participate in this match; only the first is
-                        // Java's error — the second appends `null`.
-                        if index >= captures.len() {
-                            return Err(invalid(format!("no group {index}")));
-                        }
-                        captures
-                            .get(index)
-                            .map_or("null", |matched| matched.as_str())
-                    }
-                    _ => return Err(invalid("illegal group reference".into())),
-                };
-                out.push_str(group);
-            }
-            literal => out.push(literal),
-        }
-    }
-    Ok(())
-}
-
 /// ADR-0175: a `substring()` / `left()` / `right()` start/length argument
 /// (Neo4j's `asIntExact(allowFloats=true)`, CypherFunctions.java L1748):
 /// an integer passes through; a float converts with Java `(long)`-cast

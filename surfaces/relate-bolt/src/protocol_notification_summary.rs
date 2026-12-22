@@ -7,8 +7,16 @@
 //! The Bolt 5.2 filter keys shape the list here (ADR-0484 decision 8): the
 //! statement's config drops entries below the minimum severity and in
 //! disabled categories before the entry is built.
+//!
+//! The same filtered list also becomes the `statuses` key (ADR-0941): the
+//! GQL status entries a driver reads for `gql_status_objects`, led by the
+//! one result status. Both keys are built from the one filtered list, so
+//! the legacy entry and the status entry cannot disagree, and a statement
+//! with no notifications builds neither.
 
-use relate_model::wire::{notification_keys, notification_to_neo4j_entries, Notification};
+use relate_model::wire::{
+    notification_keys, notification_to_neo4j_entries, status_keys, GqlStatusClass, Notification,
+};
 
 use crate::fields::NotificationConfig;
 use crate::packstream::Pack;
@@ -27,23 +35,157 @@ fn notification_entry(notification: &Notification) -> Pack {
     )
 }
 
-/// The ending summary's `notifications` entry (ADR-0363 decision 11,
-/// filtered by the statement's ADR-0484 decision 8 config): `None` when
+/// The one result status a `statuses` list carries (ADR-0941 decision 3):
+/// a driver that reads `statuses` adds none of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResultStatus {
+    /// `00000`: the result returned rows.
+    Success,
+    /// `02000`: the result has columns and returned no rows.
+    NoData,
+    /// `00001`: the statement returns no columns.
+    Omitted,
+}
+
+impl ResultStatus {
+    /// The status of a result with `columns` columns that did or did not
+    /// return a row.
+    pub(crate) fn of(columns: usize, rows_returned: bool) -> ResultStatus {
+        match (columns, rows_returned) {
+            (0, _) => ResultStatus::Omitted,
+            (_, false) => ResultStatus::NoData,
+            _ => ResultStatus::Success,
+        }
+    }
+
+    /// The GQLSTATUS value and its description, as Neo4j words them.
+    fn gql(self) -> (&'static str, &'static str) {
+        match self {
+            ResultStatus::Success => ("00000", "note: successful completion"),
+            ResultStatus::NoData => ("02000", "note: no data"),
+            ResultStatus::Omitted => ("00001", "note: successful completion - omitted result"),
+        }
+    }
+}
+
+fn pack_string(value: &str) -> Pack {
+    Pack::String(value.into())
+}
+
+/// A status entry's `diagnostic_record`: Neo4j's three default keys, then
+/// the notification's `_severity` and `_classification` when it has them.
+fn diagnostic_record(notification: Option<&Notification>) -> Pack {
+    let mut record = vec![
+        (pack_string(status_keys::OPERATION), pack_string("")),
+        (pack_string(status_keys::OPERATION_CODE), pack_string("0")),
+        (pack_string(status_keys::CURRENT_SCHEMA), pack_string("/")),
+    ];
+    if let Some(notification) = notification {
+        record.push((
+            pack_string(status_keys::SEVERITY),
+            pack_string(notification.severity().as_str()),
+        ));
+        record.push((
+            pack_string(status_keys::CLASSIFICATION),
+            pack_string(notification.category().as_str()),
+        ));
+    }
+    Pack::Map(record)
+}
+
+/// The result status's entry: no `neo4j_code` or `title`, as Neo4j sends it.
+fn result_status_entry(status: ResultStatus) -> (GqlStatusClass, Pack) {
+    let (gql_status, description) = status.gql();
+    (
+        GqlStatusClass::of(gql_status),
+        Pack::Map(vec![
+            (
+                pack_string(notification_keys::GQL_STATUS),
+                pack_string(gql_status),
+            ),
+            (
+                pack_string(status_keys::STATUS_DESCRIPTION),
+                pack_string(description),
+            ),
+            (
+                pack_string(status_keys::DIAGNOSTIC_RECORD),
+                diagnostic_record(None),
+            ),
+        ]),
+    )
+}
+
+/// One notification's status entry (ADR-0941 decision 2): its specific
+/// `gql_status`, the legacy description text as `status_description`, the
+/// legacy `code` as `neo4j_code`, its `title`, and the diagnostic record
+/// carrying severity and category. No `_position`: the front-end keeps no
+/// source spans.
+fn notification_status_entry(notification: &Notification) -> (GqlStatusClass, Pack) {
+    (
+        notification.gql_status_class(),
+        Pack::Map(vec![
+            (
+                pack_string(notification_keys::GQL_STATUS),
+                pack_string(notification.gql_status()),
+            ),
+            (
+                pack_string(status_keys::STATUS_DESCRIPTION),
+                Pack::String(notification.folded_description()),
+            ),
+            (
+                pack_string(status_keys::NEO4J_CODE),
+                pack_string(notification.code()),
+            ),
+            (
+                pack_string(notification_keys::TITLE),
+                pack_string(notification.title()),
+            ),
+            (
+                pack_string(status_keys::DIAGNOSTIC_RECORD),
+                diagnostic_record(Some(notification)),
+            ),
+        ]),
+    )
+}
+
+/// The ending summary's `statuses` list: the result status and one entry
+/// per kept notification, ordered by Neo4j's precedence (no data, warnings,
+/// success, informational) with the result status leading its group and
+/// notification order kept within a group.
+fn statuses_pack(kept: &[&Notification], status: ResultStatus) -> Pack {
+    let mut entries: Vec<(GqlStatusClass, Pack)> = Vec::with_capacity(kept.len() + 1);
+    entries.push(result_status_entry(status));
+    entries.extend(kept.iter().map(|n| notification_status_entry(n)));
+    entries.sort_by_key(|(class, _)| *class);
+    Pack::List(entries.into_iter().map(|(_, entry)| entry).collect())
+}
+
+/// The ending summary's notification keys (ADR-0363 decision 11, filtered
+/// by the statement's ADR-0484 decision 8 config; ADR-0941): nothing when
 /// the result carries no notifications or the filter dropped them all —
-/// the key is omitted — else the key and its packed list. Every entry
-/// comes from the engine's typed Neo4j-shaped entries (exactly `code`,
-/// `title`, `description`, `severity`, `category`, remedy folded into
-/// `description`, no `position`).
-pub(crate) fn notifications_summary_pair(
+/// both keys are omitted — else the legacy `notifications` list, unchanged
+/// (exactly `code`, `title`, `description`, `severity`, `category`, remedy
+/// folded into `description`, no `position`), followed by the `statuses`
+/// list when `status` is given: the result's own status, which `statuses`
+/// leads with. A dialect that does not carry `statuses` passes `None`.
+pub(crate) fn notification_summary_pairs(
     notifications: &[Notification],
     config: &NotificationConfig,
-) -> Option<(Pack, Pack)> {
+    status: Option<ResultStatus>,
+) -> Vec<(Pack, Pack)> {
     let kept: Vec<&Notification> = notifications.iter().filter(|n| config.keeps(n)).collect();
     if kept.is_empty() {
-        return None;
+        return Vec::new();
     }
-    Some((
+    let mut pairs = vec![(
         Pack::String(notification_keys::NOTIFICATIONS.into()),
         Pack::List(kept.iter().map(|n| notification_entry(n)).collect()),
-    ))
+    )];
+    if let Some(status) = status {
+        pairs.push((
+            Pack::String(notification_keys::STATUSES.into()),
+            statuses_pack(&kept, status),
+        ));
+    }
+    pairs
 }

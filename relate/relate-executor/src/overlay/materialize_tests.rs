@@ -8,6 +8,7 @@ use std::sync::Arc;
 use super::{ExecGraph, MaterializeCache};
 use crate::graph::Graph;
 use relate_core::{Node, Value};
+use relate_model::VectorCoords;
 
 #[test]
 fn materialize_passes_entity_free_payloads_through() {
@@ -24,7 +25,7 @@ fn materialize_passes_entity_free_payloads_through() {
 
     let nested: Arc<Vec<Value>> = Arc::new(vec![
         Value::List(Arc::clone(&ns)),
-        Value::Map(Arc::new(BTreeMap::from([("x".into(), Value::Int(1))]))),
+        Value::map(BTreeMap::from([("x".into(), Value::Int(1))])),
     ]);
     let Value::List(out) = view.materialize_cached(
         Value::List(Arc::clone(&nested)),
@@ -34,7 +35,7 @@ fn materialize_passes_entity_free_payloads_through() {
     };
     assert!(Arc::ptr_eq(&out, &nested));
 
-    let m: Arc<BTreeMap<String, Value>> = Arc::new(BTreeMap::from([
+    let m: Arc<relate_core::ValueMap> = Arc::new(relate_core::ValueMap::from([
         ("ns".into(), Value::List(Arc::clone(&ns))),
         ("name".into(), Value::String("x".into())),
     ]));
@@ -45,15 +46,18 @@ fn materialize_passes_entity_free_payloads_through() {
     };
     assert!(Arc::ptr_eq(&out, &m));
 
-    let values: Arc<Vec<Value>> = Arc::new(vec![Value::Float(1.0), Value::Float(2.0)]);
-    let vector = Value::Vector {
-        coord: relate_core::VectorCoordKind::Float64,
-        values: Arc::clone(&values),
-    };
-    let Value::Vector { values: out, .. } =
+    let values: Arc<[f64]> = Arc::from(vec![1.0, 2.0]);
+    let vector = Value::vector(
+        relate_core::VectorCoordKind::Float64,
+        VectorCoords::from_f64(Arc::clone(&values)),
+    );
+    let Value::Vector { coords: out, .. } =
         view.materialize_cached(vector, &mut MaterializeCache::default())
     else {
         panic!("expected a vector");
+    };
+    let VectorCoords::F64(out) = out else {
+        panic!("expected the f64 family");
     };
     assert!(Arc::ptr_eq(&out, &values));
 }
@@ -69,13 +73,13 @@ fn materialize_rebuilds_only_entity_holding_containers() {
         )
         .unwrap();
     g.commit_write();
-    let stale = Value::from_node(Node {
+    let stale = Value::from_node(Node::new(
         id,
-        labels: Arc::new(vec!["T".into()]),
-        properties: relate_core::PropertyMap::share(BTreeMap::from([("v".into(), Value::Int(1))])),
-    });
+        Arc::new(vec!["T".into()]),
+        relate_core::PropertyMap::share(BTreeMap::from([("v".into(), Value::Int(1))])),
+    ));
     let ns: Arc<Vec<Value>> = Arc::new(vec![Value::Int(1), Value::Int(2)]);
-    let inner: Arc<BTreeMap<String, Value>> = Arc::new(BTreeMap::from([
+    let inner: Arc<relate_core::ValueMap> = Arc::new(relate_core::ValueMap::from([
         ("node".into(), stale.clone()),
         ("ns".into(), Value::List(Arc::clone(&ns))),
     ]));
@@ -93,7 +97,7 @@ fn materialize_rebuilds_only_entity_holding_containers() {
     };
     assert!(!Arc::ptr_eq(&out, &held));
     let assert_fresh = |v: &Value| match v {
-        Value::Node(n) => assert_eq!(n.properties.get("v"), Some(&Value::Int(2))),
+        Value::Node(n) => assert_eq!(n.properties().get("v"), Some(&Value::Int(2))),
         other => panic!("expected a node, got {other:?}"),
     };
     let Value::List(first) = &out[0] else {
@@ -125,7 +129,7 @@ fn materialize_walks_each_shared_payload_once_per_cache() {
     g.commit_write();
     let view = ExecGraph::read(&g);
     let ns: Arc<Vec<Value>> = Arc::new((0..1000).map(Value::Int).collect());
-    let m: Arc<BTreeMap<String, Value>> = Arc::new(BTreeMap::from([
+    let m: Arc<relate_core::ValueMap> = Arc::new(relate_core::ValueMap::from([
         ("ns".into(), Value::List(Arc::clone(&ns))),
         ("name".into(), Value::String("x".into())),
     ]));
@@ -146,11 +150,11 @@ fn materialize_walks_each_shared_payload_once_per_cache() {
     // `ns` on the first row, `m` once; the walk of `m` meets `ns` cached.
     assert_eq!(cache.walked(), 2);
 
-    let stale = Value::from_node(Node {
+    let stale = Value::from_node(Node::new(
         id,
-        labels: Arc::new(vec!["T".into()]),
-        properties: relate_core::PropertyMap::share(BTreeMap::from([("v".into(), Value::Int(1))])),
-    });
+        Arc::new(vec!["T".into()]),
+        relate_core::PropertyMap::share(BTreeMap::from([("v".into(), Value::Int(1))])),
+    ));
     let held: Arc<Vec<Value>> = Arc::new(vec![stale, Value::List(Arc::clone(&ns))]);
     let mut cache = MaterializeCache::default();
     let outs: Vec<Arc<Vec<Value>>> = (0..1000)
@@ -165,7 +169,7 @@ fn materialize_walks_each_shared_payload_once_per_cache() {
     assert_eq!(cache.walked(), 2);
     assert!(!Arc::ptr_eq(&outs[0], &held));
     match &outs[0][0] {
-        Value::Node(n) => assert_eq!(n.properties.get("v"), Some(&Value::Int(2))),
+        Value::Node(n) => assert_eq!(n.properties().get("v"), Some(&Value::Int(2))),
         other => panic!("expected a node, got {other:?}"),
     }
     let Value::List(first_ns) = &outs[0][1] else {

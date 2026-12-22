@@ -1,0 +1,68 @@
+{
+ "pull": {
+  "number": 2375,
+  "created_at": "2026-12-21T17:36:07Z",
+  "merged_at": "2026-12-21T18:18:41Z",
+  "head": {
+   "sha": "0000000000000000000000000000000000000000"
+  }
+ },
+ "timeline": [
+  {
+   "committer": {
+    "date": "2026-12-21T17:35:31Z"
+   },
+   "created_at": null,
+   "event": "committed"
+  },
+  {
+   "committer": {
+    "date": null
+   },
+   "created_at": "2026-12-21T17:43:42Z",
+   "event": "ready_for_review"
+  }
+ ],
+ "check_runs": [
+  {
+   "completed_at": "2026-12-21T17:46:28Z",
+   "conclusion": "success",
+   "name": "CI gate"
+  },
+  {
+   "completed_at": "2026-12-21T17:44:20Z",
+   "conclusion": "success",
+   "name": "security-review / review"
+  },
+  {
+   "completed_at": "2026-12-21T17:44:18Z",
+   "conclusion": "success",
+   "name": "rust-review / review"
+  },
+  {
+   "completed_at": "2026-12-21T17:44:21Z",
+   "conclusion": "success",
+   "name": "stellar-review / review"
+  },
+  {
+   "completed_at": "2026-12-21T17:38:48Z",
+   "conclusion": "success",
+   "name": "CI gate (draft)"
+  },
+  {
+   "completed_at": "2026-12-21T17:36:46Z",
+   "conclusion": "success",
+   "name": "rust-review / review"
+  },
+  {
+   "completed_at": "2026-12-21T17:36:47Z",
+   "conclusion": "success",
+   "name": "stellar-review / review"
+  },
+  {
+   "completed_at": "2026-12-21T17:36:47Z",
+   "conclusion": "success",
+   "name": "security-review / review"
+  }
+ ]
+}

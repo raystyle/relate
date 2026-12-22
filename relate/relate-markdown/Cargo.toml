@@ -6,7 +6,12 @@ license.workspace = true
 repository.workspace = true
 description = "Markdown vault document grammar (frontmatter, wikilinks, sanitization) for the Relate graph database"
 
+[lints]
+workspace = true
+
 [dependencies]
 relate-core = { workspace = true }
+relate-model = { workspace = true }
 serde_json = { workspace = true }
 saphyr-parser = { workspace = true }
+unicode-normalization = { workspace = true }

@@ -10,6 +10,7 @@
 //! (`relate-executor/src/eval/labels.rs`) validates per-row operands.
 //! Neither layer restates a message or a type rule.
 
+use crate::output_safety::quote_message;
 use std::fmt;
 
 use crate::error_kinds::ErrorKind;
@@ -131,9 +132,9 @@ impl fmt::Display for DynamicAccessError {
             ),
             Self::InvalidName { token, input } => write!(
                 f,
-                "invalid name. A {} name cannot be empty or contain any null-bytes: '{}'.",
+                "invalid name. A {} name cannot be empty or contain any null-bytes: {}.",
                 token.as_str(),
-                escape_for_message(input)
+                quote_message(input)
             ),
         }
     }
@@ -157,13 +158,7 @@ impl From<DynamicAccessError> for Error {
 /// The one dynamic property-key rule: the key must be a non-empty, NUL-free
 /// `STRING`.
 pub fn dynamic_property_key(value: &Value) -> Result<String, DynamicAccessError> {
-    match value {
-        Value::String(key) => validated_name(DynamicNameToken::PropertyKey, key),
-        other => Err(DynamicAccessError::wrong_type(
-            DynamicNameToken::PropertyKey,
-            bare_type_name(other),
-        )),
-    }
+    string_name(DynamicNameToken::PropertyKey, value)
 }
 
 /// The one dynamic label/type rule: the operand must be a `STRING` or a
@@ -179,19 +174,31 @@ pub fn dynamic_label_names(value: &Value) -> Result<Vec<String>, DynamicAccessEr
 /// a scalar operand is one name, a list operand applies it per element, so a
 /// wrong element and a wrong scalar report the identical 22NB1 detail.
 fn label_name(item: &Value) -> Result<String, DynamicAccessError> {
-    match item {
-        Value::String(name) => validated_name(DynamicNameToken::Label, name),
-        other => Err(DynamicAccessError::wrong_type(
-            DynamicNameToken::Label,
-            bare_type_name(other),
-        )),
+    string_name(DynamicNameToken::Label, item)
+}
+
+/// The one string-or-wrong-type rule both dynamic name positions share: a
+/// `STRING` is validated as a name for `token`; any other value is the
+/// wrong-type rejection naming `token`.
+fn string_name(token: DynamicNameToken, value: &Value) -> Result<String, DynamicAccessError> {
+    match value {
+        Value::String(name) => validated_name(token, name),
+        other => Err(DynamicAccessError::wrong_type(token, bare_type_name(other))),
     }
 }
 
-/// The one token-name check: rejects an empty name or one carrying a NUL
-/// byte (42I11), and returns the owned spelling of a valid name.
+/// The one token-name predicate: a label, relationship type or property
+/// key is neither empty nor NUL-bearing. Every surface that validates a
+/// token name consults this and keeps only its own authored error.
+pub fn is_valid_token_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains('\0')
+}
+
+/// The one token-name check for dynamic positions: rejects a name
+/// [`is_valid_token_name`] refuses (42I11), and returns the owned spelling
+/// of a valid name.
 fn validated_name(token: DynamicNameToken, name: &str) -> Result<String, DynamicAccessError> {
-    if name.is_empty() || name.contains('\0') {
+    if !is_valid_token_name(name) {
         Err(DynamicAccessError::InvalidName {
             token,
             input: name.to_string(),
@@ -199,12 +206,6 @@ fn validated_name(token: DynamicNameToken, name: &str) -> Result<String, Dynamic
     } else {
         Ok(name.to_string())
     }
-}
-
-/// The input as it can sit inside a single-quoted detail message: a NUL byte
-/// renders as `\0` instead of breaking the line.
-fn escape_for_message(input: &str) -> String {
-    input.chars().flat_map(char::escape_default).collect()
 }
 
 #[cfg(test)]
@@ -335,7 +336,7 @@ mod tests {
     /// type spelling this module's type-name source produces.
     #[test]
     fn wrong_type_detail_renders_the_temporal_spelling() {
-        let duration = Value::Temporal(Temporal::Duration {
+        let duration = Value::temporal(Temporal::Duration {
             months: 0,
             days: 0,
             nanos: 0,
@@ -345,7 +346,7 @@ mod tests {
             "Invalid input 'DURATION' for node or relationship property key. \
              Expected to be STRING."
         );
-        let date = Value::Temporal(Temporal::CivilDate {
+        let date = Value::temporal(Temporal::CivilDate {
             year: 2020,
             month: 1,
             day: 1,

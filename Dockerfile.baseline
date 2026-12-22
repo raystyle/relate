@@ -8,8 +8,15 @@
 # re-download dependencies -- but cargo still rebuild-verifies the unchanged
 # crates (the measured CI finding the main Dockerfile records: restored
 # cache, full rebuild).
-ARG BASELINE_BUILD_IMAGE=rust:1.88-bookworm
-ARG BASELINE_RUN_IMAGE=debian:bookworm-slim
+# The target-cache id keys on the toolchain, and baseline-container.sh (the
+# only builder) derives it once from the pinned build image in
+# scripts/baseline-env.sh, so the image and the cache suffix move together.
+# None of the toolchain or the two images has a default on purpose: a
+# standalone build without them fails loudly instead of resolving whatever
+# `rust:…`/`debian:…` tag, or keying a cache on a stale toolchain, a default
+# would spell (REL8-2081, REL8-2097).
+ARG BASELINE_BUILD_IMAGE
+ARG BASELINE_RUN_IMAGE
 FROM ${BASELINE_BUILD_IMAGE} AS build
 # The eMudhra CA break (2026-10): the crates.io TLS fetches ride this
 # image's CA bundle, so the current ca-certificates package is installed
@@ -18,19 +25,23 @@ FROM ${BASELINE_BUILD_IMAGE} AS build
 RUN echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80retries
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates
+# Declared in the stage: BuildKit substitutes a build-arg into a stage's RUN
+# only when the stage declares it.
+ARG BASELINE_TOOLCHAIN
 ARG TARGETARCH
 ARG LANE_BINS
 ARG LANE_CACHE_ID
+ARG LANE_ENTRYPOINT
 WORKDIR /src
 COPY . /src
 RUN --mount=type=cache,id=relate-cargo-registry-${TARGETARCH},target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=relate-cargo-git-${TARGETARCH},target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,id=relate-${LANE_CACHE_ID}-target-1.88-${TARGETARCH},target=/src/target,sharing=locked \
+    --mount=type=cache,id=relate-${LANE_CACHE_ID}-target-${BASELINE_TOOLCHAIN}-${TARGETARCH},target=/src/target,sharing=locked \
     set -eu; \
-    if [ -z "${LANE_BINS}" ] || [ -z "${LANE_CACHE_ID}" ]; then \
-      echo "LANE_BINS and LANE_CACHE_ID are required (see the header)" >&2; \
-      exit 1; \
-    fi; \
+    : "${BASELINE_TOOLCHAIN:?is required (see the header)}" \
+      "${LANE_BINS:?is required (see the header)}" \
+      "${LANE_CACHE_ID:?is required (see the header)}" \
+      "${LANE_ENTRYPOINT:?is required (see the header)}"; \
     bins=""; \
     for bin in ${LANE_BINS}; do bins="${bins} --bin ${bin}"; done; \
     cargo build --release ${bins}; \
@@ -40,8 +51,10 @@ RUN --mount=type=cache,id=relate-cargo-registry-${TARGETARCH},target=/usr/local/
 FROM ${BASELINE_RUN_IMAGE}
 ARG LANE_ENTRYPOINT
 COPY --from=build /out/ /usr/local/bin/
-RUN mkdir -p /report
-# The entrypoint is a build arg, so the exec form cannot carry it; the one
-# shim execs the lane's binary with the container's own arguments.
-ENV RELATE_LANE_ENTRYPOINT=${LANE_ENTRYPOINT}
-ENTRYPOINT ["/bin/sh", "-c", "exec \"$RELATE_LANE_ENTRYPOINT\" \"$@\"", ""]
+# The entrypoint is a build arg, so the exec form cannot name it; a fixed
+# symlink to the lane's binary lets ENTRYPOINT stay a plain exec form. The
+# `:?` refuses an empty name at build time (a stage-only rebuild skips the
+# build stage's guard).
+RUN mkdir -p /report \
+    && ln -s "/usr/local/bin/${LANE_ENTRYPOINT:?is required (see the header)}" /usr/local/bin/lane-entrypoint
+ENTRYPOINT ["/usr/local/bin/lane-entrypoint"]

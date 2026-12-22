@@ -15,7 +15,8 @@ counter exactly and records Bolt RSS beside it.
 
 Both suites call one generator,
 `testing/relate-datasets/src/shapes.rs`. The shapes are `base`,
-`ring`, `fanout`, `flat`, and `dense ring`. The pin scale emits a fixed
+`ring`, `fanout`, `flat`, `dense ring`, and `mid degree`. The pin scale
+emits a fixed
 statement list for a given `(shape, scale, indexes, attributes)`. The
 loadtest uses the same batch shapes and keeps issuing them until the
 database reports the memory limit. Statements are independent autocommit
@@ -25,6 +26,26 @@ first on every filled shape. `base` emits nothing, so its RSS stays the
 empty-server floor. Its logical floor is the two namespace graphs'
 interned `*` and `""`, 258 bytes (ADR-0229 dropped the empty
 `system_ontologies` graph every store used to allocate).
+
+`mid degree` is the degree-8–512 ladder (LABS-277, REL8-280): every
+node's out-degree straddles both adjacency seal floors — the knee (32
+hops, [ADR-0551](../adr/0551-sealed-delta-adjacency-store.md)) and the
+adaptive stability floor (4 hops,
+[ADR-0655](../adr/0655-churn-guarded-stability-seal-floor.md)) — so it is the
+shape whose adjacency chunks seal both at a checkpoint and on a held
+length (and a reopen re-seals what that checkpoint folded,
+[ADR-0608](../adr/0608-seal-restored-adjacency.md)) — the other shapes'
+degrees (0–20) never reach either floor, which is why a sealed-tier win is
+invisible to them. The ladder repeats per 16 nodes (one 512,
+one 256, two 128, four 64, four 32, two 16, two 8 — average degree 91,
+every rung a power of two so the out-adjacency charge carries no capacity
+padding),
+so every degree band — at the knee, below it, and under the stability
+floor — is represented at any fill depth. A mid-degree
+statement in the pin file creates one 2,000-node window and then links
+one 16-node group per statement (1,456 relationship rows at most); the
+loadtest creates and links a group in one statement, linking against the
+nodes committed so far.
 
 Every node carries `ATTRIBUTES` integer properties (default 1). The
 first is `id`. The rest are `a1`, `a2`, and so on, set to the same value
@@ -70,7 +91,7 @@ make memory-shape-loadtest
 ```
 
 That builds the lane's binaries with `Dockerfile.baseline` (release binaries
-in `rust:1.88-bookworm`), runs them on `debian:bookworm-slim`, and writes
+in `rust:1.99-bookworm`), runs them on `debian:bookworm-slim`, and writes
 `target/memory-shape-loadtest.json`. Ctrl+C kills the container. A
 different logical size, or indexes on every filled shape:
 
@@ -109,7 +130,7 @@ Where the run happens, and where the report goes.
 | `OUT_MEMORY_SHAPE` | `target/memory-shape-loadtest.json` | Host path of the report. The container writes `/report/memory-shape-loadtest.json` and the script copies it out. |
 | `MEMORY_SHAPE_RUN` | UTC timestamp `YYYYMMDDTHHMMSS` | Suffix of the default database directory. |
 | `URI_MEMORY_SHAPE` | `/tmp/memory-shape-loadtest-$(MEMORY_SHAPE_RUN)` | Run directory. Each shape is stored at `<uri>/<shape>`, and disk MB is the full size of that directory after checkpoint, including the WAL. Docker bind-mounts this path into the container. Override the whole path with `URI_MEMORY_SHAPE=/path make memory-shape-loadtest`. |
-| `BASELINE_BUILD_IMAGE` | `rust:1.88-bookworm` | Image that compiles the two binaries. |
+| `BASELINE_BUILD_IMAGE` | `rust:1.99-bookworm` | Image that compiles the two binaries. |
 | `BASELINE_RUN_IMAGE` | `debian:bookworm-slim` | Image that runs them. |
 | `MEMORY_SHAPE_IMAGE` | `relate-memory-shape:local` | Tag of the built image. |
 | `MEMORY_SHAPE_CONTAINER` | `relate-memory-shape` | Container name. A new run removes the previous one. |
@@ -142,8 +163,14 @@ bands.
 | fanout | none | 1,000 | 996 | 640,059 |
 | ring | none | 1,000 | 1,000 | 720,460 |
 | dense ring | none | 1,000 | 8,000 | 2,713,465 |
+| mid degree | none | 1,000 | 91,552 | 21,170,650 |
 | flat | range 1 | 1,000 | 0 | 338,392 |
 | flat | text 1, point 1, range 1 | 1,000 | 0 | 742,526 |
+
+The `mid degree` row carries the current test pin
+(`tests/memory_shapes.rs`); the rows above it predate the ADR-0529 /
+ADR-0532 / ADR-0589 pin revisions and have not been re-measured for this
+table.
 
 ### How indexes are tested
 
@@ -174,12 +201,13 @@ so the RSS floor stays an empty server. `RANGE_INDEXES` above
 
 Point charges use the label length and the key length, so the same
 `loc0` costs a different number of bytes on `:Hub` (3 bytes), `:Flat`
-or `:Ring` or `:Leaf` (4), and `:DenseRing` (9). A text index charges
+or `:Ring` or `:Leaf` (4), and `:DenseRing` (9), and `:MidDegree` (9,
+the same length as `DenseRing`). A text index charges
 8 bytes per width-3 window and does not repeat the label or the key on
 each window (ADR-0207). The large
 census checks that `TEXT_INDEXES=1` shrinks the node count of flat,
 ring, fanout, and dense ring at the same 32 MiB target. Flat lands on
-15,190 nodes. The other three are asserted only to be smaller than
+15,413 nodes. The other three are asserted only to be smaller than
 their unindexed counts.
 
 A second attribute on the 1,000-node ring must add exactly
@@ -200,7 +228,7 @@ bytes per filled shape), `ATTRIBUTES=1`, and `TEXT_INDEXES`,
 `MEMORY_SHAPE_MEMORY=2g`. Unindexed dense-ring RSS at that size is about
 1.3 GB. A larger logical target needs a higher cap. Fraud, identity,
 and checkpoint stay on the same 2 GB cap. The shared `Dockerfile.baseline`
-compiles the lane's two binaries in `rust:1.88-bookworm` and runs them on
+compiles the lane's two binaries in `rust:1.99-bookworm` and runs them on
 `debian:bookworm-slim`. `BASELINE_ENV=host` is a debug escape. Do not
 freeze a host report.
 
@@ -221,8 +249,8 @@ For each large shape the binary:
    RSS is the minimum `VmRSS`. Peak RSS is the maximum `VmHWM` in those
    samples. The test process is not the sample.
 
-The matrix, in report order, is `base`, `flat`, `fanout`, `ring`, and
-`dense ring`. The loadtest stops at:
+The matrix, in report order, is `base`, `flat`, `fanout`, `ring`,
+`dense ring`, and `mid degree`. The loadtest stops at:
 
 | Shape | Nodes | Relationships |
 |---|---:|---:|
@@ -230,6 +258,11 @@ The matrix, in report order, is `base`, `flat`, `fanout`, `ring`, and
 | fanout | 52,016 | 52,000 |
 | ring | 46,000 | 46,000 |
 | dense ring | 5,000 | 100,000 |
+| mid degree | 1,312 | 119,392 |
+
+`mid degree`'s 1,312 nodes are 82 whole ladder groups (the census
+solver's own answer at the 32 MiB default), so its average degree of 91
+is exact: 91 × 1,312 = 119,392 relationships.
 
 `base` stays empty. Its RSS is the empty server and is subtracted from
 the others. The ratio is attributed RSS divided by logical bytes. The
@@ -265,10 +298,10 @@ unit tests pin is:
 
 | Shape | Nodes | Relationships |
 |---|---:|---:|
-| flat | 121,574 | 0 |
-| fanout | 51,920 | 51,904 |
-| ring | 46,603 | 46,603 |
-| dense ring | 5,010 | 100,200 |
+| flat | 129,056 | 0 |
+| fanout | 54,768 | 54,752 |
+| ring | 48,771 | 48,771 |
+| dense ring | 5,275 | 105,500 |
 
 That census is the pin for the formula. The RSS loadtest stops at the
 fixed counts stated above this census.
@@ -277,8 +310,8 @@ the requested logical size. Ring, flat, and dense ring use
 `(target + per/2) / per`.
 Fanout searches the leaf count because a hub's adjacency vector reserves
 the next power of two. One unindexed node with a 4-byte label and one
-integer attribute is 276 bytes, including its version chain and property
-vectors. A relationship with no properties is 236 bytes, and each
+integer attribute is 260 bytes, including its version chain and property
+vectors. A relationship with no properties is 220 bytes, and each
 degree-1 adjacency entry is 104. Text, point, and range add the property
 and the posting described above. A range index on an integer is one
 posting (62 bytes on `Flat`/`id`). More attributes or indexes therefore
@@ -307,9 +340,9 @@ order, stitches the previous batch's last node to the next batch's
 first, and then closes the cycle. Nodes and relationships are always
 equal.
 
-Closed form: a 276-byte node (4-byte `Ring` label, one attribute) plus
-its 236-byte relationship and two degree-1 adjacency entries (104 each),
-720 bytes per node. At 32 MiB that is 46,603 nodes.
+Closed form: a 260-byte node (4-byte `Ring` label, one attribute) plus
+its 220-byte relationship and two degree-1 adjacency entries (104 each),
+688 bytes per node. At 32 MiB that is 48,771 nodes.
 
 ## Fanout
 
@@ -322,10 +355,10 @@ hubs and leaves. The drawing is 3 hubs × 3 leaves, and hub 1's links
 are highlighted: leaf ids `1×3+0`, `1×3+1`, and `1×3+2`.
 
 The loader creates the hubs, then writes each hub's leaves on its own, in batches of 2,000. A statement does not cross hubs. The small pin is 4 hubs × 249 leaves: 1,000 nodes and 996 relationships.
-The large shape keeps 16 hubs. At one attribute each hub is 275 bytes
+The large shape keeps 16 hubs. At one attribute each hub is 259 bytes
 plus one outgoing adjacency vector, and each leaf plus its relationship
-and incoming hop is 616 bytes. At 32 MiB that is 3,244 leaves per hub
-(51,904 leaves, 51,920 nodes).
+and incoming hop is 584 bytes. At 32 MiB that is 3,422 leaves per hub
+(54,752 leaves, 54,768 nodes).
 
 ## Flat
 
@@ -338,7 +371,7 @@ nodes carry the same fields with their own id.
 
 The unindexed node is 276 bytes at one attribute. One thousand of them,
 plus the 258-byte empty floor and the interned label and key, are the
-276,392 pin. At 32 MiB the unindexed shape is 121,574 nodes. A range
+276,392 pin. At 32 MiB the unindexed shape is 129,056 nodes. A range
 index on `id` makes that pin 338,392. The index pin is the same 1,000
 nodes with one text property, one point property, and a range index on
 `id`, which is 742,526 bytes. Those counts are also legal on ring,
@@ -358,8 +391,44 @@ The loader creates the nodes in batches of 2,000, then links them in
 windows of at most 2,000 relationships (100 source nodes at degree 20).
 The small pin uses degree 8: 1,000 nodes and 8,000 relationships,
 2,713,465 logical bytes. The loadtest keeps degree 20 and sizes the ring
-to the logical target. At 32 MiB that is 5,010 nodes and 100,200
-relationships, 6,697 bytes per node.
+to the logical target. At 32 MiB that is 5,275 nodes and 105,500
+relationships, 6,361 bytes per node.
+
+## Mid degree
+
+![Ladder of one 16-node group: degrees 512, 256, 128, 128, 64, 64, 64, 64, then 32 four times, 16 twice and 8 twice.](diagrams/mid-degree.svg)
+
+The degree ladder every other shape lacks. Node `i` is
+`(:MidDegree {id: i})` and has outgoing `:LINK` relationships to the
+next `MID_DEGREE_LADDER[i % 16]` ids, wrapping with modulo — the same
+link shape as dense ring, at per-node degrees from the ladder: one 512,
+one 256, two 128, four 64, four 32, two 16, two 8 per 16-node group, an
+average of 91. The rungs at and above the 32-hop knee (ADR-0551) seal at
+a checkpoint, the sub-knee rungs down to 8 seal through the adaptive
+floor's held-length rule (ADR-0635), and a reopen re-seals what a
+checkpoint folded (ADR-0608) — no other shape's degree (0–20) ever
+reaches either floor, which is why the sealed-delta tier's memory win is
+invisible to them.
+
+The loader creates the nodes in batches of 2,000, then links one
+16-node group per statement (at most 1,456 relationship rows, under the
+2,000-row cap), the link count drawn from the ladder through a `CASE`
+on `i % 16`. The small pin is 1,000 nodes and 91,552 relationships
+(62 whole groups plus the 8-node half-group carrying the ladder head),
+21,170,650 logical bytes. The loadtest sizes to the logical target in
+whole groups: at 32 MiB, 1,312 nodes and 119,392 relationships.
+
+The two endpoint charges differ, and the sizing model charges each on
+its own terms. The out side is exact: every rung is a power of two, so
+its chunk reserves exactly the rung — no capacity padding. The in side
+is charged at the average in-degree (96, matching the out average over
+whole groups) with its reservation: 96 is not a power of two, so that
+chunk reserves 128. Charging both sides the unpadded 96 under-charged
+every node by the 32-hop difference — 768 bytes at a 24-byte hop — a
+2.7% overshoot of the logical target. The in-degree itself is skewed
+rather than uniform (the fill's early groups wrap onto the nodes
+committed so far; the small pin's partial group breaks the period), so
+the average-with-reservation is an approximation.
 
 ## Memory controls and workspace memory calibration
 
@@ -395,6 +464,19 @@ Operating RSS remains Graph RSS plus Processing Memory.
 Processing Min is the smallest idle sample above Graph RSS. Processing
 Max is the child's later `VmHWM` minus Graph RSS. Operating RSS runs
 from Graph RSS plus Min to Graph RSS plus Max.
+
+The configured workload reports its Processing Min from the least of
+three fresh-server repeats (`WORKLOAD_REPEATS` in
+`testing/relate-datasets/src/memory_controls/workload.rs`). A server's
+idle RSS after the operations is what its allocator still holds, and that
+depends on how the workers spread over its arenas. It does not fall with
+time (an idle series from 0.5 to 2.5 s after the last reply is flat), and
+it only runs high: on the CI runners about one run in six read 10-30 MB
+above the rest, with the same `VmHWM`. The least of three independent
+servers is the retained memory the workload needs. The report keeps that
+repeat's whole case, and `repeat_processing_rss_min_bytes` lists every
+repeat's Processing Min in run order. The `VmHWM` and cold/floor bands are
+those of the kept repeat and are compared as before.
 
 `GRAPH_SCALE` sizes the ledger used by every case, including the
 invariant probes. Scale 1 is 8 organisation levels and 12 accounts on

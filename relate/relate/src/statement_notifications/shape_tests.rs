@@ -1,6 +1,8 @@
 //! Unit tests for the clause-shape detectors in [`super`].
 
+use super::super::scope::{call_imports, observe_subquery_scopes};
 use super::*;
+use relate_ir::Clause;
 use relate_names::SmallName;
 
 fn label(name: &str) -> LabelExpr {
@@ -13,30 +15,90 @@ fn label(name: &str) -> LabelExpr {
 /// negation stay satisfiable; a dynamic part declines the check.
 #[test]
 fn relationship_type_expression_satisfiability_follows_the_one_type_rule() {
-    assert!(type_expression_unsatisfiable(&LabelExpr::And(vec![
-        label("A"),
-        label("B"),
-    ])));
-    assert!(type_expression_unsatisfiable(&LabelExpr::And(vec![
-        LabelExpr::Not(Box::new(label("A"))),
-        label("B"),
-        LabelExpr::Or(vec![label("C"), label("D")]),
-    ])));
-    assert!(!type_expression_unsatisfiable(&LabelExpr::Or(vec![
-        label("A"),
-        label("B"),
-    ])));
-    assert!(!type_expression_unsatisfiable(&label("A")));
-    assert!(!type_expression_unsatisfiable(&LabelExpr::Not(Box::new(
-        label("A")
-    ))));
-    assert!(!type_expression_unsatisfiable(&LabelExpr::And(vec![
-        label("A"),
-        LabelExpr::Dynamic {
-            expr: Box::new(Expr::Parameter("p".into())),
-            quantifier: relate_ir::DynamicLabelQuantifier::Default,
-        },
-    ])));
+    assert!(type_expression_unsatisfiable(
+        &LabelExpr::And(vec![label("A"), label("B"),]),
+        &mut WorkMeter::default()
+    ));
+    assert!(type_expression_unsatisfiable(
+        &LabelExpr::And(vec![
+            LabelExpr::Not(Box::new(label("A"))),
+            label("B"),
+            LabelExpr::Or(vec![label("C"), label("D")]),
+        ]),
+        &mut WorkMeter::default()
+    ));
+    assert!(!type_expression_unsatisfiable(
+        &LabelExpr::Or(vec![label("A"), label("B"),]),
+        &mut WorkMeter::default()
+    ));
+    assert!(!type_expression_unsatisfiable(
+        &label("A"),
+        &mut WorkMeter::default()
+    ));
+    assert!(!type_expression_unsatisfiable(
+        &LabelExpr::Not(Box::new(label("A"))),
+        &mut WorkMeter::default()
+    ));
+    assert!(!type_expression_unsatisfiable(
+        &LabelExpr::And(vec![
+            label("A"),
+            LabelExpr::Dynamic {
+                expr: Box::new(Expr::Parameter("p".into())),
+                quantifier: relate_ir::DynamicLabelQuantifier::Default,
+            },
+        ]),
+        &mut WorkMeter::default()
+    ));
+}
+
+/// The dynamic `all`/default quantifier over a literal list of two or
+/// more distinct types is the runtime spelling of the same unsatisfiable
+/// intersection (TCK `Dynamic Types in MATCH clause`): a single distinct
+/// name, an `any` quantifier, a non-literal list, and a mixed list all
+/// stay undecidable.
+#[test]
+fn dynamic_all_over_a_literal_type_list_is_unsatisfiable() {
+    let dynamic = |expr: Expr, quantifier| LabelExpr::Dynamic {
+        expr: Box::new(expr),
+        quantifier,
+    };
+    let list =
+        |names: &[&str]| Expr::List(names.iter().map(|n| Expr::String((*n).into())).collect());
+    use relate_ir::DynamicLabelQuantifier::{All, Any, Default};
+    for quantifier in [All, Default] {
+        assert!(type_expression_unsatisfiable(
+            &dynamic(list(&["REL1", "REL2"]), quantifier),
+            &mut WorkMeter::default()
+        ));
+        // One distinct name repeats into a satisfiable intersection.
+        assert!(!type_expression_unsatisfiable(
+            &dynamic(list(&["REL1", "REL1"]), quantifier),
+            &mut WorkMeter::default()
+        ));
+    }
+    assert!(!type_expression_unsatisfiable(
+        &dynamic(list(&["REL1", "REL2"]), Any),
+        &mut WorkMeter::default()
+    ));
+    assert!(!type_expression_unsatisfiable(
+        &dynamic(Expr::Parameter("p".into()), All),
+        &mut WorkMeter::default()
+    ));
+    assert!(!type_expression_unsatisfiable(
+        &dynamic(
+            Expr::List(vec![
+                Expr::String("REL1".into()),
+                Expr::Parameter("p".into())
+            ]),
+            All
+        ),
+        &mut WorkMeter::default()
+    ));
+    // An unsatisfiable dynamic member inside a conjunction decides it.
+    assert!(type_expression_unsatisfiable(
+        &LabelExpr::And(vec![label("A"), dynamic(list(&["REL1", "REL2"]), All),]),
+        &mut WorkMeter::default()
+    ));
 }
 
 /// A dynamic member anywhere is the callee's typed `None`, wherever it
@@ -50,7 +112,10 @@ fn dynamic_label_members_are_undecidable_not_false() {
     assert_eq!(label_expression_satisfied(&dynamic(), None), None);
     let decided_first = LabelExpr::And(vec![LabelExpr::Not(Box::new(label("A"))), dynamic()]);
     assert_eq!(label_expression_satisfied(&decided_first, Some("A")), None);
-    assert!(!type_expression_unsatisfiable(&decided_first));
+    assert!(!type_expression_unsatisfiable(
+        &decided_first,
+        &mut WorkMeter::default()
+    ));
     assert_eq!(
         label_expression_satisfied(&label("A"), Some("A")),
         Some(true)
@@ -72,13 +137,34 @@ fn wide_type_expression_declines_past_the_work_budget() {
             .collect(),
     );
     assert!(
-        !type_expression_unsatisfiable(&wide),
+        !type_expression_unsatisfiable(&wide, &mut WorkMeter::default()),
         "a wide conjunction declines instead of scanning every candidate"
     );
     assert!(
-        type_expression_unsatisfiable(&LabelExpr::And(vec![label("A"), label("B")])),
+        type_expression_unsatisfiable(
+            &LabelExpr::And(vec![label("A"), label("B")]),
+            &mut WorkMeter::default()
+        ),
         "a small conjunction is still checked"
     );
+}
+
+/// The `CREATE` self-reference notifications raised for the `CREATE` inside
+/// the statement's one leading `CALL { … }` body, under a fresh meter.
+fn create_self_reference_count(statement: &str) -> usize {
+    let query = relate_front::parse_and_lower(statement).unwrap();
+    let Clause::CallSubquery { query: inner, .. } = &query.parts[0].clauses[0] else {
+        panic!("expected a CALL subquery");
+    };
+    let Clause::Create { patterns, .. } = &inner.parts[0].clauses[0] else {
+        panic!("expected a CREATE clause");
+    };
+    let mut notifications = Vec::new();
+    observe_create(
+        &mut ShapeCtx::new(&mut notifications, &mut WorkMeter::default()),
+        patterns,
+    );
+    notifications.len()
 }
 
 /// The sibling scans carry the same budget: a `CREATE` whose property map
@@ -88,33 +174,25 @@ fn wide_type_expression_declines_past_the_work_budget() {
 fn wide_create_self_reference_scan_declines_past_the_work_budget() {
     // WIDTH property values × WIDTH created entities is well past the
     // budget; the values reference the created names, so a checked scan
-    // would emit WIDTH notifications.
+    // would emit WIDTH notifications. The referencing entities are bare
+    // declarations inside a nested `CALL { … }` body — the shape the
+    // conservative validation tier deliberately lets through
+    // (ADR-0513 §Consequences), so the lowered CREATE reaches the scan.
     const WIDTH: usize = 5000;
-    let mut body = String::from("(n0 {p: 1})");
+    let mut body = String::from("(n0)");
     for index in 1..WIDTH {
         body.push_str(&format!(", (n{index} {{q: n0.p}})"));
     }
-    // The self-reference notification is Cypher 5's 01N00; Cypher 25
-    // rejects the same shape (42I58) at validation, so the notification
-    // scan is exercised under an explicit `CYPHER 5` preamble.
-    let query = relate_front::parse_and_lower(&format!("CYPHER 5 CREATE {body}")).unwrap();
-    let Clause::Create { patterns } = &query.parts[0].clauses[0] else {
-        panic!("expected a CREATE clause");
-    };
-    let mut notifications = Vec::new();
-    observe_create(&mut notifications, patterns);
+    let wide = format!("CALL {{ CREATE {body} RETURN 1 AS one }} RETURN 1");
     assert!(
-        notifications.is_empty(),
+        create_self_reference_count(&wide) == 0,
         "a wide CREATE declines instead of testing every (value, name) pair"
     );
-
-    let small = relate_front::parse_and_lower("CYPHER 5 CREATE (a {p: 1}), (b {q: a.p})").unwrap();
-    let Clause::Create { patterns } = &small.parts[0].clauses[0] else {
-        panic!("expected a CREATE clause");
-    };
-    let mut notifications = Vec::new();
-    observe_create(&mut notifications, patterns);
-    assert_eq!(notifications.len(), 1, "a small CREATE is still checked");
+    assert_eq!(
+        create_self_reference_count("CALL { CREATE (a), (b {q: a.p}) RETURN 1 AS one } RETURN 1"),
+        1,
+        "a small CREATE is still checked"
+    );
 }
 
 /// A complex projection item is anything but a variable, literal, or
@@ -141,23 +219,26 @@ fn complex_projection_items_exclude_variables_literals_and_aggregates() {
     }));
 }
 
-/// A `USE`-headed importing WITH still imports: the leading clause is
-/// the first non-`USE` one (`SingleQuery::leading_importing_with`), so
-/// the body rebinding `x` through it is an import, not a shadow (the
-/// previous first-clause-only derivation reported 03N60 here).
 /// The one observe-and-count scaffold the subquery-shadowing tests
 /// share: walk the statement, run the detector, count its 03N60 rows.
 fn subquery_shadowing_count(query: &relate_ir::Query) -> usize {
     let mut parts = Vec::new();
     relate_planner::walk_query_parts(query, &mut |part| parts.push(part));
     let mut notifications = Vec::new();
-    observe_subquery_scopes(&mut notifications, &parts);
+    observe_subquery_scopes(
+        &mut ShapeCtx::new(&mut notifications, &mut WorkMeter::default()),
+        &parts,
+    );
     notifications
         .iter()
         .filter(|notification| notification.kind() == NotificationKind::SubqueryVariableShadowing)
         .count()
 }
 
+/// A `USE`-headed importing WITH still imports: the leading clause is
+/// the first non-`USE` one (`SingleQuery::leading_importing_with`), so
+/// the body rebinding `x` through it is an import, not a shadow (the
+/// previous first-clause-only derivation reported 03N60 here).
 #[test]
 fn subquery_shadowing_sees_a_use_headed_importing_with() {
     let query = relate_front::parse_and_lower(
@@ -262,11 +343,11 @@ fn complex_references_find_nested_occurrences_but_not_the_root() {
     let exact = projection(outer.clone());
     let elsewhere = projection(Expr::Variable("b".into()));
     let candidates = [(0, &nested), (1, &exact), (2, &elsewhere)];
-    let found = complex_references(&outer, &candidates);
+    let found = complex_references(&mut WorkMeter::default(), &outer, &candidates);
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].0, 0, "the nested occurrence is a reference");
     assert!(
-        complex_references(&inner, &candidates).is_empty(),
+        complex_references(&mut WorkMeter::default(), &inner, &candidates).is_empty(),
         "an equal root is the projection item itself, not a reference"
     );
 }
@@ -293,7 +374,16 @@ fn complex_reference_detection_is_one_walk_per_subclause_expression() {
         ascending: true,
     };
     let mut notifications = Vec::new();
-    observe_projection(&mut notifications, &items, &[order], None, true);
+    let orders = [order];
+    observe_complex_projection(
+        &mut ShapeCtx::new(&mut notifications, &mut WorkMeter::default()),
+        &ProjectionSlice {
+            distinct: true,
+            items: &items,
+            order: &orders,
+            where_clause: None,
+        },
+    );
     assert_eq!(
         notifications
             .iter()
@@ -326,7 +416,7 @@ fn complex_reference_check_declines_past_the_work_budget() {
     let wide = Expr::List(items.iter().map(|item| item.expr.clone()).collect());
     // 2 × WIDTH visited nodes × WIDTH items is past the budget.
     assert!(
-        complex_references(&wide, &candidates).is_empty(),
+        complex_references(&mut WorkMeter::default(), &wide, &candidates).is_empty(),
         "a wide nodes × items pair declines instead of comparing every pair"
     );
 }
@@ -354,27 +444,42 @@ fn complex_reference_requires_grouping_or_distinct() {
         ascending: true,
     };
     let mut plain = Vec::new();
-    observe_projection(
-        &mut plain,
-        std::slice::from_ref(&item),
-        &[order.clone()],
-        None,
-        false,
+    observe_complex_projection(
+        &mut ShapeCtx::new(&mut plain, &mut WorkMeter::default()),
+        &ProjectionSlice {
+            distinct: false,
+            items: std::slice::from_ref(&item),
+            order: std::slice::from_ref(&order),
+            where_clause: None,
+        },
     );
     assert!(plain.is_empty(), "a non-grouping projection does not warn");
     let mut grouped = Vec::new();
-    observe_projection(&mut grouped, &[item], &[order], None, true);
+    observe_complex_projection(
+        &mut ShapeCtx::new(&mut grouped, &mut WorkMeter::default()),
+        &ProjectionSlice {
+            distinct: true,
+            items: std::slice::from_ref(&item),
+            order: std::slice::from_ref(&order),
+            where_clause: None,
+        },
+    );
     assert_eq!(grouped.len(), 1, "DISTINCT makes the reference deprecated");
 }
 
 /// A scope-less call's legacy leading `WITH` imports bare variables and
-/// the `*` star — one set per UNION arm.
+/// the `*` star — one set per UNION arm. The call is embedded in a
+/// statement binding the outer names, so the front's item check resolves
+/// the arm's `WITH *, a` against a real outer scope.
 #[test]
 fn call_imports_read_each_arms_leading_with() {
-    let query = relate_front::parse_and_lower("CALL { WITH *, a RETURN a AS x } RETURN x").unwrap();
+    let query = relate_front::parse_and_lower(
+        "WITH 1 AS a, 2 AS b CALL { WITH *, a RETURN a AS x } RETURN x",
+    )
+    .unwrap();
     let Clause::CallSubquery {
         query: body, scope, ..
-    } = &query.parts[0].clauses[0]
+    } = &query.parts[0].clauses[1]
     else {
         panic!("expected a CALL subquery");
     };
@@ -385,15 +490,11 @@ fn call_imports_read_each_arms_leading_with() {
     assert!(imports[0].contains("b"), "star imports the outer scope");
 }
 
-/// A named subpath binds the same path value under its own name, so a
-/// `length(…)` over the subpath name forces the exhaustive evaluation
-/// just as one over the outer path variable does.
-#[test]
-fn named_subpath_length_forces_exhaustive_shortest_path() {
-    let query = relate_front::parse_and_lower(
-        "MATCH p = shortestPath((q = (a)-[r*]-(b))) WHERE length(q) > 1 RETURN p",
-    )
-    .unwrap();
+/// The one scaffold the exhaustive-shortest-path tests share: lower the
+/// statement, run the `MATCH` detector over its first clause, and count its
+/// `ExhaustiveShortestPath` rows.
+fn exhaustive_shortest_path_count(statement: &str) -> usize {
+    let query = relate_front::parse_and_lower(statement).unwrap();
     let Clause::Match {
         patterns,
         where_clause,
@@ -403,14 +504,27 @@ fn named_subpath_length_forces_exhaustive_shortest_path() {
         panic!("expected a MATCH clause");
     };
     let mut notifications = Vec::new();
-    observe_match(&mut notifications, patterns, where_clause.as_ref(), false);
+    observe_match(
+        &mut ShapeCtx::new(&mut notifications, &mut WorkMeter::default()),
+        patterns,
+        where_clause.as_ref(),
+        false,
+    );
+    notifications
+        .iter()
+        .filter(|notification| notification.kind() == NotificationKind::ExhaustiveShortestPath)
+        .count()
+}
+
+/// A named subpath binds the same path value under its own name, so a
+/// `length(…)` over the subpath name forces the exhaustive evaluation
+/// just as one over the outer path variable does.
+#[test]
+fn named_subpath_length_forces_exhaustive_shortest_path() {
     assert_eq!(
-        notifications
-            .iter()
-            .filter(|notification| {
-                notification.kind() == NotificationKind::ExhaustiveShortestPath
-            })
-            .count(),
+        exhaustive_shortest_path_count(
+            "MATCH p = shortestPath((q = (a)-[r*]-(b))) WHERE length(q) > 1 RETURN p",
+        ),
         1,
         "a length over the named subpath forces the exhaustive evaluation"
     );
@@ -421,30 +535,66 @@ fn named_subpath_length_forces_exhaustive_shortest_path() {
 /// a `shortestPath()` pattern admits).
 #[test]
 fn relationship_quantifier_forces_exhaustive_shortest_path() {
-    let query = relate_front::parse_and_lower(
-        "MATCH p = shortestPath((a)-[r*]-(b)) WHERE any(x IN r WHERE x IS NOT NULL) RETURN p",
-    )
-    .unwrap();
-    let Clause::Match {
-        patterns,
-        where_clause,
-        ..
-    } = &query.parts[0].clauses[0]
-    else {
-        panic!("expected a MATCH clause");
-    };
-    let mut notifications = Vec::new();
-    observe_match(&mut notifications, patterns, where_clause.as_ref(), false);
     assert_eq!(
-        notifications
-            .iter()
-            .filter(|notification| {
-                notification.kind() == NotificationKind::ExhaustiveShortestPath
-            })
-            .count(),
+        exhaustive_shortest_path_count(
+            "MATCH p = shortestPath((a)-[r*]-(b)) WHERE any(x IN r WHERE x IS NOT NULL) RETURN p",
+        ),
         1,
         "a quantifier over a later relationship variable forces the exhaustive evaluation"
     );
+}
+
+/// Over the relationship *variable* every quantifier kind forces the
+/// exhaustive evaluation (the pinned `ALL(r IN rs WHERE type(rs[0]) =
+/// type(r))` row reads the whole list), while `NONE`/`ALL` over the path's
+/// element list stay silent — the two policies are deliberate.
+#[test]
+fn every_quantifier_over_the_relationship_variable_forces_exhaustive() {
+    // The exhaustive match over the real variants is the coverage: a new
+    // `QuantifierKind` fails to compile here until its spelling is added.
+    let spelling = |kind: QuantifierKind| match kind {
+        QuantifierKind::All => "ALL",
+        QuantifierKind::Any => "ANY",
+        QuantifierKind::None => "NONE",
+        QuantifierKind::Single => "SINGLE",
+    };
+    for kind in [
+        QuantifierKind::All,
+        QuantifierKind::Any,
+        QuantifierKind::None,
+        QuantifierKind::Single,
+    ] {
+        let keyword = spelling(kind);
+        assert_eq!(
+            exhaustive_shortest_path_count(&format!(
+                "MATCH p = shortestPath((a)-[r*]-(b)) \
+                 WHERE {keyword}(x IN r WHERE type(r[0]) = type(x)) RETURN p"
+            )),
+            1,
+            "{kind:?}"
+        );
+    }
+}
+
+/// An `ANY`/`SINGLE` over `nodes(p)`/`relationships(p)` is an existential
+/// predicate on the path no graph algorithm answers (03N92); `NONE`/`ALL`
+/// push into the algorithm, so they stay silent.
+#[test]
+fn existential_path_element_predicate_forces_exhaustive_shortest_path() {
+    for (predicate, expected) in [
+        ("ANY(n IN nodes(p) WHERE n:X)", 1),
+        ("SINGLE(r IN relationships(p) WHERE r.w = 1)", 1),
+        ("NONE(n IN nodes(p) WHERE n:X)", 0),
+        ("ALL(n IN nodes(p) WHERE n:X)", 0),
+    ] {
+        assert_eq!(
+            exhaustive_shortest_path_count(&format!(
+                "MATCH p = shortestPath((a)-[*0..]-(b)) WHERE {predicate} RETURN p"
+            )),
+            expected,
+            "{predicate}"
+        );
+    }
 }
 
 /// A `CALL { … }` inside an `EXISTS`/`COUNT`/`COLLECT` expression body
@@ -551,4 +701,78 @@ fn subquery_shadowing_in_an_expression_body_starts_from_an_empty_frame() {
         0,
         "an imported body name is not shadowed"
     );
+}
+
+/// The meter is one budget per statement: a spent meter makes every
+/// detector family decline, and a fresh one lets each run. The ambiguous
+/// subclause-reference scan is the only family that fires on this shape, so
+/// its decline is the whole difference.
+#[test]
+fn a_spent_meter_declines_the_ambiguous_reference_scan() {
+    let property = |key: &str| Expr::Property {
+        key_id: Default::default(),
+        expr: Box::new(Expr::Variable("n".into())),
+        key: SmallName::from_name(key),
+    };
+    let item = Projection {
+        expr: property("a"),
+        alias: Some("n".into()),
+        source_text: None,
+    };
+    let order = OrderItem {
+        expr: property("b"),
+        ascending: true,
+    };
+    let clause = relate_ir::Clause::Return {
+        distinct: false,
+        items: vec![item],
+        group_by: None,
+        order: vec![order],
+        skip: None,
+        limit: None,
+    };
+    let run = |meter: &mut WorkMeter| {
+        let mut notifications = Vec::new();
+        observe_projection(&mut ShapeCtx::new(&mut notifications, meter), &clause);
+        notifications.len()
+    };
+    assert_eq!(run(&mut WorkMeter::default()), 1, "a fresh meter checks");
+    assert_eq!(
+        run(&mut WorkMeter { remaining: 0 }),
+        0,
+        "a spent meter declines"
+    );
+}
+
+/// The subquery-shadowing family declines through the same meter.
+#[test]
+fn a_spent_meter_declines_the_subquery_shadowing_scan() {
+    let query = relate_front::parse_and_lower(
+        "MATCH (x:Person) CALL { MATCH (x:Other) RETURN x AS y } RETURN x, y",
+    )
+    .unwrap();
+    let mut parts = Vec::new();
+    relate_planner::walk_query_parts(&query, &mut |part| parts.push(part));
+    let count = |meter: &mut WorkMeter| {
+        let mut notifications = Vec::new();
+        observe_subquery_scopes(&mut ShapeCtx::new(&mut notifications, meter), &parts);
+        notifications.len()
+    };
+    assert_eq!(count(&mut WorkMeter::default()), 1, "a fresh meter checks");
+    assert_eq!(
+        count(&mut WorkMeter { remaining: 0 }),
+        0,
+        "a spent meter declines"
+    );
+}
+
+/// One charge that fits spends from the shared budget: two scans that each
+/// fit alone decline once together.
+#[test]
+fn the_meter_budget_is_shared_across_charges() {
+    let mut meter = WorkMeter::default();
+    assert!(meter.charge(SHAPE_CHECK_WORK_BUDGET - 1));
+    assert!(!meter.charge(2), "a refused charge spends nothing");
+    assert!(meter.charge(1));
+    assert!(!meter.charge(1), "the budget is spent");
 }

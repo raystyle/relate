@@ -10,6 +10,9 @@ use relate_model::value::{Coord2D, PointValue};
 use relate_model::{CypherValue, GeometryValue};
 use std::sync::Arc;
 
+mod preflight;
+pub(crate) use preflight::{conflicting_srid_err, native_spatial_cell, validate_spatial_value};
+
 /// WKB geometry type constants (little-endian).
 const WKB_POINT: u32 = 1;
 const WKB_LINESTRING: u32 = 2;

@@ -7,12 +7,14 @@ description = "Experimental snapshot-codec measurement harness (store size, chec
 publish = false
 license.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 # `research` (non-default, ADR-0476): the lab reads the live graph
 # through `Database::sol_graph` — a measurement harness is exactly the
 # research-only consumer that feature quarantines.
 relate = { workspace = true, features = ["research"] }
-relate-core = { workspace = true }
 relate-executor = { workspace = true }
 relate-storage = { workspace = true, features = ["parquet", "rkyv-codec"] }
 relate-datasets = { workspace = true }

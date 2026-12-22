@@ -82,7 +82,7 @@ fn clock_access_reads_the_pinned_instant_in_the_named_zone() {
     .unwrap();
     assert_eq!(
         date,
-        Value::Temporal(parse_iso("date", "2021-06-02").unwrap())
+        Value::temporal(parse_iso("date", "2021-06-02").unwrap())
     );
 
     let same = construct_clock(
@@ -93,7 +93,7 @@ fn clock_access_reads_the_pinned_instant_in_the_named_zone() {
     .unwrap();
     assert_eq!(
         same,
-        Value::Temporal(parse_iso("date", "2021-06-01").unwrap())
+        Value::temporal(parse_iso("date", "2021-06-01").unwrap())
     );
 
     let time = construct_clock(
@@ -104,7 +104,7 @@ fn clock_access_reads_the_pinned_instant_in_the_named_zone() {
     .unwrap();
     assert_eq!(
         time,
-        Value::Temporal(parse_iso("time", "14:00+02:00").unwrap())
+        Value::temporal(parse_iso("time", "14:00+02:00").unwrap())
     );
 
     let local = construct_clock(
@@ -115,7 +115,7 @@ fn clock_access_reads_the_pinned_instant_in_the_named_zone() {
     .unwrap();
     assert_eq!(
         local,
-        Value::Temporal(parse_iso("localtime", "14:00").unwrap())
+        Value::temporal(parse_iso("localtime", "14:00").unwrap())
     );
 
     let local_dt = construct_clock(
@@ -126,7 +126,7 @@ fn clock_access_reads_the_pinned_instant_in_the_named_zone() {
     .unwrap();
     assert_eq!(
         local_dt,
-        Value::Temporal(parse_iso("localdatetime", "2021-06-01T14:00").unwrap())
+        Value::temporal(parse_iso("localdatetime", "2021-06-01T14:00").unwrap())
     );
 
     let dt = construct_clock(
@@ -157,14 +157,15 @@ fn realtime_reads_the_wall_clock_not_the_pin() {
         panic!("date.realtime() must yield a DATE");
     };
     assert_ne!(
-        reading,
+        *reading,
         parse_iso("date", "2000-01-01").unwrap(),
         "realtime must not read the pinned statement clock"
     );
 }
 
 /// The accessor argument contract: null constructs null; a numeric timezone
-/// is the invalid call signature (syntax class); an unknown zone is the
+/// is the call's own failure (the ProcedureCallFailed class, live-probed
+/// 2026-11-20 on 2026.10.1); an unknown zone is the
 /// typed zone error. Arity is the dispatcher's contract, not this entry
 /// point's.
 #[test]
@@ -181,7 +182,7 @@ fn clock_access_argument_contract() {
             ClockMode::Transaction,
             Some(&Value::Int(42))
         ),
-        Err(Error::Syntax(_))
+        Err(Error::ProcedureCall(_))
     ));
     assert!(construct_clock(
         ClockKind::Date,
@@ -233,12 +234,13 @@ fn clock_reading_map_constructs_the_current_value_in_the_zone() {
 fn samples_clock_sees_only_the_timezone_only_map() {
     let clock = component_map(&[("timezone", Value::String("UTC".into()))]);
     assert!(samples_clock(&clock));
-    // A null-valued sibling is ignored, like every field reader ignores it.
+    // A null-valued sibling counts as a specified field (it takes its
+    // default), so the map is no longer the clock reading.
     let with_null = component_map(&[
         ("timezone", Value::String("UTC".into())),
         ("year", Value::Null),
     ]);
-    assert!(samples_clock(&with_null));
+    assert!(!samples_clock(&with_null));
 
     for deterministic in [
         component_map(&[]),
@@ -351,4 +353,28 @@ fn pinned_reading_derives_the_local_wall_clock_instead_of_storing_it() {
     assert_eq!(now_date(), parse_iso("date", "2021-06-01").unwrap());
     assert_eq!(now_time(), parse_iso("time", "17:00+05:00").unwrap());
     assert_eq!(now_utc_dt(), utc);
+}
+
+/// Inside an explicit transaction `transaction` reads the begin-time
+/// instant while `statement` and the default constructors read the
+/// statement's own; the nested guard restores both pins on drop.
+#[test]
+fn transaction_mode_reads_the_transaction_instant_not_the_statement_pin() {
+    let began = naive_utc(2021, 6, 1, 12, 0, 0);
+    let stmt = naive_utc(2021, 6, 1, 12, 0, 5);
+    let _clock = QueryClockGuard::pinned_in_transaction(stmt, began);
+    let read = |mode| match construct_clock(ClockKind::LocalDateTime, mode, None).unwrap() {
+        Value::Temporal(t) => *t,
+        other => panic!("expected a temporal, got {other:?}"),
+    };
+    assert_eq!(read(ClockMode::Transaction), Temporal::LocalDateTime(began));
+    assert_eq!(read(ClockMode::Statement), Temporal::LocalDateTime(stmt));
+    assert_eq!(read(ClockMode::Statement), now_local_dt());
+    assert_eq!(now_utc_dt(), stmt);
+    {
+        let _next = QueryClockGuard::pinned_at(naive_utc(2000, 1, 1, 0, 0, 0), 0);
+        // An autocommit pin is its own transaction: both modes agree.
+        assert_eq!(read(ClockMode::Transaction), read(ClockMode::Statement));
+    }
+    assert_ne!(read(ClockMode::Transaction), read(ClockMode::Statement));
 }

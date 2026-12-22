@@ -59,12 +59,14 @@ unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         ALLOCS.fetch_add(1, Ordering::Relaxed);
         ALLOC_BYTES.fetch_add(l.size(), Ordering::Relaxed);
-        System.alloc(l)
+        // SAFETY: forwarded unchanged under this method's own `GlobalAlloc` contract.
+        unsafe { System.alloc(l) }
     }
 
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         FREES.fetch_add(1, Ordering::Relaxed);
-        System.dealloc(p, l)
+        // SAFETY: forwarded unchanged under this method's own `GlobalAlloc` contract.
+        unsafe { System.dealloc(p, l) }
     }
 
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
@@ -73,7 +75,8 @@ unsafe impl GlobalAlloc for CountingAlloc {
         // counts the requested size of every growth path too — the
         // figure is bytes requested, not live heap.
         ALLOC_BYTES.fetch_add(n, Ordering::Relaxed);
-        System.realloc(p, l, n)
+        // SAFETY: forwarded unchanged under this method's own `GlobalAlloc` contract.
+        unsafe { System.realloc(p, l, n) }
     }
 }
 

@@ -7,7 +7,7 @@
 //! enumerates no further hops), the evaluation counter showing the
 //! predicate evaluated strictly fewer times than the post-hop
 //! (once-per-complete-path) evaluation, and the decline rules (a rebinding
-//! name, a null pre-binding, a raising conjunct) keeping the post-filter's
+//! name, a later-declared unbound name, a raising conjunct) keeping the post-filter's
 //! behavior exactly.
 
 use relate_core::Value;
@@ -337,14 +337,14 @@ fn selector_patterns_never_evaluate_early() {
     );
 }
 
-/// The CIP-28 null pre-binding trap (ADR-0335, the hole the allReduce
-/// round-1 review caught): a later-declared name referenced inside the
-/// quantification is pre-bound to null on the walk's rows — the early
-/// evaluation must not decide a conjunct over it on the pre-bound null
+/// The later-declared-name trap (the hole the allReduce round-1 review
+/// caught): a name referenced inside the quantification and declared after
+/// it is unbound on the walk's rows mid-path — the early evaluation must
+/// not decide a conjunct over it before the name binds
 /// (readiness requires a non-null binding), only at the name's own
 /// binding, so the answers match the post-filter's.
 #[test]
-fn cip28_null_prebindings_never_decide_early() {
+fn a_later_declared_name_never_decides_an_early_conjunct() {
     let b = Builder::new();
     let s = b.node("s", &["Geo"]);
     let m = b.node("m", &["Geo"]);
@@ -353,15 +353,16 @@ fn cip28_null_prebindings_never_decide_early() {
     b.rel(m, t, "LINK", &[]);
     let graph = b.done();
     // The group's inner node predicate references `t`, declared after the
-    // quantification: inside it, `t` reads its null pre-binding (CIP-28
-    // [5], the allReduce aliasing test's `b IS NULL` shape — a predicate
-    // that passes on the pre-bound null, so paths survive to `t`'s
-    // binding); the MATCH-level conjunct over `t` must evaluate only at
-    // `t`'s own binding, never on the pre-bound null.
-    let early = "MATCH (a:Geo {id:'s'}) ((y:Geo)-[r:LINK]-(x:Geo WHERE t.q IS NULL)){1,2} (t:Geo) \
+    // quantification: inside it, `t` is evaluated at completion against
+    // its final binding (the allReduce aliasing test's `b IS NOT NULL`
+    // shape — a predicate that passes there); the MATCH-level conjunct
+    // over `t` must evaluate only at `t`'s own binding.
+    let early =
+        "MATCH (a:Geo {id:'s'}) ((y:Geo)-[r:LINK]-(x:Geo WHERE t.q IS NOT NULL)){1,2} (t:Geo) \
          WHERE t.q > 1 \
          RETURN a.id AS a, t.id AS t ORDER BY a, t";
-    let post = "MATCH (a:Geo {id:'s'}) ((y:Geo)-[r:LINK]-(x:Geo WHERE t.q IS NULL)){1,2} (t:Geo) \
+    let post =
+        "MATCH (a:Geo {id:'s'}) ((y:Geo)-[r:LINK]-(x:Geo WHERE t.q IS NOT NULL)){1,2} (t:Geo) \
          WITH a, t WHERE t.q > 1 \
          RETURN a.id AS a, t.id AS t ORDER BY a, t";
     take_early_evals();
@@ -378,6 +379,6 @@ fn cip28_null_prebindings_never_decide_early() {
     assert_eq!(
         early_rows,
         exec_cypher(&graph, post).rows,
-        "early vs post-filter under the pre-binding"
+        "early vs post-filter with a deferred inner predicate"
     );
 }

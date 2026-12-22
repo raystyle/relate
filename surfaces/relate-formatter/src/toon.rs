@@ -7,13 +7,13 @@ use indexmap::IndexMap;
 use relate_model::wire;
 use relate_model::CypherValue;
 
-use crate::{cell, Formatter, RowCap, StatementMeta};
+use crate::{cell, Formatter, PlanMember, StatementMeta};
 
 impl Formatter {
     /// TOON tabular-array rendering (ADR-0239): one header line
     /// `rows[N]{col1,col2,…}:` then N two-space-indented lines of
     /// comma-separated values. Scalars print bare (strings only when they
-    /// are TOON-safe; non-finite floats as their `"NaN"`/`"Inf"`/`"-Inf"`
+    /// are TOON-safe; non-finite floats as their `"NaN"`/`"Infinity"`/`"-Infinity"`
     /// JSON strings, like the other machine modes); nested values print as
     /// inline compact JSON — the same projection `jsonl` uses. The column
     /// list is structural, so `headers` does not apply.
@@ -48,26 +48,32 @@ impl Formatter {
                 writeln!(w, "  {}", vals.join(","))?;
             }
         }
-        if let Some(view) = meta.plan {
-            writeln!(w, "plan:")?;
-            writeln!(w, "  {}", toon_value(view.wire)?)?;
-            writeln!(w, "notifications:")?;
-            writeln!(
+        if let Some(view) = meta.plan() {
+            for (key, member) in view.members(meta.outcome.query_type) {
+                let value = match member {
+                    PlanMember::Plan(wire) => toon_value(wire),
+                    PlanMember::Notifications(notes) => {
+                        serde_json::to_string(&wire::notifications_to_wire_json(notes))
+                            .map_err(io::Error::other)
+                    }
+                    PlanMember::QueryType(qt) => toon_token(qt),
+                };
+                entry(w, key, value)?;
+            }
+        } else if !meta.notifications().is_empty() {
+            entry(
                 w,
-                "  {}",
-                serde_json::to_string(&wire::notifications_to_wire_json(view.notifications))
-                    .map_err(io::Error::other)?
+                wire::notification_keys::NOTIFICATIONS,
+                serde_json::to_string(&wire::notifications_to_wire_json(meta.notifications()))
+                    .map_err(io::Error::other),
             )?;
         }
-        // ADR-0403: the cut's terminal entry — `rowCap:` with the counts
-        // as one inline compact JSON value, TOON's nested-value rule, so
-        // a capped result never reads as complete.
-        if let Some(cap) = meta.row_cap {
-            writeln!(w, "{}:", RowCap::WIRE_KEY)?;
-            writeln!(
+        if let Some(cap) = meta.row_cap() {
+            entry(
                 w,
-                "  {}",
-                serde_json::to_string(&cap.to_wire_json(rows.len())).map_err(io::Error::other)?
+                relate_model::wire::ROW_CAP_KEY,
+                serde_json::to_string(&cap.to_wire_json(wire::reported_rows(columns, rows)))
+                    .map_err(io::Error::other),
             )?;
         }
         // LABS-1120: the timing block as terminal entries — `timings:`
@@ -75,17 +81,26 @@ impl Formatter {
         // nested-value rule: inline compact JSON), and the plan-cache
         // outcome beside it as a bare TOON token.
         if let Some(timings) = meta.timings {
-            writeln!(w, "timings:")?;
-            writeln!(
+            entry(
                 w,
-                "  {}",
-                serde_json::to_string(&timings.to_timings_json()).map_err(io::Error::other)?
+                crate::TIMINGS_KEY,
+                serde_json::to_string(&timings.to_timings_json()).map_err(io::Error::other),
             )?;
-            writeln!(w, "planCache:")?;
-            writeln!(w, "  {}", toon_token(timings.plan_cache)?)?;
+            entry(w, crate::PLAN_CACHE_KEY, toon_token(timings.plan_cache))?;
         }
         Ok(())
     }
+}
+
+/// One TOON entry — the `key:` line plus its two-space-indented value
+/// line, the emit pair this module's six entries share (the
+/// `write_json_line` shape of the json family), spelled once so no entry
+/// can drift on indentation or error mapping. The value resolves first: a
+/// failed serialization emits no half-written `key:` line.
+fn entry(w: &mut dyn Write, key: &str, value: io::Result<String>) -> io::Result<()> {
+    let value = value?;
+    writeln!(w, "{key}:")?;
+    writeln!(w, "  {value}")
 }
 
 /// One TOON cell (ADR-0239): scalars bare, nested values inline compact JSON
@@ -99,7 +114,11 @@ fn toon_value(val: &CypherValue) -> io::Result<String> {
     // projects through the one wire encoder.
     match val {
         CypherValue::Str(s) => toon_token(s),
-        temporal if temporal.is_temporal() => toon_token(&temporal.to_string()),
+        // The bare-token scalars — the temporals and a UUID — render
+        // through their Display, each of which is its wire form
+        // (ADR-0239's scalars-bare contract; the one enumeration is the
+        // model's `is_wire_scalar`).
+        scalar if scalar.is_wire_scalar() => toon_token(&scalar.to_string()),
         other => serde_json::to_string(&wire::value_to_wire_json(other)).map_err(io::Error::other),
     }
 }
@@ -107,7 +126,7 @@ fn toon_value(val: &CypherValue) -> io::Result<String> {
 /// A bare TOON token when `s` needs no quoting, else the JSON-quoted form.
 /// Quoting is required for the empty string, a token containing a structural
 /// character (`,` `"` `\` or any unsafe output character — the shared
-/// [`crate::escape::is_unsafe_output_char`] policy, so a raw bidi override
+/// [`relate_core::is_unsafe_output_char`] policy, so a raw bidi override
 /// never reaches machine-readable output bare), leading/trailing whitespace,
 /// or a token that would re-read as a number, boolean, or null.
 fn toon_token(s: &str) -> io::Result<String> {
@@ -117,7 +136,7 @@ fn toon_token(s: &str) -> io::Result<String> {
         && s.trim() == s
         && !s
             .chars()
-            .any(|c| matches!(c, ',' | '"' | '\\') || crate::escape::is_unsafe_output_char(c));
+            .any(|c| matches!(c, ',' | '"' | '\\') || relate_core::is_unsafe_output_char(c));
     if safe {
         Ok(s.to_string())
     } else {

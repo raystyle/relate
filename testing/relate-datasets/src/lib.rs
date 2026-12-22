@@ -1,7 +1,6 @@
 //! Dataset generators and loaders for Relate (synthetic fraud and IAM).
 
 pub mod bench;
-pub mod bolt;
 pub mod bulk;
 pub mod checkpoint;
 pub mod codec;
@@ -14,7 +13,6 @@ pub mod memory;
 pub mod memory_controls;
 pub mod memory_shape;
 pub mod processing_graph;
-pub mod processing_logical;
 pub mod report;
 pub(crate) mod serve_child;
 pub mod shape_size;

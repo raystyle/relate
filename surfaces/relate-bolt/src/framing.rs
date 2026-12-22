@@ -38,17 +38,18 @@ enum Chunk {
 }
 
 /// The one chunk-header rule: header `size`, read after `framed` payload
-/// bytes of the current message. A body chunk that would push the message
-/// past [`MAX_MESSAGE_BYTES`] fails before its body is allocated or read.
-fn chunk(size: u16, framed: usize) -> std::io::Result<Chunk> {
+/// bytes of the current message under `max_message_bytes`. A body chunk that
+/// would push the message past `max_message_bytes` fails before its body is
+/// allocated or read.
+fn chunk(size: u16, framed: usize, max_message_bytes: usize) -> std::io::Result<Chunk> {
     let n = usize::from(size);
     if n == 0 {
         return Ok(if framed == 0 { Chunk::Noop } else { Chunk::End });
     }
-    if n > MAX_MESSAGE_BYTES - framed {
+    if n > max_message_bytes.saturating_sub(framed) {
         return Err(Error::new(
             ErrorKind::InvalidData,
-            format!("Bolt message exceeds {MAX_MESSAGE_BYTES} bytes"),
+            format!("Bolt message exceeds {max_message_bytes} bytes"),
         ));
     }
     Ok(Chunk::Body(n))
@@ -73,7 +74,7 @@ pub(crate) fn read_message_counting_noops<R: Read>(
     loop {
         let mut header = [0u8; 2];
         stream.read_exact(&mut header)?;
-        match chunk(u16::from_be_bytes(header), payload.len())? {
+        match chunk(u16::from_be_bytes(header), payload.len(), MAX_MESSAGE_BYTES)? {
             Chunk::Noop => noops += 1,
             Chunk::End => return Ok((noops, payload)),
             Chunk::Body(n) => {
@@ -100,24 +101,119 @@ pub(crate) struct Framer {
     scan: Scan,
 }
 
-/// The parse state of the head message: the offset of its next unparsed
-/// chunk header in `pending`, the payload bytes accumulated by its complete
-/// chunks (the [`chunk`] cap's running total), and the body ranges of those
-/// chunks for the eventual message assembly. All indices are into
-/// `pending`; [`Framer::frame_complete`] rebases them by the bytes it
-/// drains.
-#[derive(Default)]
-struct Scan {
-    at: usize,
-    payload_len: usize,
-    bodies: Vec<std::ops::Range<usize>>,
+/// The parse state of the head message: either between messages ([`Scan::Idle`])
+/// or mid-message with at least one complete body chunk ([`Scan::Partial`]).
+/// The cursor offset is derived from `bodies.last().end`; `payload_len` keeps
+/// the cap check O(1) across many chunks.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum Scan {
+    #[default]
+    Idle,
+    Partial {
+        payload_len: usize,
+        bodies: Vec<std::ops::Range<usize>>,
+    },
 }
 
 /// The complete messages framed from the buffer, and whether a NOOP was
 /// skipped while framing them.
-struct Framed {
-    messages: Vec<Vec<u8>>,
-    saw_noop: bool,
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Framed {
+    pub(crate) messages: Vec<Vec<u8>>,
+    pub(crate) saw_noop: bool,
+}
+
+impl Scan {
+    pub(crate) fn header_offset(&self, consumed: usize) -> usize {
+        match self {
+            Self::Idle => consumed,
+            Self::Partial { bodies, .. } => bodies.last().map_or(consumed, |last| last.end),
+        }
+    }
+
+    pub(crate) fn frame_pending_with_cap(
+        &mut self,
+        pending: &mut Vec<u8>,
+        max_message_bytes: usize,
+    ) -> std::io::Result<Framed> {
+        let mut framed = Framed {
+            messages: Vec::new(),
+            saw_noop: false,
+        };
+        let mut consumed = 0;
+        let mut scan = std::mem::take(self);
+        let cap_error = loop {
+            let header_at = scan.header_offset(consumed);
+            let payload_len = match &scan {
+                Scan::Idle => 0,
+                Scan::Partial { payload_len, .. } => *payload_len,
+            };
+            let Some(header) = pending.get(header_at..header_at + 2) else {
+                break None;
+            };
+            let size = u16::from_be_bytes([header[0], header[1]]);
+            let ruled = match chunk(size, payload_len, max_message_bytes) {
+                Ok(ruled) => ruled,
+                Err(e) => break Some(e),
+            };
+            match ruled {
+                Chunk::Noop => {
+                    framed.saw_noop = true;
+                    consumed = header_at + 2;
+                    scan = Scan::Idle;
+                }
+                Chunk::End => {
+                    if let Scan::Partial {
+                        payload_len,
+                        bodies,
+                    } = scan
+                    {
+                        let mut payload = Vec::with_capacity(payload_len);
+                        for body in &bodies {
+                            payload.extend_from_slice(&pending[body.clone()]);
+                        }
+                        framed.messages.push(payload);
+                        consumed = header_at + 2;
+                    }
+                    scan = Scan::Idle;
+                }
+                Chunk::Body(n) => {
+                    let body = header_at + 2..header_at + 2 + n;
+                    if body.end > pending.len() {
+                        break None;
+                    }
+                    scan = match scan {
+                        Scan::Idle => Scan::Partial {
+                            payload_len: n,
+                            bodies: vec![body],
+                        },
+                        Scan::Partial {
+                            mut bodies,
+                            payload_len,
+                        } => {
+                            bodies.push(body);
+                            Scan::Partial {
+                                payload_len: payload_len + n,
+                                bodies,
+                            }
+                        }
+                    };
+                }
+            }
+        };
+        if let Scan::Partial { bodies, .. } = &mut scan {
+            for body in bodies {
+                body.start -= consumed;
+                body.end -= consumed;
+            }
+        }
+        *self = scan;
+        pending.drain(..consumed);
+        match cap_error {
+            Some(e) => Err(e),
+            None => Ok(framed),
+        }
+    }
 }
 
 impl Framer {
@@ -184,70 +280,8 @@ impl Framer {
     /// head stays at that header, so a caller that tries again reports it
     /// again instead of mis-framing.
     fn frame_complete(&mut self) -> std::io::Result<Framed> {
-        let mut framed = Framed {
-            messages: Vec::new(),
-            saw_noop: false,
-        };
-        // Bytes at the front of `pending` already framed or skipped.
-        let mut consumed = 0;
-        // The head message's carried scan state, rebased on the drain
-        // below: `at` and `bodies` are indices into `pending`.
-        let mut at = self.scan.at;
-        let mut payload_len = self.scan.payload_len;
-        let mut bodies = std::mem::take(&mut self.scan.bodies);
-        let cap_error = loop {
-            let Some(header) = self.pending.get(at..at + 2) else {
-                break None;
-            };
-            let size = u16::from_be_bytes([header[0], header[1]]);
-            let ruled = match chunk(size, payload_len) {
-                Ok(ruled) => ruled,
-                Err(e) => break Some(e),
-            };
-            match ruled {
-                Chunk::Noop => {
-                    framed.saw_noop = true;
-                    consumed = at + 2;
-                    at = consumed;
-                    payload_len = 0;
-                    bodies.clear();
-                }
-                Chunk::End => {
-                    let mut payload = Vec::with_capacity(payload_len);
-                    for body in &bodies {
-                        payload.extend_from_slice(&self.pending[body.clone()]);
-                    }
-                    framed.messages.push(payload);
-                    consumed = at + 2;
-                    at = consumed;
-                    payload_len = 0;
-                    bodies.clear();
-                }
-                Chunk::Body(n) => {
-                    let body = at + 2..at + 2 + n;
-                    if body.end > self.pending.len() {
-                        break None;
-                    }
-                    at = body.end;
-                    payload_len += n;
-                    bodies.push(body);
-                }
-            }
-        };
-        // Keep the head message's scan state for the next call, rebased by
-        // the bytes about to be drained.
-        for body in &mut bodies {
-            body.start -= consumed;
-            body.end -= consumed;
-        }
-        self.scan.at = at - consumed;
-        self.scan.payload_len = payload_len;
-        self.scan.bodies = bodies;
-        self.pending.drain(..consumed);
-        match cap_error {
-            Some(e) => Err(e),
-            None => Ok(framed),
-        }
+        self.scan
+            .frame_pending_with_cap(&mut self.pending, MAX_MESSAGE_BYTES)
     }
 }
 

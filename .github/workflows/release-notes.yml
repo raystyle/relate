@@ -1,18 +1,21 @@
 name: Release notes
 
 # Generates richer release notes with OpenCode after a Relate release, then
-# publishes them. The agent writes two artifacts under target/release-notes/:
-# notes.md (markdown for the GitHub release body) and slack-payload.json
-# (Block Kit JSON for the Slack webhook). This workflow validates them, prints
-# them, optionally posts to Slack, and prepends the notes to the GitHub release.
+# publishes them. A trusted step first harvests the tag range's merged
+# pull requests into target/release-notes/corpus.md (ADR-0618); the agent
+# then writes two artifacts under target/release-notes/: notes.md
+# (markdown for the GitHub release body) and slack-payload.json (Block Kit
+# JSON for the Slack webhook). This workflow validates them, prints them,
+# optionally posts to Slack, and prepends the notes to the GitHub release.
 #
 # Trigger:
 #   - `workflow_call` — chained from release.yml's `release-notes` job, which
 #     runs after Create Release has published the GitHub release and its
 #     assets. Called runs always publish (`publish: true`) and never post to
 #     Slack inline (`slack: false`, ADR-0465): the payload is uploaded as the
-#     release-notes-slack-payload artifact for the release run's final
-#     slack-announce job. The chaining is explicit because release.yml
+#     versioned `release-notes-slack-payload-v<version>` artifact for the
+#     standalone `slack-announce.yml` workflow. The chaining is explicit
+#     because release.yml
 #     publishes via softprops/action-gh-release
 #     with the default GITHUB_TOKEN, and GitHub suppresses downstream workflow
 #     runs for GITHUB_TOKEN-triggered events — a `release: [published]`
@@ -35,11 +38,14 @@ name: Release notes
 #   post needs `publish=true` AND `slack=true`: the `workflow_call` chain
 #   from release.yml passes `publish: true, slack: false` (ADR-0465) — it
 #   posts nothing inline, uploading slack-payload.json as the
-#   release-notes-slack-payload artifact for the release run's final
-#   slack-announce job — while a `publish=true` dispatch posts inline unless
+#   `release-notes-slack-payload-v<version>` artifact for `slack-announce.yml`
+#   — while a `publish=true` dispatch posts inline unless
 #   the operator sets `slack: false`.
 #
-# Contract: ADR-0124. Runner install is pinned in
+# Contract: ADR-0124, amended by ADR-0618 (the harvested corpus input,
+# the fixed area groups in the prompt, the pinned strong model with the
+# RELEASE_NOTES_MODEL override, and CI's changelog-placement guard).
+# Runner install is pinned in
 # .github/scripts/install-opencode.sh (the ADR-0258 tarball-plus-sha256
 # pattern) — the single source of truth shared with the review workflows.
 
@@ -60,6 +66,25 @@ on:
         required: false
         type: boolean
         default: true
+    # Both named secrets are declared here and passed explicitly by
+    # release.yml's release-notes job: a called workflow sees only the
+    # secrets its caller passes, never the ambient repository secrets —
+    # the least-privilege shape opencode-review-reusable.yml set. A
+    # manual dispatch reads them from the repository directly.
+    secrets:
+      FIREWORKS_API_KEY:
+        description: "Authenticates the `opencode run` generation step; required — the run fails fast before generation if it is unset"
+        required: true
+      SLACK_WEBHOOK_URL:
+        description: "Webhook for the inline Slack post; optional — unset is a logged skip, never a failure (LABS-133)"
+        required: false
+      # Declared explicitly instead of `secrets: inherit`: a called
+      # workflow sees only these knobs, never every repo secret (least
+      # privilege — the same shape opencode-review-reusable.yml set for
+      # its model overrides).
+      RELEASE_NOTES_MODEL:
+        description: "Model override for the generation run (ADR-0618); empty = repo variable, then the built-in default"
+        required: false
   workflow_dispatch:
     inputs:
       version:
@@ -88,10 +113,10 @@ permissions:
 # would duplicate the Slack post and lose one run's body update.
 # Both paths carry the version as bare semver (`0.8.0`) via the `version`
 # input, so the group key normalizes to the `v`-prefixed tag shape through
-# format('v{0}', ...). The release run's final `slack-announce` job (ADR-0465)
-# carries the same group string: every run or job that can POST the
+# format('v{0}', ...). The standalone `slack-announce.yml` workflow
+# carries the same group string: every run that can POST the
 # non-idempotent payload — an inline-posting release-notes run or the
-# deferred announce job — serializes in this one group.
+# deferred announce workflow — serializes in this one group.
 concurrency:
   group: release-notes-${{ format('v{0}', inputs.version) }}
   cancel-in-progress: false
@@ -112,7 +137,13 @@ jobs:
           # replaying validly-signed metadata could otherwise make the
           # upgrade a silent no-op behind a green check. A fixed runner
           # image satisfies this too, so it never false-fails the lane.
-          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
             echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
             exit 1
           fi
@@ -146,8 +177,8 @@ jobs:
           # publishing standalone run keeps ADR-0124's behavior. The
           # workflow_call chain from release.yml passes `slack: false`
           # (ADR-0465): the generate run posts nothing inline — it uploads
-          # the payload as an artifact and the release pipeline's final
-          # slack-announce job posts it after the whole pipeline is green.
+          # the payload as a versioned artifact and `slack-announce.yml`
+          # posts it after `relate-web` deploys `releases.json`.
           SLACK="${INPUT_SLACK:-true}"
           echo "SLACK=${SLACK}" >> "$GITHUB_ENV"
           echo "[release-notes] SLACK=${SLACK}"
@@ -159,7 +190,7 @@ jobs:
           echo "[release-notes] RELEASE_TAG=v${INPUT_VERSION} RELEASE_VERSION=${INPUT_VERSION}"
 
       - name: Checkout main
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           fetch-depth: 0
@@ -180,9 +211,30 @@ jobs:
           # alive when there is no prior tag (very first release) — PREV_TAG is
           # then exported as an empty string and the prompt falls back to a
           # bounded `git log` range.
-          PREV_TAG=$(git describe --tags --abbrev=0 "${RELEASE_TAG}^" 2>/dev/null || true)
+          PREV_TAG=$(git describe --tags --match "v[0-9]*" --abbrev=0 "${RELEASE_TAG}^" 2>/dev/null || true)
           echo "PREV_TAG=${PREV_TAG}" >> "$GITHUB_ENV"
           echo "[release-notes] PREV_TAG=${PREV_TAG:-<none>}"
+
+      - name: Harvest the usage corpus
+        # ADR-0618 §1, as amended: the released changelog section —
+        # reviewed at pull-request time, frozen at merge — is the
+        # complete what-changed source. This trusted step harvests ONLY
+        # each merged pull request's Example usage section (number,
+        # subject, quoted example; zero-render markup stripped) into
+        # target/release-notes/corpus.md BEFORE the agent runs — quoted
+        # runnable material for highlights. The sandboxed agent cannot
+        # reach gh or the range itself, so the workflow harvests and the
+        # agent reads; the untrusted text that remains enters exactly
+        # where ADR-0125 amendment 3 already confines it, the agent's
+        # own output directory, and the output guard judges what
+        # survives. The script fails closed when gh fails while the
+        # range carries pull requests.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          .github/scripts/release-notes-corpus.sh \
+            "${PREV_TAG}" "${RELEASE_TAG}" target/release-notes/corpus.md
+          echo "[release-notes] usage corpus: $(wc -l < target/release-notes/corpus.md) lines"
 
       - name: Verify Fireworks API key
         env:
@@ -202,10 +254,17 @@ jobs:
       - name: Generate release notes
         env:
           FIREWORKS_API_KEY: ${{ secrets.FIREWORKS_API_KEY }}
+          # ADR-0618 §3: release notes are judgment-heavy, public-facing
+          # prose — a strong pinned model, not the review lanes' cheap
+          # checklist tier. RELEASE_NOTES_MODEL (secret or variable)
+          # overrides the pin, the same shape the review workflows use
+          # for their model pins.
+          RELEASE_NOTES_MODEL: ${{ secrets.RELEASE_NOTES_MODEL || vars.RELEASE_NOTES_MODEL || 'fireworks-ai/accounts/fireworks/models/glm-5p3' }}
           # Deny-by-default tool permissions for the agent (ADR-0125
           # amendment 3). OPENCODE_CONFIG is opencode's documented
           # custom-config-path mechanism; the committed file allowlists only
-          # the Bash commands the prompt needs and denies webfetch/websearch.
+          # the agent's one shell lens (the validating read wrapper,
+          # release-notes-read.sh) and jq, and denies webfetch/websearch.
           # No repo-root opencode.json exists, so nothing overrides this file.
           # OPENCODE_CONFIG must be absolute (or paired with --standalone):
           # opencode v2's managed background service chdirs to $HOME before
@@ -215,8 +274,9 @@ jobs:
           OPENCODE_CONFIG: ${{ github.workspace }}/.github/opencode-release-notes.json
           # RELEASE_TAG, RELEASE_VERSION and PREV_TAG are exported to
           # $GITHUB_ENV by earlier steps, so they are already in this step's
-          # environment. The prompt selects its source (CHANGELOG.md first, git
-          # log fallback) and writes
+          # environment. The prompt reads the changelog section (primary),
+          # the harvested corpus (completeness, ADR-0618) and the tag's
+          # grounding files, and writes
           # target/release-notes/{notes.md,slack-payload.json}.
         run: |
           # Fail closed BEFORE generation if the permission config is missing:
@@ -226,14 +286,19 @@ jobs:
             echo "ERROR: opencode permission config '${OPENCODE_CONFIG}' is missing or empty — refusing to run the agent without deny-by-default permissions" >&2
             exit 1
           fi
+          if [ ! -s target/release-notes/corpus.md ]; then
+            echo "ERROR: target/release-notes/corpus.md is missing or empty — the harvest step must run before generation (ADR-0618)" >&2
+            exit 1
+          fi
           mkdir -p target/release-notes
           # Feed the versioned prompt file as the run message. The agent has the
-          # Bash/Read/Write tools and the env above, so it can read CHANGELOG.md
-          # and the git log and write the two artifacts under target/release-notes/.
+          # Bash/Read/Write tools and the env above, so it can read the
+          # changelog, the corpus and the grounding files, and write the two
+          # artifacts under target/release-notes/.
           # --standalone spawns the server with the startup cwd (no chdir to
           # $HOME, no cross-invocation managed-service reuse), so the absolute
           # OPENCODE_CONFIG above is always honored.
-          opencode run --standalone --model fireworks-ai/accounts/fireworks/routers/kimi-latest \
+          opencode run --standalone --model "${RELEASE_NOTES_MODEL}" \
             "$(cat .github/prompts/release-notes.md)"
 
       - name: Validate artifacts
@@ -252,12 +317,11 @@ jobs:
           fi
           # Hard-fail when this run is the announce leg's producer
           # (ADR-0465): PUBLISH=true with slack=false uploads the payload
-          # for the release run's final slack-announce job, whose POST is
-          # the pipeline's last step — a missing or empty payload would
-          # surface only there, after the whole tail went green, with no
-          # regenerate step behind it. Existence only: the JSON-shape
+          # for `slack-announce.yml`, whose POST runs after `relate-web`
+          # deploys — a missing or empty payload would surface only there,
+          # with no regenerate step behind it. Existence only: the JSON-shape
           # validation stays in release-notes-slack.sh, which the announce
-          # job runs — not duplicated here. Every other path keeps the
+          # workflow runs — not duplicated here. Every other path keeps the
           # tolerant handling: a dry run (publish=false) only prints, and a
           # manual inline post (publish=true, slack=true) is fail-closed by
           # the script's own active-leg check.
@@ -266,30 +330,49 @@ jobs:
             echo "ERROR: target/release-notes/slack-payload.json is missing or empty" >&2
             exit 1
           fi
-          # Fail closed if the agent output leaked the API key into the notes
-          # (prompt-injection exfiltration guard): notes.md is auto-published
-          # to the public release body. Fixed-string grep against the env
-          # var — the secret value itself is never echoed.
-          if [ -n "${FIREWORKS_API_KEY}" ] && grep -qF "${FIREWORKS_API_KEY}" target/release-notes/notes.md; then
-            echo "::error::target/release-notes/notes.md contains the FIREWORKS_API_KEY value — refusing to publish" >&2
-            exit 1
-          fi
           # Fail closed if the agent output leaked the API key into the
-          # Slack payload too. The payload leaves the runner as the
-          # release-notes-slack-payload artifact on every non-inline path
-          # — the chained producer leg (publish=true, slack=false) and any
-          # slack=false manual run upload it, and the release pipeline's
-          # final slack-announce job POSTs it off-runner — so the scan must
-          # fail the run before the upload step, not only at POST time
-          # (the script's active-leg scan). Same idiom as the notes.md scan
-          # above: fixed-string grep against the env var — the secret value
-          # itself is never echoed. The -s guard keeps non-producer paths
-          # tolerant of a missing payload (dry run, inline post).
-          if [ -n "${FIREWORKS_API_KEY}" ] && [ -s target/release-notes/slack-payload.json ] \
-            && grep -qF "${FIREWORKS_API_KEY}" target/release-notes/slack-payload.json; then
-            echo "::error::target/release-notes/slack-payload.json contains the FIREWORKS_API_KEY value — refusing to upload" >&2
-            exit 1
+          # notes (prompt-injection exfiltration guard): notes.md is
+          # auto-published to the public release body. The scan matches
+          # the raw value AND its base64 and hex encodings - a model can
+          # encode in its head what it cannot pipe through a command.
+          # Fixed-string greps against the env var - no probe value is
+          # ever echoed.
+          if [ -n "${FIREWORKS_API_KEY}" ]; then
+            KEY_B64="$(printf '%s' "${FIREWORKS_API_KEY}" | base64)"
+            KEY_HEX="$(printf '%s' "${FIREWORKS_API_KEY}" | od -An -tx1 | tr -d ' \n')"
+            for probe in "${FIREWORKS_API_KEY}" "${KEY_B64}"; do
+              if grep -qF "${probe}" target/release-notes/notes.md; then
+                echo "::error::target/release-notes/notes.md contains the FIREWORKS_API_KEY value (raw or encoded) - refusing to publish" >&2
+                exit 1
+              fi
+              if [ -s target/release-notes/slack-payload.json ] \
+                && grep -qF "${probe}" target/release-notes/slack-payload.json; then
+                echo "::error::target/release-notes/slack-payload.json contains the FIREWORKS_API_KEY value (raw or encoded) - refusing to upload" >&2
+                exit 1
+              fi
+            done
+            if grep -qiF "${KEY_HEX}" target/release-notes/notes.md \
+              || { [ -s target/release-notes/slack-payload.json ] \
+                && grep -qiF "${KEY_HEX}" target/release-notes/slack-payload.json; }; then
+              echo "::error::an artifact contains the FIREWORKS_API_KEY value in hex - refusing to publish" >&2
+              exit 1
+            fi
           fi
+          # The output-boundary guard (ADR-0618 §1): the artifacts are the
+          # one place untrusted pull-request prose can reach a public
+          # surface without a human reading it. The sandbox bounds what the
+          # agent can do and the scans above bound the API key; this bounds
+          # the CONTENT. Design (scripts/release_notes_validate.py):
+          # presence-refusal plus real parsers — urllib.parse judges every
+          # literal URL (userinfo, ports and off-allowlist hosts refused;
+          # code fences included, a fenced command is a copy-paste target),
+          # encodable markup outside code fences is refused outright rather
+          # than decoded, the payload is decoded by a JSON parser and judged
+          # the same way, and internal reference ids never reach the page.
+          # Unit-tested in scripts/tests/test_release_notes_validate.py.
+          python3 scripts/release_notes_validate.py \
+            --notes target/release-notes/notes.md \
+            --payload target/release-notes/slack-payload.json
           echo "[release-notes] generated notes: $(wc -c < target/release-notes/notes.md) bytes"
 
       - name: Print generated release notes
@@ -322,8 +405,8 @@ jobs:
       - name: Post to Slack
         # Inline post only on a run that both publishes and posts inline: the
         # workflow_call chain from release.yml passes `slack: false` (the
-        # release pipeline's final slack-announce job posts the uploaded
-        # artifact after the whole pipeline is green, ADR-0465), and a dry run
+        # standalone slack-announce.yml workflow posts the uploaded versioned
+        # artifact after relate-web deploys), and a dry run
         # (publish=false) never posts. The script's own PUBLISH check below
         # stays as the second gate on the same decision.
         if: env.PUBLISH == 'true' && env.SLACK == 'true'
@@ -349,17 +432,17 @@ jobs:
           gh release edit "${RELEASE_TAG}" --notes-file /tmp/release-body.md
           echo "[release-notes] GitHub release ${RELEASE_TAG} updated"
 
-      - name: Upload Slack payload for the announce job
+      - name: Upload Slack payload for the announce workflow
         # The exact complement of the inline post above: a run that does not
-        # post inline hands the payload to the release pipeline's final
-        # slack-announce job (ADR-0465) as a workflow artifact. The chained
+        # post inline hands the payload to the standalone slack-announce.yml
+        # workflow as a versioned workflow artifact. The chained
         # release.yml call (publish=true, slack=false) always lands here, and
         # so does every dry run — whose payload is then inspectable from the
         # run page without re-running the agent. upload-artifact's default
         # if-no-files-found (warn) keeps a dry run without a payload green,
         # the graceful skip of ADR-0125 amendment 2.
         if: env.PUBLISH != 'true' || env.SLACK != 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-notes-slack-payload
+          name: release-notes-slack-payload-v${{ env.RELEASE_VERSION }}
           path: target/release-notes/slack-payload.json

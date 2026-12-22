@@ -4,9 +4,7 @@
 
 use relate_core::Value;
 
-use super::super::kernels::{take_kernel_engagements, with_kernels_disabled};
-use super::super::test_support::{error_of, try_exec_cypher};
-use super::{differential, families};
+use super::{differential, error_differential, families, ExpectedEngagement};
 
 /// Existence: the boolean-count fold's `count(DISTINCT var.key) > 0` —
 /// the early-exit road to both kernels.
@@ -17,7 +15,7 @@ fn existence_matches_the_probe() {
         &g,
         "MATCH (h:Hub)-[:A]->(t:Tag), (h)-[:B]->(u:Tag) WHERE t.name = 'x' \
          RETURN count(DISTINCT h.k) > 0 AS has_pair",
-        true,
+        ExpectedEngagement::Declined,
     );
     assert_eq!(has_pair.rows, vec![vec![Value::Bool(true)]]);
 
@@ -26,22 +24,22 @@ fn existence_matches_the_probe() {
         &g,
         "MATCH (h:Hub)-[:A]->(t:Tag), (h)-[:B]->(u:Tag) WHERE t.name = 'zz' \
          RETURN count(DISTINCT h.k) > 0 AS has_pair",
-        true,
+        ExpectedEngagement::Declined,
     );
     assert_eq!(no_pair.rows, vec![vec![Value::Bool(false)]]);
 
-    // The shared-terminal cycle and the chain family's existence.
+    // The shared-terminal cycle declines kernel compilation (handled by hash join/probe).
     differential(
         &g,
         "MATCH (h:Hub)-[:C]->(m:Mid)-[:D]->(t:Tag), (h)-[:A]->(t) \
          RETURN count(DISTINCT h.k) > 0 AS has_cycle",
-        true,
+        ExpectedEngagement::Declined,
     );
     differential(
         &g,
         "MATCH (a:Alpha)-[:R]->(b:Beta)-[:S]->(g:Gamma) WHERE g.name = 'two' \
          RETURN count(DISTINCT a.k) > 0 AS has_a",
-        true,
+        ExpectedEngagement::Engaged,
     );
 }
 
@@ -54,7 +52,7 @@ fn null_predicates_keep_three_valued_logic() {
         &g,
         "MATCH (a:Alpha)-[:R]->(b:Beta)-[:S]->(g:Gamma) WHERE a.s IS NULL \
          RETURN a.k AS ak LIMIT 99",
-        true,
+        ExpectedEngagement::Engaged,
     );
     // a2 carries no `s`.
     assert_eq!(is_null.rows, vec![vec![Value::Int(2)]]);
@@ -62,14 +60,14 @@ fn null_predicates_keep_three_valued_logic() {
         &g,
         "MATCH (a:Alpha)-[:R]->(b:Beta)-[:S]->(g:Gamma) WHERE a.s IS NOT NULL \
          RETURN a.k AS ak LIMIT 99",
-        true,
+        ExpectedEngagement::Engaged,
     );
     assert_eq!(not_null.rows.len(), 4);
     let null_bound = differential(
         &g,
         "MATCH (a:Alpha)-[:R]->(b:Beta)-[:S]->(g:Gamma) WHERE a.k > null \
          RETURN a.k AS ak LIMIT 99",
-        true,
+        ExpectedEngagement::Engaged,
     );
     assert_eq!(null_bound.rows, Vec::<Vec<Value>>::new());
 }
@@ -82,24 +80,13 @@ fn error_parity_on_a_bad_bound_operand() {
     let g = families();
     let cypher = "MATCH (a:Alpha)-[:R]->(b:Beta)-[:S]->(g:Gamma) WHERE g.name =~ '[' \
                   RETURN a.k AS ak LIMIT 99";
-    let kernaled = error_of(try_exec_cypher(&g, cypher));
-    // The engagement take is also the drain: the errored run's count must
-    // not outlive this test — and it pins that the kernel path ran at
-    // all (a gate that stopped engaging this shape would silently turn
-    // both sides into the per-row path and the parity assert vacuous).
-    assert_eq!(
-        take_kernel_engagements(),
-        1,
-        "the kernel path takes {cypher}"
-    );
-    let per_row = with_kernels_disabled(|| error_of(try_exec_cypher(&g, cypher)));
-    assert_eq!(kernaled, per_row);
+    error_differential(&g, cypher);
     // A label the store never populated: no candidate reaches the
     // predicate, so neither path errors.
     differential(
         &g,
         "MATCH (a:Nope)-[:R]->(b:Beta)-[:S]->(g:Gamma) WHERE g.name =~ '[' \
          RETURN a.k AS ak LIMIT 99",
-        true,
+        ExpectedEngagement::Engaged,
     );
 }

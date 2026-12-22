@@ -7,9 +7,6 @@ runs it inside your Node process (through the engine's C ABI): a graph that is
 pure in-memory, a directory, or a single `.rl` file, made durable by a
 fsync'd write-ahead log and Parquet checkpoints.
 
-> An experimental Neo4j Labs project, not part of Neo4j's supported product
-> lineup.
-
 ## Install
 
 ```sh
@@ -18,8 +15,22 @@ npm install @relate/relate
 
 Node 18+. The native library arrives as an optional dependency for your
 platform (`@relate/relate-<os>-<arch>`: macOS arm64/x64, Linux x64/arm64,
-Windows x64); there are no install scripts and no Rust toolchain is needed.
+Windows x64); there are no install scripts in this package or its
+platform packages, and no Rust toolchain is needed.
 Full TypeScript types ship in the package (`index.d.ts`).
+
+**bun, pnpm and deno** block dependency install scripts by default, so
+the install prints a warning about `koffi` (the FFI library this package
+uses): bun says `Blocked 1 postinstall`, pnpm says `Ignored build
+scripts: koffi`, deno says `Ignored build scripts for packages`. The
+warning is harmless — koffi's script only builds it from source on
+platforms without a prebuilt binary, and every platform this package
+ships for has one that koffi loads at require time, no script involved.
+`require("@relate/relate")` and every query behave exactly as under npm.
+Nothing to run, nothing to approve. Only if you must build koffi from
+source (a platform without a prebuilt binary): `bun pm trust koffi`,
+`pnpm approve-builds`, `deno approve-scripts`, `npm rebuild koffi` —
+[details](https://github.com/relatedb/relate/blob/main/docs/api/javascript/spec.md).
 
 ## Quick start
 
@@ -46,7 +57,10 @@ db.checkpoint(); // flush to disk (a no-op for :memory:)
 ```
 
 `query` is synchronous (the engine is in-process); `queryAsync` is its
-Promise-returning twin and runs the call on a worker thread.
+Promise-returning twin and runs the call on a worker thread. `classify` /
+`classifyAsync` (ADR-0773) plan a statement as sent without executing it —
+the resolved `Result` carries `queryType`, `plan` and `notifications` with
+no rows, so an app can gate reads and writes without running them.
 
 ## Persistence
 
@@ -141,18 +155,39 @@ try {
 }
 ```
 
+## Lifecycle
+
+`close()` releases a handle — the C ABI's ownership rule, mirrored from
+the Go and Java clients. `conn.close()` disconnects (an open transaction
+rolls back); `db.close()` releases the store — the one way a file store
+becomes reopenable in this process. Both are idempotent, every method
+but `close()` itself on a closed handle throws `ClosedError`
+(`instanceof`, like Go's `ErrClosed`), and a garbage-collected handle is
+closed by a finalizer: a safety net, not the prompt path.
+
+```js
+const db = Database.open("./friends");
+const conn = db.connect();
+conn.query("CREATE (:Person {name: 'Zoe'})");
+conn.close();   // the write already auto-committed
+db.close();     // store on disk, released for the next open
+```
+
 ## Errors
 
 Every failure throws a `RelateError` carrying the engine's own
 classification — `code` (the Neo4j status code), `gqlStatus`, `stage`
-(`"compile"`, `"runtime"` or `"internal"`) and `retryable` — so a retry loop
-never parses messages:
+(`"compile"`, `"runtime"` or `"internal"`), `retryable` and `kind` (the
+machine binding kind, ADR-0745: `"StorageError"`, `"SyntaxError"`,
+`"WriteConflict"`) — so a retry loop
+never parses messages (the message is the engine's own text for every
+engine error but the engine-internal variant, ADR-0745):
 
 ```js
 try {
   conn.query("RETURN 1/0");
 } catch (e) {
-  console.log(e.code, e.retryable);        // Neo.ClientError.Statement.ArithmeticError false
+  console.log(e.code, e.retryable, e.kind); // Neo.ClientError.Statement.ArithmeticError false TypeError
 }
 await conn.queryAsync("RETURN 1/0").catch((e) => console.log(e.code));
 ```
@@ -166,8 +201,8 @@ poisoned: close it and open a new one.
 `queryAsync` calls on one connection run one at a time (queued for you);
 distinct connections run concurrently. While an async query is in flight, a
 synchronous call on the same connection (`query`, `begin`, `commit`,
-`rollback`, `setNamespace`) throws instead of breaking the connection's
-contract.
+`rollback`, `setNamespace`, `close`) throws `SyncRefusalError` instead of
+breaking the connection's contract.
 
 ## Bigger loads
 
@@ -190,6 +225,15 @@ The package also ships a library skill for AI agents
 (`.agents/skills/relate/SKILL.md`; `npx library-skills`).
 
 ## Development (repo checkout)
+
+`npm ci` works from every repository checkout: the platform
+optionalDependencies resolve as `file:platforms/` links to the
+in-repo platform directories (ADR-0616), so the lockfile is complete
+regardless of what the registry holds. The platform directories are
+manifest-only — no native library — so the loader's fallback order
+(`RELATE_LIB`, then the platform package, then the repository build)
+serves development exactly as before. The published package pins the
+registry packages at the release version, injected at pack time.
 
 ```sh
 cd clients/javascript

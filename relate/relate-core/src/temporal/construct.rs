@@ -9,19 +9,23 @@ use chrono::{
 
 use crate::{bare_type_name, Error, Result, Value};
 
+use super::arith::Ymd;
 use super::clock::now_value;
 use super::clock::{self, ClockKind};
-use super::exact::{exact_number, DurationTiers, ExactNumber};
+use super::constructor_name::base_spelling;
+use super::exact::{exact_number, DurationLanes, ExactNumber};
+use super::field::DurationLane;
+use super::field::NANOS_PER_DAY;
 use super::field_rules::{
-    self, DateForm, EpochField, Fields, Sources, DAY_OF_QUARTER_KEYS, DAY_OF_WEEK_KEYS,
-    EPOCH_MILLIS_KEYS, EPOCH_SECONDS_KEYS, ORDINAL_DAY_KEYS,
+    self, DateForm, EpochField, Fields, Sources, ValidatedMap, DAY_OF_QUARTER_KEYS,
+    DAY_OF_WEEK_KEYS, ORDINAL_DAY_KEYS,
 };
 use super::parse::{parse_iso, parse_pattern};
 use super::zone::{add_offset, apply_timezone, offset_from_map, IanaAt, ResolvedZone};
 use super::{
-    checked_lane, weekday_from_i, DurationField, Temporal, DAYS_PER_WEEK, MONTHS_PER_QUARTER,
-    MONTHS_PER_YEAR, NANOS_PER_MICRO, NANOS_PER_MILLI, NANOS_PER_SECOND, SECONDS_PER_HOUR,
-    SECONDS_PER_MINUTE,
+    civil_from_days, invalid_duration, weekday_from_i, CivilZonedFields, DurationBound,
+    DurationField, Temporal, MONTHS_PER_QUARTER, NANOS_PER_MICRO, NANOS_PER_MILLI,
+    NANOS_PER_SECOND,
 };
 
 /// The integer a temporal component map holds under `k`, or `None` when the
@@ -65,7 +69,7 @@ pub(super) fn map_int_alias(map: &Fields, keys: &[&str]) -> Result<Option<i64>> 
 }
 
 /// `(epoch seconds, subsecond nanos)` named by the epoch field `field` —
-/// the field [`field_rules::validate_epoch`] selected, read through its own
+/// the field [`field_rules::validate_map`] selected, read through its own
 /// key family, so the validator and the reader cannot disagree about which
 /// field names the instant.
 fn epoch_from_map(m: &Fields, field: EpochField) -> Result<(i64, u32)> {
@@ -75,6 +79,56 @@ fn epoch_from_map(m: &Fields, field: EpochField) -> Result<(i64, u32)> {
     let value = map_int_alias(m, field.keys())?
         .ok_or_else(|| Error::argument_error(format!("{} must be an integer", field.name())))?;
     Ok(field.split(value))
+}
+
+/// The far-epoch civil construction for `datetime({epochMillis|epochSeconds:
+/// ...})` (ADR-0683): `Some(Ok(value))` when the named instant is outside
+/// chrono's range and the map carries no component override — the wall
+/// clock is the UTC instant itself, `Z` zone; `Some(Err(..))` when it does
+/// (the civil forms carry no construction vocabulary); `None` when the
+/// instant is in chrono's range, the kind is not zoned, or the epoch field
+/// does not read — the chrono path answers those unchanged.
+fn far_epoch_zoned(kind: ClockKind, m: &Fields, field: EpochField) -> Option<Result<Temporal>> {
+    if kind != ClockKind::DateTime {
+        return None;
+    }
+    let (secs, nanos) = match epoch_from_map(m, field) {
+        Ok(pair) => pair,
+        // A non-integer epoch value: the chrono path raises its own
+        // typed rejection.
+        Err(_) => return None,
+    };
+    if chrono::DateTime::from_timestamp(secs, nanos).is_some() {
+        return None;
+    }
+    if m.iter()
+        .any(|(key, value)| !field_rules::is_epoch_field(key) && !value.is_null())
+    {
+        return Some(Err(Error::argument_error("epoch out of range")));
+    }
+    let total_nanos = i128::from(secs) * NANOS_PER_SECOND + i128::from(nanos);
+    let days = total_nanos.div_euclid(NANOS_PER_DAY);
+    let nanos_of_day = total_nanos.rem_euclid(NANOS_PER_DAY);
+    let (year, month, day) = civil_from_days(days);
+    // The civil family's own documented range (TCK ±999999999): an
+    // instant past it — reachable through `epochSeconds`, whose i64
+    // seconds span ~292 billion years — is the typed out-of-range
+    // rejection, not an unbounded civil value.
+    if !(-999_999_999..=999_999_999).contains(&year) {
+        return Some(Err(Error::argument_error("epoch out of range")));
+    }
+    let time = NaiveTime::from_num_seconds_from_midnight_opt(
+        u32::try_from(nanos_of_day / NANOS_PER_SECOND).ok()?,
+        u32::try_from(nanos_of_day % NANOS_PER_SECOND).ok()?,
+    )?;
+    Some(Ok(Temporal::CivilZoned(Box::new(CivilZonedFields {
+        year,
+        month,
+        day,
+        time,
+        offset: 0,
+        zone: Some("Z".into()),
+    }))))
 }
 
 /// The UTC naive datetime the selected epoch field names. Epoch fields are
@@ -106,95 +160,28 @@ pub(super) fn date_from_week(year: i32, week: u32, dow: Weekday) -> Result<Naive
         .ok_or_else(|| Error::argument_error("invalid week date"))
 }
 
-/// Whether `name` is a temporal constructor spelling [`construct_named`]
-/// builds values from — a clock kind ([`ClockKind::from_name`], which reads
-/// the canonical kind table) or `duration`, the one non-clock constructor.
-/// The one predicate the front-end's dialect gate and literal folding and
-/// the executor's scan-predicate specialization consult, so none can
-/// recognize a name the shared policy would not construct. The alias
-/// spellings (`local_time`, …) canonicalize inside; the clock-access
-/// spellings are not constructors of arguments at all.
-pub fn is_constructor(name: &str) -> bool {
-    let canon = canonical(name);
-    canon == "duration" || ClockKind::from_name(&canon).is_some()
-}
-
-/// The one name canonicalization both readers share: every spelling is
-/// case-folded and mapped to the base constructor it stands for.
-/// [`is_constructor`] recognizes only the base and alias spellings, so every name
-/// comparison goes through here first — [`accepts_pattern`] and
-/// [`construct_named`] cannot disagree on a spelling.
-fn canonical(name: &str) -> String {
-    match name.to_ascii_lowercase().as_str() {
-        "local_time" => "localtime".to_string(),
-        "local_datetime" | "local_date_time" => "localdatetime".to_string(),
-        "zoned_time" => "time".to_string(),
-        "zoned_datetime" | "zoned_date_time" => "datetime".to_string(),
-        other => other.to_string(),
-    }
-}
-
-/// Whether `name` accepts the CIP-228 `(value, pattern)` form — every
-/// constructor does, so this is [`is_constructor`], the one vocabulary
-/// predicate.
-pub fn accepts_pattern(name: &str) -> bool {
-    is_constructor(name)
-}
-
-/// The three shapes a temporal constructor's map argument can take.
-enum MapForm {
-    /// An epoch field (`epochMillis`/`epochSeconds`) names an instant on the
-    /// UTC timeline.
-    Epoch,
-    /// The map's only constructor-relevant entry is a `timezone`: the
-    /// clock-reading form.
-    Clock,
-    /// Component fields — the field constructors' map.
-    Fields,
-}
-
-/// The one map-shape classifier, consulted once per constructor call. Its
-/// positive rules are the readers' own vocabulary — the epoch fields, the
-/// `timezone` selector, and (by exclusion) the component fields — so no
-/// second field list can drift from them. A map carrying an epoch field
-/// alongside `timezone` stays the epoch form; null-valued entries are
-/// ignored, as every field reader ignores them, so a null epoch spelling
-/// neither selects the epoch form nor hides the component fields beside it.
-/// A null `timezone` keeps the clock form so it is rejected as a timezone
-/// rather than read as an absent field.
-fn map_form(m: &Fields) -> MapForm {
-    if field_rules::present_alias(m, EPOCH_MILLIS_KEYS)
-        || field_rules::present_alias(m, EPOCH_SECONDS_KEYS)
-    {
-        return MapForm::Epoch;
-    }
-    if m.contains_key("timezone")
-        && m.iter()
-            .all(|(key, value)| key == "timezone" || value.is_null())
-    {
-        return MapForm::Clock;
-    }
-    MapForm::Fields
-}
-
 /// Whether a constructor argument is the clock-reading map form. The
 /// literal fold consults this: a clock reading samples the clock, so folding
 /// it would bake a lowering-time instant into the plan.
 pub fn samples_clock(arg: &Value) -> bool {
-    matches!(arg, Value::Map(m) if matches!(map_form(m), MapForm::Clock))
+    let Value::Map(m) = arg else {
+        return false;
+    };
+    let defaulted = field_rules::null_components_as_defaults(m);
+    field_rules::is_clock_reading(defaulted.as_ref().unwrap_or(m))
 }
 
-/// The map-argument policy for a clock-capable kind: an epoch field names
-/// an instant, a timezone-only map is the clock reading, every other map is
-/// the component-field map.
+/// The map-argument policy for a clock-capable kind: [`field_rules::validate_map`]
+/// admits the map and names its route — an epoch field names an instant, a
+/// timezone-only map is the clock reading, every other map is the
+/// component-field map.
 fn construct_map(kind: ClockKind, m: &Fields) -> Result<Temporal> {
-    match map_form(m) {
-        MapForm::Epoch => epoch_map(kind, m),
-        MapForm::Clock => clock::clock_from_map(kind, m),
-        MapForm::Fields => {
-            let validated = field_rules::validate(kind, m)?;
-            field_map(kind, m, &validated)
-        }
+    let defaulted = field_rules::null_components_as_defaults(m);
+    let m = defaulted.as_ref().unwrap_or(m);
+    match field_rules::validate_map(kind, m)? {
+        ValidatedMap::Epoch(field) => epoch_map(kind, m, field),
+        ValidatedMap::Clock => clock::clock_from_map(kind, m),
+        ValidatedMap::Fields(validated) => field_map(kind, m, &validated),
     }
 }
 
@@ -206,8 +193,15 @@ fn construct_map(kind: ClockKind, m: &Fields) -> Result<Temporal> {
 /// `datetime({epochSeconds: 0, year: 2020})` is `2020-01-01T00:00Z`, and
 /// `{epochMillis: 0, minute: 5, timezone: '+02:00'}` is
 /// `1970-01-01T02:05+02:00`).
-fn epoch_map(kind: ClockKind, m: &Fields) -> Result<Temporal> {
-    let field = field_rules::validate_epoch(kind, m)?;
+fn epoch_map(kind: ClockKind, m: &Fields, field: EpochField) -> Result<Temporal> {
+    // A far epoch instant is outside chrono's range: the zoned
+    // construction takes the civil representation (ADR-0683's
+    // construction twin), with no component overrides — the civil forms
+    // carry no construction vocabulary, so a map carrying one keeps the
+    // chrono-bound rejection.
+    if let Some(result) = far_epoch_zoned(kind, m, field) {
+        return result;
+    }
     let utc = epoch_utc_dt(m, field)?;
     let resolved = offset_from_map(m, IanaAt::Utc(utc))?;
     // The instant's wall clock in the resolved zone is this map's source
@@ -220,15 +214,15 @@ fn epoch_map(kind: ClockKind, m: &Fields) -> Result<Temporal> {
         .collect();
     component_map.insert(
         "datetime".into(),
-        Value::Temporal(clock::zoned(utc, resolved)),
+        Value::temporal(clock::zoned(utc, resolved)),
     );
-    let validated = field_rules::validate(kind, &component_map)?;
+    let validated = field_rules::validate_fields(kind, &component_map)?;
     field_map(kind, &component_map, &validated)
 }
 
 /// The component-field map constructor for `kind` — the map path for maps
-/// [`map_form`] classified as [`MapForm::Fields`] (and the epoch form, once
-/// its instant is the map's source), after [`field_rules::validate`] admitted
+/// [`field_rules::validate_map`] routed to the component fields (and the epoch
+/// form, once its instant is the map's source), after the field policy admitted
 /// the field set and resolved its form and sources.
 fn field_map(
     kind: ClockKind,
@@ -265,20 +259,24 @@ fn field_map(
 /// The one constructor entry: the clock reading (`None`), the value
 /// construction (`Some`), or the map policy — the five kinds differ only in
 /// the vocabulary the kind supplies.
-fn construct(kind: ClockKind, arg: Option<&Value>) -> Result<Temporal> {
+pub(super) fn construct(kind: ClockKind, arg: Option<&Value>) -> Result<Temporal> {
     match arg {
         None => Ok(now_value(kind)),
         Some(Value::String(value)) => parse_iso(kind.name(), value),
         // A duration is not a temporal source any clock constructor accepts:
-        // Neo4j reports it as an invalid call signature (42001), not as a
+        // Neo4j reports it as the call's own failure — ProcedureCallFailed
+        // under 42001 (probed 2026-11-20 on 2026.10.1), not as a
         // value-conversion failure.
-        Some(Value::Temporal(Temporal::Duration { .. })) => Err(Error::syntax(format!(
+        Some(Value::Temporal(t)) if t.is_duration() => Err(Error::procedure_call(format!(
             "Invalid call signature: {}() does not accept a duration",
             kind.name()
         ))),
         Some(Value::Temporal(value)) => temporal_of(kind, value),
         Some(Value::Map(m)) => construct_map(kind, m),
-        Some(_) => Err(Error::syntax(format!(
+        // Live reports every non-temporal, non-map single argument the same
+        // way (probed 2026-11-20 on 2026.10.1: date(123) and
+        // localdatetime(123) are both 42001).
+        Some(_) => Err(Error::procedure_call(format!(
             "Invalid call signature: {}()",
             kind.name()
         ))),
@@ -296,6 +294,7 @@ fn temporal_of(kind: ClockKind, value: &Temporal) -> Result<Temporal> {
             let time = time_of(value).ok_or_else(|| Error::ty("cannot convert to time"))?;
             let offset = match value {
                 Temporal::Time { offset, .. } | Temporal::DateTime { offset, .. } => *offset,
+                Temporal::CivilZoned(fields) => fields.offset,
                 _ => 0,
             };
             Temporal::Time { time, offset }
@@ -312,7 +311,8 @@ fn temporal_of(kind: ClockKind, value: &Temporal) -> Result<Temporal> {
             _ => return Err(Error::ty("cannot convert to localdatetime")),
         },
         ClockKind::DateTime => match value {
-            Temporal::DateTime { .. } => value.clone(),
+            // A zoned source is kept verbatim, either representation.
+            Temporal::DateTime { .. } | Temporal::CivilZoned(_) => value.clone(),
             Temporal::LocalDateTime(_) | Temporal::CivilDateTime { .. } => {
                 clock::zoned(local_dt_of(value)?, ResolvedZone::utc())
             }
@@ -340,7 +340,7 @@ fn too_many_arguments(name: &str, got: usize) -> Error {
 /// what `date("…")` means. Callers passing zero arguments get the clock
 /// reading (`QueryClockGuard` pins it per statement).
 pub fn construct_named(name: &str, vals: &[Value]) -> Result<Value> {
-    let canon = canonical(name);
+    let canon = base_spelling(name);
     match vals {
         // The clock reading: the base constructor with no argument.
         [] => base_value(&canon, None),
@@ -350,10 +350,17 @@ pub fn construct_named(name: &str, vals: &[Value]) -> Result<Value> {
         [value, pattern] => match (value, pattern) {
             (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
             (Value::String(value), Value::String(pattern)) => {
-                Ok(Value::Temporal(parse_pattern(&canon, value, pattern)?))
+                Ok(Value::temporal(parse_pattern(&canon, value, pattern)?))
             }
             (Value::String(_), _) => Err(Error::invalid_argument_type("temporal pattern")),
-            _ => Err(Error::invalid_argument_type("temporal value")),
+            // Live splits the operand faults by side: a non-string value is
+            // the call's own failure (ProcedureCallFailed under 42001,
+            // probed 2026-11-20 on 2026.10.1), while a non-string pattern
+            // stays the runtime Type mismatch (`InvalidArgumentType`, 22G03)
+            // the row above reports.
+            _ => Err(Error::procedure_call(format!(
+                "Invalid call signature for {name}: the value must be a STRING when a pattern is given"
+            ))),
         },
         // Every other arity is the typed arity rejection, never a silent
         // construction from the first argument.
@@ -365,8 +372,8 @@ pub fn construct_named(name: &str, vals: &[Value]) -> Result<Value> {
 /// [`construct`] entry, `duration` through its own ISO/map constructor.
 fn base_value(canon: &str, arg: Option<&Value>) -> Result<Value> {
     match ClockKind::from_name(canon) {
-        Some(kind) => construct(kind, arg).map(Value::Temporal),
-        None if canon == "duration" => construct_duration(arg).map(Value::Temporal),
+        Some(kind) => construct(kind, arg).map(Value::temporal),
+        None if canon == "duration" => construct_duration(arg).map(Value::temporal),
         None => Err(Error::ty("unknown temporal constructor")),
     }
 }
@@ -383,36 +390,38 @@ pub(super) fn date_of(t: &Temporal) -> Result<NaiveDate> {
     match t {
         Temporal::Date(d) => Ok(*d),
         Temporal::CivilDate { year, month, day } => {
-            // `as i32` would wrap extreme civil years into chrono range;
-            // convert honestly so only representable years can succeed.
-            let year =
-                i32::try_from(*year).map_err(|_| Error::ty("civil date out of chrono range"))?;
-            NaiveDate::from_ymd_opt(year, *month, *day)
-                .ok_or_else(|| Error::ty("civil date out of chrono range"))
+            // `Ymd::to_chrono` narrows honestly (never `as i32`, which
+            // would wrap extreme civil years into chrono range), so only
+            // representable years can succeed.
+            Ymd {
+                year: *year,
+                month: *month,
+                day: *day,
+            }
+            .to_chrono()
+            .ok_or_else(|| Error::ty("civil date out of chrono range"))
         }
         Temporal::LocalDateTime(dt) => Ok(dt.date()),
-        Temporal::CivilDateTime { .. } => Err(field_rules::cannot_get_temporal("date", t)),
+        Temporal::CivilDateTime { .. } | Temporal::CivilZoned(_) => {
+            Err(field_rules::cannot_get_temporal("date", t))
+        }
         Temporal::DateTime { utc, offset, .. } => Ok(add_offset(*utc, *offset)?.date()),
         _ => Err(Error::ty("cannot convert to date")),
     }
 }
 
 /// The date a component map names, reading the fields of the form
-/// [`field_rules::validate`] resolved — so presence is decided once, and a
+/// [`field_rules::validate_fields`] resolved — so presence is decided once, and a
 /// null-valued form field cannot select a form here that the validator
 /// ignored (or vice versa). `source` is the validated `date`/`datetime`
 /// source temporal, supplying every form's defaults.
-fn date_from_map(
-    m: &Fields,
-    form: Option<DateForm>,
-    source: Option<&Temporal>,
-) -> Result<NaiveDate> {
+fn date_from_map(m: &Fields, form: DateForm, source: Option<&Temporal>) -> Result<NaiveDate> {
     let source = source.map(date_of).transpose()?;
     match form {
-        Some(DateForm::Week) => week_from_map(m, source),
-        Some(DateForm::Ordinal) => ordinal_from_map(m, source),
-        Some(DateForm::Quarter) => quarter_from_map(m, source),
-        Some(DateForm::Calendar) | None => calendar_from_map(m, source),
+        DateForm::Week => week_from_map(m, source),
+        DateForm::Ordinal => ordinal_from_map(m, source),
+        DateForm::Quarter => quarter_from_map(m, source),
+        DateForm::Calendar => calendar_from_map(m, source),
     }
 }
 
@@ -514,66 +523,92 @@ pub(super) fn time_from_map_with_base(base: NaiveTime, m: &Fields) -> Result<Nai
         .ok_or_else(|| Error::argument_error("invalid time"))
 }
 
-/// The upper bound (exclusive) each sub-second field accepts in the map
-/// constructors. The finer fields' bounds narrow when a coarser sibling is
-/// present: `millisecond` always stops at 1000, `microsecond` at 1000 when
-/// milliseconds are supplied (else 1_000_000), and `nanosecond` at 1000 when
-/// microseconds are supplied, else 1_000_000 when milliseconds are, else
-/// 1_000_000_000. That is Neo4j's `validNano` rule, and the one place it is
-/// stated.
-fn subsecond_bound(coarser_present: bool, when_coarser: i64, otherwise: i64) -> i64 {
-    if coarser_present {
-        when_coarser
-    } else {
-        otherwise
+/// The subsecond digit groups a temporal map names — the concept behind
+/// the reference engine's `validNano`: a group that is `None` reads as
+/// zero, and the finer groups' bounds narrow when a coarser one is
+/// present ([`SubsecondGroups::sum_nanos`]). The construction policy
+/// ([`nano_with_subsecond_fields`]) and the truncation pre-merge
+/// (`truncate::subsecond_merged`) both speak it, so the two cannot
+/// disagree about a bound or a presence rule.
+#[derive(Clone, Copy)]
+pub(super) struct SubsecondGroups {
+    pub(super) millisecond: Option<i64>,
+    pub(super) microsecond: Option<i64>,
+    pub(super) nanosecond: Option<i64>,
+}
+
+impl SubsecondGroups {
+    /// The groups a component map names — a null-valued entry reads as
+    /// absent, like every field reader.
+    pub(super) fn from_map(m: &Fields) -> Result<Self> {
+        Ok(Self {
+            millisecond: map_int(m, "millisecond")?,
+            microsecond: map_int(m, "microsecond")?,
+            nanosecond: map_int(m, "nanosecond")?,
+        })
+    }
+
+    /// Whether any group is named — the one presence rule: the map
+    /// policy replaces the base's sub-second part exactly when this
+    /// holds, and carries it otherwise.
+    pub(super) fn names_any(self) -> bool {
+        self.millisecond.is_some() || self.microsecond.is_some() || self.nanosecond.is_some()
+    }
+
+    /// Sum the groups into a nanosecond count, each validated against its
+    /// narrowing bound. The upper bound (exclusive) of a group is the
+    /// span of the nearest present coarser group in this group's own
+    /// units — a second's worth when none is present: `millisecond`
+    /// always stops at 1000, `microsecond` at 1000 when milliseconds are
+    /// supplied (else 1_000_000), and `nanosecond` at 1000 when
+    /// microseconds are supplied, else 1_000_000 when milliseconds are,
+    /// else 1_000_000_000 — Neo4j's `validNano` rule, derived once from
+    /// the ordered unit table instead of stated per group. The bounded
+    /// groups sum below a second, so the narrowing to `u32` is exact.
+    pub(super) fn sum_nanos(self) -> Result<u32> {
+        // Coarsest first, each with the nanoseconds one of its units spans.
+        let table = [
+            ("millisecond", self.millisecond, NANOS_PER_MILLI),
+            ("microsecond", self.microsecond, NANOS_PER_MICRO),
+            ("nanosecond", self.nanosecond, 1),
+        ];
+        let mut coarser_span = NANOS_PER_SECOND;
+        let mut total: i128 = 0;
+        for (field, value, unit_nanos) in table {
+            let Some(value) = value else { continue };
+            let bound = i64::try_from(coarser_span / unit_nanos)
+                .expect("a subsecond group bound is at most 10^9");
+            if !(0..bound).contains(&value) {
+                return Err(Error::argument_error(format!(
+                    "specified numeric value out of range: expected {field} in the range 0 to {} but found {value}",
+                    bound - 1
+                )));
+            }
+            total += i128::from(value) * unit_nanos;
+            coarser_span = unit_nanos;
+        }
+        Ok(u32::try_from(total).expect("the bounded subsecond groups sum below a second"))
     }
 }
 
-/// Sum the subsecond map fields (`millisecond`/`microsecond`/`nanosecond`)
-/// into a nanosecond count, validating each field against its own range
-/// ([`subsecond_bound`]). A negative or over-range field is Neo4j's 22N03
-/// numeric-out-of-range error, never a wrapped contribution. The accumulation
-/// stays in i128 because the three i64 fields are user-controlled.
+/// The sub-second part a component map names over `base`: present
+/// subsecond fields name the WHOLE part — the reference engine assigns
+/// all subsecond groups in one step, an absent group reading as zero, so
+/// the map's groups replace the base's sub-second part rather than adding
+/// to it (live Neo4j 2026.11: `datetime({epochMillis: 3, nanosecond: 2})`
+/// is `.000000002` — the epoch instant contributes only its whole seconds
+/// — and `datetime({epochMillis: 3, microsecond: 2})` is `.000002`).
+/// With no subsecond field the base's part carries over unchanged —
+/// chrono's leap-second encoding included (a fraction >= 1e9 on second
+/// 59, which `truncate_time` and its test deliberately preserve); a
+/// `NaiveTime`'s nanosecond is a representable encoding by construction,
+/// so the carried base needs no range check of its own.
 fn nano_with_subsecond_fields(base: u32, m: &Fields) -> Result<u32> {
-    let millisecond = map_int(m, "millisecond")?;
-    let microsecond = map_int(m, "microsecond")?;
-    let nanosecond = map_int(m, "nanosecond")?;
-    let check = |field: &str, value: i64, bound: i64| -> Result<i64> {
-        if (0..bound).contains(&value) {
-            Ok(value)
-        } else {
-            Err(Error::argument_error(format!(
-                "specified numeric value out of range: expected {field} in the range 0 to {} but found {value}",
-                bound - 1
-            )))
-        }
-    };
-    let mut total = i128::from(base);
-    if let Some(ms) = millisecond {
-        total += i128::from(check("millisecond", ms, 1_000)?) * 1_000_000;
+    let groups = SubsecondGroups::from_map(m)?;
+    if !groups.names_any() {
+        return Ok(base);
     }
-    if let Some(us) = microsecond {
-        let bound = subsecond_bound(millisecond.is_some(), 1_000, 1_000_000);
-        total += i128::from(check("microsecond", us, bound)?) * 1_000;
-    }
-    if let Some(ns) = nanosecond {
-        let millis_bound = subsecond_bound(millisecond.is_some(), 1_000_000, 1_000_000_000);
-        let bound = subsecond_bound(microsecond.is_some(), 1_000, millis_bound);
-        total += i128::from(check("nanosecond", ns, bound)?);
-    }
-    let nanos = u32::try_from(total).map_err(|_| Error::argument_error("invalid time"))?;
-    // Chrono encodes a leap second as second 59 with a fraction >= 1e9 (up
-    // to 1_999_999_999) — the encoding `truncate_time` and its test
-    // deliberately preserve. The base can carry that encoding (an embedded
-    // time or an extras map reading an existing value); the user fields
-    // cannot reach 1e9 on their own (each component check bounds them and
-    // the bounds tighten when a coarser field is present), so the full
-    // representable range round-trips and only a genuinely over-range sum
-    // errors.
-    if nanos >= 2_000_000_000 {
-        return Err(Error::argument_error("invalid time"));
-    }
-    Ok(nanos)
+    groups.sum_nanos()
 }
 
 /// The time of day a value reads as, or `None` when it carries none. The
@@ -584,6 +619,7 @@ pub(super) fn time_of(t: &Temporal) -> Option<NaiveTime> {
         Temporal::LocalTime(t) | Temporal::Time { time: t, .. } => Some(*t),
         Temporal::LocalDateTime(dt) => Some(dt.time()),
         Temporal::CivilDateTime { time, .. } => Some(*time),
+        Temporal::CivilZoned(fields) => Some(fields.time),
         Temporal::DateTime { utc, offset, .. } => utc
             .checked_add_signed(ChronoDur::seconds(i64::from(*offset)))
             .map(|local| local.time()),
@@ -630,9 +666,11 @@ pub fn construct_datetime(arg: Option<&Value>) -> Result<Temporal> {
 pub fn construct_duration(arg: Option<&Value>) -> Result<Temporal> {
     match arg {
         Some(Value::String(s)) => parse_iso("duration", s),
-        Some(Value::Temporal(t @ Temporal::Duration { .. })) => Ok(t.clone()),
+        Some(Value::Temporal(t)) if t.is_duration() => Ok((**t).clone()),
         Some(Value::Map(m)) => duration_from_map(m),
-        _ => Err(Error::syntax("Invalid call signature: duration()")),
+        // Live reports the unconstructible argument as the call's own
+        // failure (duration(123) is 42001, probed 2026-11-20 on 2026.10.1).
+        _ => Err(Error::procedure_call("Invalid call signature: duration()")),
     }
 }
 
@@ -656,16 +694,37 @@ fn duration_from_map(m: &Fields) -> Result<Temporal> {
     if values.is_empty() {
         return Err(field_rules::at_least_one_unit());
     }
-    if values.values().all(ExactNumber::is_int) {
-        return integral_duration(&values);
+    // Integer-only maps take the lane arithmetic; the all-integral split is
+    // taken once, here, so the lane sum never re-checks it.
+    let integers: Option<std::collections::BTreeMap<DurationField, i128>> = values
+        .iter()
+        .map(|(field, number)| number.as_int().map(|n| (*field, n)))
+        .collect();
+    if let Some(integers) = integers {
+        return integral_duration(&integers);
     }
-    let mut tiers = DurationTiers::default();
-    for (field, number) in &values {
-        let (accumulator, scale) = field.scaled(&mut tiers);
-        accumulator.add(*number, scale)?;
+    // Any float field sends the whole map through the reference's
+    // `double` lane cascade: every field a `double`, each lane summed in
+    // its unit (`years * 12 + months`, `hours * 3600 + minutes * 60 +
+    // seconds`, …) and folded through `approximate`, whose lane cast
+    // rejects a NaN or out-of-range double naming it.
+    let lane = |lane: DurationLane| {
+        DurationField::lane_fields(lane).fold(0.0, |sum, field| {
+            let value = values.get(&field).map_or(0.0, |number| match number {
+                ExactNumber::Int(i) => *i as f64,
+                ExactNumber::Float(f) => *f,
+            });
+            sum + value * field.lane_and_unit().1 as f64
+        })
+    };
+    DurationLanes {
+        months: lane(DurationLane::Months),
+        days: lane(DurationLane::Days),
+        seconds: lane(DurationLane::Seconds),
+        nanos: lane(DurationLane::SubSecond),
     }
-    let (months, days, nanos) = tiers.finish()?;
-    Temporal::duration_checked(months, days, nanos)
+    .approximate()?
+    .to_temporal(DurationBound::Approximate)
 }
 
 /// Build a duration from integer map fields through Neo4j's lane arithmetic:
@@ -675,42 +734,32 @@ fn duration_from_map(m: &Fields) -> Result<Temporal> {
 /// the one representability seam every producer shares. Sub-second nanos fold
 /// into the seconds lane for that bound; the stored value keeps the exact i128
 /// nanosecond total.
-fn integral_duration(
-    values: &std::collections::BTreeMap<DurationField, ExactNumber>,
-) -> Result<Temporal> {
-    // The all-integral guard makes every present field an Int; an absent
-    // field contributes zero to its lane.
-    let value = |field: DurationField| -> i128 {
-        values
-            .get(&field)
-            .and_then(ExactNumber::as_int)
-            .unwrap_or(0)
+fn integral_duration(values: &std::collections::BTreeMap<DurationField, i128>) -> Result<Temporal> {
+    // Every lane is summed from the one field table
+    // ([`DurationField::lane_and_unit`], walked in cascade order), so a
+    // field added to the vocabulary cannot be dropped from a lane. An absent
+    // field contributes zero. The nanosecond tier splits at whole seconds: its
+    // seconds lane counts in seconds, its sub-second lane in nanoseconds.
+    // The sums are exact; a lane past `long` is the reference's
+    // invalid-duration rejection naming the lane's own fields as the
+    // builder reads them (`years=…, months=…`, `hours=…, minutes=…,
+    // seconds=…`).
+    let lane = |lane: DurationLane| {
+        let fields = || DurationField::lane_fields(lane);
+        let value = |field: DurationField| values.get(&field).copied().unwrap_or(0);
+        let total: i128 = fields()
+            .map(|field| value(field) * field.lane_and_unit().1)
+            .sum();
+        i64::try_from(total).map_err(|_| {
+            let named: Vec<String> = fields()
+                .map(|field| format!("{}={}", field.name(), value(field)))
+                .collect();
+            invalid_duration(named.join(", "))
+        })
     };
-    let months = checked_lane(
-        value(DurationField::Years) * MONTHS_PER_YEAR
-            + value(DurationField::Quarters) * MONTHS_PER_QUARTER
-            + value(DurationField::Months),
-        "duration()",
-    )?;
-    let days = checked_lane(
-        value(DurationField::Weeks) * DAYS_PER_WEEK + value(DurationField::Days),
-        "duration()",
-    )?;
-    let seconds = checked_lane(
-        value(DurationField::Hours) * SECONDS_PER_HOUR
-            + value(DurationField::Minutes) * SECONDS_PER_MINUTE
-            + value(DurationField::Seconds),
-        "duration()",
-    )?;
-    let subsecond = checked_lane(
-        value(DurationField::Millis) * NANOS_PER_MILLI
-            + value(DurationField::Micros) * NANOS_PER_MICRO
-            + value(DurationField::Nanos),
-        "duration()",
-    )?;
-    Temporal::duration_checked_exact(
-        months,
-        days,
-        i128::from(seconds) * NANOS_PER_SECOND + i128::from(subsecond),
-    )
+    let months = lane(DurationLane::Months)?;
+    let days = lane(DurationLane::Days)?;
+    let seconds = lane(DurationLane::Seconds)?;
+    let subsecond = lane(DurationLane::SubSecond)?;
+    Temporal::duration_checked_lanes(months, days, seconds, subsecond, DurationBound::Exact)
 }

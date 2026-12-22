@@ -44,6 +44,8 @@ services:
     # silently degrade a lane).
     image: ${RELATE_IMAGE:-relate-bolt:latest}
     container_name: ${DB_CONTAINER:-relate-jepsen-db}
+    # Shared-box courtesy: a lane never takes more than four CPUs.
+    cpus: 4
     # Args pass through to `relate serve` (the image CMD default is
     # --host 0.0.0.0 --database /data/graph --bolt 7687). The additions:
     #   --auth jepsen:jepsen            preset credentials (deterministic,
@@ -79,6 +81,9 @@ services:
       # harness's setup guard asserts the container really runs them.
       - RELATE_DURABILITY_MODE=${RELATE_DURABILITY_MODE:-full}
       - RELATE_CHECKPOINT_INTERVAL_SECS=${RELATE_CHECKPOINT_INTERVAL_SECS:-300}
+      # The HTTP managed-transaction idle timeout (ADR-0435): the product
+      # default; run-http-tx.sh shortens it for the expiry scenario.
+      - RELATE_TX_IDLE_TIMEOUT_SECS=${RELATE_TX_IDLE_TIMEOUT_SECS:-60}
     volumes:
       - relate-jepsen-data:/data
 
@@ -87,6 +92,7 @@ services:
       context: .
       dockerfile: control.Dockerfile
     container_name: ${RELATE_JEPSEN_CONTROL_CONTAINER:-relate-jepsen-control}
+    cpus: 4
     working_dir: /src/testing/jepsen
     # The repo is bind-mounted (not baked in) so harness edits on the
     # host take effect on the next run with no image rebuild; the m2
@@ -97,6 +103,60 @@ services:
       - relate-jepsen-m2:/root/.m2
     depends_on:
       - db
+
+  # The follower lane's read-only followers (ADR-1008, `--workload follow`):
+  # the same image on the SAME /data volume, tailing the writer's WAL with
+  # `--read-only=live` (no writer lease, so sharing the volume is sound).
+  # Behind the `follow` profile; the harness starts them after the writer
+  # created the store (db.clj), never compose.
+  follower1:
+    image: ${RELATE_IMAGE:-relate-bolt:latest}
+    container_name: ${DB_CONTAINER:-relate-jepsen-db}-f1
+    profiles: ["follow"]
+    cpus: 2
+    command:
+      - --host
+      - 0.0.0.0
+      - --database
+      - /data/graph
+      - --bolt
+      - "7687"
+      - --read-only=live
+      - --auth
+      - jepsen:jepsen
+      - --bolt-identity
+      - Neo4j/5.26.0
+    environment:
+      - DO_NOT_TRACK=1
+    volumes:
+      - relate-jepsen-data:/data
+
+  # The follower lane's read-only followers (ADR-1008, `--workload follow`):
+  # the same image on the SAME /data volume, tailing the writer's WAL with
+  # `--read-only=live` (no writer lease, so sharing the volume is sound).
+  # Behind the `follow` profile; the harness starts them after the writer
+  # created the store (db.clj), never compose.
+  follower2:
+    image: ${RELATE_IMAGE:-relate-bolt:latest}
+    container_name: ${DB_CONTAINER:-relate-jepsen-db}-f2
+    profiles: ["follow"]
+    cpus: 2
+    command:
+      - --host
+      - 0.0.0.0
+      - --database
+      - /data/graph
+      - --bolt
+      - "7687"
+      - --read-only=live
+      - --auth
+      - jepsen:jepsen
+      - --bolt-identity
+      - Neo4j/5.26.0
+    environment:
+      - DO_NOT_TRACK=1
+    volumes:
+      - relate-jepsen-data:/data
 
   # neo4j:5.26.0 community — same 5.26 line the pinned bolt-identity
   # advertises, exact patch so the reference never drifts. Behind the

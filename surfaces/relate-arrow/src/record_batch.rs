@@ -22,7 +22,7 @@
 //! | `LocalDateTime` | `LocalDateTime` | `Timestamp(Nanosecond, None)` |
 //! | `Duration` | `Duration` | `Interval(MonthDayNano)` |
 //! | 2D `Point` / `Geometry` | `Spatial` | `Binary` (WKB) + GeoArrow field metadata |
-//! | `Vector` | `Vector{coord,dim}` | `FixedSizeList<primitive>` (Int8/16/32/64, Float32/64; FLOAT16/BFLOAT16 widen to Float32) |
+//! | `Vector` | `Vector{coord,dim}` | `FixedSizeList<primitive>` (Int8/16/32/64, Float32/64; FLOAT16/BFLOAT16 widen to Float32; the field marker `vector-v1:<KIND>` records the kind) |
 //! | `Node` | `Node` | `Struct{id:Int64, labels:List<Utf8>, properties:Utf8(json)}` |
 //! | `Relationship` | `Relationship` | `Struct{id, type, start_node, end_node, properties}` |
 //! | 3D `Point`, inexact `Int`+`Float`, `List`/`Map`/`Path`, incompatible mix, or out-of-range temporal/duration | `TypedJson` | `Utf8` recursive typed JSON (`relate.encoding=typed-json-v1`) |
@@ -32,30 +32,41 @@
 //! Timestamps and durations outside the native Arrow ranges use this lossless
 //! typed-JSON encoding instead of being truncated or replaced with defaults.
 
+#[cfg(test)]
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::array::ArrayRef;
-use arrow::buffer::NullBuffer;
 use arrow::error::ArrowError;
-use arrow_array::builder::{
-    Float32Builder, Float64Builder, Int16Builder, Int32Builder, Int64Builder, Int8Builder,
-    ListBuilder, StringBuilder,
-};
+#[cfg(test)]
 use arrow_array::types::IntervalMonthDayNano;
+#[cfg(test)]
 use arrow_array::{
-    Array, BooleanArray, Date32Array, FixedSizeListArray, Float64Array, Int64Array,
-    IntervalMonthDayNanoArray, RecordBatch, StringArray, StructArray, Time64NanosecondArray,
-    TimestampNanosecondArray,
+    Array, BooleanArray, Date32Array, Float64Array, Int64Array, IntervalMonthDayNanoArray,
+    StructArray,
 };
-use arrow_schema::{DataType, Field, Fields, Schema};
-use chrono::{FixedOffset, NaiveDate, Timelike};
+use arrow_array::{RecordBatch, StringArray};
+#[cfg(test)]
+use arrow_schema::DataType;
+use arrow_schema::{Field, Schema};
+#[cfg(test)]
+use chrono::{FixedOffset, NaiveDate};
 use indexmap::IndexMap;
-use relate_model::{wire, CypherValue, GeometryValue, VectorCoordKind};
+#[cfg(test)]
+use relate_model::VectorCoordKind;
+use relate_model::{wire, CypherValue};
 
-use crate::geo_encoding::{geometries_to_wkb_array, MAX_GEOMETRY_DEPTH};
-use crate::schema::{self, ColType};
+use crate::geo_encoding::{conflicting_srid_err, validate_spatial_value};
+#[cfg(test)]
+use crate::schema::ColType;
+use crate::schema::{self, PlannedColumn, SpatialSrid};
+#[cfg(test)]
 use crate::typed_json;
+
+mod column;
+mod vector;
+
+use column::build_column;
 
 /// GeoArrow WKB extension name, set on the field of a spatial (`Binary`) column.
 pub const GEOARROW_EXTENSION_NAME: &str = "geoarrow.wkb";
@@ -65,10 +76,17 @@ pub const RELATE_SRID_KEY: &str = "relate.srid";
 pub const RELATE_ENCODING_KEY: &str = "relate.encoding";
 /// Exact version of the recursive typed composite encoding.
 pub const ENCODING_TYPED_JSON_V1: &str = "typed-json-v1";
-/// Field-metadata key identifying graph and vector values.
-pub const RELATE_VALUE_TYPE_KEY: &str = "relate.value_type";
+/// Field-metadata key identifying graph and vector values, and the kinded
+/// vector marker prefix, defined canonically in `relate_model`.
+pub use relate_model::{
+    arrow_vector_value_type as vector_value_type, ARROW_VALUE_TYPE_KEY as RELATE_VALUE_TYPE_KEY,
+    ARROW_VECTOR_VALUE_TYPE_PREFIX as VALUE_TYPE_VECTOR_V1_KIND_PREFIX,
+};
 pub const VALUE_TYPE_NODE_V1: &str = "node-v1";
 pub const VALUE_TYPE_RELATIONSHIP_V1: &str = "relationship-v1";
+/// Legacy unkinded vector marker: decodes with the coordinate kind inferred
+/// from the child dtype (so FLOAT16/BFLOAT16 read back as FLOAT32). Never
+/// emitted; new batches carry [`vector_value_type`].
 pub const VALUE_TYPE_VECTOR_V1: &str = "vector-v1";
 /// Legacy metadata values retained for decoder migration; never emitted.
 pub const ENCODING_JSON: &str = "json";
@@ -77,15 +95,62 @@ pub const ENCODING_TAGGED: &str = "tagged";
 const NANOS_PER_SEC: i64 = 1_000_000_000;
 const MAX_VECTOR_CHILD_ELEMENTS: usize = 16_777_216;
 
-/// A per-column build plan: the inferred kind plus any column-level metadata
-/// (spatial SRID, datetime zone) that must be identical across every chunk.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ColPlan {
     name: String,
-    kind: ColType,
-    /// SRID for a `Spatial` column, checked over every row.
-    srid: Option<i32>,
-    /// Shared fixed-offset timezone for a native `DateTime` column.
-    tz: Option<String>,
+    kind: PlannedColumn,
+}
+
+impl ColPlan {
+    fn new(name: &str, rows: &[IndexMap<String, CypherValue>]) -> Result<Self, ArrowError> {
+        let kind = schema::infer_column(name, rows).try_map_spatial(|srid| match srid {
+            SpatialSrid::Uniform(srid) => Ok(srid),
+            SpatialSrid::Conflicting { first, seen } => {
+                Err(conflicting_srid_err(name, first, seen))
+            }
+        })?;
+        preflight_plan(name, kind, rows)?;
+        Ok(Self {
+            name: name.to_owned(),
+            kind,
+        })
+    }
+}
+
+fn preflight_plan(
+    name: &str,
+    kind: PlannedColumn,
+    rows: &[IndexMap<String, CypherValue>],
+) -> Result<(), ArrowError> {
+    match kind {
+        PlannedColumn::Spatial(srid) => check_spatial_column(name, rows, srid),
+        PlannedColumn::Vector { dim, .. } => check_vector_child_budget(name, dim, rows.len()),
+        PlannedColumn::Null
+        | PlannedColumn::Bool
+        | PlannedColumn::ExactInt
+        | PlannedColumn::InexactInt
+        | PlannedColumn::Float
+        | PlannedColumn::Str
+        | PlannedColumn::Date
+        | PlannedColumn::Time
+        | PlannedColumn::DateTime(_)
+        | PlannedColumn::LocalDateTime
+        | PlannedColumn::Duration
+        | PlannedColumn::Node
+        | PlannedColumn::Relationship
+        | PlannedColumn::TypedJson => Ok(()),
+    }
+}
+
+fn check_spatial_column(
+    name: &str,
+    rows: &[IndexMap<String, CypherValue>],
+    srid: i32,
+) -> Result<(), ArrowError> {
+    for (row_index, row) in rows.iter().enumerate() {
+        validate_spatial_value(row.get(name), srid, name, row_index)?;
+    }
+    Ok(())
 }
 
 fn plan_columns(
@@ -94,39 +159,10 @@ fn plan_columns(
 ) -> Result<Vec<ColPlan>, ArrowError> {
     columns
         .iter()
-        .map(|name| {
-            let inferred = schema::infer_column(name, rows);
-            let kind = inferred.kind;
-            let (srid, tz) = match kind {
-                ColType::Spatial => (Some(spatial_srid(name, rows)?), None),
-                ColType::DateTime => {
-                    let offset = inferred.datetime_offset.ok_or_else(|| {
-                        ArrowError::InvalidArgumentError(format!(
-                            "native DateTime column '{name}' has no inferred fixed offset"
-                        ))
-                    })?;
-                    (None, Some(format_offset(&offset)))
-                }
-                _ => (None, None),
-            };
-            // Child slots include masked nulls across the full result even
-            // when emitted in chunks. Coordinates are checked as they are
-            // appended to the direct array (or encoded as typed JSON).
-            if let ColType::Vector { dim, .. } = kind {
-                check_vector_child_budget(name, dim, rows.len())?;
-            }
-            Ok(ColPlan {
-                name: name.clone(),
-                kind,
-                srid,
-                tz,
-            })
-        })
+        .map(|name| ColPlan::new(name, rows))
         .collect()
 }
 
-/// Count parent-null and absent rows: FixedSizeList still needs `dim` masked
-/// child placeholders for each. Use the whole result even when emitting chunks.
 fn check_vector_child_budget(col: &str, dim: usize, rows: usize) -> Result<(), ArrowError> {
     match dim.checked_mul(rows) {
         Some(count) if count <= MAX_VECTOR_CHILD_ELEMENTS => Ok(()),
@@ -135,154 +171,6 @@ fn check_vector_child_budget(col: &str, dim: usize, rows: usize) -> Result<(), A
         ))),
     }
 }
-
-fn spatial_srid(col: &str, rows: &[IndexMap<String, CypherValue>]) -> Result<i32, ArrowError> {
-    let mut first = None;
-    for (row_index, row) in rows.iter().enumerate() {
-        let (srid, geometry) = match row.get(col) {
-            Some(CypherValue::Point(p)) => {
-                check_finite_coordinate(&[p.x, p.y], col, row_index, "")?;
-                (p.srid, None)
-            }
-            Some(CypherValue::Geometry(g)) => (g.srid(), Some(g)),
-            _ => continue,
-        };
-        let field_srid = *first.get_or_insert(srid);
-        if field_srid != srid {
-            return Err(ArrowError::InvalidArgumentError(format!(
-                "column '{col}' has conflicting spatial SRIDs {field_srid} and {srid}"
-            )));
-        }
-        if let Some(geometry) = geometry {
-            check_spatial_geometry(geometry, field_srid, col, row_index, "", 1)?;
-        }
-    }
-    first.ok_or_else(|| {
-        ArrowError::InvalidArgumentError(format!(
-            "spatial column '{col}' has no non-null Point or Geometry to supply an SRID"
-        ))
-    })
-}
-
-fn check_wkb_member_depth(
-    col: &str,
-    row: usize,
-    path: &str,
-    depth: usize,
-) -> Result<(), ArrowError> {
-    if depth > MAX_GEOMETRY_DEPTH {
-        return Err(ArrowError::InvalidArgumentError(format!(
-            "column '{col}' row {row} geometry member {path} WKB depth {depth} exceeds {MAX_GEOMETRY_DEPTH}"
-        )));
-    }
-    Ok(())
-}
-
-fn check_finite_coordinate(
-    coord: &[f64; 2],
-    col: &str,
-    row: usize,
-    path: &str,
-) -> Result<(), ArrowError> {
-    let location = if path.is_empty() { "$" } else { path };
-    for (axis, value) in [("x", coord[0]), ("y", coord[1])] {
-        if !value.is_finite() {
-            return Err(ArrowError::InvalidArgumentError(format!(
-                "column '{col}' row {row} coordinate {location} {axis} must be finite"
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// WKB carries neither collection members' SRIDs nor unbounded nesting, and
-/// cannot encode non-finite spatial coordinates. Check all three in the
-/// full-result preflight before descending or building any batch.
-fn check_spatial_geometry(
-    geometry: &GeometryValue,
-    field_srid: i32,
-    col: &str,
-    row: usize,
-    path: &str,
-    depth: usize,
-) -> Result<(), ArrowError> {
-    match geometry {
-        GeometryValue::LineString { coordinates, .. } => {
-            for (index, coord) in coordinates.iter().enumerate() {
-                check_finite_coordinate(coord, col, row, &format!("{path}[{index}]"))?;
-            }
-        }
-        GeometryValue::Polygon { rings, .. } => {
-            for (ring_index, ring) in rings.iter().enumerate() {
-                for (index, coord) in ring.iter().enumerate() {
-                    check_finite_coordinate(
-                        coord,
-                        col,
-                        row,
-                        &format!("{path}[{ring_index}][{index}]"),
-                    )?;
-                }
-            }
-        }
-        GeometryValue::GeometryCollection { geometries, srid } => {
-            for (index, child) in geometries.iter().enumerate() {
-                let member_path = format!("{path}[{index}]");
-                check_wkb_member_depth(col, row, &member_path, depth + 1)?;
-                let child_srid = child.srid();
-                if child_srid != *srid || child_srid != field_srid {
-                    return Err(ArrowError::InvalidArgumentError(format!(
-                        "column '{col}' row {row} collection member {member_path} has SRID {child_srid}, conflicting with parent SRID {srid} and field SRID {field_srid}"
-                    )));
-                }
-                check_spatial_geometry(child, field_srid, col, row, &member_path, depth + 1)?;
-            }
-        }
-        // These encode a nested WKB header for each member even though their
-        // GeometryValue representation stores only coordinates.
-        GeometryValue::MultiPoint { points, .. } => {
-            for (index, coord) in points.iter().enumerate() {
-                let member_path = format!("{path}[{index}]");
-                check_wkb_member_depth(col, row, &member_path, depth + 1)?;
-                check_finite_coordinate(coord, col, row, &member_path)?;
-            }
-        }
-        GeometryValue::MultiLineString { lines, .. } => {
-            for (line_index, line) in lines.iter().enumerate() {
-                let member_path = format!("{path}[{line_index}]");
-                check_wkb_member_depth(col, row, &member_path, depth + 1)?;
-                for (index, coord) in line.iter().enumerate() {
-                    check_finite_coordinate(coord, col, row, &format!("{member_path}[{index}]"))?;
-                }
-            }
-        }
-        GeometryValue::MultiPolygon { polygons, .. } => {
-            for (polygon_index, polygon) in polygons.iter().enumerate() {
-                let member_path = format!("{path}[{polygon_index}]");
-                check_wkb_member_depth(col, row, &member_path, depth + 1)?;
-                for (ring_index, ring) in polygon.iter().enumerate() {
-                    for (index, coord) in ring.iter().enumerate() {
-                        check_finite_coordinate(
-                            coord,
-                            col,
-                            row,
-                            &format!("{member_path}[{ring_index}][{index}]"),
-                        )?;
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn format_offset(off: &FixedOffset) -> String {
-    let secs = off.local_minus_utc();
-    let sign = if secs < 0 { '-' } else { '+' };
-    let a = secs.abs();
-    format!("{}{:02}:{:02}", sign, a / 3600, (a % 3600) / 60)
-}
-
-// ---- top-level entry points -------------------------------------------------
 
 /// Convert query result rows to a single Arrow `RecordBatch` with real,
 /// full-column-inferred Arrow types. See the module docs for the schema
@@ -408,498 +296,6 @@ fn build_batch(
         arrays.push(array);
     }
     RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
-}
-
-// ---- per-column array building ---------------------------------------------
-
-/// Build the array for one column and the matching `Field`. The `Field`'s
-/// `DataType` is always derived from the built array so the two can never
-/// disagree (which would make `RecordBatch::try_new` fail).
-fn build_column(
-    plan: &ColPlan,
-    rows: &[IndexMap<String, CypherValue>],
-    row_offset: usize,
-) -> Result<(ArrayRef, Field), ArrowError> {
-    let name = &plan.name;
-    let get = |r: &IndexMap<String, CypherValue>| r.get(name).cloned().unwrap_or(CypherValue::Null);
-
-    Ok(match plan.kind {
-        ColType::Null => {
-            let arr = StringArray::from(vec![None as Option<&str>; rows.len()]);
-            (Arc::new(arr), Field::new(name, DataType::Utf8, true))
-        }
-        ColType::Bool => {
-            let vals: Vec<Option<bool>> = rows
-                .iter()
-                .map(|r| match get(r) {
-                    CypherValue::Bool(b) => Some(b),
-                    _ => None,
-                })
-                .collect();
-            let arr = BooleanArray::from(vals);
-            let dt = arr.data_type().clone();
-            (Arc::new(arr), Field::new(name, dt, true))
-        }
-        ColType::Int => {
-            let vals: Vec<Option<i64>> = rows
-                .iter()
-                .map(|r| match get(r) {
-                    CypherValue::Int(i) => Some(i),
-                    _ => None,
-                })
-                .collect();
-            let arr = Int64Array::from(vals);
-            let dt = arr.data_type().clone();
-            (Arc::new(arr), Field::new(name, dt, true))
-        }
-        ColType::Float => {
-            let vals: Vec<Option<f64>> = rows
-                .iter()
-                .map(|r| match get(r) {
-                    CypherValue::Float(f) => Some(f),
-                    CypherValue::Int(i) => Some(i as f64),
-                    _ => None,
-                })
-                .collect();
-            let arr = Float64Array::from(vals);
-            let dt = arr.data_type().clone();
-            (Arc::new(arr), Field::new(name, dt, true))
-        }
-        ColType::Str => {
-            let vals: Vec<Option<String>> = rows
-                .iter()
-                .map(|r| match get(r) {
-                    CypherValue::Str(s) => Some(s),
-                    _ => None,
-                })
-                .collect();
-            let arr = StringArray::from(vals);
-            let dt = arr.data_type().clone();
-            (Arc::new(arr), Field::new(name, dt, true))
-        }
-        ColType::Date => {
-            let vals: Vec<Option<i32>> = rows
-                .iter()
-                .map(|r| match get(r) {
-                    CypherValue::Date(d) => Some(date_to_epoch_days(d)),
-                    _ => None,
-                })
-                .collect();
-            let arr = Date32Array::from(vals);
-            let dt = arr.data_type().clone();
-            (Arc::new(arr), Field::new(name, dt, true))
-        }
-        ColType::Time => {
-            let vals: Vec<Option<i64>> = rows
-                .iter()
-                .map(|r| match get(r) {
-                    CypherValue::Time(t, None) => Some(time_to_nanos(&t)),
-                    _ => None,
-                })
-                .collect();
-            let arr = Time64NanosecondArray::from(vals);
-            let dt = arr.data_type().clone();
-            (Arc::new(arr), Field::new(name, dt, true))
-        }
-        ColType::DateTime => {
-            let vals: Vec<Option<i64>> = rows
-                .iter()
-                .enumerate()
-                .map(|(row, r)| match get(r) {
-                    CypherValue::DateTime(dt, _) => dt.timestamp_nanos_opt().map(Some).ok_or_else(|| {
-                        ArrowError::InvalidArgumentError(format!(
-                            "column '{name}' row {row}: DateTime is outside Arrow nanosecond timestamp range"
-                        ))
-                    }),
-                    _ => Ok(None),
-                })
-                .collect::<Result<_, _>>()?;
-            let arr = TimestampNanosecondArray::from(vals).with_timezone_opt(plan.tz.clone());
-            let dt = arr.data_type().clone();
-            (Arc::new(arr), Field::new(name, dt, true))
-        }
-        ColType::LocalDateTime => {
-            let vals: Vec<Option<i64>> = rows
-                .iter()
-                .enumerate()
-                .map(|(row, r)| match get(r) {
-                    CypherValue::LocalDateTime(ndt) => ndt.and_utc().timestamp_nanos_opt().map(Some).ok_or_else(|| {
-                        ArrowError::InvalidArgumentError(format!(
-                            "column '{name}' row {row}: LocalDateTime is outside Arrow nanosecond timestamp range"
-                        ))
-                    }),
-                    _ => Ok(None),
-                })
-                .collect::<Result<_, _>>()?;
-            let arr = TimestampNanosecondArray::from(vals);
-            let dt = arr.data_type().clone();
-            (Arc::new(arr), Field::new(name, dt, true))
-        }
-        ColType::Duration => {
-            let vals: Vec<Option<IntervalMonthDayNano>> = rows
-                .iter()
-                .enumerate()
-                .map(|(row, r)| match get(r) {
-                    CypherValue::Duration(d) => {
-                        let months = i32::try_from(d.months).map_err(|_| {
-                            ArrowError::InvalidArgumentError(format!(
-                                "column '{name}' row {row}: duration months {} exceed Arrow i32 range",
-                                d.months
-                            ))
-                        })?;
-                        let days = i32::try_from(d.days).map_err(|_| {
-                            ArrowError::InvalidArgumentError(format!(
-                                "column '{name}' row {row}: duration days {} exceed Arrow i32 range",
-                                d.days
-                            ))
-                        })?;
-                        let nanos = d
-                            .seconds
-                            .checked_mul(NANOS_PER_SEC)
-                            .and_then(|s| s.checked_add(d.nanoseconds))
-                            .ok_or_else(|| {
-                                ArrowError::InvalidArgumentError(format!(
-                                    "column '{name}' row {row}: duration nanoseconds exceed Arrow i64 range"
-                                ))
-                            })?;
-                        Ok(Some(IntervalMonthDayNano::new(months, days, nanos)))
-                    }
-                    _ => Ok(None),
-                })
-                .collect::<Result<_, ArrowError>>()?;
-            let arr = IntervalMonthDayNanoArray::from_iter(vals);
-            let dt = arr.data_type().clone();
-            (Arc::new(arr), Field::new(name, dt, true))
-        }
-        ColType::Spatial => {
-            let srid = plan.srid.ok_or_else(|| {
-                ArrowError::InvalidArgumentError(format!(
-                    "spatial column '{name}' is missing its SRID"
-                ))
-            })?;
-            let vals: Vec<CypherValue> = rows.iter().map(get).collect();
-            let arr = geometries_to_wkb_array(&vals); // wires up the WKB encoder
-            let dt = arr.data_type().clone();
-            let mut md = HashMap::new();
-            md.insert(
-                "ARROW:extension:name".to_string(),
-                GEOARROW_EXTENSION_NAME.to_string(),
-            );
-            md.insert(RELATE_SRID_KEY.to_string(), srid.to_string());
-            md.insert(
-                "ARROW:extension:metadata".to_string(),
-                format!("{{\"crs\":\"EPSG:{srid}\"}}"),
-            );
-            (arr, Field::new(name, dt, true).with_metadata(md))
-        }
-        ColType::Vector { coord, dim } => {
-            let vals: Vec<CypherValue> = rows.iter().map(get).collect();
-            let arr = build_vector_array(name, coord, dim, &vals, row_offset)?;
-            let dt = arr.data_type().clone();
-            (
-                arr,
-                marked_field(name, dt, RELATE_VALUE_TYPE_KEY, VALUE_TYPE_VECTOR_V1),
-            )
-        }
-        ColType::Node => {
-            let vals: Vec<CypherValue> = rows.iter().map(get).collect();
-            let arr = build_node_array(&vals, row_offset)
-                .map_err(|e| ArrowError::InvalidArgumentError(format!("column '{name}': {e}")))?;
-            let dt = arr.data_type().clone();
-            (
-                arr,
-                marked_field(name, dt, RELATE_VALUE_TYPE_KEY, VALUE_TYPE_NODE_V1),
-            )
-        }
-        ColType::Relationship => {
-            let vals: Vec<CypherValue> = rows.iter().map(get).collect();
-            let arr = build_relationship_array(&vals, row_offset)
-                .map_err(|e| ArrowError::InvalidArgumentError(format!("column '{name}': {e}")))?;
-            let dt = arr.data_type().clone();
-            (
-                arr,
-                marked_field(name, dt, RELATE_VALUE_TYPE_KEY, VALUE_TYPE_RELATIONSHIP_V1),
-            )
-        }
-        ColType::TypedJson => {
-            let vals: Vec<Option<String>> = rows
-                .iter()
-                .enumerate()
-                .map(|(row, r)| match get(r) {
-                    CypherValue::Null => Ok(None),
-                    v => typed_json::encode(&v).map(Some).map_err(|e| {
-                        ArrowError::InvalidArgumentError(format!(
-                            "column '{name}' row {}: {e}",
-                            row_offset + row
-                        ))
-                    }),
-                })
-                .collect::<Result<_, _>>()?;
-            let arr = StringArray::from(vals);
-            let dt = arr.data_type().clone();
-            (
-                Arc::new(arr),
-                marked_field(name, dt, RELATE_ENCODING_KEY, ENCODING_TYPED_JSON_V1),
-            )
-        }
-    })
-}
-
-fn marked_field(name: &str, dt: DataType, key: &str, value: &str) -> Field {
-    Field::new(name, dt, true).with_metadata(HashMap::from([(key.to_owned(), value.to_owned())]))
-}
-
-fn date_to_epoch_days(d: NaiveDate) -> i32 {
-    let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
-    d.signed_duration_since(epoch).num_days() as i32
-}
-
-fn time_to_nanos(t: &chrono::NaiveTime) -> i64 {
-    t.num_seconds_from_midnight() as i64 * NANOS_PER_SEC + t.nanosecond() as i64
-}
-
-/// Build a `FixedSizeList<primitive>` array for a vector column. Every row is
-/// either a `Vector` of the plan's `coord`/`dim`, or `Null` (padded with `dim`
-/// placeholder zeros in the child and masked at the parent level).
-fn build_vector_array(
-    name: &str,
-    coord: VectorCoordKind,
-    dim: usize,
-    vals: &[CypherValue],
-    row_offset: usize,
-) -> Result<ArrayRef, ArrowError> {
-    let size = i32::try_from(dim).map_err(|_| {
-        ArrowError::InvalidArgumentError(format!(
-            "vector column '{name}' dimension {dim} exceeds i32"
-        ))
-    })?;
-    let mut valid: Vec<bool> = Vec::with_capacity(vals.len());
-
-    macro_rules! build_child {
-        ($builder:expr, $child_dt:expr, $convert:expr, $zero:expr) => {{
-            let mut b = $builder;
-            for (row, v) in vals.iter().enumerate() {
-                match v {
-                    CypherValue::Vector { coord: c, dim: d, values } if *c == coord && *d == dim && values.len() == dim => {
-                        valid.push(true);
-                        for (idx, e) in values.iter().enumerate() {
-                            let converted = ($convert)(e).ok_or_else(|| ArrowError::InvalidArgumentError(
-                                 format!("column '{name}' row {} vector coordinate {idx} has wrong type, is out of range for, or loses precision in {coord:?}", row_offset + row)))?;
-                            b.append_value(converted);
-                        }
-                    }
-                    CypherValue::Null => {
-                        valid.push(false);
-                        for _ in 0..dim {
-                            b.append_value($zero);
-                        }
-                    }
-                    _ => return Err(ArrowError::InvalidArgumentError(format!(
-                        "column '{name}' row {} vector does not match {coord:?} dimension {dim}", row_offset + row
-                    ))),
-                }
-            }
-            Ok::<_, ArrowError>((Arc::new(b.finish()) as ArrayRef, $child_dt))
-        }};
-    }
-
-    let (child, child_dt): (ArrayRef, DataType) = match coord {
-        VectorCoordKind::Int8 => build_child!(
-            Int8Builder::new(),
-            DataType::Int8,
-            |e: &CypherValue| match e {
-                CypherValue::Int(i) => i8::try_from(*i).ok(),
-                _ => None,
-            },
-            0i8
-        ),
-        VectorCoordKind::Int16 => build_child!(
-            Int16Builder::new(),
-            DataType::Int16,
-            |e: &CypherValue| match e {
-                CypherValue::Int(i) => i16::try_from(*i).ok(),
-                _ => None,
-            },
-            0i16
-        ),
-        VectorCoordKind::Int32 => build_child!(
-            Int32Builder::new(),
-            DataType::Int32,
-            |e: &CypherValue| match e {
-                CypherValue::Int(i) => i32::try_from(*i).ok(),
-                _ => None,
-            },
-            0i32
-        ),
-        VectorCoordKind::Int64 => build_child!(
-            Int64Builder::new(),
-            DataType::Int64,
-            |e: &CypherValue| match e {
-                CypherValue::Int(i) => Some(*i),
-                _ => None,
-            },
-            0i64
-        ),
-        VectorCoordKind::Float32 => build_child!(
-            Float32Builder::new(),
-            DataType::Float32,
-            |e: &CypherValue| match e {
-                CypherValue::Float(f) if coord.is_exact(*f) => Some(*f as f32),
-                _ => None,
-            },
-            0f32
-        ),
-        // Every FLOAT16/BFLOAT16 coordinate widens exactly into a binary32,
-        // and Arrow has no narrower floating type.
-        VectorCoordKind::Float16 | VectorCoordKind::BFloat16 => build_child!(
-            Float32Builder::new(),
-            DataType::Float32,
-            |e: &CypherValue| match e {
-                CypherValue::Float(f) if coord.is_exact(*f) => Some(*f as f32),
-                _ => None,
-            },
-            0f32
-        ),
-        VectorCoordKind::Float64 => build_child!(
-            Float64Builder::new(),
-            DataType::Float64,
-            |e: &CypherValue| match e {
-                CypherValue::Float(f) if coord.is_exact(*f) => Some(*f),
-                _ => None,
-            },
-            0f64
-        ),
-    }?;
-
-    let field = Arc::new(Field::new("item", child_dt, false));
-    let nulls = NullBuffer::from(valid);
-    Ok(Arc::new(FixedSizeListArray::try_new(
-        field,
-        size,
-        child,
-        Some(nulls),
-    )?))
-}
-
-/// Build a `Struct{id, labels, properties}` array for a node column.
-fn build_node_array(vals: &[CypherValue], row_offset: usize) -> Result<ArrayRef, ArrowError> {
-    let mut id_b = Int64Builder::new();
-    let mut label_b = ListBuilder::new(StringBuilder::new());
-    let mut prop_b = StringBuilder::new();
-    let mut valid: Vec<bool> = Vec::with_capacity(vals.len());
-
-    for (row, v) in vals.iter().enumerate() {
-        match v {
-            CypherValue::Node {
-                id,
-                labels,
-                properties,
-            } => {
-                valid.push(true);
-                id_b.append_value(*id);
-                for l in labels {
-                    label_b.values().append_value(l);
-                }
-                label_b.append(true);
-                prop_b.append_value(typed_json::encode_props(properties).map_err(|e| {
-                    ArrowError::InvalidArgumentError(format!(
-                        "node row {} properties: {e}",
-                        row_offset + row
-                    ))
-                })?);
-            }
-            _ => {
-                valid.push(false);
-                id_b.append_value(0);
-                label_b.append(false);
-                prop_b.append_null();
-            }
-        }
-    }
-
-    let id_arr = Arc::new(id_b.finish()) as ArrayRef;
-    let label_arr = Arc::new(label_b.finish()) as ArrayRef;
-    let prop_arr = Arc::new(prop_b.finish()) as ArrayRef;
-    let fields = Fields::from(vec![
-        Arc::new(Field::new("id", id_arr.data_type().clone(), false)),
-        Arc::new(Field::new("labels", label_arr.data_type().clone(), true)),
-        Arc::new(Field::new("properties", prop_arr.data_type().clone(), true)),
-    ]);
-    let nulls = NullBuffer::from(valid);
-    Ok(Arc::new(StructArray::new(
-        fields,
-        vec![id_arr, label_arr, prop_arr],
-        Some(nulls),
-    )))
-}
-
-/// Build a `Struct{id, type, start_node, end_node, properties}` array for a
-/// relationship column.
-fn build_relationship_array(
-    vals: &[CypherValue],
-    row_offset: usize,
-) -> Result<ArrayRef, ArrowError> {
-    let mut id_b = Int64Builder::new();
-    let mut type_b = StringBuilder::new();
-    let mut start_b = Int64Builder::new();
-    let mut end_b = Int64Builder::new();
-    let mut prop_b = StringBuilder::new();
-    let mut valid: Vec<bool> = Vec::with_capacity(vals.len());
-
-    for (row, v) in vals.iter().enumerate() {
-        match v {
-            CypherValue::Relationship {
-                id,
-                start_id,
-                end_id,
-                rel_type,
-                properties,
-            } => {
-                valid.push(true);
-                id_b.append_value(*id);
-                type_b.append_value(rel_type);
-                start_b.append_value(*start_id);
-                end_b.append_value(*end_id);
-                prop_b.append_value(typed_json::encode_props(properties).map_err(|e| {
-                    ArrowError::InvalidArgumentError(format!(
-                        "relationship row {} properties: {e}",
-                        row_offset + row
-                    ))
-                })?);
-            }
-            _ => {
-                valid.push(false);
-                id_b.append_value(0);
-                type_b.append_null();
-                start_b.append_value(0);
-                end_b.append_value(0);
-                prop_b.append_null();
-            }
-        }
-    }
-
-    let id_arr = Arc::new(id_b.finish()) as ArrayRef;
-    let type_arr = Arc::new(type_b.finish()) as ArrayRef;
-    let start_arr = Arc::new(start_b.finish()) as ArrayRef;
-    let end_arr = Arc::new(end_b.finish()) as ArrayRef;
-    let prop_arr = Arc::new(prop_b.finish()) as ArrayRef;
-    let fields = Fields::from(vec![
-        Arc::new(Field::new("id", id_arr.data_type().clone(), false)),
-        Arc::new(Field::new("type", type_arr.data_type().clone(), true)),
-        Arc::new(Field::new(
-            "start_node",
-            start_arr.data_type().clone(),
-            false,
-        )),
-        Arc::new(Field::new("end_node", end_arr.data_type().clone(), false)),
-        Arc::new(Field::new("properties", prop_arr.data_type().clone(), true)),
-    ]);
-    let nulls = NullBuffer::from(valid);
-    Ok(Arc::new(StructArray::new(
-        fields,
-        vec![id_arr, type_arr, start_arr, end_arr, prop_arr],
-        Some(nulls),
-    )))
 }
 
 /// Convert a CypherValue to a JSON string for the all-Utf8

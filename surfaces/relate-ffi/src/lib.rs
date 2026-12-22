@@ -1,39 +1,44 @@
 #![deny(unsafe_op_in_unsafe_fn)]
+// ADR-0963: every waiver is a reasoned `#[expect]`; the workspace table
+// adopts this once every crate is converted.
+#![deny(clippy::allow_attributes, clippy::allow_attributes_without_reason)]
 
 //! Relate C FFI — the typed ABI v2 (ADR-0502).
 //!
 //! Provides a C-compatible API for embedding Relate in the JS, Java,
 //! Go and Swift clients via their FFI mechanisms.
 //!
-//! # Error channel (ADR-0502 §2)
+//! # Error channel (ADR-0502 §2, ADR-0745)
 //!
 //! One error shape travels with the call that failed — there is no
 //! thread-local error slot, so the channel is async-safe by construction
 //! (a call run on a worker thread reports its own error). The shape is a
 //! JSON object rendered from the engine's one classification
-//! ([`relate::error_info`]) beside the failure's message:
+//! ([`relate::error_info`]) and binding kind
+//! ([`relate::binding_error_metadata`]) beside the failure's message:
 //!
 //! ```json
 //! {"code":"<Neo4j status code>","gql_status":"<GQLSTATUS>",
 //!  "stage":"compile|runtime|internal","retryable":<bool>,
-//!  "message":"<message>"}
+//!  "kind":"<binding kind>","message":"<message>"}
 //! ```
 //!
-//! `message` is the engine's own text for the caller-facing classes; the
-//! internal class — engine-internal, IO, storage and locked failures, and
-//! caught panics — is genericized to the fixed `internal error` message
-//! (ADR-0260, OPLANE_REQ-00340359): paths and engine internals never ride
-//! the client's shape. The embedding host's stderr is the host's channel,
-//! so the redacted original is only logged when the host opts in with
-//! `RELATE_FFI_LOG=1`.
+//! `message` follows the in-process embedder's policy (ADR-0745): the
+//! engine's own text for every engine error but the engine-internal
+//! variant and caught panics, which keep the fixed `internal error`;
+//! the boundary taxonomy's one canonical statement — including the
+//! recorded wasm divergence — is the [`abi`] module's and
+//! `relate_error::embedded_message`'s doc. The embedding host's stderr
+//! is the host's channel, so the genericized original is logged only
+//! when the host opts in with `RELATE_FFI_LOG=1`.
 //!
 //! Statement failures ride the result (`relate_query_params` returns
 //! `RELATE_OK` with an error result); every other fallible status call
 //! keeps returning `RELATE_ERROR` and fills a trailing
 //! `char **error_json` out-param (NULL opts out), caller-owned and freed
 //! with `relate_free_string`. The channel — the renderers and the
-//! out-param fill — is one module, [`abi`]: the piece `tabular`, `params`,
-//! `result` and `value` are all clients of.
+//! out-param fill — is one module, [`abi`]: the piece `tabular`,
+//! `params`, `result` and `value` are all clients of.
 //!
 //! # Panic safety
 //!
@@ -102,12 +107,20 @@ pub unsafe extern "C" fn relate_free_string(s: *mut c_char) {
 }
 
 #[cfg(test)]
+#[path = "tests/support.rs"]
+mod support;
+
+#[cfg(test)]
 #[path = "tests/error_shape.rs"]
 mod error_shape_tests;
 
 #[cfg(test)]
 #[path = "tests/ffi_api.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/bundle_bytes.rs"]
+mod bundle_bytes_tests;
 
 #[cfg(test)]
 #[path = "tests/tabular.rs"]
@@ -118,8 +131,28 @@ mod tabular_tests;
 mod tabular_namespace_tests;
 
 #[cfg(test)]
+#[path = "tests/tabular_access_mode.rs"]
+mod tabular_access_mode_tests;
+
+#[cfg(test)]
+#[path = "tests/tabular_create_mode.rs"]
+mod tabular_create_mode_tests;
+
+#[cfg(test)]
+#[path = "tests/tabular_timeout.rs"]
+mod tabular_timeout_tests;
+
+#[cfg(test)]
+#[path = "tests/tabular_cancel.rs"]
+mod tabular_cancel_tests;
+
+#[cfg(test)]
 #[path = "tests/tabular_result_metadata.rs"]
 mod tabular_result_metadata_tests;
+
+#[cfg(test)]
+#[path = "tests/tabular_classify.rs"]
+mod tabular_classify_tests;
 
 #[cfg(test)]
 #[path = "tests/tabular_bookmarks.rs"]
@@ -136,3 +169,7 @@ mod params_builder_tests;
 #[cfg(test)]
 #[path = "tests/fuzz_decls.rs"]
 mod fuzz_decls_tests;
+
+#[cfg(test)]
+#[path = "tests/input_caps.rs"]
+mod input_caps_tests;

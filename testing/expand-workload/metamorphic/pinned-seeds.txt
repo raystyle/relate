@@ -1,0 +1,6 @@
+# Pinned regression seeds (ADR-0962). One integer per line; never removed without a tracked reason.
+1
+2
+3
+7
+42

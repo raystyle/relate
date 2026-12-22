@@ -19,9 +19,10 @@ fn sample_ops() -> Vec<RedoOp> {
             },
             options: props_json(&BTreeMap::from([(
                 "indexConfig".to_string(),
-                Value::Map(
-                    BTreeMap::from([("vector.dimensions".to_string(), Value::Int(1536))]).into(),
-                ),
+                Value::map(BTreeMap::from([(
+                    "vector.dimensions".to_string(),
+                    Value::Int(1536),
+                )])),
             )])),
         },
         RedoOp::PutGraphType {
@@ -366,32 +367,35 @@ fn golden_values() -> Vec<(&'static str, Value)> {
         ("neg_zero", Value::Float(-0.0)),
         (
             "date",
-            Value::Temporal(relate_core::temporal::parse_iso("date", "2020-01-02").unwrap()),
+            Value::temporal(relate_core::temporal::parse_iso("date", "2020-01-02").unwrap()),
         ),
         (
             "datetime",
-            Value::Temporal(
+            Value::temporal(
                 relate_core::temporal::parse_iso("datetime", "2020-01-02T03:04:05Z").unwrap(),
             ),
         ),
         (
             "duration",
-            Value::Temporal(
+            Value::temporal(
                 relate_core::temporal::parse_iso("duration", "P1Y2M3DT4H5M6S").unwrap(),
             ),
         ),
         (
             "point",
-            Value::Point(relate_core::PointValue::cartesian_3d(1.0, 2.0, 3.0)),
+            Value::point(relate_core::PointValue::cartesian_3d(1.0, 2.0, 3.0)),
         ),
         ("bool", Value::Bool(true)),
         ("null", Value::Null),
+        // Homogeneous coordinates (ADR-0706): a family mix inside one
+        // vector is unconstructible — the decode side rejects it
+        // fail-closed.
         (
             "vector",
-            Value::Vector {
-                coord: relate_core::VectorCoordKind::Float64,
-                values: vec![Value::Int(1), Value::Float(2.5)].into(),
-            },
+            Value::vector(
+                relate_core::VectorCoordKind::Float64,
+                relate_model::VectorCoords::from_f64(vec![1.0, 2.5]),
+            ),
         ),
         (
             "nested_list",
@@ -405,13 +409,10 @@ fn golden_values() -> Vec<(&'static str, Value)> {
         ),
         (
             "nested_map",
-            Value::Map(
-                BTreeMap::from([(
-                    "a".to_string(),
-                    Value::Map(BTreeMap::from([("b".to_string(), Value::Int(1))]).into()),
-                )])
-                .into(),
-            ),
+            Value::map(BTreeMap::from([(
+                "a".to_string(),
+                Value::map(BTreeMap::from([("b".to_string(), Value::Int(1))])),
+            )])),
         ),
     ]
 }
@@ -539,25 +540,25 @@ fn tagged_encodings_are_byte_pinned() {
         r#"{"op":"SetNodeProp","id":7,"key":"k","value":{"t":"float","v":-0.0}}"#
     );
     assert_eq!(
-        pinned(Value::Temporal(
+        pinned(Value::temporal(
             relate_core::temporal::parse_iso("date", "2020-01-02").unwrap()
         )),
         r#"{"op":"SetNodeProp","id":7,"key":"k","value":{"t":"date","v":"2020-01-02"}}"#
     );
     assert_eq!(
-        pinned(Value::Temporal(
+        pinned(Value::temporal(
             relate_core::temporal::parse_iso("datetime", "2020-01-02T03:04:05Z").unwrap()
         )),
         r#"{"op":"SetNodeProp","id":7,"key":"k","value":{"t":"datetime","v":"2020-01-02T03:04:05Z"}}"#
     );
     assert_eq!(
-        pinned(Value::Temporal(
+        pinned(Value::temporal(
             relate_core::temporal::parse_iso("duration", "P1Y2M3DT4H5M6S").unwrap()
         )),
         r#"{"op":"SetNodeProp","id":7,"key":"k","value":{"t":"duration","v":"P1Y2M3DT4H5M6S"}}"#
     );
     assert_eq!(
-        pinned(Value::Point(relate_core::PointValue::cartesian_3d(
+        pinned(Value::point(relate_core::PointValue::cartesian_3d(
             1.0, 2.0, 3.0
         ))),
         r#"{"op":"SetNodeProp","id":7,"key":"k","value":{"t":"point","v":{"srid":9157,"x":1.0,"y":2.0,"z":3.0}}}"#
@@ -642,6 +643,48 @@ fn split_legacy_property_encoding_decodes_bare_and_unknown_kind() {
 }
 
 #[test]
+fn from_legacy_property_pairs_the_decode_with_the_range_default() {
+    // An encoded row yields its head and its kind in one decode.
+    assert_eq!(
+        IndexKindSpec::from_legacy_property("email#RANGE#person_email_unique"),
+        ("email", IndexKindSpec::Range)
+    );
+    assert_eq!(
+        IndexKindSpec::from_legacy_property("bio#FULLTEXT#person_bio"),
+        ("bio", IndexKindSpec::Fulltext)
+    );
+    // The two no-kind shapes — a bare pre-encoding row, an unparseable
+    // kind segment — take the RANGE-by-history default, head intact.
+    assert_eq!(
+        IndexKindSpec::from_legacy_property("name"),
+        ("name", IndexKindSpec::Range)
+    );
+    assert_eq!(
+        IndexKindSpec::from_legacy_property("name#NOTAKIND#idx"),
+        ("name", IndexKindSpec::Range)
+    );
+    // `resolve`'s detail-less tail is this pair decode's kind half — the
+    // default is spelled once, here.
+    assert_eq!(
+        IndexKindSpec::resolve(None, "bio#FULLTEXT#person_bio"),
+        IndexKindSpec::from_legacy_property("bio#FULLTEXT#person_bio").1
+    );
+    // A detail join still outranks the encoding.
+    assert_eq!(
+        IndexKindSpec::resolve(
+            Some(&detail(
+                false,
+                &["Person"],
+                &["embedding"],
+                IndexKindSpec::Vector
+            )),
+            "bio#FULLTEXT#person_bio"
+        ),
+        IndexKindSpec::Vector
+    );
+}
+
+#[test]
 fn legacy_property_names_decodes_head_bare_and_comma_joined() {
     // A bare property name (no `#`) is its own one-element list.
     assert_eq!(legacy_property_names("name"), vec!["name".to_string()]);
@@ -672,15 +715,15 @@ fn detail(
     }
 }
 
-/// Every component of a composite range index serves an equality seek: the
-/// executor materializes and seeks each covered pair, so a trailing property
-/// is covered too.
+/// A composite range index is one group of its ordered properties, and every
+/// component still materializes a posting.
 #[test]
-fn range_seek_pairs_cover_every_composite_component() {
+fn range_seek_group_keeps_a_composite_index_whole() {
     let composite = detail(false, &["Person"], &["first", "last"], IndexKindSpec::Range);
+    let (label, properties) = composite.range_seek_group().expect("a range group");
     assert_eq!(
-        composite.range_seek_pairs(),
-        [("Person", "first"), ("Person", "last")]
+        (label, properties),
+        ("Person", &["first".to_string(), "last".to_string()][..])
     );
     assert_eq!(
         composite.covered_pairs().len(),
@@ -689,20 +732,23 @@ fn range_seek_pairs_cover_every_composite_component() {
     );
 }
 
-/// A relationship index never contributes a node `(label, property)` pair,
-/// even though its type name could collide with a node label.
+/// A relationship index never yields a node group, even though its type name
+/// could collide with a node label.
 #[test]
-fn range_seek_pairs_exclude_relationship_indexes() {
+fn range_seek_group_excludes_relationship_indexes() {
     let relationship = detail(true, &["Person"], &["x"], IndexKindSpec::Range);
-    assert!(relationship.range_seek_pairs().is_empty());
+    assert!(relationship.range_seek_group().is_none());
 }
 
 /// A property name is one name: a comma inside it is never split, and a
 /// non-range kind serves no equality seek.
 #[test]
-fn range_seek_pairs_keep_a_comma_bearing_property_name_whole() {
+fn range_seek_group_keeps_a_comma_bearing_property_name_whole() {
     let comma = detail(false, &["Order"], &["ship,date"], IndexKindSpec::Range);
-    assert_eq!(comma.range_seek_pairs(), [("Order", "ship,date")]);
+    let (_, properties) = comma.range_seek_group().expect("a range group");
+    assert_eq!(properties, ["ship,date".to_string()]);
     let text = detail(false, &["Order"], &["ship,date"], IndexKindSpec::Text);
-    assert!(text.range_seek_pairs().is_empty());
+    assert!(text.range_seek_group().is_none());
+    let multi = detail(false, &["A", "B"], &["x"], IndexKindSpec::Range);
+    assert!(multi.range_seek_group().is_none());
 }

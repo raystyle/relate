@@ -67,3 +67,28 @@ def test_nested_context_managers():
         c1 = db1.execute("MATCH (n:A) RETURN count(*) AS c")
         assert c1.fetchone()["c"] == 1
     assert db1.closed
+
+
+def test_writable_open_and_close_with_nothing_committed_leaves_the_store_untouched(tmp_path):
+    """ADR-0646 close shape: no pending WAL over a published snapshot
+    writes no byte, so the file's bytes and mtime survive a writable
+    open + close (GH #1390)."""
+    import hashlib
+    import os
+    import time
+
+    path = str(tmp_path / "store.rl")
+    conn = relate.connect(path)
+    conn.execute("UNWIND range(1, 2000) AS i CREATE (:Item {i: i})")
+    conn.close()
+
+    def state():
+        with open(path, "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()
+        return digest, os.stat(path).st_mtime_ns
+
+    before = state()
+    time.sleep(0.05)
+    for _ in range(2):
+        relate.connect(path).close()
+        assert state() == before

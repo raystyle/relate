@@ -8,6 +8,8 @@
 //! shared version floor refuses a non-HTTP/1.1 request line on this surface
 //! too.
 
+#![forbid(unsafe_code)]
+
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
@@ -40,7 +42,7 @@ fn start_with(auth: AuthConfig) -> u16 {
 fn start_with_config(config: McpServerConfig) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    let server = McpServer::new(Database::open(":memory:").unwrap(), config);
+    let server = McpServer::new(Database::open(":memory:").unwrap(), config).unwrap();
     std::thread::spawn(move || serve_http_on(server, listener).expect("serve_http_on starts"));
     port
 }
@@ -271,18 +273,18 @@ fn an_out_of_range_deadline_is_rejected_at_the_library_boundary() {
 }
 
 #[test]
-fn serve_http_on_returns_the_error_for_an_out_of_range_config() {
-    // The listener entry returns the typed error instead of ending the
+fn mcp_server_new_returns_the_error_for_an_out_of_range_config() {
+    // The constructor returns the typed error instead of ending the
     // embedder's process when a directly constructed config is invalid.
-    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let server = McpServer::new(
+    let err = McpServer::new(
         Database::open(":memory:").unwrap(),
         McpServerConfig {
             header_deadline: MAX_ADMISSION_DEADLINE + Duration::from_secs(1),
             ..McpServerConfig::default()
         },
-    );
-    let err = serve_http_on(server, listener).unwrap_err();
+    )
+    .err()
+    .expect("out-of-range header deadline must fail closed");
     let ServeError::InvalidConfig(message) = &err else {
         panic!("expected an InvalidConfig error, got {err}");
     };

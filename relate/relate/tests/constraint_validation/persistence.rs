@@ -3,7 +3,8 @@
 
 use relate::Value;
 
-use crate::common::{err_text, scalar, uniqueness};
+use crate::common::rows::{err_text, scalar};
+use crate::common::values::uniqueness;
 use crate::support::REL_UNIQUE;
 
 /// Close and reopen the directory store at `uri` — the earlier relationship
@@ -26,7 +27,7 @@ fn relationship_uniqueness_survives_reopen(uri: &str, checkpoint: bool) {
     let mut c = db.connect().unwrap();
     assert_eq!(
         err_text(c.query("CREATE ()-[:R {id: 1}]->()")),
-        uniqueness("r_id"),
+        uniqueness("r_id", "R", &["id"]),
         "checkpoint={checkpoint}"
     );
     c.query("CREATE ()-[:R {id: 2}]->()").unwrap();

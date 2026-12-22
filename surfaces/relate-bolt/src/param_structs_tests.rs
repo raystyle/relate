@@ -52,7 +52,7 @@ fn date_decodes_worked_example() {
     let v = decode(0x44, vec![Pack::Int(0)]).unwrap();
     assert_eq!(
         v,
-        Value::Temporal(Temporal::Date(NaiveDate::from_ymd_opt(1970, 1, 1).unwrap()))
+        Value::temporal(Temporal::Date(NaiveDate::from_ymd_opt(1970, 1, 1).unwrap()))
     );
     assert_eq!(temporal(&v).iso_string(), "1970-01-01");
 }
@@ -74,7 +74,7 @@ fn local_time_decodes_worked_example() {
     let v = decode(0x74, vec![Pack::Int(45_000_000_000_000)]).unwrap();
     assert_eq!(
         v,
-        Value::Temporal(Temporal::LocalTime(
+        Value::temporal(Temporal::LocalTime(
             NaiveTime::from_hms_opt(12, 30, 0).unwrap()
         ))
     );
@@ -141,12 +141,80 @@ fn zoned_datetime_decodes_worked_example() {
     );
 }
 
+/// REL8-2615: a `UTC`/`GMT`-prefixed `tz_id` decodes as the named,
+/// fixed-rules zone it names — the constant offset the reference
+/// engine's `ZoneId.of("UTC")` family resolves to — instead of the
+/// unknown-timezone refusal, so a peer's (or this server's own)
+/// DateTimeZoneId round-trips.
+#[test]
+fn prefixed_zone_ids_decode_as_their_constant_offset() {
+    let v = decode(
+        0x66,
+        vec![Pack::Int(4500), Pack::Int(42), Pack::String("UTC".into())],
+    )
+    .unwrap();
+    match temporal(&v) {
+        Temporal::DateTime { utc, offset, zone } => {
+            assert_eq!(*utc, dt("1970-01-01T01:15:00.000000042"));
+            assert_eq!(*offset, 0);
+            assert_eq!(zone.as_deref(), Some("UTC"));
+        }
+        other => panic!("expected DateTime, got {other:?}"),
+    }
+    assert_eq!(
+        temporal(&v).iso_string(),
+        "1970-01-01T01:15:00.000000042Z[UTC]"
+    );
+    let v = decode(
+        0x66,
+        vec![
+            Pack::Int(4500),
+            Pack::Int(42),
+            Pack::String("GMT+03:00".into()),
+        ],
+    )
+    .unwrap();
+    match temporal(&v) {
+        Temporal::DateTime { utc, offset, zone } => {
+            // The wall clock 01:15:00.000000042 stays; the fixed-rules
+            // zone's constant offset moves the instant, not the clock.
+            assert_eq!(*utc, dt("1969-12-31T22:15:00.000000042"));
+            assert_eq!(*offset, 10800);
+            assert_eq!(zone.as_deref(), Some("GMT+03:00"));
+        }
+        other => panic!("expected DateTime, got {other:?}"),
+    }
+    assert_eq!(
+        temporal(&v).iso_string(),
+        "1970-01-01T01:15:00.000000042+03:00[GMT+03:00]"
+    );
+    // A mixed-case `tz_id` canonicalizes at the decode seam, so one zone
+    // keeps one identity — the canonical id the reference engine's
+    // `ZoneId.of` decodes — whatever casing the wire carried.
+    let v = decode(
+        0x66,
+        vec![Pack::Int(4500), Pack::Int(42), Pack::String("utc".into())],
+    )
+    .unwrap();
+    assert_eq!(
+        temporal(&v).iso_string(),
+        "1970-01-01T01:15:00.000000042Z[UTC]"
+    );
+    // The canonicalized decode is the engine's own `[UTC]` literal's equal.
+    let from_zone_id = decode(
+        0x66,
+        vec![Pack::Int(4500), Pack::Int(42), Pack::String("UTC".into())],
+    )
+    .unwrap();
+    assert_eq!(v, from_zone_id);
+}
+
 #[test]
 fn local_datetime_decodes_worked_example() {
     let v = decode(0x64, vec![Pack::Int(86_400), Pack::Int(42)]).unwrap();
     assert_eq!(
         v,
-        Value::Temporal(Temporal::LocalDateTime(dt("1970-01-02T00:00:00.000000042")))
+        Value::temporal(Temporal::LocalDateTime(dt("1970-01-02T00:00:00.000000042")))
     );
 }
 
@@ -181,7 +249,7 @@ fn point_2d_decodes_worked_example() {
     .unwrap();
     assert_eq!(
         v,
-        Value::Point(PointValue {
+        Value::point(PointValue {
             srid: 7203,
             x: 1.0,
             y: 2.0,
@@ -204,7 +272,7 @@ fn point_3d_decodes_worked_example() {
     .unwrap();
     assert_eq!(
         v,
-        Value::Point(PointValue {
+        Value::point(PointValue {
             srid: 9157,
             x: 1.0,
             y: 2.0,
@@ -411,6 +479,17 @@ fn unknown_timezone_is_rejected() {
     assert_eq!(
         err,
         "invalid parameter structure for $p: unknown timezone 'Mars/Olympus'"
+    );
+    // A `GMT`/`UTC`-prefixed spelling with a malformed tail is no zone
+    // either: the resolver refuses it before any id is read.
+    let err = decode(
+        0x66,
+        vec![Pack::Int(0), Pack::Int(0), Pack::String("GMT+x".into())],
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        "invalid parameter structure for $p: unknown timezone 'GMT+x'"
     );
     // "Z" and fixed-offset spellings are not IANA zones (ADR-0177 item 4).
     let err = decode(

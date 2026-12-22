@@ -11,7 +11,7 @@
 //! stamped (the same 10x policy the ratio cell's warning marker reads,
 //! never a second computation).
 
-use relate_ir::{Expr, NodePattern, PathPattern};
+use relate_ir::{Expr, NodePattern, PathPattern, SearchClause};
 use relate_model::wire::estimation_miss;
 pub use relate_model::wire::PlanWarning;
 use relate_names::SmallName;
@@ -51,9 +51,10 @@ pub(super) fn match_warnings(
     where_clause: Option<&Expr>,
     stats: &dyn PlanStats,
     seek: Option<&IndexSeek>,
+    search: Option<&SearchClause>,
 ) -> Vec<PlanWarning> {
     let mut warnings = Vec::new();
-    if patterns.len() > 1 && !patterns_share_an_anchor(patterns) {
+    if !relate_ir::patterns_share_an_anchor(patterns) {
         warnings.push(PlanWarning::CartesianProduct);
     }
     // The scan warnings: the same subject shape the operator naming
@@ -64,7 +65,8 @@ pub(super) fn match_warnings(
     // warning it would contradict.
     if let Some(node) = super::subject::lone_node_of(patterns) {
         let pattern_vars = super::subject::clause_node_variables(patterns);
-        if let Some(warning) = scan_warning(node, where_clause, &pattern_vars, stats, seek) {
+        if let Some(warning) = scan_warning(node, where_clause, &pattern_vars, stats, seek, search)
+        {
             warnings.push(warning);
         }
     }
@@ -86,6 +88,8 @@ pub(super) fn match_warnings(
 /// disjunction a seek serves (no scan to warn about), a map that
 /// exists but names no eligible key (a `$param` whole map, a
 /// disqualified bound — nothing to suggest, never an every-node claim),
+/// or a `SEARCH` clause binding the scan's variable (the scan starts
+/// from the index, REL8-2999),
 /// or a label shape beyond the plain `Or` of single labels. The bare
 /// `Or` with nothing keyed warns `AllNodesScan` — the every-node shape
 /// the naming's own derivation answers.
@@ -95,17 +99,20 @@ fn scan_warning(
     pattern_vars: &[SmallName],
     stats: &dyn PlanStats,
     seek: Option<&IndexSeek>,
+    search: Option<&SearchClause>,
 ) -> Option<PlanWarning> {
-    // The `AllNodesScan` warning's suggestion, both every-node shapes
-    // below read: the first property index the store carries, in the
-    // catalog's own listing order (no predicate pair to name in
-    // either).
+    // A SEARCH clause binding the scan's variable drives the scan from
+    // its index (the plan's `start: index-N`): no every-node scan to
+    // warn about, whatever the label shape (REL8-2999).
+    if search.is_some_and(|search| Some(&search.binding_var) == node.variable.as_ref()) {
+        return None;
+    }
+    // The `AllNodesScan` gate both every-node shapes below read: whether
+    // the store carries any property index. The warning names no index.
     let all_nodes_scan = || {
         stats
-            .property_index_texts()
-            .first()
-            .cloned()
-            .map(|index| PlanWarning::AllNodesScan { index })
+            .has_property_index()
+            .then_some(PlanWarning::AllNodesScan)
     };
     // The classic label-less scan, whatever predicates filter it — the
     // naming's derivation's own half, read here (ADR-0363).
@@ -152,31 +159,13 @@ fn scan_warning(
     Some(PlanWarning::LabelDisjunctionScan { indexes })
 }
 
-/// Whether the patterns share a join anchor: a node variable that appears
-/// in more than one pattern. A variable reused within one pattern joins
-/// inside it and is not an anchor across patterns.
-pub(crate) fn patterns_share_an_anchor(patterns: &[PathPattern]) -> bool {
-    let per_pattern: Vec<Vec<SmallName>> = patterns
-        .iter()
-        .map(relate_ir::pattern_node_anchor_variables)
-        .collect();
-    per_pattern.iter().enumerate().any(|(i, variables)| {
-        variables.iter().any(|variable| {
-            per_pattern
-                .iter()
-                .enumerate()
-                .any(|(j, others)| j != i && others.contains(variable))
-        })
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
     use relate_ir::{BinaryOp, Expr, NodePattern};
 
-    use super::super::fixtures::{comparison, node, or_node, seeking};
+    use super::super::fixtures::{comparison, or_node, seeking};
     use super::*;
 
     /// A lone-node pattern — the scan shape.
@@ -184,6 +173,7 @@ mod tests {
         PathPattern {
             variable: None,
             subpath_variable: None,
+            length_variable: None,
             elements: Vec::new(),
             nodes: vec![node],
             rels: Vec::new(),
@@ -192,28 +182,6 @@ mod tests {
             selector: None,
             is_shortest_path_function: false,
         }
-    }
-
-    #[test]
-    fn patterns_without_a_shared_anchor_do_not_join() {
-        let disjoint = vec![
-            lone(node(Some("a"), &["Person"])),
-            lone(node(Some("b"), &["City"])),
-        ];
-        assert!(!patterns_share_an_anchor(&disjoint), "no shared variable");
-        let anchored = vec![
-            lone(node(Some("a"), &["Person"])),
-            lone(node(Some("a"), &["City"])),
-        ];
-        assert!(patterns_share_an_anchor(&anchored), "a joins both");
-        // A variable reused within one pattern only: not an anchor
-        // across patterns.
-        let mut within = lone(node(Some("a"), &["Person"]));
-        within.nodes.push(node(Some("a"), &["City"]));
-        assert!(
-            !patterns_share_an_anchor(&[within, lone(node(Some("b"), &[]))]),
-            "a within one pattern is not a cross-pattern anchor"
-        );
     }
 
     /// LABS-1083: the folded label disjunction that no seek serves warns
@@ -228,7 +196,7 @@ mod tests {
         let patterns = [lone(or_node(Some("p"), &["Model", "Source"]))];
         let where_eq = comparison("p", "id", BinaryOp::Eq, Expr::Int(7));
         assert_eq!(
-            match_warnings(&patterns, Some(&where_eq), &stats, None),
+            match_warnings(&patterns, Some(&where_eq), &stats, None, None),
             vec![PlanWarning::LabelDisjunctionScan {
                 indexes: ":Model(id), :Source(id)".to_string()
             }]
@@ -238,7 +206,7 @@ mod tests {
         let mut mapped = or_node(Some("p"), &["Model", "Source"]);
         mapped.properties = Some(Expr::Map(vec![("id".to_string(), Expr::Int(7))]));
         assert_eq!(
-            match_warnings(&[lone(mapped)], None, &stats, None),
+            match_warnings(&[lone(mapped)], None, &stats, None, None),
             vec![PlanWarning::LabelDisjunctionScan {
                 indexes: ":Model(id), :Source(id)".to_string()
             }]
@@ -250,9 +218,45 @@ mod tests {
             operator: super::super::seek::NODE_BY_LABEL_SEEK,
             line: String::new(),
             rows: None,
+            modelled: false,
         };
-        assert!(match_warnings(&patterns, Some(&where_eq), &served, Some(&narrated)).is_empty());
+        assert!(
+            match_warnings(&patterns, Some(&where_eq), &served, Some(&narrated), None).is_empty()
+        );
         // No equality predicate: no pair to suggest.
-        assert!(match_warnings(&patterns, None, &stats, None).is_empty());
+        assert!(match_warnings(&patterns, None, &stats, None, None).is_empty());
+    }
+
+    /// REL8-2999: a `SEARCH` clause binding the scan's variable drives
+    /// the scan from its index — no `AllNodesScan` on the label-less
+    /// shape it serves. (The binding comparison is defence only:
+    /// `relate-front`'s `InvalidSearchVariableReference` rule means the
+    /// lone-node scan's SEARCH always binds its variable.)
+    #[test]
+    fn a_search_driven_scan_warns_no_all_nodes_scan() {
+        let search = SearchClause {
+            binding_var: SmallName::from_name("n"),
+            spec: relate_ir::SearchSpec::Index(Box::new(relate_ir::SearchIndexSpec {
+                kind: relate_ir::SearchKind::Fulltext,
+                index_name: "names".to_string(),
+                for_expr: Expr::String("delta".to_string()),
+                analyzer: None,
+                filters: Vec::new(),
+                offset_expr: None,
+                limit_expr: Expr::Int(5),
+            })),
+            score_var: None,
+            post_where: None,
+        };
+        let stats = seeking(&[("Person", 3)], &[], &[], BTreeMap::new()).with_property_index();
+        let patterns = [lone(super::super::fixtures::node(Some("n"), &[]))];
+        // The label-less scan with no SEARCH warns (the store carries a
+        // property index to suggest).
+        assert_eq!(
+            match_warnings(&patterns, None, &stats, None, None),
+            vec![PlanWarning::AllNodesScan]
+        );
+        // SEARCH binding the scan's variable: index-driven, no warning.
+        assert!(match_warnings(&patterns, None, &stats, None, Some(&search)).is_empty());
     }
 }

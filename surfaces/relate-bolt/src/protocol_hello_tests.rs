@@ -1,5 +1,6 @@
 //! HELLO: the receive-timeout hint and the NOOP keep-alive behind it
-//! (ADR-0312), and the required `user_agent` (ADR-0313).
+//! (ADR-0312), the required `user_agent` (ADR-0313), and the SUCCESS shape
+//! unchanged by namespace routing: `server`, no `db` (ADR-0117 section 7).
 
 use std::net::TcpStream;
 use std::sync::Arc;
@@ -10,9 +11,11 @@ use crate::failures::{FAILED_HELLO_DELAY_MS, REQUEST_INVALID_CODE};
 use crate::packstream::Pack;
 use crate::requests::Message;
 use crate::testutil::{
-    assert_closes, assert_ignored, failure_map, field, handshaken, map, read_msg, send_pull,
-    send_run, send_struct, success_map,
+    assert_breach, assert_closes, assert_ignored, failure_map, field, handshaken,
+    hello_extra_at_overriding, map, read_msg, send_pull, send_reset, send_run, send_struct,
+    success_map,
 };
+use crate::version::BoltVersion;
 
 /// F-07: HELLO SUCCESS is server, connection_id and the default
 /// `connection.recv_timeout_seconds` hint of 120.
@@ -35,6 +38,26 @@ fn hello_success_advertises_the_recv_timeout_hint() {
             "connection.recv_timeout_seconds",
             Pack::Int(120)
         )]))
+    );
+}
+
+/// HELLO is unchanged by namespace routing (ADR-0117 §7): `server`, no `db`.
+#[test]
+fn hello_success_reports_the_server_and_carries_no_db() {
+    let mut client = handshaken(ConnConfig::default());
+    send_struct(
+        &mut client,
+        Message::Hello.signature(),
+        crate::testutil::hello_fields(),
+    );
+    let hello = success_map(read_msg(&mut client));
+    assert!(
+        field(&Pack::Map(hello.clone()), "server").starts_with("Relate/"),
+        "HELLO must report the server: {hello:?}"
+    );
+    assert!(
+        !crate::testutil::keys(&hello).contains(&"db"),
+        "HELLO must not carry db: {hello:?}"
     );
 }
 
@@ -107,14 +130,14 @@ fn hello_without_user_agent_is_rejected() {
         Some(Pack::String(String::new())),
     ] {
         let mut client = handshaken(ConnConfig::default());
-        let mut extra = vec![(Pack::String("scheme".into()), Pack::String("none".into()))];
-        if let Some(value) = user_agent.clone() {
-            extra.push((Pack::String("user_agent".into()), value));
-        }
         send_struct(
             &mut client,
             Message::Hello.signature(),
-            vec![Pack::Map(extra)],
+            vec![hello_extra_at_overriding(
+                BoltVersion::V4_4,
+                "user_agent",
+                user_agent.clone(),
+            )],
         );
         let failure = failure_map(read_msg(&mut client));
         assert_eq!(
@@ -126,22 +149,16 @@ fn hello_without_user_agent_is_rejected() {
             field(&failure, "message"),
             "Illegal value for field \"user_agent\": Expected value to be non-null"
         );
-        send_struct(&mut client, Message::Reset.signature(), vec![]);
+        send_reset(&mut client);
         assert_ignored(&mut client, "RESET after a rejected HELLO");
         send_run(&mut client, "RETURN 1 AS x");
         assert_ignored(&mut client, "RUN after a rejected HELLO");
-        send_struct(
+        assert_breach(
             &mut client,
-            Message::Hello.signature(),
+            Message::Hello,
             crate::testutil::hello_fields(),
+            "AUTHENTICATION",
         );
-        let failure = failure_map(read_msg(&mut client));
-        assert_eq!(field(&failure, "code"), REQUEST_INVALID_CODE);
-        assert_eq!(
-            field(&failure, "message"),
-            "Message of type HelloMessage cannot be handled by a session in the AUTHENTICATION state."
-        );
-        assert_closes(&mut client, "a second HELLO after a rejected one closes");
     }
 }
 

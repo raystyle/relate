@@ -6,6 +6,8 @@
 //! the `relate run dungeon` host spawns; everything but the seam's
 //! real implementation is host-free and unit-testable.
 
+#![forbid(unsafe_code)]
+
 mod data;
 mod dispatch;
 mod game;

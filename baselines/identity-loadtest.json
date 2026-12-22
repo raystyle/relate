@@ -1,15 +1,15 @@
 {
   "schema_version": 6,
   "name": "identity-mixed-iam",
-  "started_at": "2026-11-08T23:11:04.419Z",
-  "finished_at": "2026-11-08T23:11:41.669Z",
-  "started_at_unix_ms": 1794179464419,
-  "finished_at_unix_ms": 1794179501669,
-  "duration_ms": 37249,
-  "load_duration_ms": 3609,
-  "worker_duration_ms": 33639,
+  "started_at": "2026-12-19T12:29:08.717Z",
+  "finished_at": "2026-12-19T12:29:14.055Z",
+  "started_at_unix_ms": 1797683348717,
+  "finished_at_unix_ms": 1797683354055,
+  "duration_ms": 5338,
+  "load_duration_ms": 67,
+  "worker_duration_ms": 5270,
   "engine": "relate",
-  "engine_version": "0.16.1",
+  "engine_version": "1.7.1",
   "config": {
     "uri": ":memory:",
     "scale": 0.1,
@@ -25,11 +25,19 @@
     "kind": "identity",
     "unit": "users",
     "config": {
-      "group_k": 12,
-      "nest_depth": 4
+      "nest_depth": 4,
+      "group_k": 12
     },
     "planted": {
+      "nested_admin": "nested-admin",
+      "nest_groups": [
+        "nest-0",
+        "nest-1",
+        "nest-2",
+        "nest-3"
+      ],
       "fan_group": "nest-0",
+      "nest_depth": 4,
       "group_k": 12,
       "leaf_users": [
         "nested-admin",
@@ -45,14 +53,6 @@
         "leaf-9",
         "leaf-10"
       ],
-      "nest_depth": 4,
-      "nest_groups": [
-        "nest-0",
-        "nest-1",
-        "nest-2",
-        "nest-3"
-      ],
-      "nested_admin": "nested-admin",
       "orphan_priv": "orphan-priv",
       "sod_user": "sod-user",
       "stale_grant": "stale-grant",
@@ -68,62 +68,62 @@
         "users": 1015
       },
       "finish": {
-        "nodes": 3398,
-        "relationships": 8394,
+        "nodes": 3389,
+        "relationships": 8379,
         "groups": 54,
-        "memberships": 5199,
+        "memberships": 5193,
         "roles": 5,
         "users": 2390
       }
     }
   },
   "throughput": {
-    "ops_per_sec": 573.5095919479254,
-    "reads_per_sec": 330.42004815838754,
-    "writes_per_sec": 264.12794672849964,
-    "read_ops": 11115,
-    "write_ops": 8885
+    "ops_per_sec": 3754.4584193730057,
+    "reads_per_sec": 2109.2979127134727,
+    "writes_per_sec": 1685.7685009487668,
+    "read_ops": 11116,
+    "write_ops": 8884
   },
   "memory": {
     "after_open": {
-      "rss_bytes": 12509184,
-      "peak_rss_bytes": 12390400,
+      "rss_bytes": 13918208,
+      "peak_rss_bytes": 13746176,
       "rss_per_node": 0.0,
       "rss_per_relationship": 0.0,
       "rss_per_entity": 0.0,
       "rss_per_unit": 0.0
     },
     "start": {
-      "rss_bytes": 25149440,
-      "peak_rss_bytes": 24842240,
-      "rss_per_node": 19896.708860759492,
-      "rss_per_relationship": 9165.247813411079,
-      "rss_per_entity": 6274.810379241517,
-      "rss_per_unit": 24777.77339901478
+      "rss_bytes": 28143616,
+      "peak_rss_bytes": 27938816,
+      "rss_per_node": 22265.518987341773,
+      "rss_per_relationship": 10256.419825072886,
+      "rss_per_entity": 7021.860279441118,
+      "rss_per_unit": 27727.70049261084
     },
     "finish": {
-      "rss_bytes": 36675584,
-      "peak_rss_bytes": 37326848,
-      "rss_per_node": 10793.285462036492,
-      "rss_per_relationship": 4369.2618537050275,
-      "rss_per_entity": 3110.208955223881,
-      "rss_per_unit": 15345.432635983263
+      "rss_bytes": 42594304,
+      "peak_rss_bytes": 43225088,
+      "rss_per_node": 12568.398937739747,
+      "rss_per_relationship": 5083.4591240004775,
+      "rss_per_entity": 3619.5023793337864,
+      "rss_per_unit": 17821.88451882845
     },
     "graph": {
-      "rss_bytes": 12640256,
-      "bytes_per_node": 10000.20253164557,
-      "bytes_per_relationship": 4606.507288629738,
-      "bytes_per_entity": 3153.756487025948,
-      "bytes_per_unit": 12453.454187192117
+      "rss_bytes": 14225408,
+      "bytes_per_node": 11254.278481012658,
+      "bytes_per_relationship": 5184.186588921283,
+      "bytes_per_entity": 3549.2534930139723,
+      "bytes_per_unit": 14015.180295566503
     },
     "workload_delta": {
-      "rss_bytes": 11526144,
-      "nodes": 2134,
-      "relationships": 5650,
-      "rss_bytes_per_new_entity": 1480.7482014388488
+      "rss_bytes": 14450688,
+      "nodes": 2125,
+      "relationships": 5635,
+      "rss_bytes_per_new_entity": 1862.20206185567
     },
-    "logical_used_start_bytes": 1981535,
-    "logical_used_bytes": 7167614,
+    "logical_used_start_bytes": 1169327,
+    "logical_used_bytes": 3990701,
     "logical_limit_bytes": 41943040
   },
   "usecases": [
@@ -136,12 +136,12 @@
       "errors": 0,
       "statements": 1373,
       "latency_ns": {
-        "min": 240698,
-        "max": 20528907,
-        "mean": 3420561.181354698,
-        "p50": 2897944,
-        "p95": 8933087,
-        "p99": 10997986
+        "min": 333585,
+        "max": 17410307,
+        "mean": 1111526.6205389658,
+        "p50": 588680,
+        "p95": 4930504,
+        "p99": 6961946
       }
     },
     {
@@ -149,16 +149,16 @@
       "kind": "write",
       "related": false,
       "description": "Directory: MERGE a user into a group",
-      "ops": 1775,
+      "ops": 1774,
       "errors": 0,
-      "statements": 1775,
+      "statements": 1774,
       "latency_ns": {
-        "min": 1248977,
-        "max": 24567784,
-        "mean": 8282527.734647888,
-        "p50": 8477144,
-        "p95": 15100171,
-        "p99": 18565875
+        "min": 241835,
+        "max": 13378415,
+        "mean": 933117.5591882751,
+        "p50": 455634,
+        "p95": 4807459,
+        "p99": 6712675
       }
     },
     {
@@ -170,12 +170,12 @@
       "errors": 0,
       "statements": 1079,
       "latency_ns": {
-        "min": 1250367,
-        "max": 22610915,
-        "mean": 8189250.322520853,
-        "p50": 8272937,
-        "p95": 15933331,
-        "p99": 18515904
+        "min": 238871,
+        "max": 9551100,
+        "mean": 944846.5681186283,
+        "p50": 447216,
+        "p95": 4872106,
+        "p99": 6648662
       }
     },
     {
@@ -183,16 +183,16 @@
       "kind": "write",
       "related": false,
       "description": "Device: CREATE Device and OWNS",
-      "ops": 907,
+      "ops": 905,
       "errors": 0,
-      "statements": 907,
+      "statements": 905,
       "latency_ns": {
-        "min": 1492680,
-        "max": 23078105,
-        "mean": 8521150.403528115,
-        "p50": 8798330,
-        "p95": 15663990,
-        "p99": 18877788
+        "min": 231069,
+        "max": 10502829,
+        "mean": 964837.9237569061,
+        "p50": 443601,
+        "p95": 4818516,
+        "p99": 6988816
       }
     },
     {
@@ -204,12 +204,12 @@
       "errors": 0,
       "statements": 736,
       "latency_ns": {
-        "min": 1330764,
-        "max": 27626457,
-        "mean": 8249881.751358695,
-        "p50": 8511030,
-        "p95": 16193910,
-        "p99": 19408795
+        "min": 237159,
+        "max": 10800035,
+        "mean": 1008937.9320652174,
+        "p50": 446545,
+        "p95": 4933099,
+        "p99": 7009790
       }
     },
     {
@@ -217,16 +217,16 @@
       "kind": "read",
       "related": false,
       "description": "Effective access: direct HAS_ROLE UNION inherited MEMBER_OF* roles",
-      "ops": 2173,
+      "ops": 2172,
       "errors": 0,
-      "statements": 2173,
+      "statements": 2172,
       "latency_ns": {
-        "min": 1395952,
-        "max": 39575319,
-        "mean": 9737556.34790612,
-        "p50": 9615621,
-        "p95": 19128102,
-        "p99": 25248566
+        "min": 126411,
+        "max": 9947796,
+        "mean": 750671.3337937385,
+        "p50": 355899,
+        "p95": 4124537,
+        "p99": 6595272
       }
     },
     {
@@ -234,16 +234,16 @@
       "kind": "read",
       "related": false,
       "description": "Org walk: REPORTS_TO* managers",
-      "ops": 1387,
+      "ops": 1386,
       "errors": 0,
-      "statements": 1387,
+      "statements": 1386,
       "latency_ns": {
-        "min": 1150107,
-        "max": 28564871,
-        "mean": 8069627.785868782,
-        "p50": 8090932,
-        "p95": 16531242,
-        "p99": 19937089
+        "min": 54342,
+        "max": 26461173,
+        "mean": 4834042.730880231,
+        "p50": 865608,
+        "p95": 15908505,
+        "p99": 18429468
       }
     },
     {
@@ -251,16 +251,16 @@
       "kind": "read",
       "related": false,
       "description": "OPTIONAL MATCH manager and device",
-      "ops": 1312,
+      "ops": 1313,
       "errors": 0,
-      "statements": 1312,
+      "statements": 1313,
       "latency_ns": {
-        "min": 1133262,
-        "max": 28999177,
-        "mean": 8036216.262957317,
-        "p50": 8056935,
-        "p95": 16241038,
-        "p99": 19997293
+        "min": 53351,
+        "max": 18808037,
+        "mean": 422659.26656511804,
+        "p50": 113522,
+        "p95": 2369552,
+        "p99": 6140024
       }
     },
     {
@@ -268,16 +268,16 @@
       "kind": "read",
       "related": true,
       "description": "IAM: admin via nested MEMBER_OF* from planted nested-admin",
-      "ops": 810,
+      "ops": 809,
       "errors": 0,
-      "statements": 810,
+      "statements": 809,
       "latency_ns": {
-        "min": 1140082,
-        "max": 26019850,
-        "mean": 7962333.466666667,
-        "p50": 8050371,
-        "p95": 16008103,
-        "p99": 19974506
+        "min": 63666,
+        "max": 9844163,
+        "mean": 496244.0791100124,
+        "p50": 137648,
+        "p95": 3526542,
+        "p99": 6253680
       }
     },
     {
@@ -289,12 +289,12 @@
       "errors": 0,
       "statements": 817,
       "latency_ns": {
-        "min": 1165963,
-        "max": 29684494,
-        "mean": 8028743.787025704,
-        "p50": 8076514,
-        "p95": 16265681,
-        "p99": 19600194
+        "min": 68944,
+        "max": 10107789,
+        "mean": 668655.8115055079,
+        "p50": 268626,
+        "p95": 3914479,
+        "p99": 6435991
       }
     },
     {
@@ -302,16 +302,16 @@
       "kind": "read",
       "related": true,
       "description": "IAM: HAS_ROLE.until before a cutoff on planted stale-grant",
-      "ops": 827,
+      "ops": 828,
       "errors": 0,
-      "statements": 827,
+      "statements": 828,
       "latency_ns": {
-        "min": 496999,
-        "max": 18483276,
-        "mean": 4709374.220072552,
-        "p50": 3449934,
-        "p95": 10800014,
-        "p99": 15061204
+        "min": 274956,
+        "max": 15847213,
+        "mean": 1401866.154589372,
+        "p50": 970327,
+        "p95": 5500367,
+        "p99": 8435512
       }
     },
     {
@@ -319,16 +319,16 @@
       "kind": "read",
       "related": false,
       "description": "Directory search: User.email CONTAINS a user number",
-      "ops": 1147,
+      "ops": 1148,
       "errors": 0,
-      "statements": 1147,
+      "statements": 1148,
       "latency_ns": {
-        "min": 268424,
-        "max": 17608019,
-        "mean": 2738138.414123801,
-        "p50": 1552775,
-        "p95": 8687583,
-        "p99": 10908806
+        "min": 259372,
+        "max": 10004801,
+        "mean": 1110329.8057491288,
+        "p50": 755823,
+        "p95": 4630732,
+        "p99": 7463454
       }
     },
     {
@@ -336,16 +336,16 @@
       "kind": "read",
       "related": false,
       "description": "Group members: ORDER BY name SKIP/LIMIT",
-      "ops": 1047,
+      "ops": 1046,
       "errors": 0,
-      "statements": 1047,
+      "statements": 1046,
       "latency_ns": {
-        "min": 224191,
-        "max": 10003666,
-        "mean": 1295502.3132760266,
-        "p50": 607419,
-        "p95": 5995521,
-        "p99": 7716936
+        "min": 77377,
+        "max": 7398017,
+        "mean": 270831.4225621415,
+        "p50": 191780,
+        "p95": 335568,
+        "p99": 3631911
       }
     },
     {
@@ -357,12 +357,12 @@
       "errors": 0,
       "statements": 801,
       "latency_ns": {
-        "min": 1091869,
-        "max": 27472820,
-        "mean": 7900112.878901374,
-        "p50": 7971028,
-        "p95": 16239544,
-        "p99": 20021237
+        "min": 7652,
+        "max": 10244032,
+        "mean": 86487.44694132335,
+        "p50": 30256,
+        "p95": 136927,
+        "p99": 316513
       }
     },
     {
@@ -370,16 +370,16 @@
       "kind": "read",
       "related": false,
       "description": "shortestPath between two users over REPORTS_TO",
-      "ops": 794,
+      "ops": 796,
       "errors": 0,
-      "statements": 794,
+      "statements": 796,
       "latency_ns": {
-        "min": 2248642,
-        "max": 40103139,
-        "mean": 13072792.079345088,
-        "p50": 11829257,
-        "p95": 24617953,
-        "p99": 30979925
+        "min": 56465,
+        "max": 10508820,
+        "mean": 473462.70854271355,
+        "p50": 151940,
+        "p95": 2865632,
+        "p99": 6109647
       }
     },
     {
@@ -387,16 +387,16 @@
       "kind": "write",
       "related": false,
       "description": "Offboard: SET User.status",
-      "ops": 644,
+      "ops": 645,
       "errors": 0,
-      "statements": 644,
+      "statements": 645,
       "latency_ns": {
-        "min": 1360068,
-        "max": 24238459,
-        "mean": 8557413.767080745,
-        "p50": 8731428,
-        "p95": 16000025,
-        "p99": 19500178
+        "min": 221865,
+        "max": 9174161,
+        "mean": 890237.3317829458,
+        "p50": 428658,
+        "p95": 4628148,
+        "p99": 6617956
       }
     },
     {
@@ -404,16 +404,16 @@
       "kind": "write",
       "related": false,
       "description": "Alias: SET emails list append",
-      "ops": 710,
+      "ops": 711,
       "errors": 0,
-      "statements": 710,
+      "statements": 711,
       "latency_ns": {
-        "min": 1399845,
-        "max": 26913529,
-        "mean": 8448411.48169014,
-        "p50": 8756302,
-        "p95": 15882138,
-        "p99": 19988104
+        "min": 205791,
+        "max": 14724635,
+        "mean": 918382.1715893109,
+        "p50": 415748,
+        "p95": 4784264,
+        "p99": 6864728
       }
     },
     {
@@ -425,12 +425,12 @@
       "errors": 0,
       "statements": 674,
       "latency_ns": {
-        "min": 188418,
-        "max": 13531705,
-        "mean": 1246928.8738872404,
-        "p50": 466411,
-        "p95": 5684632,
-        "p99": 8100604
+        "min": 195386,
+        "max": 9131494,
+        "mean": 718910.2299703264,
+        "p50": 327566,
+        "p95": 4017187,
+        "p99": 6526267
       }
     },
     {
@@ -442,12 +442,12 @@
       "errors": 0,
       "statements": 538,
       "latency_ns": {
-        "min": 450487,
-        "max": 19354288,
-        "mean": 4502576.399628253,
-        "p50": 3577033,
-        "p95": 10006192,
-        "p99": 14794200
+        "min": 335957,
+        "max": 12206345,
+        "mean": 1602179.496282528,
+        "p50": 881513,
+        "p95": 6117009,
+        "p99": 8038900
       }
     },
     {
@@ -459,12 +459,12 @@
       "errors": 0,
       "statements": 449,
       "latency_ns": {
-        "min": 1184589,
-        "max": 21024270,
-        "mean": 7066778.385300668,
-        "p50": 7285875,
-        "p95": 14595247,
-        "p99": 17388418
+        "min": 199943,
+        "max": 9624877,
+        "mean": 777751.0734966593,
+        "p50": 333574,
+        "p95": 4577531,
+        "p99": 7024820
       }
     }
   ],
@@ -472,8 +472,8 @@
     "class": "relate-loadtest-baseline/v1",
     "arch": "x86_64",
     "os": "linux",
-    "build_image": "rust:1.88-bookworm@sha256:af306cfa71d987911a781c37b59d7d67d934f49684058f96cf72079c3626bfe0",
-    "run_image": "debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc",
+    "build_image": "rust:1.99-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c",
+    "run_image": "debian:bookworm-20261123-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e",
     "cpus": 2,
     "cpu_period_us": 10000,
     "cpu_quota_us": 20000,
@@ -481,7 +481,8 @@
     "ops": 20000,
     "warmup": 8,
     "workers": 4,
-    "runner": "github-actions:linux-4-core-x86"
+    "runner": "github-actions:linux-4-core-x86",
+    "cpu_model": "AMD EPYC 9V74 80-Core Processor"
   },
   "ops_omitted": true,
   "ops_count": 20008,

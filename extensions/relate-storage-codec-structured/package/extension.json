@@ -1,0 +1,8 @@
+{
+  "kind": "codec",
+  "name": "storage-codec-structured",
+  "version": "0.1.0",
+  "protocol": "relate-codec/1",
+  "format": "structured",
+  "executable": "storage-codec-structured"
+}

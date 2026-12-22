@@ -1,167 +1,316 @@
 //! The result record model (ADR-0144): one statement's differential outcome
-//! ([`Outcome`]), its record ([`QueryResult`]), and the run aggregate
-//! ([`Summary`]) — the pure data model every renderer (the run report, the
-//! timing views, the apoc capture) consumes. Rendering lives one layer up:
-//! [`crate::report`] renders outcomes, [`crate::timings`] renders their
-//! engine timings.
+//! ([`StatementOutcome`], [`ExecutedOutcome`]), its record ([`QueryResult`]
+//! carrying [`RecordKind`]), and the run aggregate ([`Summary`]). Rendering
+//! lives one layer up in [`crate::report`] and `crate::timings`.
 //!
-//! Per ADR-0176 the nightly is report-only: only [`Outcome::SetupFailed`]
-//! fails the run; diffs, order-only notes, skips and inconclusive reference
+//! Per ADR-0176 the nightly is report-only: only setup failures
+//! ([`RecordKind::DatasetSetupFailed`] and [`ExecutedOutcome::SetupFailed`])
+//! fail the run; diffs, order-only notes, skips and inconclusive reference
 //! timeboxes are reported, never gated on.
 
 /// Why a statement does not run differentially — the payload of
-/// [`Outcome::Skipped`], classified by [`crate::adoc`] (dialect/policy
-/// skips) and produced by [`crate::suite`]'s run-time dialect skips.
+/// [`StatementOutcome::Skipped`], classified by [`crate::adoc`] and produced
+/// by [`crate::suite`]'s run-time dialect skips.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SkipReason {
-    /// `gds.*` — the graph data science sandbox queries; different
-    /// product, excluded per ADR-0144.
+    /// `gds.*` — graph data science queries, excluded per ADR-0144.
     Gds,
-    /// `apoc.*`/apocf — deferred behind the on-demand apoc flag until the
-    /// apoc PR merges.
+    /// `apoc.*`/apocf — deferred behind the on-demand apoc flag.
     Apoc,
-    /// Dialect the engine does not carry (PROFILE/EXPLAIN output queries,
-    /// multi-database `USE`, administration commands, …).
+    /// Dialect the engine does not carry.
     Dialect(&'static str),
 }
 
-/// The human-facing rendering of a skip reason — the one definition both
-/// renderers (the report line's SKIP entry, the apoc capture's outcome
-/// line) consume, so a skip never leaks a derived `Debug` spelling into an
-/// uploaded artifact (F-1-12/F-1-13): the variant name for `Gds`/`Apoc`,
-/// the reason text for `Dialect`.
 impl std::fmt::Display for SkipReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.text())
+    }
+}
+
+impl SkipReason {
+    pub(crate) fn text(&self) -> &'static str {
         match self {
-            SkipReason::Gds => write!(f, "Gds"),
-            SkipReason::Apoc => write!(f, "Apoc"),
-            SkipReason::Dialect(reason) => write!(f, "{reason}"),
+            SkipReason::Gds => "Gds",
+            SkipReason::Apoc => "Apoc",
+            SkipReason::Dialect(reason) => reason,
         }
     }
 }
 
-/// One statement's differential outcome.
-#[derive(Debug, Clone)]
-pub enum Outcome {
-    Pass,
-    /// Rows match exactly, or match once list order inside cells is ignored
-    /// (`collect()` order is unspecified by Cypher) — or, for a LIMIT/SKIP
-    /// without ORDER BY, every returned row exists in the reference's full
-    /// result set. The note records which weaker relation held.
-    PassWithOrderNote(String),
-    /// A differential diff (row/content mismatch or an engine-side error).
-    /// Reported and tracked outside the suite; never fails the run
-    /// (ADR-0176).
-    Fail(String),
-    Skipped(SkipReason),
-    /// An infrastructure failure (ADR-0176 kinds 1, 3, 4): the dataset's
-    /// setup failed — artifact fetch, database registration, pull, opening
-    /// the pulled copy, a pull-verification count mismatch, or an adoc
-    /// with zero runnable statements — so there is nothing to
-    /// differentially test. The only outcome that fails the run.
-    SetupFailed(String),
-    /// The reference run exceeded its timebox: with no trustworthy
-    /// expected result there is nothing to diff, so the statement is
-    /// reported as inconclusive, never failed (ADR-0176).
-    InconclusiveTimebox(String),
+/// Origin of a statement-bearing record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatementSource {
+    /// 1-based line in the dataset's `.adoc` walkthrough (or rewritten extra).
+    AdocLine(usize),
+    /// Pull-verification count query with no adoc source.
+    PullVerification,
 }
 
-/// One statement's full result record.
+impl std::fmt::Display for StatementSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AdocLine(line) => write!(f, "{line}"),
+            Self::PullVerification => f.write_str("-"),
+        }
+    }
+}
+
+/// Outcome of a statement that executed on the relate engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecutedOutcome {
+    Pass,
+    /// Rows match up to unspecified list order or LIMIT/SKIP selection.
+    PassWithOrderNote(String),
+    /// Differential mismatch or engine-side error (reported, non-fatal).
+    Fail(String),
+    /// Pull-verification count mismatch (ADR-0176 kind 3); fails the run.
+    SetupFailed(String),
+}
+
+impl ExecutedOutcome {
+    pub(crate) fn view(&self) -> OutcomeView<'_> {
+        match self {
+            Self::Pass => OutcomeView::Pass,
+            Self::PassWithOrderNote(why) => OutcomeView::PassWithOrderNote(why),
+            Self::Fail(why) => OutcomeView::Fail(why),
+            Self::SetupFailed(why) => OutcomeView::SetupFailed(why),
+        }
+    }
+}
+
+/// Execution state of a statement record.
+#[derive(Debug, Clone)]
+pub enum StatementOutcome {
+    /// Skipped before or during reference syntax check; engine did not run.
+    Skipped(SkipReason),
+    /// Reference query exceeded its timebox; engine did not produce a diff.
+    InconclusiveTimebox(String),
+    /// Non-syntax, non-timeout reference query error; engine did not run.
+    ReferenceFailed(String),
+    /// Engine executed the statement and produced a measured wall time (ms).
+    Executed {
+        engine_ms: f64,
+        outcome: ExecutedOutcome,
+    },
+}
+
+impl StatementOutcome {
+    pub fn executed(engine_ms: f64, outcome: ExecutedOutcome) -> Self {
+        Self::Executed { engine_ms, outcome }
+    }
+
+    pub fn into_record(
+        self,
+        dataset: &str,
+        source: StatementSource,
+        statement: String,
+        apoc: bool,
+    ) -> QueryResult {
+        QueryResult::statement(dataset, source, statement, apoc, self)
+    }
+
+    pub(crate) fn view(&self) -> OutcomeView<'_> {
+        match self {
+            Self::Skipped(reason) => OutcomeView::Skipped(reason),
+            Self::InconclusiveTimebox(why) => OutcomeView::InconclusiveTimebox(why),
+            Self::ReferenceFailed(why) => OutcomeView::Fail(why),
+            Self::Executed { outcome, .. } => outcome.view(),
+        }
+    }
+
+    /// Measured engine wall time in milliseconds when the engine executed.
+    pub fn engine_ms(&self) -> Option<f64> {
+        match self {
+            Self::Executed { engine_ms, .. } => Some(*engine_ms),
+            Self::Skipped(_) | Self::InconclusiveTimebox(_) | Self::ReferenceFailed(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum OutcomeClass {
+    Pass,
+    PassOrderNote,
+    Fail,
+    SkippedGds,
+    SkippedApoc,
+    SkippedDialect,
+    SetupFailed,
+    InconclusiveTimebox,
+}
+
+impl OutcomeClass {
+    fn is_skip(self) -> bool {
+        match self {
+            Self::SkippedGds | Self::SkippedApoc | Self::SkippedDialect => true,
+            Self::Pass
+            | Self::PassOrderNote
+            | Self::Fail
+            | Self::SetupFailed
+            | Self::InconclusiveTimebox => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum OutcomeView<'a> {
+    Pass,
+    PassWithOrderNote(&'a str),
+    Fail(&'a str),
+    Skipped(&'a SkipReason),
+    SetupFailed(&'a str),
+    InconclusiveTimebox(&'a str),
+}
+
+impl<'a> OutcomeView<'a> {
+    pub(crate) fn kind(self) -> &'static str {
+        match self {
+            Self::Pass => "Pass",
+            Self::PassWithOrderNote(_) => "OrderNote",
+            Self::Fail(_) => "Fail",
+            Self::Skipped(_) => "Skip",
+            Self::SetupFailed(_) => "SetupFailed",
+            Self::InconclusiveTimebox(_) => "Inconclusive",
+        }
+    }
+
+    pub(crate) fn payload(self) -> Option<&'a str> {
+        match self {
+            Self::Pass => None,
+            Self::PassWithOrderNote(why)
+            | Self::Fail(why)
+            | Self::SetupFailed(why)
+            | Self::InconclusiveTimebox(why) => Some(why),
+            Self::Skipped(reason) => Some(reason.text()),
+        }
+    }
+
+    pub(crate) fn setup_failure(self) -> Option<&'a str> {
+        match self {
+            Self::SetupFailed(why) => Some(why),
+            Self::Pass
+            | Self::PassWithOrderNote(_)
+            | Self::Fail(_)
+            | Self::Skipped(_)
+            | Self::InconclusiveTimebox(_) => None,
+        }
+    }
+
+    pub(crate) fn class(self) -> OutcomeClass {
+        match self {
+            Self::Pass => OutcomeClass::Pass,
+            Self::PassWithOrderNote(_) => OutcomeClass::PassOrderNote,
+            Self::Fail(_) => OutcomeClass::Fail,
+            Self::Skipped(SkipReason::Gds) => OutcomeClass::SkippedGds,
+            Self::Skipped(SkipReason::Apoc) => OutcomeClass::SkippedApoc,
+            Self::Skipped(SkipReason::Dialect(_)) => OutcomeClass::SkippedDialect,
+            Self::SetupFailed(_) => OutcomeClass::SetupFailed,
+            Self::InconclusiveTimebox(_) => OutcomeClass::InconclusiveTimebox,
+        }
+    }
+}
+
+/// Discriminated payload of a [`QueryResult`].
+#[derive(Debug, Clone)]
+pub enum RecordKind {
+    /// Dataset-level infrastructure failure (ADR-0176 kinds 1 and 4).
+    DatasetSetupFailed(String),
+    /// A statement-bearing record with its source, text, apoc tag, and outcome.
+    Statement {
+        source: StatementSource,
+        statement: String,
+        apoc: bool,
+        execution: StatementOutcome,
+    },
+}
+
+impl RecordKind {
+    pub(crate) fn view(&self) -> OutcomeView<'_> {
+        match self {
+            Self::DatasetSetupFailed(why) => OutcomeView::SetupFailed(why),
+            Self::Statement { execution, .. } => execution.view(),
+        }
+    }
+}
+
+/// One differential result record.
 #[derive(Debug, Clone)]
 pub struct QueryResult {
     pub dataset: String,
-    /// Adoc block line (1-based). `None` for a record with no adoc source
-    /// — a dataset-level setup failure or a pull-verification query
-    /// (F-1-4): a fabricated 0 would contradict the 1-based invariant.
-    pub line: Option<usize>,
-    /// Full statement text — the stable id hashes this, so two statements
-    /// sharing one adoc block (and one first line) never share an id.
-    /// `None` for a dataset-level setup failure, which has no statement:
-    /// its error text lives in the outcome, not in a fabricated statement
-    /// field (F-1-4).
-    pub statement: Option<String>,
-    pub outcome: Outcome,
-    /// Engine-side wall time of the query in milliseconds, measured in
-    /// [`crate::suite::run_engine`] — the one place a query is timed. `None`
-    /// exactly when the engine never ran the statement (a skip, a reference
-    /// error, a dataset-level setup failure); every run — rows returned,
-    /// diff, engine error, timebox — carries its measured time, so the
-    /// slowest statements surface even when they failed.
-    pub engine_ms: Option<f64>,
-    /// The statement referenced `apoc.*`/`apocf` and ran under the on-demand
-    /// apoc flag (ADR-0144): its outcome belongs to the apoc capture, the
-    /// local record the apoc branch consumes.
-    pub apoc: bool,
+    pub kind: RecordKind,
 }
 
 impl QueryResult {
-    /// The dataset-level record (a setup failure, F-1-4/F-2-2): no adoc
-    /// line, no statement, no engine run — the error text lives in the
-    /// outcome, never in fabricated fields. The one constructor the
-    /// run-fold sites call (the integration test's `fold_outcomes`), so a
-    /// statement-less record exists in exactly this shape.
-    pub fn dataset_level(dataset: &str, outcome: Outcome) -> Self {
-        QueryResult {
+    /// Construct a dataset-level setup failure record.
+    pub fn dataset_setup_failed(dataset: &str, why: String) -> Self {
+        Self {
             dataset: dataset.to_string(),
-            line: None,
-            statement: None,
-            outcome,
-            engine_ms: None,
-            apoc: false,
+            kind: RecordKind::DatasetSetupFailed(why),
         }
     }
 
-    /// Stable per-statement id (`dataset:adoc-line:sha256-prefix`): nightly
-    /// reports stay diffable across runs, so a new or resolved diff is
-    /// visible by comparing report artifacts (ADR-0176 removed the
-    /// committed baseline; the id stays). A record with no adoc line or no
-    /// statement (a dataset-level setup failure, a pull verification)
-    /// renders the missing part as `-` — via [`Self::line_text`] and
-    /// [`Self::statement_id_text`], the one definitions of that rule.
-    pub(crate) fn id(&self) -> String {
-        format!(
-            "{}:{}:{}",
-            self.dataset,
-            self.line_text(),
-            self.statement_id_text()
-        )
+    /// Construct a statement-bearing result record.
+    pub fn statement(
+        dataset: &str,
+        source: StatementSource,
+        statement: String,
+        apoc: bool,
+        execution: StatementOutcome,
+    ) -> Self {
+        Self {
+            dataset: dataset.to_string(),
+            kind: RecordKind::Statement {
+                source,
+                statement,
+                apoc,
+                execution,
+            },
+        }
     }
 
-    /// The record's adoc line for rendering: the 1-based line number, or
-    /// `-` for a record with no adoc source (a dataset-level setup failure
-    /// or a pull-verification query). The one definition of the
-    /// `None`-renders-as-`-` rule for the line field (F-3-5), next to
-    /// [`Self::statement_id_text`], its sibling for the statement field.
-    pub(crate) fn line_text(&self) -> String {
-        self.line.map_or_else(|| "-".to_string(), |l| l.to_string())
+    /// Stable record id (`dataset:adoc-line:sha256-prefix`, with `-` for absent parts).
+    pub fn id(&self) -> String {
+        match &self.kind {
+            RecordKind::DatasetSetupFailed(_) => format!("{}:-:-", self.dataset),
+            RecordKind::Statement {
+                source, statement, ..
+            } => format!("{}:{source}:{}", self.dataset, stmt_hash(statement)),
+        }
     }
 
-    /// The record's statement id part for rendering: the statement's
-    /// [`stmt_hash`], or `-` for a record with no statement (a
-    /// dataset-level setup failure, a pull verification). The one
-    /// definition of the `None`-renders-as-`-` rule for the statement
-    /// field, next to [`Self::line_text`] (F-1-16).
-    pub(crate) fn statement_id_text(&self) -> String {
-        self.statement
-            .as_deref()
-            .map_or_else(|| "-".to_string(), stmt_hash)
+    /// One-word outcome discriminator for run-to-run diff lines.
+    pub fn outcome_kind(&self) -> &'static str {
+        self.kind.view().kind()
     }
 
-    /// The record's statement text. Every caller renders a
-    /// statement-bearing record (a dataset-level setup failure never
-    /// reaches a statement renderer), so a record without a statement
-    /// here is an invariant violation, not an empty string.
-    pub(crate) fn statement_text(&self) -> &str {
-        self.statement
-            .as_deref()
-            .expect("a statement-bearing record carries its statement")
+    /// Outcome explanation, or `None` for a plain pass.
+    pub fn outcome_payload(&self) -> Option<&str> {
+        self.kind.view().payload()
+    }
+
+    /// Infrastructure failure reason when this record fails the run (ADR-0176).
+    pub fn setup_failure(&self) -> Option<&str> {
+        self.kind.view().setup_failure()
+    }
+
+    /// Measured engine wall time in milliseconds when the engine executed.
+    pub fn engine_ms(&self) -> Option<f64> {
+        self.timed_statement().map(|(ms, _)| ms)
+    }
+
+    /// Engine wall time (ms) and statement text when the engine executed this record.
+    pub(crate) fn timed_statement(&self) -> Option<(f64, &str)> {
+        match &self.kind {
+            RecordKind::DatasetSetupFailed(_) => None,
+            RecordKind::Statement {
+                statement,
+                execution,
+                ..
+            } => execution.engine_ms().map(|ms| (ms, statement.as_str())),
+        }
     }
 }
 
-/// The first four bytes of the statement's SHA-256 as eight hex digits: a
-/// specified, stable hash — `DefaultHasher`'s algorithm is unspecified and
-/// may change between Rust releases, which would silently change every
-/// statement id.
 pub(crate) fn stmt_hash(statement: &str) -> String {
     use sha2::Digest;
     let digest = sha2::Sha256::digest(statement.as_bytes());
@@ -178,44 +327,38 @@ pub(crate) fn stmt_hash(statement: &str) -> String {
 /// Aggregate of one suite run.
 #[derive(Debug, Default)]
 pub struct Summary {
-    pub pass: usize,
-    /// Passes whose only difference was unspecified ordering (list order or
-    /// LIMIT-without-ORDER-BY selection) — reported, never fatal.
-    pub pass_order_note: usize,
-    pub fail: usize,
-    pub skipped_gds: usize,
-    pub skipped_apoc: usize,
-    pub skipped_dialect: usize,
-    /// Infrastructure failures (ADR-0176) — the only count that fails the
-    /// run.
-    pub setup_failed: usize,
-    /// Statements whose reference run exceeded its timebox — reported as
-    /// inconclusive, never fatal.
-    pub inconclusive_timebox: usize,
+    counts: std::collections::BTreeMap<OutcomeClass, usize>,
 }
 
 impl Summary {
-    /// Aggregate a run's records in one pass — the one aggregation fold
-    /// every per-dataset view consumes, over any borrowing of the records
-    /// (a slice, an iterator of `&QueryResult`).
+    /// Aggregate a run's records in one pass.
     pub fn of<'a>(results: impl IntoIterator<Item = &'a QueryResult>) -> Self {
         let mut summary = Self::default();
         for r in results {
-            summary.record(&r.outcome);
+            summary.record(&r.kind);
         }
         summary
     }
-    pub(crate) fn record(&mut self, outcome: &Outcome) {
-        match outcome {
-            Outcome::Pass => self.pass += 1,
-            Outcome::PassWithOrderNote(_) => self.pass_order_note += 1,
-            Outcome::Fail(_) => self.fail += 1,
-            Outcome::Skipped(SkipReason::Gds) => self.skipped_gds += 1,
-            Outcome::Skipped(SkipReason::Apoc) => self.skipped_apoc += 1,
-            Outcome::Skipped(SkipReason::Dialect(_)) => self.skipped_dialect += 1,
-            Outcome::SetupFailed(_) => self.setup_failed += 1,
-            Outcome::InconclusiveTimebox(_) => self.inconclusive_timebox += 1,
-        }
+
+    pub(crate) fn record(&mut self, kind: &RecordKind) {
+        *self.counts.entry(kind.view().class()).or_insert(0) += 1;
+    }
+
+    pub(crate) fn count(&self, class: OutcomeClass) -> usize {
+        self.counts.get(&class).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn skipped(&self) -> usize {
+        self.counts
+            .iter()
+            .filter(|(class, _)| class.is_skip())
+            .map(|(_, &n)| n)
+            .sum()
+    }
+
+    /// Whether any record carried an infrastructure setup failure (ADR-0176).
+    pub fn has_setup_failures(&self) -> bool {
+        self.count(OutcomeClass::SetupFailed) > 0
     }
 
     /// One human-readable line.
@@ -223,114 +366,217 @@ impl Summary {
         format!(
             "{} passed ({} with an order-only note), {} failed; skipped: {} gds, {} apoc, \
              {} dialect; {} inconclusive (reference timebox); {} setup failures",
-            self.pass,
-            self.pass_order_note,
-            self.fail,
-            self.skipped_gds,
-            self.skipped_apoc,
-            self.skipped_dialect,
-            self.inconclusive_timebox,
-            self.setup_failed,
+            self.count(OutcomeClass::Pass),
+            self.count(OutcomeClass::PassOrderNote),
+            self.count(OutcomeClass::Fail),
+            self.count(OutcomeClass::SkippedGds),
+            self.count(OutcomeClass::SkippedApoc),
+            self.count(OutcomeClass::SkippedDialect),
+            self.count(OutcomeClass::InconclusiveTimebox),
+            self.count(OutcomeClass::SetupFailed),
         )
     }
 }
 
-/// Group `(key, value)` pairs by key, in first-seen order — the one
-/// grouping derivation (F-2-3): every per-dataset view (the report's
-/// rollup via [`group_by_dataset`], the timing tables) consumes it, so the
-/// two never disagree on grouping or order policy.
-/// Group a run's records by dataset, in first-seen (run) order — the one
-/// derivation every per-dataset record view (the report's rollup) consumes,
-/// over [`crate::group_first_seen`].
 pub(crate) fn group_by_dataset(results: &[QueryResult]) -> Vec<(&str, Vec<&QueryResult>)> {
     crate::group_first_seen(results.iter().map(|r| (r.dataset.as_str(), r)))
 }
 
-/// The shared record fixtures (F-1-8/F-1-9/F-1-3): a named test-support
-/// module sibling test modules (report.rs's, timings.rs's) import, instead
-/// of piercing `record::tests`.
 #[cfg(test)]
 pub(crate) mod fixtures {
-    use super::{Outcome, QueryResult};
+    use super::{ExecutedOutcome, QueryResult, StatementOutcome, StatementSource};
 
-    /// The shared record fixture: a non-apoc record with no engine timing,
-    /// the base shape every test module layers its own variant on
-    /// (report.rs's apoc record, timings.rs's timed record).
-    pub(crate) fn record(outcome: Outcome) -> QueryResult {
-        QueryResult {
-            dataset: "ds".to_string(),
-            line: Some(7),
-            statement: Some("MATCH (n) RETURN n".to_string()),
-            outcome,
-            engine_ms: None,
-            apoc: false,
-        }
+    pub(crate) fn statement_record_with(apoc: bool, execution: StatementOutcome) -> QueryResult {
+        QueryResult::statement(
+            "ds",
+            StatementSource::AdocLine(7),
+            "MATCH (n) RETURN n".to_string(),
+            apoc,
+            execution,
+        )
     }
 
-    /// The shared statement-less fixture (F-1-4/F-1-15): a dataset-level
-    /// setup failure's shape — no adoc line, no statement, the error text
-    /// lives in the outcome.
-    pub(crate) fn statement_less_record(outcome: Outcome) -> QueryResult {
-        QueryResult {
-            line: None,
-            statement: None,
-            ..record(outcome)
-        }
+    pub(crate) fn statement_record(execution: StatementOutcome) -> QueryResult {
+        statement_record_with(false, execution)
+    }
+
+    pub(crate) fn apoc_record(execution: StatementOutcome) -> QueryResult {
+        statement_record_with(true, execution)
+    }
+
+    pub(crate) fn executed_record(outcome: ExecutedOutcome, engine_ms: f64) -> QueryResult {
+        statement_record(StatementOutcome::executed(engine_ms, outcome))
+    }
+
+    pub(crate) fn dataset_setup_failed(why: &str) -> QueryResult {
+        QueryResult::dataset_setup_failed("ds", why.to_string())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::fixtures::{record, statement_less_record};
+    use super::fixtures::{dataset_setup_failed, executed_record, statement_record};
     use super::*;
 
-    /// F-1-8 / ADR-0176: the statement id hash is pinned to SHA-256 (first
-    /// four bytes, big-endian, hex). Expected value cross-checked with
-    /// `echo -n "MATCH (n) RETURN n" | shasum -a 256 | cut -c1-8`.
     #[test]
     fn stmt_hash_is_sha256_derived() {
         assert_eq!(stmt_hash("MATCH (n) RETURN n"), "a6f6d0e8");
     }
 
-    /// The stable id is `dataset:adoc-line:stmt-hash` — two statements
-    /// sharing one adoc block (and one first line) never share an id.
     #[test]
     fn record_id_combines_dataset_line_and_statement_hash() {
-        assert_eq!(record(Outcome::Pass).id(), "ds:7:a6f6d0e8");
-    }
-
-    /// F-1-4: a statement-less record (a dataset-level setup failure)
-    /// renders the missing id parts as `-` instead of hashing fabricated
-    /// prose.
-    #[test]
-    fn statement_less_record_id_carries_no_fake_fields() {
         assert_eq!(
-            statement_less_record(Outcome::SetupFailed("pull failed".into())).id(),
-            "ds:-:-"
+            executed_record(ExecutedOutcome::Pass, 1.0).id(),
+            "ds:7:a6f6d0e8"
         );
     }
 
-    /// F-1-6: `statement_text` is total over the statement-bearing records
-    /// its renderers receive — a record without a statement violates the
-    /// invariant and panics rather than silently rendering "".
     #[test]
-    #[should_panic(expected = "a statement-bearing record carries its statement")]
-    fn statement_text_panics_on_a_statement_less_record() {
-        let mut r = record(Outcome::Pass);
-        r.statement = None;
-        let _ = r.statement_text();
+    fn pull_verification_record_id_renders_dash_line_and_stmt_hash() {
+        let r = QueryResult::statement(
+            "ds",
+            StatementSource::PullVerification,
+            "MATCH (n) RETURN n".to_string(),
+            false,
+            StatementOutcome::executed(2.5, ExecutedOutcome::Pass),
+        );
+        assert_eq!(r.id(), "ds:-:a6f6d0e8");
     }
 
-    /// The one grouping derivation: first-seen dataset order, every record
-    /// under its dataset.
+    #[test]
+    fn dataset_setup_failed_record_id_carries_no_fake_fields() {
+        let r = dataset_setup_failed("pull failed");
+        assert_eq!(r.id(), "ds:-:-");
+        assert_eq!(r.outcome_kind(), "SetupFailed");
+        assert_eq!(r.outcome_payload(), Some("pull failed"));
+        assert_eq!(r.setup_failure(), Some("pull failed"));
+        assert_eq!(r.engine_ms(), None);
+    }
+
+    #[test]
+    fn outcome_kind_payload_timing_and_setup_failure_cover_every_variant() {
+        let pass = executed_record(ExecutedOutcome::Pass, 1.5);
+        assert_eq!(pass.outcome_kind(), "Pass");
+        assert_eq!(pass.outcome_payload(), None);
+        assert_eq!(pass.setup_failure(), None);
+        assert_eq!(pass.engine_ms(), Some(1.5));
+
+        let cases = [
+            (
+                executed_record(
+                    ExecutedOutcome::PassWithOrderNote("list order differs".into()),
+                    2.0,
+                ),
+                "OrderNote",
+                "list order differs",
+                Some(2.0),
+                None,
+            ),
+            (
+                executed_record(ExecutedOutcome::Fail("row 2 differs".into()), 3.0),
+                "Fail",
+                "row 2 differs",
+                Some(3.0),
+                None,
+            ),
+            (
+                executed_record(ExecutedOutcome::SetupFailed("count mismatch".into()), 4.0),
+                "SetupFailed",
+                "count mismatch",
+                Some(4.0),
+                Some("count mismatch"),
+            ),
+            (
+                statement_record(StatementOutcome::ReferenceFailed("db missing".into())),
+                "Fail",
+                "db missing",
+                None,
+                None,
+            ),
+            (
+                statement_record(StatementOutcome::InconclusiveTimebox(
+                    "reference timeout".into(),
+                )),
+                "Inconclusive",
+                "reference timeout",
+                None,
+                None,
+            ),
+            (
+                statement_record(StatementOutcome::Skipped(SkipReason::Dialect(
+                    "no USE in CE",
+                ))),
+                "Skip",
+                "no USE in CE",
+                None,
+                None,
+            ),
+            (
+                statement_record(StatementOutcome::Skipped(SkipReason::Gds)),
+                "Skip",
+                "Gds",
+                None,
+                None,
+            ),
+            (
+                statement_record(StatementOutcome::Skipped(SkipReason::Apoc)),
+                "Skip",
+                "Apoc",
+                None,
+                None,
+            ),
+            (
+                dataset_setup_failed("pull failed"),
+                "SetupFailed",
+                "pull failed",
+                None,
+                Some("pull failed"),
+            ),
+        ];
+
+        for (record, kind, payload, expected_ms, expected_setup_failure) in cases {
+            assert_eq!(record.outcome_kind(), kind);
+            assert_eq!(record.outcome_payload(), Some(payload));
+            assert_eq!(record.setup_failure(), expected_setup_failure);
+            assert_eq!(record.engine_ms(), expected_ms);
+        }
+    }
+
+    #[test]
+    fn summary_counts_every_record_kind_and_outcome_variant() {
+        let results = vec![
+            executed_record(ExecutedOutcome::Pass, 1.0),
+            executed_record(ExecutedOutcome::PassWithOrderNote("list order".into()), 2.0),
+            executed_record(ExecutedOutcome::Fail("diff".into()), 3.0),
+            executed_record(ExecutedOutcome::SetupFailed("count mismatch".into()), 4.0),
+            statement_record(StatementOutcome::ReferenceFailed("ref err".into())),
+            statement_record(StatementOutcome::InconclusiveTimebox("20s".into())),
+            statement_record(StatementOutcome::Skipped(SkipReason::Gds)),
+            statement_record(StatementOutcome::Skipped(SkipReason::Apoc)),
+            statement_record(StatementOutcome::Skipped(SkipReason::Dialect("why"))),
+            dataset_setup_failed("pull failed"),
+        ];
+        let s = Summary::of(&results);
+        assert_eq!(s.count(OutcomeClass::Pass), 1);
+        assert_eq!(s.count(OutcomeClass::PassOrderNote), 1);
+        assert_eq!(s.count(OutcomeClass::Fail), 2);
+        assert_eq!(s.count(OutcomeClass::SkippedGds), 1);
+        assert_eq!(s.count(OutcomeClass::SkippedApoc), 1);
+        assert_eq!(s.count(OutcomeClass::SkippedDialect), 1);
+        assert_eq!(s.skipped(), 3);
+        assert_eq!(s.count(OutcomeClass::InconclusiveTimebox), 1);
+        assert_eq!(s.count(OutcomeClass::SetupFailed), 2);
+        assert!(s.has_setup_failures());
+    }
+
     #[test]
     fn group_by_dataset_keeps_first_seen_order() {
-        let mut other = record(Outcome::Pass);
+        let mut other = executed_record(ExecutedOutcome::Pass, 1.0);
         other.dataset = "other".to_string();
         let results = vec![
-            record(Outcome::Pass),
+            executed_record(ExecutedOutcome::Pass, 1.0),
             other,
-            record(Outcome::Fail("row 2 differs".into())),
+            executed_record(ExecutedOutcome::Fail("row 2 differs".into()), 2.0),
         ];
         let groups = group_by_dataset(&results);
         assert_eq!(groups.len(), 2);

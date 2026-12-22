@@ -47,7 +47,6 @@ fn file_candidates(g: &Graph, conjunct: &str) -> Vec<NodeId> {
         &file_pattern(),
         &Row::new(),
         &BTreeMap::new(),
-        None,
         &conjuncts,
     )
     .unwrap();
@@ -62,10 +61,7 @@ fn file_pattern() -> relate_ir::NodePattern {
         variable: Some("f".into()),
         labels: vec![("File".into(), Default::default())],
         label_expr: Some(LabelExpr::Label("File".into())),
-        properties: None,
-        prop_keys: Vec::new(),
-        where_clause: None,
-        force_scan: false,
+        ..NodePattern::anonymous()
     }
 }
 

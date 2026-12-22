@@ -26,31 +26,34 @@
 //!
 //! Structural proofs shared by both families ([`plain_pattern`]): no GPM
 //! features, no named path, no var-length or quantified hop, static type
-//! lists, no property maps, and a static label conjunction per node.
+//! lists, and a static label conjunction per node.
 //! Variable proofs: no repeated rel variable (the walker's pre-bound
 //! reconciliation semantics), no node variable repetition beyond the
 //! hub/terminal sharing the hub-star family is defined by. Predicate
-//! proofs: every flattened `WHERE` conjunct decodes into the closed
-//! vocabulary (`program`) onto exactly one pattern node variable, at most
-//! one per variable.
+//! proofs: every flattened `WHERE` conjunct references one pattern node
+//! variable and compiles into `program` (`Prog::Cmp`, `Prog::Null`, or
+//! `Prog::Bytecode`, ADR-0720).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
 use relate_ir::{
-    pattern_prop_key, Direction, Expr, MatchMode, NodePattern, PathPattern, RelPattern,
+    pattern_node_anchor_variables, Clause, Direction, Expr, MatchMode, NodePattern, PathMode,
+    PathPattern, PatternElement, QuantifiedPathPattern, RelPattern, RelQuantification, UnaryOp,
 };
 use relate_names::SmallName;
 use relate_planner::seed_on_rel_start;
 
-use crate::pattern_walk::label_index_seekable;
+use crate::eval::ValueScope;
+use crate::exec::pushdown::and_conjuncts;
+use crate::exec::scope::seed_is_scope_only;
 use crate::row::Row;
 
-use super::program::{bound_is_row_invariant, decode_conjunct, NodeTarget, Prog};
+use super::program::{compile_node_in_scope, NodeTarget};
 
-/// The most hops a chain kernel unrolls (ADR-0473's bounded set — a longer
-/// chain keeps the recursive walker, whose trail machinery is the right
-/// tool past a handful of hops).
-pub(crate) const MAX_CHAIN_HOPS: usize = 4;
+/// The most hops an exact `*k` pattern may unroll before declining to the
+/// general walker or frontier NFA (guarding against OOM on massive `*1000000` hops).
+pub(crate) const MAX_UNROLL_HOPS: usize = 32;
 
 /// One matched family with everything its kernel runs on.
 pub(crate) enum Contract<'a> {
@@ -58,20 +61,17 @@ pub(crate) enum Contract<'a> {
     /// per clause and matched once, never in a hot loop, and the compiled
     /// programs carry `String`s and `Expr`s that dwarf the enum's tags.
     Chain(Box<Chain<'a>>),
-    /// (b) The hub-star candidate intersection, boxed for the same reason.
-    HubStar(Box<HubStar<'a>>),
 }
 
 impl Contract<'_> {
     /// The rung this contract runs (LABS-1117): the chain with its hop
-    /// count, or the hub-star. The one derivation both the runtime
+    /// count. The one derivation both the runtime
     /// engagement record and the PROFILE fact read.
-    pub(crate) fn rung(&self) -> crate::ctx::KernelRung {
+    pub(crate) fn rung(&self) -> crate::metrics::KernelRung {
         match self {
-            Contract::Chain(chain) => crate::ctx::KernelRung::Chain {
+            Contract::Chain(chain) => crate::metrics::KernelRung::Chain {
                 hops: chain.hops.len(),
             },
-            Contract::HubStar(_) => crate::ctx::KernelRung::HubStar,
         }
     }
 }
@@ -92,6 +92,9 @@ pub(crate) struct Hop<'a> {
     /// Whether the driving seed rides the rel's start side at this hop —
     /// the degree estimator's one derived fact (LABS-426's tail choice).
     pub(crate) seed_on_start: bool,
+    /// When Some(slot), the target node variable was already bound earlier in the
+    /// same pattern at `slot`, making this hop an ExpandInto rather than an Expand.
+    pub(crate) expand_into: Option<usize>,
 }
 
 impl Hop<'_> {
@@ -109,6 +112,56 @@ impl Hop<'_> {
     }
 }
 
+/// Cross-slot predicate evaluated over bound node columns in `MorselPipeline`
+/// as soon as both referenced slots are populated.
+pub(crate) enum CrossSlotFilter<'a> {
+    /// Unified two-slot scalar comparison (`a <> b`, `elementId(a) = elementId(b)`,
+    /// `id(a) <op> id(b)`, `a.prop <op> b.prop`, and `NOT` over non-null identity forms).
+    SlotPred(crate::eval::slot_pred::SlotPred),
+    /// 1-hop `(a)-[r:T]-(b)` / `EXISTS { (a)-[:T]-(b) }` or its `NOT` negation
+    /// between two bound node slots.
+    EdgeExists {
+        slot_a: usize,
+        slot_b: usize,
+        rel: &'a RelPattern,
+        dir: Direction,
+        node_a: &'a NodePattern,
+        node_b: &'a NodePattern,
+        /// `true` for `NOT (a)-[:T]-(b)` / `NOT EXISTS { ... }`.
+        negated: bool,
+    },
+    /// Correlated 1-hop semi-join: `[NOT] EXISTS { MATCH (a)-[:T]->(g:L) [WHERE P(g)] }`
+    /// or `[NOT] (a)-[:T]->(g:L)` where `a` is a bound outer node slot and `g` is a
+    /// fresh local target node compiled into [`NodeTarget`] (`NodeBytecode`, ADR-0720).
+    HopExists {
+        slot_a: usize,
+        rel: &'a RelPattern,
+        /// Traversal direction from `slot_a` to `target`.
+        dir: Direction,
+        node_a: &'a NodePattern,
+        target: Box<NodeTarget<'a>>,
+        /// `true` for `NOT EXISTS { ... }` / `NOT (a)-[:T]->(...)`.
+        negated: bool,
+    },
+}
+
+impl<'a> CrossSlotFilter<'a> {
+    #[inline]
+    pub(crate) fn slots(&self) -> [usize; 2] {
+        match self {
+            Self::SlotPred(pred) => [pred.slot_a, pred.slot_b],
+            Self::EdgeExists { slot_a, slot_b, .. } => [*slot_a, *slot_b],
+            Self::HopExists { slot_a, .. } => [*slot_a, *slot_a],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn max_slot(&self) -> usize {
+        let [a, b] = self.slots();
+        a.max(b)
+    }
+}
+
 /// The chain contract: the scan segment's subject plus the unrolled hops.
 pub(crate) struct Chain<'a> {
     /// The scan segment's subject — `nodes[0]`, the planner-oriented
@@ -116,54 +169,67 @@ pub(crate) struct Chain<'a> {
     pub(crate) start: NodeTarget<'a>,
     /// Hops in walk order; hop `j`'s target is `nodes[j + 1]`.
     pub(crate) hops: Vec<Hop<'a>>,
-}
-
-/// The hub-star contract: two sides that meet at a shared hub.
-pub(crate) struct HubStar<'a> {
-    /// The hub node target of each side's pattern, pattern order. The
-    /// candidate funnel reads side 0's pattern (its labels drive the label
-    /// index); side 1's program re-checks — the walker binds the hub once
-    /// and reconciles, so both patterns' label conjunctions apply, and the
-    /// kernel spells that as two admissions. The hub variable's own
-    /// compiled conjunct (at most one) attaches to BOTH slots — the same
-    /// predicate checked twice on the same node, idempotent, exactly like
-    /// the labels.
-    pub(crate) hub: [NodeTarget<'a>; 2],
-    /// The two sides, pattern order, hops oriented hub → terminal.
-    pub(crate) sides: [Vec<Hop<'a>>; 2],
-    /// Whether each pattern's hub sits at its index 0 (`true`) or its
-    /// last index — the walk-start fact's backward flag, and the degree
-    /// estimator's orientation when a side is scaled from its terminal
-    /// instead of the hub.
-    pub(crate) hub_at_start: [bool; 2],
-    /// Both sides end at the same named variable — the per-hub
-    /// intersection key (a bounded cycle, q30's shape). `false` is the
-    /// open star (q19/q01/q26): the sides only both have to be non-empty.
-    pub(crate) shared_terminal: bool,
+    /// Cross-slot predicates (`a <> b`, `[NOT] (a)-[:T]-(b)`,
+    /// `[NOT] EXISTS { (a)-[:T]-(b) }`) evaluated at the earliest stage where
+    /// both referenced node slots are bound.
+    pub(crate) cross_filters: Vec<CrossSlotFilter<'a>>,
 }
 
 /// Recognize a contracted family over the planned patterns — the
 /// plan-time half of engagement (ADR-0473). `None` declines: the shape is
-/// not one of the families, the driving row carries bindings (a mid-statement
-/// clause keeps the walker's per-row semantics), or the mode is not
-/// `DIFFERENT RELATIONSHIPS` (relationship uniqueness would not apply).
+/// not one of the families, the driving row carries bindings beyond the
+/// VALUE scope (a mid-statement clause keeps the walker's per-row
+/// semantics), or the mode is not `DIFFERENT RELATIONSHIPS` (relationship
+/// uniqueness would not apply). `scope` carries the VALUE constants the
+/// clause runs under — [`ValueScope::none`] at every scope-free site.
 ///
 /// Linear in pattern size: one pass over nodes and rels per pattern, plus
 /// one pass over the conjuncts. Nothing here reads the graph.
-pub(crate) fn compile<'a>(
+pub(crate) fn compile_in_scope<'a>(
     patterns: &'a [PathPattern],
     match_mode: MatchMode,
     row: &Row,
-    conjuncts: &[Expr],
+    conjuncts: &'a [Expr],
+    scope: ValueScope<'_>,
 ) -> Option<Contract<'a>> {
-    if match_mode != MatchMode::DifferentRelationships || !row.is_empty() {
+    if match_mode != MatchMode::DifferentRelationships || !seed_is_scope_only(row, scope) {
+        return None;
+    }
+    // `seed_is_scope_only` has proven the driving row carries nothing
+    // beyond this scope's constants, so "a pattern name pre-bound in the
+    // row" is "a pattern name the VALUE scope binds" — the scope's one
+    // predicate for that question (`ValueScope::binds`), never a second
+    // membership walk over the row (and no row-emptiness guard to skip:
+    // an empty scope binds nothing).
+    if pattern_binds_value(patterns, scope) {
         return None;
     }
     match patterns.len() {
-        1 => compile_chain(&patterns[0], conjuncts).map(|c| Contract::Chain(Box::new(c))),
-        2 => compile_hub_star(patterns, conjuncts).map(|star| Contract::HubStar(Box::new(star))),
+        1 => compile_chain_in_scope(&patterns[0], conjuncts, scope)
+            .map(|c| Contract::Chain(Box::new(c))),
         _ => None,
     }
+}
+
+/// Whether any name a pattern BINDS is already a VALUE binding of this
+/// scope — a VALUE binding is a value, not a store node, so no kernel
+/// can match it. [`ValueScope::binds`] is the one predicate; this walk
+/// only reaches every pattern-bound name to it.
+fn pattern_binds_value(patterns: &[PathPattern], scope: ValueScope<'_>) -> bool {
+    patterns.iter().any(|path| {
+        let mut hit = false;
+        crate::exec::scope::for_each_pattern_bound_name(path, &mut |name| {
+            hit |= scope.binds(&SmallName::from_name(name));
+        });
+        hit
+    })
+}
+
+/// The rel-spelling facts for exact-`*k` unrolling: non-postfix spelling with
+/// no inline property map or inline `WHERE` (derived from
+/// [`RelPattern::has_no_inline_predicates`]).
+fn rel_plain(rel: &RelPattern) -> bool {
+    !rel.quantification.is_postfix() && rel.has_no_inline_predicates()
 }
 
 /// The per-pattern proofs both families share. Every condition is a proof,
@@ -179,130 +245,471 @@ fn plain_pattern(path: &PathPattern) -> Option<()> {
         return None;
     }
     for node in &path.nodes {
-        // An inline element predicate is GPM (caught above; re-stated for
-        // the compact form). A property map is compiled — the planner
-        // folds every `WHERE var.key = value` into one, so declining maps
-        // would decline the family's own queries.
-        if node.where_clause.is_some() {
-            return None;
-        }
-        // A dynamic label expression keeps the walker's label evaluation.
-        if !label_index_seekable(node) {
+        // The exactness proof alone: an inline element `WHERE` already
+        // declined above (`needs_gpm`'s sweep), so this loop states only
+        // the label-servability fact it adds.
+        if !node.scan_answers_exactly() {
             return None;
         }
     }
     for rel in &path.rels {
-        // Var-length and quantified hops keep the recursive walker; a
-        // rel property map keeps the walker's `rel_edge_ok`; a non-1
-        // bound is a quantified spelling. A static single type keeps the
-        // `types` list the kernel's adjacency reads (the synthesized
-        // `type_expr` of every typed rel, like the nodes' `label_expr`);
-        // a dynamic — or disjunctive — type expression keeps the walker,
-        // and the single-type bound is what the degree estimator prices.
-        if rel.var_length
-            || rel.quantified
-            || !rel
-                .type_expr
-                .as_ref()
-                .is_none_or(|expr| expr.is_static_conjunction())
-            || rel.properties.is_some()
-            || rel.where_clause.is_some()
-            || rel.min_hops != 1
-            || rel.max_hops.is_some_and(|max| max != 1)
-        {
+        // Each hop must be a plain unquantified single hop with a complete
+        // static type filter and no inline properties or `WHERE`.
+        if !rel.is_plain_one_hop() {
             return None;
         }
     }
     Some(())
 }
 
-/// The pattern's compiled node programs: every conjunct decodes onto one
-/// of the patterns' node variables, at most one program per variable. The
-/// map is keyed by variable name; an anonymous node has no entry and no
-/// program beyond its labels.
-fn node_programs(patterns: &[PathPattern], conjuncts: &[Expr]) -> Option<BTreeMap<String, Prog>> {
-    let node_vars = node_var_set(patterns);
-    let mut progs = BTreeMap::new();
-    for conjunct in conjuncts {
-        let (var, prog) = decode_conjunct(conjunct)?;
-        // A conjunct naming anything but one of these patterns' node
-        // variables (an outer variable, a rel variable, an unbound name)
-        // keeps the per-row path: its evaluation semantics are the
-        // residual's, not a compiled program's.
-        // The map's keys borrow the patterns (they outlive the compile),
-        // so the membership check takes the decoded name and the insert
-        // takes the pattern's own spelling of it.
-        // Text render: the compiled program table is keyed by the
-        // variable's String spelling (sorted iteration stays text order).
-        let name = node_vars.get(var.as_str())?.to_string();
-        if progs.contains_key(&name) {
-            // Two predicates on one variable: outside the closed
-            // vocabulary (ADR-0473's one-program bound).
+/// The patterns the chain count fold compiles: the lone pattern's
+/// exact-`*k` unrolling ([`unroll_fixed`]) when it has one, the written
+/// patterns otherwise. The count fold is the one consumer — the rows
+/// kernel and the existence probe compile the written patterns, and the
+/// `*k` spelling reaches only this fold; the caller holds the returned
+/// value for the compile's lifetime.
+pub(crate) fn chain_spelling(patterns: &[PathPattern]) -> Cow<'_, [PathPattern]> {
+    let [only] = patterns else {
+        return Cow::Borrowed(patterns);
+    };
+    unroll_fixed(only).map_or(Cow::Borrowed(patterns), |unrolled| {
+        Cow::Owned(vec![unrolled])
+    })
+}
+
+/// Build a compact fixed-hop [`PathPattern`] by repeating each relationship in
+/// `src_rels` `copies[i]` times (with anonymous interior nodes) and validating
+/// it through [`plain_pattern`]. Shared by [`unroll_fixed`] and bounded
+/// var-length unrolling (`morsel_agg_varlen`).
+pub(crate) fn build_unrolled_path(
+    template: &PathPattern,
+    src_nodes: &[NodePattern],
+    src_rels: &[RelPattern],
+    copies: &[u32],
+) -> Option<PathPattern> {
+    if src_nodes.len() != src_rels.len() + 1 || src_rels.len() != copies.len() {
+        return None;
+    }
+    let total = copies
+        .iter()
+        .fold(0usize, |sum, &c| sum.saturating_add(c as usize));
+    if !(1..=MAX_UNROLL_HOPS).contains(&total) {
+        return None;
+    }
+    let mut nodes = vec![src_nodes[0].clone()];
+    let mut rels = Vec::with_capacity(total);
+    for ((rel, next), &count) in src_rels.iter().zip(&src_nodes[1..]).zip(copies) {
+        // `count - 1` anonymous hops, then the written end node — the
+        // unrolled chain's real shape, no loop index special-casing the
+        // last copy (callers guarantee `count >= 1`).
+        let mut single = rel.clone();
+        single.quantification = RelQuantification::SingleFixed;
+        for _ in 0..count - 1 {
+            rels.push(single.clone());
+            nodes.push(NodePattern::anonymous());
+        }
+        rels.push(single);
+        nodes.push(next.clone());
+    }
+    let mut elements = vec![PatternElement::Node(nodes[0].clone())];
+    for (rel, node) in rels.iter().zip(&nodes[1..]) {
+        elements.push(PatternElement::Relationship(rel.clone()));
+        elements.push(PatternElement::Node(node.clone()));
+    }
+    let unrolled = PathPattern {
+        elements,
+        nodes,
+        rels,
+        ..template.clone()
+    };
+    plain_pattern(&unrolled).is_some().then_some(unrolled)
+}
+
+/// Repetition bound of one hop extracted from a canonical `path.elements` chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HopBound {
+    /// Fixed repetition count (`min == max >= 1`, including plain single hops).
+    Exact(u32),
+    /// Strictly bounded range (`1 <= min < max`).
+    Ranged { min: u32, max: u32 },
+}
+
+/// Decomposed `path.elements` chain shared by [`unroll_fixed`] and
+/// `morsel_agg_varlen::unroll_bounded_varlen`.
+pub(crate) struct ElementChain {
+    pub(crate) nodes: Vec<NodePattern>,
+    pub(crate) rels: Vec<RelPattern>,
+    pub(crate) bounds: Vec<HopBound>,
+    pub(crate) hoisted_where: Vec<Expr>,
+}
+
+/// Shared head gate for unrolling a trail-mode `PathPattern` with no path
+/// variable, selector, shortest-path function, or pattern-level `WHERE`.
+pub(crate) fn unrollable_head(path: &PathPattern) -> bool {
+    !path.has_path_name()
+        && path.selector.is_none()
+        && !path.is_shortest_path_function
+        && path.where_clause.is_none()
+        && matches!(path.mode, None | Some(PathMode::Trail))
+}
+
+/// Extract a single anonymous 1-hop quantified relationship `(rel, bound)`
+/// from a `QuantifiedPathPattern` (`*min..max`, `->{min,max}`, or
+/// `(()-[:T]->()){min,max}` with `min >= 1`, finite `max >= min`, no subpath
+/// variable, no QPP `WHERE`, anonymous endpoints, and plain anonymous rel).
+fn extract_plain_quantified_hop(q: &QuantifiedPathPattern) -> Option<(RelPattern, HopBound)> {
+    let rel = q.implicit_var_length_rel()?;
+    if q.min == 0 {
+        return None;
+    }
+    let max = q.max?;
+    if max < q.min {
+        return None;
+    }
+    let mut single_rel = rel.clone();
+    single_rel.quantification = RelQuantification::SingleFixed;
+    if single_rel.variable.is_some() || !rel_plain(&single_rel) {
+        return None;
+    }
+    let bound = if q.min == max {
+        HopBound::Exact(q.min)
+    } else {
+        HopBound::Ranged { min: q.min, max }
+    };
+    Some((single_rel, bound))
+}
+
+/// Walk a canonical `path.elements` chain (`Node`, alternating `Relationship` /
+/// `Quantified`, `Node`) into parallel nodes, rels, and [`HopBound`]s.
+/// When `hoist_inline_where` is true, named-node inline `WHERE` conjuncts are
+/// stripped from the node copies and returned in `hoisted_where`.
+pub(crate) fn walk_element_chain(
+    path: &PathPattern,
+    hoist_inline_where: bool,
+) -> Option<ElementChain> {
+    if !unrollable_head(path) {
+        return None;
+    }
+    let mut it = path.elements.iter();
+    let PatternElement::Node(first) = it.next()? else {
+        return None;
+    };
+    let mut hoisted_where = Vec::new();
+    let take_node = |node: &NodePattern, hoisted: &mut Vec<Expr>| -> Option<NodePattern> {
+        let mut copy = node.clone();
+        if hoist_inline_where {
+            if let Some(inline_where) = copy.where_clause.take() {
+                copy.variable.as_ref()?;
+                hoisted.extend(crate::exec::pushdown::flatten_and_owned(&inline_where));
+            }
+        }
+        Some(copy)
+    };
+
+    let mut nodes = vec![take_node(first, &mut hoisted_where)?];
+    let mut rels = Vec::new();
+    let mut bounds = Vec::new();
+
+    while let Some(hop) = it.next() {
+        match hop {
+            PatternElement::Relationship(rel) => {
+                let count = fixed_copies(rel)?;
+                rels.push(rel.clone());
+                bounds.push(HopBound::Exact(count));
+            }
+            PatternElement::Quantified(q) => {
+                let (single_rel, bound) = extract_plain_quantified_hop(q)?;
+                rels.push(single_rel);
+                bounds.push(bound);
+            }
+            PatternElement::Node(_) => return None,
+        }
+        let PatternElement::Node(next) = it.next()? else {
+            return None;
+        };
+        nodes.push(take_node(next, &mut hoisted_where)?);
+    }
+
+    Some(ElementChain {
+        nodes,
+        rels,
+        bounds,
+        hoisted_where,
+    })
+}
+
+/// The pattern with every exact `*k` / `->{k}` / `(()-[:T]->()){k}` hop
+/// spelled out as `k` anonymous single hops (`(a)-[:R*3]->(b)` becomes
+/// `(a)-[:R]->()-[:R]->()-[:R]->(b)`), or `None` when no relationship is
+/// var-length/quantified or a spelling is not exactly unrollable: a named
+/// variable (it binds a list), a property map or inline `WHERE` (the shared
+/// `rel_plain` facts), a ranged or zero-length hop, or an unrolled hop count
+/// past the chain bound. The unrolled pattern has the same default-mode
+/// (trail) semantics — one relationship per hop, pairwise distinct.
+///
+/// It lives here, beside [`rel_plain`] and [`plain_pattern`]: the three
+/// are the pattern-spelling gates, and this one shares its rel-spelling
+/// facts with the proof that declines var-length outright. Its consumer
+/// is [`chain_spelling`], which preprocesses the exact-`*k` spelling
+/// into a fixed-hop pattern for the morsel and chain count folds —
+/// `compile` itself never calls it. The walker-facing var-length semantics stay
+/// `relate-front`'s `quantify_var_length` (ADR-0471), which lowers the
+/// parser's spellings into these bounds.
+pub(super) fn unroll_fixed(path: &PathPattern) -> Option<PathPattern> {
+    if !unrollable_head(path) {
+        return None;
+    }
+    // Canonical ADR-0471 form: `relate-front::quantify_var_length` lowers
+    // `*k` / `->{k,k}` / `(()-[:T]->()){k,k}` into `PatternElement::Quantified`
+    // in `path.elements` (leaving `path.rels` empty).
+    if path
+        .elements
+        .iter()
+        .any(|e| matches!(e, PatternElement::Quantified(_)))
+    {
+        let chain = walk_element_chain(path, false)?;
+        let copies: Vec<u32> = chain
+            .bounds
+            .into_iter()
+            .map(|b| match b {
+                HopBound::Exact(k) => Some(k),
+                HopBound::Ranged { .. } => None,
+            })
+            .collect::<Option<_>>()?;
+        return build_unrolled_path(path, &chain.nodes, &chain.rels, &copies);
+    }
+    if !path
+        .rels
+        .iter()
+        .any(|rel| rel.quantification.is_var_length())
+        || path.rels.len() + 1 != path.nodes.len()
+    {
+        return None;
+    }
+    // The per-rel unroll counts, derived once: the total (not each `k`
+    // alone: one fixed hop beside a `*4` unrolls past the bound a lone
+    // `*4` does not) must land in the chain's own range — one gate
+    // before any allocation.
+    let copies: Vec<u32> = path.rels.iter().map(fixed_copies).collect::<Option<_>>()?;
+    build_unrolled_path(path, &path.nodes, &path.rels, &copies)
+}
+
+/// One rel's fixed-hop count when the spelling unrolls exactly: `k` for a
+/// var-length hop, `1` for a fixed one, `None` for a spelling that does
+/// not unroll — a zero-length hop (`*0`, which would unroll to nothing
+/// and silently drop its end node's variable, labels and property map), a
+/// named variable (it binds a list), a ranged hop (max not the exact
+/// `k`), or the shared `rel_plain` facts.
+fn fixed_copies(rel: &RelPattern) -> Option<u32> {
+    match rel.quantification.bounds() {
+        None => Some(1),
+        Some((min, max)) => {
+            (min != 0 && max == Some(min) && rel.variable.is_none() && rel_plain(rel))
+                .then_some(min)
+        }
+    }
+}
+
+/// Recognize a cross-slot predicate over already-bound node slots:
+/// - Unified two-slot scalar comparison (`SlotPred`: `a <> b`, `id(a) <op> id(b)`,
+///   `elementId(a) = elementId(b)`, `a.prop <op> b.prop`, etc.)
+/// - `[NOT] (a)-[:T]-(b)` (`Expr::PatternPred`, anonymous relationship)
+/// - `[NOT] EXISTS { MATCH (a)-[:T]-(b) }` (both ends bound)
+/// - `[NOT] EXISTS { MATCH (a)-[:T]->(g:L) [WHERE P(g)] }` (one end bound, fresh target `g`
+///   whose labels/properties/`WHERE` compile to `NodeBytecode`, ADR-0720)
+fn try_compile_cross_filter<'a>(
+    conjunct: &'a Expr,
+    node_var_slots: &BTreeMap<&SmallName, usize>,
+    scope: ValueScope<'_>,
+) -> Option<CrossSlotFilter<'a>> {
+    if let Some(pred) = crate::eval::slot_pred::SlotPred::compile(conjunct, true, |var| {
+        node_var_slots.get(var).copied()
+    }) {
+        return Some(CrossSlotFilter::SlotPred(pred));
+    }
+
+    let mut expr = conjunct;
+    let mut negated = false;
+    while let Expr::Unary {
+        op: UnaryOp::Not,
+        expr: inner,
+    } = expr
+    {
+        negated = !negated;
+        expr = inner.as_ref();
+    }
+
+    let (sub_path, sub_where): (&'a PathPattern, Option<&'a Expr>) = match expr {
+        Expr::PatternPred { path } => (path, None),
+        Expr::ExistsSubquery { query, .. } => {
+            if !query.is_single_flat_part()
+                || relate_planner::query_any_clause(query, &mut crate::exec::mutates_store)
+            {
+                return None;
+            }
+            let [Clause::Match {
+                optional: false,
+                patterns,
+                where_clause,
+                search: None,
+                ..
+            }] = query.parts[0].clauses.as_slice()
+            else {
+                return None;
+            };
+            let [path] = patterns.as_slice() else {
+                return None;
+            };
+            (path, where_clause.as_ref())
+        }
+        _ => return None,
+    };
+
+    if sub_path.rels.len() != 1 || sub_path.nodes.len() != 2 || plain_pattern(sub_path).is_none() {
+        return None;
+    }
+    let rel = &sub_path.rels[0];
+    // Require an anonymous relationship so an outer entering-row binding
+    // (e.g., `WITH x, r MATCH ... WHERE EXISTS { (a)-[r:R]->(b) }`) is never
+    // silently ignored when `compile_chain` is called with pre-bound rows.
+    if rel.variable.is_some() {
+        return None;
+    }
+    let node_a = &sub_path.nodes[0];
+    let node_b = &sub_path.nodes[1];
+    let bound_a = node_a
+        .variable
+        .as_ref()
+        .and_then(|v| node_var_slots.get(v).copied());
+    let bound_b = node_b
+        .variable
+        .as_ref()
+        .and_then(|v| node_var_slots.get(v).copied());
+
+    match (bound_a, bound_b) {
+        (Some(slot_a), Some(slot_b)) => {
+            // Existing two-bound-endpoint EdgeExists: no subquery WHERE or inline props.
+            if sub_where.is_some() || node_a.properties.is_some() || node_b.properties.is_some() {
+                return None;
+            }
+            Some(CrossSlotFilter::EdgeExists {
+                slot_a,
+                slot_b,
+                rel,
+                dir: rel.direction,
+                node_a,
+                node_b,
+                negated,
+            })
+        }
+        (Some(slot_a), None) => compile_hop_exists(
+            slot_a,
+            rel,
+            rel.direction,
+            node_a,
+            node_b,
+            sub_where,
+            scope,
+            negated,
+        ),
+        (None, Some(slot_b)) => compile_hop_exists(
+            slot_b,
+            rel,
+            rel.direction.flip(),
+            node_b,
+            node_a,
+            sub_where,
+            scope,
+            negated,
+        ),
+        (None, None) => None,
+    }
+}
+
+/// Compile a 1-hop correlated semi-join (`slot_a` bound outer anchor,
+/// `target_node` fresh local endpoint) into [`CrossSlotFilter::HopExists`].
+#[allow(clippy::too_many_arguments)]
+fn compile_hop_exists<'a>(
+    slot_a: usize,
+    rel: &'a RelPattern,
+    dir: Direction,
+    anchor_node: &'a NodePattern,
+    target_node: &'a NodePattern,
+    sub_where: Option<&'a Expr>,
+    scope: ValueScope<'_>,
+    negated: bool,
+) -> Option<CrossSlotFilter<'a>> {
+    // Anchor node carries at most static labels (no inline props/WHERE).
+    if anchor_node.properties.is_some() || anchor_node.where_clause.is_some() {
+        return None;
+    }
+    // Target node must be fresh (not already bound in outer scope).
+    if let Some(var) = target_node.variable.as_ref() {
+        if scope.binds(var) {
             return None;
         }
-        progs.insert(name, prog);
     }
-    Some(progs)
+    let mut grouped: BTreeMap<SmallName, Vec<&'a Expr>> = BTreeMap::new();
+    if let Some(expr) = sub_where {
+        let mut sub_conjuncts: Vec<&'a Expr> = Vec::new();
+        and_conjuncts(expr, &mut sub_conjuncts);
+        let target_var = target_node.variable.as_ref()?;
+        for &c in &sub_conjuncts {
+            if scope.sole_pattern_var(c).as_ref() != Some(target_var) {
+                return None;
+            }
+        }
+        grouped.insert(target_var.clone(), sub_conjuncts);
+    }
+    let target = Box::new(compile_node_in_scope(target_node, &grouped, scope)?);
+    Some(CrossSlotFilter::HopExists {
+        slot_a,
+        rel,
+        dir,
+        node_a: anchor_node,
+        target,
+        negated,
+    })
+}
+
+struct PartitionedConjuncts<'a> {
+    node_exprs: BTreeMap<SmallName, Vec<&'a Expr>>,
+    cross_filters: Vec<CrossSlotFilter<'a>>,
+}
+
+/// Partition `WHERE` conjuncts into single-variable node predicates (compiled
+/// into `NodeBytecode`, ADR-0720) and cross-slot predicates (`CrossSlotFilter`).
+/// Any conjunct fitting neither declines (`None`), keeping the per-row walker.
+fn partition_conjuncts<'a>(
+    node_var_slots: &BTreeMap<&SmallName, usize>,
+    conjuncts: &'a [Expr],
+    scope: ValueScope<'_>,
+) -> Option<PartitionedConjuncts<'a>> {
+    let mut node_exprs: BTreeMap<SmallName, Vec<&'a Expr>> = BTreeMap::new();
+    let mut cross_filters: Vec<CrossSlotFilter<'a>> = Vec::new();
+    for conjunct in conjuncts {
+        if let Some(filter) = try_compile_cross_filter(conjunct, node_var_slots, scope) {
+            cross_filters.push(filter);
+            continue;
+        }
+        let var = scope.sole_pattern_var(conjunct)?;
+        if !node_var_slots.contains_key(&var) {
+            return None;
+        }
+        node_exprs.entry(var).or_default().push(conjunct);
+    }
+    Some(PartitionedConjuncts {
+        node_exprs,
+        cross_filters,
+    })
 }
 
 /// The set of node variable names across `patterns`.
-fn node_var_set(patterns: &[PathPattern]) -> HashSet<String> {
-    let mut vars = HashSet::new();
-    for path in patterns {
-        for node in &path.nodes {
-            if let Some(var) = node.variable.as_ref() {
-                vars.insert(var.to_string());
-            }
-        }
-    }
-    vars
-}
-
-/// One node's compiled admission: the pattern's property map folded into
-/// the vocabulary — a single row-invariant entry is exactly an equality
-/// program (the planner folds `WHERE var.key = value` into this shape),
-/// an empty map is nothing, and anything richer (two entries, a
-/// row-dependent value) declines — plus the node's own `WHERE` conjunct
-/// program, when the fold left one (the non-foldable predicates). Two
-/// programs on one variable is outside the closed vocabulary's
-/// one-predicate bound, so it declines.
-///
-/// `pub(crate)`: the frontier matcher arm (exec/kernels/frontier_match.rs)
-/// folds the boundary nodes' admission through this same compile — one
-/// canonical spelling of the closed vocabulary's node fold for both
-/// kernels.
-pub(crate) fn compile_node(
-    pattern: &NodePattern,
-    conjunct: Option<Prog>,
-) -> Option<NodeTarget<'_>> {
-    let map_prog = match &pattern.properties {
-        None => None,
-        Some(Expr::Map(entries)) => match entries.as_slice() {
-            [] => None,
-            [(key, value)] => {
-                if !bound_is_row_invariant(value) {
-                    return None;
-                }
-                Some(Prog::Cmp {
-                    key: pattern_prop_key(&pattern.prop_keys, key),
-                    op: relate_ir::BinaryOp::Eq,
-                    bound: value.clone(),
-                })
-            }
-            // A two-entry map is two predicates on one variable.
-            _ => return None,
-        },
-        // A property map is always the lowered `Map` form; anything else
-        // is a shape the walker's `map_from_expr` serves and this layer
-        // does not re-derive.
-        Some(_) => return None,
-    };
-    let prog = match (map_prog, conjunct) {
-        (None, None) => Prog::Bare,
-        (Some(prog), None) | (None, Some(prog)) => prog,
-        (Some(_), Some(_)) => return None,
-    };
-    Some(NodeTarget { pattern, prog })
+fn node_var_set(patterns: &[PathPattern]) -> HashSet<SmallName> {
+    patterns
+        .iter()
+        .flat_map(pattern_node_anchor_variables)
+        .collect()
 }
 
 /// No rel variable repeats — within a pattern (the walker's pre-bound
@@ -316,7 +723,7 @@ fn rel_vars_unique(patterns: &[PathPattern]) -> bool {
     for path in patterns {
         for rel in &path.rels {
             if let Some(var) = rel.variable.as_ref() {
-                if !seen.insert(var) || var.with_str(|text| node_vars.contains(text)) {
+                if !seen.insert(var) || node_vars.contains(var) {
                     return false;
                 }
             }
@@ -325,37 +732,43 @@ fn rel_vars_unique(patterns: &[PathPattern]) -> bool {
     true
 }
 
-/// The chain family: one pattern, 2..=4 fixed single hops, every node
-/// variable occurring once, every conjunct compiled.
-fn compile_chain<'a>(path: &'a PathPattern, conjuncts: &[Expr]) -> Option<Chain<'a>> {
+/// The chain family: one pattern, fixed single hops (k >= 1), every
+/// node variable occurring at most once per slot or repeating an earlier slot (cycles / ExpandInto),
+/// every conjunct compiled.
+pub(crate) fn compile_chain_in_scope<'a>(
+    path: &'a PathPattern,
+    conjuncts: &'a [Expr],
+    scope: ValueScope<'_>,
+) -> Option<Chain<'a>> {
     plain_pattern(path)?;
-    if path.rels.len() < 2 || path.rels.len() > MAX_CHAIN_HOPS {
+    if path.rels.is_empty() || path.rels.len() > MAX_UNROLL_HOPS {
         return None;
     }
-    // Every node variable exactly once: a repetition inside the pattern is
-    // the walker's pre-bound reconciliation, not a chain.
-    let mut seen: HashSet<&SmallName> = HashSet::new();
-    for node in &path.nodes {
+    let mut node_var_slots: BTreeMap<&SmallName, usize> = BTreeMap::new();
+    if let Some(var) = path.nodes[0].variable.as_ref() {
+        node_var_slots.insert(var, 0);
+    }
+    let mut expand_intos: Vec<Option<usize>> = Vec::with_capacity(path.rels.len());
+    for (j, node) in path.nodes[1..].iter().enumerate() {
         if let Some(var) = node.variable.as_ref() {
-            if !seen.insert(var) {
-                return None;
+            if let Some(&prev_slot) = node_var_slots.get(var) {
+                expand_intos.push(Some(prev_slot));
+            } else {
+                node_var_slots.insert(var, j + 1);
+                expand_intos.push(None);
             }
+        } else {
+            expand_intos.push(None);
         }
     }
     if !rel_vars_unique(std::slice::from_ref(path)) {
         return None;
     }
-    let progs = node_programs(std::slice::from_ref(path), conjuncts)?;
-    let target = |index: usize| {
-        compile_node(
-            &path.nodes[index],
-            path.nodes[index]
-                .variable
-                .as_ref()
-                .and_then(|var| progs.get(&var.to_string()).cloned()),
-        )
-    };
-    let start = target(0)?;
+    let PartitionedConjuncts {
+        node_exprs: grouped,
+        cross_filters,
+    } = partition_conjuncts(&node_var_slots, conjuncts, scope)?;
+    let start = compile_node_in_scope(&path.nodes[0], &grouped, scope)?;
     let hops = path
         .rels
         .iter()
@@ -363,496 +776,93 @@ fn compile_chain<'a>(path: &'a PathPattern, conjuncts: &[Expr]) -> Option<Chain<
         .map(|(j, rel)| {
             Some(Hop {
                 rel,
-                // The chain walks the pattern as written, from the
-                // planner-oriented selective end.
                 traverse: rel.direction,
-                target: target(j + 1)?,
+                target: compile_node_in_scope(&path.nodes[j + 1], &grouped, scope)?,
                 seed: &path.nodes[j],
                 seed_on_start: seed_on_rel_start(rel, false),
+                expand_into: expand_intos[j],
             })
         })
         .collect::<Option<Vec<_>>>()?;
-    Some(Chain { start, hops })
-}
-
-/// One occurrence of a node variable: which pattern, which node index.
-type Occurrence = (usize, usize);
-
-/// The hub-star family: exactly two patterns of 1..=2 fixed single hops,
-/// sharing exactly one hub variable at an end of both patterns, optionally
-/// a second shared variable at the opposite ends (the terminal — a bounded
-/// cycle), and no other sharing.
-///
-/// Which shared variable is the hub: pattern 0's start variable when it is
-/// shared (the q30 shape — the comment end), else the one shared variable.
-/// The opposite orientation (enumerating from the other shared end) stays
-/// with the walker, whose cheapest-start machinery may already prefer it.
-fn compile_hub_star<'a>(patterns: &'a [PathPattern], conjuncts: &[Expr]) -> Option<HubStar<'a>> {
-    for path in patterns {
-        plain_pattern(path)?;
-        // 1..=2 hops per side (ADR-0473's bounded side). The floor is a
-        // proof, not the ceiling's mirror: a one-node pattern (zero hops)
-        // passed the ceiling alone and left the family with a side that
-        // has no hops — a shape the per-hub side expansion cannot walk
-        // and the cost gate's terminal estimate cannot read (`side.last`
-        // on an empty side). It keeps the per-row walker, which handles
-        // the bare scan pattern exactly as it always has.
-        if !(2..=3).contains(&path.nodes.len()) {
-            return None;
-        }
-    }
-    if !rel_vars_unique(patterns) {
-        return None;
-    }
-    // Occurrence accounting over node variables, name-sorted for a
-    // deterministic walk: a variable may occur once (any position — a
-    // middle node of a 2-hop side), or exactly twice — once per pattern,
-    // both times at an end. The twice-occurring variables are the hub
-    // (exactly one, required) and optionally the terminal.
-    let mut occurrences: BTreeMap<String, Vec<Occurrence>> = BTreeMap::new();
-    for (pi, path) in patterns.iter().enumerate() {
-        for (ni, node) in path.nodes.iter().enumerate() {
-            if let Some(var) = node.variable.as_ref() {
-                occurrences
-                    .entry(var.to_string())
-                    .or_default()
-                    .push((pi, ni));
-            }
-        }
-    }
-    let mut shared: Vec<&str> = Vec::new();
-    for (var, occ) in &occurrences {
-        match occ.as_slice() {
-            [_] => {}
-            [(p0, _), (p1, _)] => {
-                if p0 == p1 {
-                    // Twice inside one pattern: a repeat, not a shared end.
-                    return None;
-                }
-                for &(pi, ni) in occ {
-                    let last = patterns[pi].nodes.len() - 1;
-                    // The hub must sit at an end for the per-hub side
-                    // expansion; a middle occurrence is not an end.
-                    if ni != 0 && ni != last {
-                        return None;
-                    }
-                }
-                shared.push(var.as_str());
-            }
-            // More than twice: not a shape the family defines.
-            _ => return None,
-        }
-    }
-    // Exactly one shared variable is required (the hub); a second (the
-    // terminal) must sit at the opposite end of the hub in both patterns.
-    let hub_var = match shared.as_slice() {
-        [] => return None, // no shared variable: not a hub-star
-        [only] => *only,
-        [a, b] => {
-            for pi in 0..2 {
-                let a_at = occurrence_index(patterns, pi, a);
-                let b_at = occurrence_index(patterns, pi, b);
-                let last = patterns[pi].nodes.len() - 1;
-                let a_end = a_at == 0 || a_at == last;
-                let b_end = b_at == 0 || b_at == last;
-                if !a_end || !b_end || (a_at == 0) == (b_at == 0) {
-                    return None;
-                }
-            }
-            // Pattern 0's start variable when shared (the q30 shape);
-            // otherwise the name-sorted first.
-            if occurrence_index(patterns, 0, b) == 0 {
-                *b
-            } else {
-                *a
-            }
-        }
-        _ => return None,
-    };
-    let shared_terminal = shared.len() == 2;
-    let progs = node_programs(patterns, conjuncts)?;
-    let node_target = |pi: usize, ni: usize| {
-        compile_node(
-            &patterns[pi].nodes[ni],
-            patterns[pi].nodes[ni]
-                .variable
-                .as_ref()
-                .and_then(|var| progs.get(&var.to_string()).cloned()),
-        )
-    };
-    // The hub's own WHERE conjunct (and its folded map — one program per
-    // variable, whichever the planner left) attaches to BOTH slots: the
-    // same predicate checked twice on the same node, idempotent, the
-    // walker's bind-once-and-reconcile spelled as two admissions.
-    let hub = [
-        node_target(0, occurrence_index(patterns, 0, hub_var))?,
-        node_target(1, occurrence_index(patterns, 1, hub_var))?,
-    ];
-    let mut sides = [Vec::new(), Vec::new()];
-    let mut hub_at_start = [false; 2];
-    for pi in 0..2 {
-        let path = &patterns[pi];
-        let count = path.rels.len();
-        hub_at_start[pi] = occurrence_index(patterns, pi, hub_var) == 0;
-        for step in 0..count {
-            // Oriented hub → terminal: from the hub's end, hop by hop.
-            // A hub-at-start side walks the rels forward as written; a
-            // hub-at-last side walks them backward, flipped.
-            let (j, traverse, reversed) = if hub_at_start[pi] {
-                (step, path.rels[step].direction, false)
-            } else {
-                let j = count - 1 - step;
-                (j, path.rels[j].direction.flip(), true)
-            };
-            let rel = &path.rels[j];
-            // Walking forward leaves node `j` and arrives at `j + 1`;
-            // walking backward leaves `j + 1` and arrives at `j`.
-            let (seed, arrival) = if hub_at_start[pi] {
-                (&path.nodes[j], j + 1)
-            } else {
-                (&path.nodes[j + 1], j)
-            };
-            sides[pi].push(Hop {
-                rel,
-                traverse,
-                target: node_target(pi, arrival)?,
-                seed,
-                seed_on_start: seed_on_rel_start(rel, reversed),
-            });
-        }
-    }
-    Some(HubStar {
-        hub,
-        sides,
-        hub_at_start,
-        shared_terminal,
+    Some(Chain {
+        start,
+        hops,
+        cross_filters,
     })
 }
 
-/// The node index of `var`'s occurrence in `patterns[pi]`.
-fn occurrence_index(patterns: &[PathPattern], pi: usize, var: &str) -> usize {
-    patterns[pi]
-        .nodes
-        .iter()
-        .position(|node| node.variable.as_ref().is_some_and(|v| v == var))
-        .unwrap_or_else(|| panic!("a shared variable occurs in every pattern: {var}"))
-}
+/// Merge two comma-separated 1-hop patterns sharing a single join node into one
+/// 2-hop linear `PathPattern` for chain matching and degree-product folding.
+pub(crate) fn merge_two_one_hop_patterns(
+    patterns: &[relate_ir::PathPattern],
+) -> Option<relate_ir::PathPattern> {
+    if patterns.len() != 2 {
+        return None;
+    }
+    let p0 = &patterns[0];
+    let p1 = &patterns[1];
+    if p0.rels.len() != 1 || p1.rels.len() != 1 || p0.nodes.len() != 2 || p1.nodes.len() != 2 {
+        return None;
+    }
+    let n0_0 = p0.nodes[0].variable.as_ref();
+    let n0_1 = p0.nodes[1].variable.as_ref();
+    let n1_0 = p1.nodes[0].variable.as_ref();
+    let n1_1 = p1.nodes[1].variable.as_ref();
 
-#[cfg(test)]
-mod tests {
-    use crate::row::Row;
-    use relate_front::parse_and_lower;
-    use relate_ir::{Clause, MatchMode};
+    let m_00 = n0_0.is_some() && n0_0 == n1_0;
+    let m_01 = n0_0.is_some() && n0_0 == n1_1;
+    let m_10 = n0_1.is_some() && n0_1 == n1_0;
+    let m_11 = n0_1.is_some() && n0_1 == n1_1;
 
-    use super::*;
-
-    /// The planned `MATCH` of `cypher`: its patterns (the planner orients
-    /// and orders them the way the executor sees them) and its flattened
-    /// `WHERE` conjuncts — the two inputs `compile` reads.
-    fn planned(cypher: &str) -> (Vec<PathPattern>, Vec<Expr>) {
-        let query = parse_and_lower(cypher).unwrap();
-        let plan = relate_planner::plan(query, &mut |_| false).unwrap();
-        match &plan.parts[0][0] {
-            Clause::Match {
-                patterns,
-                where_clause: Some(w),
-                ..
-            } => (
-                patterns.clone(),
-                crate::exec::pushdown::flatten_and_owned(w),
-            ),
-            Clause::Match { patterns, .. } => (patterns.clone(), Vec::new()),
-            other => panic!("not a MATCH: {other:?}"),
-        }
+    if (m_00 as usize + m_01 as usize + m_10 as usize + m_11 as usize) != 1 {
+        return None;
     }
 
-    fn family_of(cypher: &str) -> Option<&'static str> {
-        let (patterns, conjuncts) = planned(cypher);
-        match compile(
-            &patterns,
-            MatchMode::DifferentRelationships,
-            &Row::new(),
-            &conjuncts,
-        ) {
-            Some(Contract::Chain(_)) => Some("chain"),
-            Some(Contract::HubStar(contract)) => {
-                if contract.shared_terminal {
-                    Some("hub-star (shared terminal)")
-                } else {
-                    Some("hub-star")
-                }
-            }
-            None => None,
-        }
+    if m_10 {
+        let shared = p0.nodes[1].merged_with(&p1.nodes[0])?;
+        let mut merged = p0.clone();
+        merged.elements.clear();
+        merged.nodes[1] = shared;
+        merged.nodes.push(p1.nodes[1].clone());
+        merged.rels.push(p1.rels[0].clone());
+        return Some(merged);
     }
-
-    fn matched(cypher: &str, want: &str) {
-        let got = family_of(cypher).unwrap_or_else(|| panic!("{cypher} should match a family"));
-        assert_eq!(got, want, "{cypher}");
+    if m_11 {
+        let shared = p0.nodes[1].merged_with(&p1.nodes[1])?;
+        let mut merged = p0.clone();
+        merged.elements.clear();
+        merged.nodes[1] = shared;
+        merged.nodes.push(p1.nodes[0].clone());
+        let mut r1 = p1.rels[0].clone();
+        r1.direction = r1.direction.flip();
+        merged.rels.push(r1);
+        return Some(merged);
     }
-
-    fn declined(cypher: &str) {
-        assert!(family_of(cypher).is_none(), "{cypher} should decline");
-    }
-
-    // Acceptance 1: the matched plan shapes, one per family arm.
-    #[test]
-    fn matched_plan_shapes() {
-        // (a) The unrolled chain: 2, 3, and 4 typed hops, predicates at
-        // the ends and the middle.
-        matched(
-            "MATCH (a:Person)-[:knows]->(b:Person)-[:studyAt]->(o:Organisation) RETURN a",
-            "chain",
-        );
-        matched(
-            "MATCH (a)-[:x]->(b)-[:y]->(c)-[:z]->(d) WHERE b.k > 1 RETURN a",
-            "chain",
-        );
-        // The planner folds `WHERE o.name = 'MIT'` into o's property map;
-        // a single-entry map is exactly an equality program.
-        matched(
-            "MATCH (a:Person)-[:knows]->(b)-[:studyAt]->(o:Organisation) \
-             WHERE o.name = 'MIT' RETURN a",
-            "chain",
-        );
-        // (b) The open hub-star (q19/q01/q26): two one-hop comma patterns
-        // sharing a hub, endpoint predicates.
-        matched(
-            "MATCH (c:Comment)-[:hasTag]->(t:Tag), (c)-[:locatedIn]->(l:Place) \
-             WHERE t.name CONTAINS 'x' RETURN l",
-            "hub-star",
-        );
-        // (b) The bounded cycle (q30): a shared terminal.
-        matched(
-            "MATCH (c:Comment)-[:hasCreator]->(p:Person), \
-             (c)-[:replyOf]->(post:Post)-[:postHasCreator]->(p) RETURN c",
-            "hub-star (shared terminal)",
-        );
-        // A 2-hop side against a 1-hop side, sharing the terminal.
-        matched(
-            "MATCH (c)-[:a]->(t:Tag), (c)-[:b]->(mid:Post)-[:d]->(t) RETURN c",
-            "hub-star (shared terminal)",
-        );
-        // The hub at the last end of one pattern (mixed orientation).
-        matched(
-            "MATCH (c:Comment)-[:hasTag]->(t:Tag), (l:Place)-[:locatedIn]->(c) RETURN c",
-            "hub-star",
-        );
-        // A fully anonymous chain is the family (stellar B11): no element
-        // names anything, so the breaker's projection is empty — one empty
-        // row per complete binding. Both spellings; the labeled one is the
-        // shape the cost gate engages (a bare start is unmeasurable).
-        matched("MATCH ()-[:x]->()-[:y]->() RETURN 1", "chain");
-        matched("MATCH (:X)-[:x]->(:Y)-[:y]->(:Z) RETURN 1", "chain");
-    }
-
-    // Acceptance 1: the unmatched plan shapes — every structural proof's
-    // decline, each keeping the per-row walker.
-    #[test]
-    fn unmatched_plan_shapes() {
-        // Scan segment only: the batch chain's family, not a traversal.
-        declined("MATCH (c:Comment) WHERE c.k > 1 RETURN c");
-        // One hop: below the chain's 2-hop floor.
-        declined("MATCH (a)-[:x]->(b) RETURN a");
-        // Five hops: past the unroll bound.
-        declined("MATCH (a)-[:x]->(b)-[:y]->(c)-[:z]->(d)-[:w]->(e)-[:v]->(f) RETURN a");
-        // Var-length and quantified hops keep the recursive walker.
-        declined("MATCH (a)-[:x*2]->(b)-[:y]->(c) RETURN a");
-        declined("MATCH (a)((n)-[:x]->(m)){1,2}(b) RETURN a");
-        // A named path keeps the walker's path binding.
-        declined("MATCH p = (a)-[:x]->(b)-[:y]->(c) RETURN p");
-        // A two-entry property map is two predicates on one variable.
-        declined("MATCH (a:Person {ID: 7, k: 1})-[:x]->(b)-[:y]->(c) RETURN a");
-        // A rel property map keeps `rel_edge_ok`.
-        declined("MATCH (a)-[:x {k: 1}]->(b)-[:y]->(c) RETURN a");
-        // A repeated node variable is the walker's reconciliation.
-        declined("MATCH (a)-[:x]->(a)-[:y]->(c) RETURN a");
-        // A repeated rel variable likewise.
-        declined("MATCH (a)-[r:x]->(b)-[r:y]->(c) RETURN a");
-        // A dynamic label expression keeps the walker's label evaluation.
-        declined("MATCH (a:Person|Place)-[:x]->(b)-[:y]->(c) RETURN a");
-        // Predicates outside the closed vocabulary: a function over the
-        // row, two predicates on one variable, a predicate on a variable
-        // the patterns do not bind.
-        declined("MATCH (a)-[:x]->(b)-[:y]->(c) WHERE size(b.k) > 1 RETURN a");
-        declined("MATCH (a)-[:x]->(b)-[:y]->(c) WHERE b.k > 1 AND b.j < 2 RETURN a");
-        // Hub-star declines: three patterns; no shared variable; a 3-hop
-        // side; a rel variable shared across the pair. (A 2-hop side with
-        // a mid node IS the family — the matched-shape suite covers it.)
-        declined("MATCH (c)-[:a]->(t), (c)-[:b]->(l), (c)-[:d]->(m) RETURN c");
-        declined("MATCH (c)-[:a]->(t), (d)-[:b]->(l) RETURN c");
-        declined("MATCH (a:Person)-[:x]->(b)-[:y]->(c)-[:z]->(d), (a)-[:w]->(e) RETURN a");
-        declined("MATCH (c)-[r:a]->(t), (c)-[r:b]->(l) RETURN c");
-        // A one-node pattern is not a hub-star side (stellar B10): zero
-        // hops, no side to expand — the ceiling alone admitted it, and the
-        // cost gate's terminal estimate reads a side's hops. Both
-        // orderings, and the both-sides-one-node shape.
-        declined("MATCH (a), (a)-[:x]->(b) RETURN a");
-        declined("MATCH (a)-[:x]->(b), (a) RETURN a");
-        declined("MATCH (a), (a) RETURN a");
-        // A fully anonymous pair shares no hub variable (stellar B11's
-        // pair arm): the hub-star is defined by one.
-        declined("MATCH ()-[:a]->(), ()-[:b]->() RETURN 1");
-    }
-
-    // The row and mode gates: a carrying row and REPEATABLE ELEMENTS
-    // decline even a perfect family shape.
-    #[test]
-    fn row_and_mode_gates_decline() {
-        let (patterns, conjuncts) = planned("MATCH (a)-[:x]->(b)-[:y]->(c) RETURN a");
-        let carrying = Row::from_iter(vec![("outer".to_string(), relate_core::Value::Null)]);
-        assert!(compile(
-            &patterns,
-            MatchMode::DifferentRelationships,
-            &carrying,
-            &conjuncts
-        )
-        .is_none());
-        assert!(compile(
-            &patterns,
-            MatchMode::RepeatableElements,
-            &Row::new(),
-            &conjuncts
-        )
-        .is_none());
-        assert!(compile(
-            &patterns,
-            MatchMode::DifferentRelationships,
-            &Row::new(),
-            &conjuncts
-        )
-        .is_some());
-    }
-
-    // The compiled chain walks the planner-oriented end: hop targets carry
-    // the written node patterns, seeds the nodes before them.
-    #[test]
-    fn chain_hops_carry_seed_and_target_patterns() {
-        let (patterns, conjuncts) = planned(
-            "MATCH (a:Person)-[:knows]->(b)-[:studyAt]->(o:Organisation) \
-             WHERE o.name = 'MIT' RETURN a",
-        );
-        let Some(Contract::Chain(chain)) = compile(
-            &patterns,
-            MatchMode::DifferentRelationships,
-            &Row::new(),
-            &conjuncts,
-        ) else {
-            panic!("the chain shape compiles");
+    if m_00 {
+        let shared = p0.nodes[0].merged_with(&p1.nodes[0])?;
+        let mut merged = relate_ir::PathPattern {
+            nodes: vec![p0.nodes[1].clone(), shared, p1.nodes[1].clone()],
+            rels: vec![
+                {
+                    let mut r0 = p0.rels[0].clone();
+                    r0.direction = r0.direction.flip();
+                    r0
+                },
+                p1.rels[0].clone(),
+            ],
+            ..p0.clone()
         };
-        assert_eq!(chain.hops.len(), 2);
-        // The planner may orient either end first (the selective end won
-        // here); the kernel walks what it planned, so the assertions are
-        // orientation-agnostic: the one compiled predicate — the folded
-        // `o.name = 'MIT'` — sits on the Organisation node wherever the
-        // planner put it, and the unpredicated nodes carry no program.
-        let is_org = |target: &NodeTarget<'_>| {
-            target
-                .pattern
-                .label_names()
-                .any(|label| *label == SmallName::from_name("Organisation"))
-        };
-        let org = if is_org(&chain.start) {
-            &chain.start
-        } else {
-            chain
-                .hops
-                .iter()
-                .map(|hop| &hop.target)
-                .find(|target| is_org(target))
-                .expect("the Organisation is one of the chain's nodes")
-        };
-        assert!(
-            matches!(org.prog, Prog::Cmp { .. }),
-            "the folded equality compiled onto the Organisation"
-        );
-        let others: Vec<_> = std::iter::once(&chain.start)
-            .chain(chain.hops.iter().map(|hop| &hop.target))
-            .filter(|target| !is_org(target))
-            .collect();
-        assert_eq!(others.len(), 2);
-        assert!(others
-            .iter()
-            .all(|target| matches!(target.prog, Prog::Bare)));
+        merged.elements.clear();
+        return Some(merged);
     }
-
-    // The compiled hub-star orients both sides hub → terminal and applies
-    // the hub variable's own conjunct once, in side 0's slot.
-    #[test]
-    fn hub_star_sides_are_hub_oriented() {
-        let (patterns, conjuncts) = planned(
-            "MATCH (c:Comment)-[:hasCreator]->(p:Person), \
-             (c)-[:replyOf]->(post:Post)-[:postHasCreator]->(p) RETURN c",
-        );
-        let Some(Contract::HubStar(star)) = compile(
-            &patterns,
-            MatchMode::DifferentRelationships,
-            &Row::new(),
-            &conjuncts,
-        ) else {
-            panic!("the q30 shape compiles");
-        };
-        assert!(star.shared_terminal);
-        // Both hub slots name the same variable, and both carry the hub's
-        // compiled program — the conjunct re-checked idempotently, like
-        // the labels. This query's hub carries no conjunct, so both slots
-        // are Bare; the conjunct-carrying shape is pinned by
-        // `hub_conjunct_attaches_to_both_slots`.
-        assert_eq!(
-            star.hub[0].pattern.variable.as_ref(),
-            star.hub[1].pattern.variable.as_ref()
-        );
-        assert!(matches!(star.hub[0].prog, Prog::Bare));
-        assert!(matches!(star.hub[1].prog, Prog::Bare));
-        // Side lengths: 1 and 2 hops.
-        let lengths: Vec<usize> = star.sides.iter().map(|side| side.len()).collect();
-        assert_eq!(lengths, vec![1, 2]);
-        // Every side's first hop leaves the hub's node pattern, and both
-        // sides arrive at the same terminal variable.
-        for (side, hub) in star.sides.iter().zip(&star.hub) {
-            assert_eq!(side[0].seed.variable, hub.pattern.variable);
-        }
-        let terminals: Vec<String> = star
-            .sides
-            .iter()
-            .map(|side| {
-                // Text render: the terminal comparison is over Strings.
-                side.last()
-                    .unwrap()
-                    .target
-                    .pattern
-                    .variable
-                    .as_ref()
-                    .map(|v| v.to_string())
-                    .unwrap_or_default()
-            })
-            .collect();
-        assert_eq!(terminals[0], terminals[1], "the shared terminal is shared");
+    if m_01 {
+        let shared = p0.nodes[0].merged_with(&p1.nodes[1])?;
+        let mut merged = p1.clone();
+        merged.elements.clear();
+        merged.nodes[1] = shared;
+        merged.nodes.push(p0.nodes[1].clone());
+        merged.rels.push(p0.rels[0].clone());
+        return Some(merged);
     }
-
-    // The hub variable's own conjunct attaches to BOTH hub slots — the
-    // idempotent re-check the field doc states (a `Bare` slot 1 would be
-    // the "runs in slot 0 only" behavior the code does not have).
-    #[test]
-    fn hub_conjunct_attaches_to_both_slots() {
-        let (patterns, conjuncts) = planned(
-            "MATCH (c:Comment)-[:hasTag]->(t:Tag), (c)-[:locatedIn]->(l:Place) \
-             WHERE c.k > 1 RETURN c",
-        );
-        let Some(Contract::HubStar(star)) = compile(
-            &patterns,
-            MatchMode::DifferentRelationships,
-            &Row::new(),
-            &conjuncts,
-        ) else {
-            panic!("the hub-star shape with a hub conjunct compiles");
-        };
-        for (slot, target) in star.hub.iter().enumerate() {
-            assert!(
-                matches!(target.prog, Prog::Cmp { .. }),
-                "slot {slot} carries the hub's conjunct: {:?}",
-                target.prog
-            );
-        }
-    }
+    None
 }

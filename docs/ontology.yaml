@@ -1,0 +1,170 @@
+# The ADR vault's committed schema (ADR-0649).
+#
+# This file travels with the vault through version control and is the
+# store's schema whenever docs/ is opened as a markdown store: the
+# `name` key declarations bind (every node's key property mirrors its
+# filename — the OKF Concept ID), the REFERENCES/SUPERSEDES
+# relationship types are declared (map-form entries under them would be
+# legal even without a bare wikilink anywhere), the indexes install at
+# open with their kinds, and the document's graph type becomes the
+# store's current one. Edit this file to change the vault's schema —
+# `db.ontology.set` refuses while it is present; a schema change is a
+# PR, not a per-machine ritual.
+#
+# The engine reads this file and never writes it. Validated against the
+# pinned Ontology Graph Spec 2.0.0; a document that does not validate,
+# or whose graph type the converter cannot express, fails the open
+# naming this file.
+schema: https://neo4j.com/docs/ontology-graph-spec/2.0.0/schema.json
+id: adr-vault-schema
+version: "1"
+
+extensions:
+  tools:
+    search_adrs:
+      type: CANONICAL_READ_QUERY
+      name: Search ADRs by title
+      description: Fulltext search Architecture Decision Records by title using the adr_title index.
+      query: |
+        CALL db.index.fulltext.queryNodes('adr_title', $query) YIELD node, score
+        RETURN node.name AS name, node.title AS title, node.status AS status, node.area AS area, score
+        ORDER BY score DESC
+        LIMIT $limit
+      parameters:
+        query:
+          type: STRING
+          description: Fulltext search query terms to match against ADR titles.
+        limit:
+          type: INTEGER
+          description: Maximum number of matching ADRs to return.
+    adrs_by_area_and_status:
+      type: CANONICAL_READ_QUERY
+      name: List ADRs by area and status
+      description: List Architecture Decision Records filtered by tracking area and lifecycle status.
+      query: |
+        MATCH (a:adr)
+        WHERE a.area = $area AND a.status = $status
+        RETURN a.name AS name, a.title AS title, a.date AS date
+        ORDER BY a.name
+      parameters:
+        area:
+          type: STRING
+          description: Tracking area (engine, cypher, surface, cli, infra, ecosystem).
+        status:
+          type: STRING
+          description: Lifecycle status (proposed, accepted, superseded, rejected, deprecated).
+
+nodes:
+  adr:
+    label: adr
+    properties:
+      name:   { type: STRING, key: true }
+      title:  { type: STRING }
+      status: { type: STRING }
+      area:   { type: STRING }
+      date:   { type: STRING }
+      tags:   { type: LIST<STRING> }
+      body:   { type: STRING }
+    extensions:
+      indexes:
+        adr_status:
+          type: RANGE
+          labels: [adr]
+          properties: [status]
+        adr_area:
+          type: RANGE
+          labels: [adr]
+          properties: [area]
+        adr_date:
+          type: RANGE
+          labels: [adr]
+          properties: [date]
+        adr_title:
+          type: FULLTEXT
+          labels: [adr]
+          properties: [title]
+        adr_body:
+          type: FULLTEXT
+          labels: [adr]
+          properties: [body]
+      tools:
+        by_tag:
+          type: CANONICAL_READ_QUERY
+          name: Find ADRs by tag
+          description: List Architecture Decision Records carrying a specific kebab-case topic tag.
+          query: |
+            MATCH (a:adr)
+            WHERE $tag IN a.tags
+            RETURN a.name AS name, a.title AS title, a.status AS status, a.area AS area
+            ORDER BY a.name
+          parameters:
+            tag:
+              type: STRING
+              description: Kebab-case topic tag (for example, mcp, ontology, storage).
+        citations:
+          type: CANONICAL_READ_QUERY
+          name: Inspect ADR citations
+          description: Return the ADRs referenced by a given ADR and the ADRs that reference it.
+          query: |
+            MATCH (a:adr {name: $name})
+            OPTIONAL MATCH (a)-[:REFERENCES]->(cited:adr)
+            OPTIONAL MATCH (citing:adr)-[:REFERENCES]->(a)
+            RETURN a.name AS name, a.title AS title, a.status AS status,
+                   collect(DISTINCT cited.name) AS references,
+                   collect(DISTINCT citing.name) AS referenced_by
+          parameters:
+            name:
+              type: STRING
+              description: Exact ADR node name (for example, 0649-vault-committed-ontology-file).
+  api:
+    label: api
+    properties:
+      name: { type: STRING, key: true }
+  design:
+    label: design
+    properties:
+      name: { type: STRING, key: true }
+  guides:
+    label: guides
+    properties:
+      name: { type: STRING, key: true }
+  reference:
+    label: reference
+    properties:
+      name: { type: STRING, key: true }
+  research:
+    label: research
+    properties:
+      name: { type: STRING, key: true }
+  tck:
+    label: tck
+    properties:
+      name: { type: STRING, key: true }
+  testing:
+    label: testing
+    properties:
+      name: { type: STRING, key: true }
+
+relationships:
+  references:
+    type: REFERENCES
+    from: { node: adr }
+    to: { node: adr }
+  supersedes:
+    type: SUPERSEDES
+    from: { node: adr }
+    to: { node: adr }
+    extensions:
+      tools:
+        chain:
+          type: CANONICAL_READ_QUERY
+          name: Trace superseding ADRs
+          description: Find newer Architecture Decision Records that supersede a given ADR.
+          query: |
+            MATCH (newer:adr)-[:SUPERSEDES*1..]->(old:adr {name: $name})
+            RETURN newer.name AS superseded_by, newer.title AS title, newer.status AS status
+            ORDER BY newer.name
+          parameters:
+            name:
+              type: STRING
+              description: Exact ADR node name to check for superseding decisions.

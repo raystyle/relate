@@ -13,6 +13,12 @@ libfuzzer-sys = "0.4"
 [dependencies.relate-ffi]
 path = ".."
 
+# Test-only: compiles the seeded defect the nightly lane must find (the
+# lane's proof that the fuzzer, the toolchain and the time budget can catch
+# a crash). Never enabled by anything but that lane and this crate's README.
+[features]
+seeded-defect = []
+
 # The extern "C" declarations every target shares (the C-client mirror).
 [lib]
 path = "src/lib.rs"
@@ -29,6 +35,14 @@ bench = false
 [[bin]]
 name = "query_params"
 path = "fuzz_targets/query_params.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "seeded_defect"
+path = "fuzz_targets/seeded_defect.rs"
+required-features = ["seeded-defect"]
 test = false
 doc = false
 bench = false

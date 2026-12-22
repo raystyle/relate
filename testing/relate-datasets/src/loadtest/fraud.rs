@@ -11,10 +11,11 @@ use rand::{Rng, SeedableRng};
 use relate::{Connection, Result};
 
 use super::{
-    choose_usecase, exec_statements, pick_one, scalar, Catalog, ExecOutcome, Knobs, LoadtestConfig,
+    choose_usecase, exec_statements, pick_one, Catalog, ExecOutcome, Knobs, LoadtestConfig,
     LoadtestDataset, OpKind, Param, PlannedSelection, PlannedStatement,
 };
 use crate::fraud::{generate, round_cents, FraudConfig, FraudGraph};
+use crate::harness::scalar;
 use crate::load::load_fraud;
 
 /// Fraud dataset hook for [`super::run`].
@@ -609,6 +610,14 @@ impl LoadtestDataset for FraudLoadtest {
         load_fraud(conn, graph)
     }
 
+    fn verify_loaded(self, conn: &mut Connection) -> Result<()> {
+        assert_fraud_invariants(conn)
+    }
+
+    fn verify_answers(self, conn: &mut Connection, graph: &FraudGraph) -> Result<()> {
+        super::fraud_audit::verify(conn, graph)
+    }
+
     fn snapshot_scalars(self, conn: &mut Connection) -> Result<BTreeMap<String, i64>> {
         Ok(BTreeMap::from([
             (
@@ -659,6 +668,133 @@ impl LoadtestDataset for FraudLoadtest {
             "planted patterns serialize infallibly: plain string, integer, and string-list fields",
         )
     }
+}
+
+/// Result-invariant assertions for fraud dataset (ADR-1007, REL8-4073):
+/// Asserts that every `TRANSFER` has non-null `id`, positive `amount > 0`, and
+/// non-null `ts` (`sum(amount) > 0`), and that timed read queries produce non-null
+/// projected columns and positive volume.
+pub fn assert_fraud_invariants(conn: &mut Connection) -> Result<()> {
+    let invalid_transfers = scalar(
+        conn,
+        "MATCH ()-[t:TRANSFER]->() \
+         WHERE t.id IS NULL OR t.amount IS NULL OR t.amount <= 0.0 OR t.ts IS NULL \
+         RETURN count(t) AS n",
+    )?;
+    if invalid_transfers > 0 {
+        return Err(relate::Error::semantic(format!(
+            "fraud invariant violated: {invalid_transfers} TRANSFER relationships have null or non-positive properties"
+        )));
+    }
+
+    let vol_res =
+        conn.query("MATCH ()-[t:TRANSFER]->() RETURN sum(t.amount) AS volume, count(t) AS n")?;
+    match vol_res.rows.as_slice() {
+        [row] => {
+            let vol = match &row[0] {
+                relate::Value::Float(f) => *f,
+                relate::Value::Int(i) => *i as f64,
+                other => {
+                    return Err(relate::Error::semantic(format!(
+                        "fraud invariant violated: expected numeric volume, got {other:?}"
+                    )));
+                }
+            };
+            let count = row[1].as_int().ok_or_else(|| {
+                relate::Error::semantic(format!(
+                    "fraud invariant violated: expected integer transfer count, got {:?}",
+                    row[1]
+                ))
+            })?;
+            if count > 0 && vol <= 0.0 {
+                return Err(relate::Error::semantic(format!(
+                    "fraud invariant violated: expected positive volume for {count} transfers, got {vol}"
+                )));
+            }
+        }
+        rows => {
+            return Err(relate::Error::semantic(format!(
+                "fraud invariant violated: expected 1 row for volume, got {}",
+                rows.len()
+            )));
+        }
+    }
+
+    // Timed read query 1: Recent transfers
+    let recent = conn.query(
+        "MATCH (a:Account)-[t:TRANSFER]->(b) \
+         WITH a LIMIT 1 \
+         MATCH (a)-[t:TRANSFER]->(b) \
+         RETURN t.id AS id, t.amount AS amount, b.id AS to \
+         ORDER BY t.ts DESC LIMIT 20",
+    )?;
+    if recent.rows.is_empty() {
+        return Err(relate::Error::semantic(
+            "fraud invariant violated: Recent query returned 0 rows despite transfers > 0",
+        ));
+    }
+    for row in &recent.rows {
+        if row.len() != 3 || row.iter().any(|v| matches!(v, relate::Value::Null)) {
+            return Err(relate::Error::semantic(
+                "fraud invariant violated: Recent query returned null projected columns",
+            ));
+        }
+    }
+
+    // Timed read query 2: Account volume
+    let volume_q = conn.query(
+        "MATCH (a:Account)-[t:TRANSFER]->() \
+         WITH a LIMIT 1 \
+         MATCH (a)-[t:TRANSFER]->() \
+         RETURN sum(t.amount) AS volume, count(t) AS n",
+    )?;
+    match volume_q.rows.as_slice() {
+        [row] => {
+            let vol = match &row[0] {
+                relate::Value::Float(f) => *f,
+                relate::Value::Int(i) => *i as f64,
+                other => {
+                    return Err(relate::Error::semantic(format!(
+                        "fraud invariant violated: expected numeric account volume, got {other:?}"
+                    )));
+                }
+            };
+            let n = row[1].as_int().unwrap_or(0);
+            if n <= 0 || vol <= 0.0 {
+                return Err(relate::Error::semantic(format!(
+                    "fraud invariant violated: expected positive volume for account transfers, got vol={vol}, n={n}"
+                )));
+            }
+        }
+        rows => {
+            return Err(relate::Error::semantic(format!(
+                "fraud invariant violated: expected 1 row for account volume, got {}",
+                rows.len()
+            )));
+        }
+    }
+
+    // Timed read query 3: Amount band
+    let band_q = conn.query(
+        "MATCH (a:Account)-[t:TRANSFER]->() \
+         WITH a LIMIT 1 \
+         MATCH (a)-[t:TRANSFER]->() \
+         RETURN CASE WHEN t.amount >= 1000.0 THEN 'large' ELSE 'small' END AS band, count(*) AS n",
+    )?;
+    if band_q.rows.is_empty() {
+        return Err(relate::Error::semantic(
+            "fraud invariant violated: AmountBand query returned 0 rows despite transfers > 0",
+        ));
+    }
+    for row in &band_q.rows {
+        if row.len() != 2 || row.iter().any(|v| matches!(v, relate::Value::Null)) {
+            return Err(relate::Error::semantic(
+                "fraud invariant violated: AmountBand query returned null projected columns",
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 /// `cust-42` → `42`. Planted / onboard ids are not numeric names.

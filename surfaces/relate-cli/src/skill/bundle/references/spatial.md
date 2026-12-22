@@ -79,7 +79,10 @@ RETURN c.name;
 
 The `500000` bound is meters (500 km). Keep the distance call on the left of
 the comparison: `point.distance(prop, center) < bound` is the shape the
-point-index seek recognizes.
+point-index seek recognizes. `EXPLAIN` shows it: the start is a
+`NodeIndexSeekByRange` with a `POINT INDEX c:City(location) WHERE ...` details
+line and the window's own row estimate; a `NodeByLabelScan` means no POINT index
+serves the predicate.
 
 ## Reading coordinates
 

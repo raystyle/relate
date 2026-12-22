@@ -52,6 +52,19 @@ pub fn install_package(xdg: &Path, package: &str, manifest: &str) -> PathBuf {
     dir
 }
 
+/// Write a package at `dir` from a committed manifest text and a built
+/// child: the manifest's `executable` patched to the child's platform file
+/// name ([`child_file_name`]), the manifest written, and the child copied
+/// in ([`install_child_file`]) — the one packaging step for a compiled
+/// child (the first-party importers, the folder codec fixture).
+pub fn package_from_built(dir: &Path, manifest: &str, built: &Path) {
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(manifest).expect("the committed manifest decodes");
+    manifest["executable"] = serde_json::Value::String(child_file_name(built));
+    relate_test_support::write_file(&dir.join("extension.json"), manifest.to_string().as_bytes());
+    install_child_file(dir, built);
+}
+
 /// The canonical bash MCP client kit the shipped example inlines
 /// (`docs/api/extensions/examples/mcp-client.sh`, ADR-0447 §4) — the one
 /// text, read here rather than copied, so the fixtures prove the kit

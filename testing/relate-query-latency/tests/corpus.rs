@@ -19,13 +19,24 @@
 //!   `RELATE_QUERY_LATENCY=1` (fetches the 18 MB dogofbrian/ukrailway
 //!   data set on first use, then imports it into `:memory:`), asserting
 //!   its ratchet — both `ok` entries answer within the lane's own
-//!   minutes-scale timeout and match the verified oracle exactly.
+//!   30 s timeout and match the verified oracle exactly.
 //! - The agg-stress corpus at SF0.1: gated on the same
 //!   `RELATE_QUERY_LATENCY=1` (the same graph-benchmark-ldbc graph), asserting its
 //!   ratchet — every `ok` entry answers within the lane's own
 //!   tens-of-seconds-scale timeout and matches the verified oracle
 //!   exactly (an engine-self oracle: the LABS-733 workload's own
 //!   recorded answers over the pinned data).
+//! - The equi-join corpus at SF0.1: gated on the same
+//!   `RELATE_QUERY_LATENCY=1` (the same graph-benchmark-ldbc graph), asserting its
+//!   ratchet — every `ok` entry answers within the lane's own timeout
+//!   and matches the verified oracle exactly (an engine-self oracle:
+//!   the LABS-1531 workload's own recorded pair counts over the pinned
+//!   data).
+//! - The nested-bodies corpus at SF0.1: gated on the same
+//!   `RELATE_QUERY_LATENCY=1`, asserting its ratchet — the five call
+//!   shapes (inline, expression function, `CALL` subquery, query
+//!   function, procedure) each answer the one recorded sum over the
+//!   pinned `Comment` stream.
 //! - The pathdb SF1 subset (26 queries, the spike's recorded seeds):
 //!   gated on `RELATE_QUERY_LATENCY_SF1=1`, local only — the same
 //!   data cost as the graph-benchmark-ldbc lane's SF1 test.
@@ -36,14 +47,15 @@
 //! RELATE_QUERY_LATENCY=1 cargo test --profile corpus -p relate-query-latency --test corpus snb_bi
 //! RELATE_QUERY_LATENCY=1 cargo test --profile corpus -p relate-query-latency --test corpus ukrailway
 //! RELATE_QUERY_LATENCY=1 cargo test --profile corpus -p relate-query-latency --test corpus agg_stress
+//! RELATE_QUERY_LATENCY=1 cargo test --profile corpus -p relate-query-latency --test corpus equi_join
 //! RELATE_QUERY_LATENCY_SF1=1 cargo test --profile corpus -p relate-query-latency --test corpus sf1
 //! ```
 
-use relate::Database;
+use relate::{Database, OpenOptions};
 use relate_datasets::fraud::FraudConfig;
 use relate_query_latency::corpus::{
     fraud_oracle, pin_met, run_corpus, workload_queries, Classification, CorpusConfig,
-    CorpusReport, FraudCheck, Lane, SeedPolicy, Workload,
+    CorpusReport, FraudCheck, Lane, SeedPolicy, StoreWorkload, Workload,
 };
 use relate_query_latency::fetch::data_root;
 use relate_query_latency::run::Status;
@@ -68,13 +80,17 @@ fn corpus_config(workload: Workload, sf: ScaleFactor) -> CorpusConfig {
         store: None,
         data_root: data_root(),
         download: true,
+        ..GraphOptions::default()
     };
     let lane = match workload {
         Workload::Pathdb => Lane::Pathdb {
             graph: graph(),
             seed_policy: SeedPolicy::Median,
         },
-        Workload::SnbBi => Lane::SnbBi { graph: graph() },
+        Workload::SnbBi => Lane::GraphStore {
+            workload: StoreWorkload::SnbBi,
+            graph: graph(),
+        },
         Workload::FraudQpp => Lane::Fraud {
             // RELATE_FULL_DATA=1 opts the fraud lane up to the
             // generator's full scale (the datasets crate's own gate).
@@ -84,7 +100,18 @@ fn corpus_config(workload: Workload, sf: ScaleFactor) -> CorpusConfig {
             data_root: data_root(),
             download: true,
         },
-        Workload::AggStress => Lane::AggStress { graph: graph() },
+        Workload::AggStress => Lane::GraphStore {
+            workload: StoreWorkload::AggStress,
+            graph: graph(),
+        },
+        Workload::NestedBodies => Lane::GraphStore {
+            workload: StoreWorkload::NestedBodies,
+            graph: graph(),
+        },
+        Workload::EquiJoin => Lane::GraphStore {
+            workload: StoreWorkload::EquiJoin,
+            graph: graph(),
+        },
     };
     CorpusConfig {
         timeout: lane.default_timeout(),
@@ -98,12 +125,13 @@ fn assert_ratchet(report: &CorpusReport) {
         .failures()
         .into_iter()
         .map(|e| {
+            let f = e.facts();
             format!(
                 "{} [{:?} {:?}]: {}",
                 e.id,
                 e.classification,
-                e.status,
-                e.detail.as_deref().unwrap_or("")
+                f.status,
+                f.detail.unwrap_or("")
             )
         })
         .collect();
@@ -123,7 +151,16 @@ fn assert_ratchet(report: &CorpusReport) {
 #[test]
 fn every_corpus_file_plans_or_pins_its_error() {
     for workload in Workload::ALL {
-        let db = Database::open(":memory:").unwrap();
+        // Each workload opens with the preview its own statements need
+        // (the nested-bodies lane defines local callables).
+        let db = Database::open_with(
+            ":memory:",
+            OpenOptions {
+                preview: workload.preview(),
+                ..OpenOptions::default()
+            },
+        )
+        .unwrap();
         let mut conn = db.connect().unwrap();
         for q in workload_queries(workload).unwrap() {
             match &q.classification {
@@ -172,8 +209,9 @@ fn the_fraud_workload_meets_its_ratchet() {
         "f06-sample-ring",
     ] {
         let e = report.entries.iter().find(|e| e.id == id).unwrap();
-        assert_eq!(e.status, Status::Ok, "{id}: {:?}", e.detail);
-        assert!(e.rows.is_some(), "{id}: an executed entry reports rows");
+        let f = e.facts();
+        assert_eq!(f.status, Status::Ok, "{id}: {:?}", f.detail);
+        assert!(f.rows.is_some(), "{id}: an executed entry reports rows");
     }
     assert!(fraud_oracle().unwrap().len() >= 6);
 }
@@ -225,8 +263,9 @@ fn the_snb_bi_workload_meets_its_ratchet_at_sf0_1() {
 /// imported graph — the fetched, checksum-pinned dogofbrian/ukrailway
 /// data set loaded into `:memory:` by the workload's import script — with
 /// both `ok` entries answer-checked against the 2026-11-02 verified
-/// oracle under the lane's own minutes-scale timeout (r02 measures in
-/// minutes; the default 10 s bound would fail the ratchet on day one).
+/// oracle under the lane's own 30 s timeout (r02 measures well under a
+/// second since the GPM walk refactor; the lane carries its own flat bound
+/// because the workload has no scale factor to scale the default with).
 #[test]
 fn the_ukrailway_workload_meets_its_ratchet() {
     if !enabled("RELATE_QUERY_LATENCY", "the ukrailway corpus") {
@@ -237,8 +276,9 @@ fn the_ukrailway_workload_meets_its_ratchet() {
     assert_ratchet(&report);
     // Every entry executed and was answer-checked: one verified row each.
     for e in &report.entries {
-        assert_eq!(e.status, Status::Ok, "{}: {:?}", e.id, e.detail);
-        assert_eq!(e.rows, Some(1), "{}: one verified row", e.id);
+        let f = e.facts();
+        assert_eq!(f.status, Status::Ok, "{}: {:?}", e.id, f.detail);
+        assert_eq!(f.rows, Some(1), "{}: one verified row", e.id);
     }
     // The lane ran no scale factor and no seed policy — neither fact
     // exists for a one-size, literal-anchored workload.
@@ -257,20 +297,78 @@ fn the_ukrailway_workload_meets_its_ratchet() {
 /// behaviour.
 #[test]
 fn the_agg_stress_workload_meets_its_ratchet_at_sf0_1() {
-    if !enabled("RELATE_QUERY_LATENCY", "the SF0.1 agg-stress corpus") {
+    // Ten compact rows per entry, a04's complete fold output among them.
+    assert_store_lane_ratchet(
+        "the SF0.1 agg-stress corpus",
+        Workload::AggStress,
+        5,
+        "a01..a05",
+        10,
+    );
+}
+
+/// The equi-join workload at SF0.1 (LABS-1531): the three anchorless
+/// two-pattern entries run answer-checked against the engine-self
+/// oracle — a single count row each, the pair counts the product
+/// admits — so it gates answer regressions in the join itself, never
+/// upstream behaviour.
+#[test]
+fn the_equi_join_workload_meets_its_ratchet_at_sf0_1() {
+    // One count row each — e01 2184 selective pairs, e02 723576 fan-out
+    // pairs, e03 3537568 output pairs.
+    assert_store_lane_ratchet(
+        "the SF0.1 equi-join corpus",
+        Workload::EquiJoin,
+        3,
+        "e01..e03",
+        1,
+    );
+}
+
+/// The nested-bodies workload at SF0.1 (REL8-3031): five call shapes over
+/// the same real `Comment` stream, answer-checked against the one
+/// engine-self sum they must all return, so an answer regression in any
+/// call shape (an inlined function, a `CALL` subquery, a local function
+/// or procedure) fails the ratchet.
+#[test]
+fn the_nested_bodies_workload_meets_its_ratchet_at_sf0_1() {
+    // One sum row each, the same 10,205,169 for all five.
+    assert_store_lane_ratchet(
+        "the SF0.1 nested-bodies corpus",
+        Workload::NestedBodies,
+        5,
+        "n01..n05",
+        1,
+    );
+}
+
+/// The store-lane ratchet's shared body: run the lane, then the four
+/// facts every rows-oracle store lane asserts — the entry count, the
+/// ratchet, the recorded rows per executed entry, and the lane-scoped
+/// facts (the graph-benchmark-ldbc store's scale factor recorded, no seed
+/// policy, which none of these lanes runs). The gate variable is part of
+/// this body, not a caller choice: every rows-oracle store lane gates on
+/// the same one, so leaving it open would invite a test that silently
+/// skips. Each workload's test is one call with its own counts and its
+/// own prose about what its oracle gates.
+fn assert_store_lane_ratchet(
+    what: &str,
+    workload: Workload,
+    entries: usize,
+    ids: &str,
+    rows_per_entry: usize,
+) {
+    if !enabled("RELATE_QUERY_LATENCY", what) {
         return;
     }
-    let report = run_corpus(&corpus_config(Workload::AggStress, ScaleFactor::Sf0_1)).unwrap();
-    assert_eq!(report.entries.len(), 5, "a01..a05");
+    let report = run_corpus(&corpus_config(workload, ScaleFactor::Sf0_1)).unwrap();
+    assert_eq!(report.entries.len(), entries, "{ids}");
     assert_ratchet(&report);
-    // Every entry executed and was answer-checked: the compact recorded
-    // rows (ten per entry, a04's complete fold output among them).
     for e in &report.entries {
-        assert_eq!(e.status, Status::Ok, "{}: {:?}", e.id, e.detail);
-        assert_eq!(e.rows, Some(10), "{}: its recorded rows", e.id);
+        let f = e.facts();
+        assert_eq!(f.status, Status::Ok, "{}: {:?}", e.id, f.detail);
+        assert_eq!(f.rows, Some(rows_per_entry), "{}: its recorded rows", e.id);
     }
-    // The lane ran over the graph-benchmark-ldbc store and recorded the scale factor —
-    // and no seed policy, which it does not run.
     assert_eq!(report.sf, Some(ScaleFactor::Sf0_1));
     assert_eq!(report.seed_policy, None);
 }
@@ -286,7 +384,11 @@ fn the_pathdb_workload_meets_its_ratchet_at_sf1() {
         return;
     }
     let report = run_corpus(&corpus_config(Workload::Pathdb, ScaleFactor::Sf1)).unwrap();
-    let run = report.entries.iter().filter(|e| e.rows.is_some()).count();
+    let run = report
+        .entries
+        .iter()
+        .filter(|e| e.facts().rows.is_some())
+        .count();
     assert_eq!(run, 26, "the spike's SF1 subset executes");
     assert_ratchet(&report);
 }

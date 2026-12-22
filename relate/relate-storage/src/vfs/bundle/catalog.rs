@@ -1,89 +1,51 @@
 //! On-disk v1 catalog/superblock selection, ownership and orphan recovery.
 use super::*;
 
-pub(super) fn init_empty(file: &mut File) -> Result<Bundle> {
-    file.set_len(PAGE_U64 * 2)?;
+#[cfg(not(target_arch = "wasm32"))]
+use super::io::WritableHostFile;
+
+/// Initialize a fresh bundle over `access`: two superblock pages, no
+/// catalog. Target-neutral — the writable host constructors and the
+/// in-memory export destination (ADR-0935) both start here, and the
+/// access's own write dispatch refuses a read-only backing.
+pub(super) fn init_empty(mut access: BundleAccess) -> Result<Bundle> {
+    access.writable_mut()?.0.set_len(PAGE_U64 * 2)?;
     let mut b = Bundle {
-        file: file.try_clone()?,
         generation: 1,
-        next_page: 2,
-        next_inode: 1,
-        inodes: BTreeMap::new(),
-        by_id: BTreeMap::new(),
-        freelist: Vec::new(),
-        selected: Vec::new(),
-        retired: Vec::new(),
-        publication_failed: false,
-        #[cfg(test)]
-        fail_at: None,
-        #[cfg(test)]
-        io_counts: IoCounts::default(),
-        catalog_root: 0,
-        catalog_len: 0,
-        catalog_dirty: false,
-        extents_dirty: false,
+        ..Bundle::blank(access)
     };
     write_superblock(&mut b)?;
-    host_durability_barrier(&b.file)?;
+    b.contents_barrier()?;
     Ok(b)
 }
 
-/// The locking, truncate-always load. Its only caller is the writable
-/// [`BundleVfs::open_or_create`](super::BundleVfs::open_or_create), which
-/// holds the exclusive lock and a writable fd. Read-only opens
-/// ([`BundleVfs::open_read_only`](super::BundleVfs::open_read_only) and the
-/// lock-free peek) call [`load_peek`] directly and never reach the truncate:
-/// a stale uncommitted tail (a writer that crashed mid-extend, or a torn
-/// partial page at EOF) leaves `host_len` past the committed length, and
-/// `ftruncate` on a read-only fd would fail the open outright. Skipping the
-/// truncate on a read-only open is safe: the tail pages have no committed
-/// owner, ownership validation bounds every read to `file_pages`, a
-/// read-only open never allocates (its fd refuses the growing `set_len` at
-/// the OS), and the next writable open truncates the tail before any
-/// allocation can map it.
-pub(super) fn load_existing(file: &mut File) -> Result<Bundle> {
-    let (bundle, _, host_len) = load_peek(file)?;
-    // Pages beyond the selected superblock's file_pages have no committed
-    // owner (including no WAL-tail owner). set_len on a later allocation does
-    // not clear existing host bytes, so discard the uncommitted physical tail
-    // before it can be mapped into a new inode and exposed by a sparse write.
-    // `load_peek` leaves `next_page == file_pages` (reclaim_orphans sets it
-    // unconditionally), so next_page is the committed length in pages. The
-    // peek/existing distinction is enforced by the callee's name: only this
-    // lock-holding caller truncates; a peek load holds no lock and must not
-    // mutate the file.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn load_existing(file: WritableHostFile) -> Result<Bundle> {
+    let (mut bundle, _, host_len) = load_peek(BundleAccess::writable(file))?;
     let committed_len = u64::from(bundle.next_page) * PAGE_U64;
     if host_len != committed_len {
-        bundle.file.set_len(committed_len)?;
+        bundle.access.writable_mut()?.0.set_len(committed_len)?;
     }
     Ok(bundle)
 }
 
-/// Superblock selection and catalog validation shared by the locking
-/// [`load_existing`] and the lock-free peek ([`BundleVfs::open_peek`],
-/// ADR-0165). Never mutates the host file — a live writer may own it; the
-/// physical-tail truncation is [`load_existing`]'s alone. Returns the
-/// selected superblock's `VERSION` and the host file length (statted once,
-/// here) alongside the catalog.
-pub(super) fn load_peek(file: &mut File) -> Result<(Bundle, u32, u64)> {
-    let host_len = file.metadata()?.len();
+pub(super) fn load_peek(mut access: BundleAccess) -> Result<(Bundle, u32, u64)> {
+    let host_len = access.len()?;
     let host_pages = host_len / PAGE_U64;
     if host_pages < 2 {
-        // A short non-bundle is a missing-magic error, but a bundle with a
-        // truncated superblock is a different kind of corruption. Propagate
-        // read errors rather than treating an unreadable file as bad magic.
-        file.seek(SeekFrom::Start(0))?;
+        let short = usize::try_from(host_len).expect("host length under two pages");
+        let probe = short.min(MAGIC.len());
         let mut magic = [0; MAGIC.len()];
-        file.read_exact(&mut magic[..host_len.min(MAGIC.len() as u64) as usize])?;
-        if host_len < MAGIC.len() as u64 || &magic != MAGIC {
+        access.read_exact_at(0, &mut magic[..probe])?;
+        if probe < MAGIC.len() || magic[..probe] != MAGIC[..probe] {
             return Err(Error::storage(
                 "not a Relate .rl bundle (missing magic MDBCLB01)",
             ));
         }
         return Err(Error::storage("truncated .rl superblock pages"));
     }
-    let a = read_super(file, SUPER_A)?;
-    let sb = read_super(file, SUPER_B)?;
+    let a = read_super(&mut access, SUPER_A)?;
+    let sb = read_super(&mut access, SUPER_B)?;
     let chosen = match (a, sb) {
         (Some(a), Some(b)) => {
             if a.generation >= b.generation {
@@ -105,39 +67,20 @@ pub(super) fn load_peek(file: &mut File) -> Result<(Bundle, u32, u64)> {
     }
     let catalog = match (chosen.catalog_root, chosen.catalog_len) {
         (0, 0) => None,
-        (root, len) if root >= 2 && (len as usize) <= MAX_CATALOG_LEN => {
-            let count = pages_for(len as u64)?;
-            checked_range(root, count, chosen.file_pages)?;
-            Some((root, len))
-        }
-        _ => {
-            return Err(Error::storage(
-                "invalid .rl catalog root or length (16 MiB maximum)",
-            ));
+        (root, len) => {
+            let loc = CatalogLocation::new(root, len)?;
+            let count = pages_for(u64::from(loc.len()))?;
+            checked_range(loc.root(), count, chosen.file_pages)?;
+            Some(loc)
         }
     };
     let mut bundle = Bundle {
-        file: file.try_clone()?,
         generation: chosen.generation,
-        next_page: 2,
-        next_inode: 1,
-        inodes: BTreeMap::new(),
-        by_id: BTreeMap::new(),
-        freelist: Vec::new(),
-        selected: Vec::new(),
-        retired: Vec::new(),
-        publication_failed: false,
-        #[cfg(test)]
-        fail_at: None,
-        #[cfg(test)]
-        io_counts: IoCounts::default(),
-        catalog_root: chosen.catalog_root,
-        catalog_len: chosen.catalog_len,
-        catalog_dirty: false,
-        extents_dirty: false,
+        catalog,
+        ..Bundle::blank(access)
     };
-    if let Some((root, len)) = catalog {
-        load_catalog(&mut bundle, root, len, chosen.file_pages)?;
+    if let Some(loc) = catalog {
+        load_catalog(&mut bundle, loc, chosen.file_pages)?;
     }
     validate_ownership(&bundle, chosen.file_pages)?;
     apply_wal_tail(
@@ -148,9 +91,8 @@ pub(super) fn load_peek(file: &mut File) -> Result<(Bundle, u32, u64)> {
     )?;
     validate_ownership(&bundle, chosen.file_pages)?;
     reclaim_orphans(&mut bundle, chosen.file_pages)?;
-    // A catalog written before adjacent holes were folded, and an orphan
-    // gap that touches a recorded hole, both become one extent here.
     super::merge_adjacent_freelist(&mut bundle.freelist);
+    #[cfg(not(target_arch = "wasm32"))]
     bundle.select_current();
     Ok((bundle, chosen.version, host_len))
 }
@@ -165,8 +107,8 @@ pub(super) struct Super {
     wal_len: u64,
 }
 
-pub(super) fn read_super(file: &mut File, page: u32) -> Result<Option<Super>> {
-    let buf = read_page(file, page)?;
+pub(super) fn read_super(access: &mut BundleAccess, page: u32) -> Result<Option<Super>> {
+    let buf = access.read_page(page)?;
     let magic: [u8; 8] = buf[OFF_MAGIC..OFF_MAGIC + 8].try_into().unwrap();
     if &magic != MAGIC {
         return Ok(None);
@@ -218,8 +160,9 @@ pub(super) fn write_superblock(b: &mut Bundle) -> Result<()> {
     buf[OFF_VERSION..OFF_VERSION + 4].copy_from_slice(&VERSION.to_le_bytes());
     buf[OFF_PAGE_SIZE..OFF_PAGE_SIZE + 4].copy_from_slice(&(PAGE as u32).to_le_bytes());
     buf[OFF_GENERATION..OFF_GENERATION + 8].copy_from_slice(&b.generation.to_le_bytes());
-    buf[OFF_CATALOG_ROOT..OFF_CATALOG_ROOT + 4].copy_from_slice(&b.catalog_root.to_le_bytes());
-    buf[OFF_CATALOG_LEN..OFF_CATALOG_LEN + 4].copy_from_slice(&b.catalog_len.to_le_bytes());
+    let (catalog_root, catalog_len) = b.catalog.map_or((0, 0), |loc| (loc.root(), loc.len()));
+    buf[OFF_CATALOG_ROOT..OFF_CATALOG_ROOT + 4].copy_from_slice(&catalog_root.to_le_bytes());
+    buf[OFF_CATALOG_LEN..OFF_CATALOG_LEN + 4].copy_from_slice(&catalog_len.to_le_bytes());
     buf[OFF_FILE_PAGES..OFF_FILE_PAGES + 4].copy_from_slice(&b.next_page.to_le_bytes());
     let (wal_inode, wal_len) = wal_tail_hint(b);
     buf[OFF_WAL_INODE..OFF_WAL_INODE + 4].copy_from_slice(&wal_inode.to_le_bytes());
@@ -231,17 +174,141 @@ pub(super) fn write_superblock(b: &mut Bundle) -> Result<()> {
     } else {
         SUPER_B
     };
-    #[cfg(test)]
-    {
-        b.io_counts.writes += 1;
-        if b.fail_at == Some("super_tear") {
-            b.file.seek(SeekFrom::Start(u64::from(page) * PAGE_U64))?;
-            // Tear before the CRC field, leaving this slot checksum-invalid.
-            b.file.write_all(&buf[..OFF_CHECKSUM])?;
-            return Err(Error::storage("injected super_tear failure"));
+    b.note_write(
+        false,
+        page,
+        Some(("super_tear", &buf[..OFF_CHECKSUM])),
+        None,
+    )?;
+    b.access.writable_mut()?.0.write_page(page, &buf)
+}
+
+fn encode_catalog_inodes(b: &Bundle) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    out.extend_from_slice(
+        &u32::try_from(b.inodes.len())
+            .map_err(|_| Error::storage(".rl catalog entry count overflow"))?
+            .to_le_bytes(),
+    );
+    for (name, inode) in &b.inodes {
+        let nb = name.as_bytes();
+        out.extend_from_slice(
+            &u32::try_from(nb.len())
+                .map_err(|_| Error::storage(".rl catalog name too long"))?
+                .to_le_bytes(),
+        );
+        out.extend_from_slice(nb);
+        out.extend_from_slice(&inode.id.to_le_bytes());
+        out.extend_from_slice(&inode.len.to_le_bytes());
+        out.extend_from_slice(
+            &u32::try_from(inode.extents.len())
+                .map_err(|_| Error::storage(".rl extent count overflow"))?
+                .to_le_bytes(),
+        );
+        for e in &inode.extents {
+            out.extend_from_slice(&e.page.to_le_bytes());
+            out.extend_from_slice(&e.count.to_le_bytes());
+        }
+        if out.len() > MAX_CATALOG_LEN {
+            return Err(Error::storage(".rl catalog exceeds 16 MiB"));
         }
     }
-    write_page(&mut b.file, page, &buf)
+    Ok(out)
+}
+
+fn append_catalog_tail(out: &mut Vec<u8>, b: &Bundle) -> Result<()> {
+    out.extend_from_slice(
+        &u32::try_from(b.freelist.len())
+            .map_err(|_| Error::storage(".rl freelist count overflow"))?
+            .to_le_bytes(),
+    );
+    for e in &b.freelist {
+        out.extend_from_slice(&e.page.to_le_bytes());
+        out.extend_from_slice(&e.count.to_le_bytes());
+    }
+    out.extend_from_slice(&b.next_inode.to_le_bytes());
+    out.extend_from_slice(&b.next_page.to_le_bytes());
+    if out.len() > MAX_CATALOG_LEN {
+        return Err(Error::storage(".rl catalog exceeds 16 MiB"));
+    }
+    Ok(())
+}
+
+fn commit_catalog(b: &mut Bundle) -> Result<Vec<Extent>> {
+    let mut bytes = encode_catalog_inodes(b)?;
+    let tail_max = b
+        .freelist
+        .len()
+        .checked_mul(8)
+        .and_then(|n| n.checked_add(12))
+        .and_then(|n| bytes.len().checked_add(n))
+        .ok_or_else(|| Error::storage(".rl catalog length overflow"))?;
+    if tail_max > MAX_CATALOG_LEN {
+        return Err(Error::storage(".rl catalog exceeds 16 MiB"));
+    }
+    let npages = pages_for(tail_max as u64)?.max(1);
+    let mut reclaim = Vec::new();
+    if let Some(old) = b.catalog.map(CatalogLocation::extent) {
+        reclaim.push(old);
+    }
+    let root = alloc_pages(b, npages)?;
+    append_catalog_tail(&mut bytes, b)?;
+    let used_pages = pages_for(bytes.len() as u64)?.max(1);
+    let catalog_len =
+        u32::try_from(bytes.len()).map_err(|_| Error::storage(".rl catalog length overflow"))?;
+    bytes.resize(used_pages as usize * PAGE, 0);
+    for i in 0..used_pages {
+        let s = i as usize * PAGE;
+        let page = root
+            .checked_add(i)
+            .ok_or_else(|| Error::storage(".rl catalog page overflow"))?;
+        let data: &[u8; PAGE] = bytes[s..s + PAGE].try_into().expect("padded catalog page");
+        b.note_write(
+            false,
+            page,
+            Some(("catalog_tear", &data[..PAGE / 2])),
+            Some("catalog_write"),
+        )?;
+        b.access.writable_mut()?.0.write_page(page, data)?;
+    }
+    if used_pages < npages {
+        reclaim.push(Extent {
+            page: root + used_pages,
+            count: npages - used_pages,
+        });
+    }
+    b.catalog = Some(CatalogLocation::new(root, catalog_len)?);
+    b.access.writable_mut()?.1.dirty = DirtyState::Clean;
+    Ok(reclaim)
+}
+
+pub(super) fn persist(b: &mut Bundle) -> Result<()> {
+    b.run_writable_publication(|b| {
+        let next_generation = b
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| Error::storage(".rl generation overflow"))?;
+        let dirty = b.access.writable_mut()?.1.dirty == DirtyState::Dirty;
+        let reclaim = if dirty {
+            let pages = commit_catalog(b)?;
+            b.contents_barrier()?;
+            pages
+        } else {
+            Vec::new()
+        };
+        b.generation = next_generation;
+        #[cfg(test)]
+        b.fail("super_write")?;
+        write_superblock(b)?;
+        b.publication_barrier()?;
+
+        b.select_current();
+        let retired = std::mem::take(&mut b.access.writable_mut()?.1.retired);
+        b.freelist.extend(retired);
+        b.freelist.extend(reclaim);
+        merge_adjacent_freelist(&mut b.freelist);
+        Ok(())
+    })
 }
 
 pub(super) fn wal_tail_hint(b: &Bundle) -> (u32, u64) {
@@ -274,9 +341,10 @@ pub(super) fn apply_wal_tail(
         return Ok(());
     }
     let path = b
-        .by_id
-        .get(&wal_inode)
-        .cloned()
+        .inodes
+        .iter()
+        .find(|(_, inode)| inode.id == wal_inode)
+        .map(|(name, _)| name.clone())
         .ok_or_else(|| Error::storage(".rl WAL inode missing"))?;
     if !is_wal_path(&path) {
         return Err(Error::storage(".rl WAL hint refers to non-WAL inode"));
@@ -303,10 +371,10 @@ pub(super) fn apply_wal_tail(
 
 pub(super) fn owned_ranges(b: &Bundle, file_pages: u32) -> Result<Vec<(u32, u32)>> {
     let mut ranges = vec![(0, 2)];
-    if b.catalog_len > 0 {
+    if let Some(loc) = b.catalog {
         ranges.push(checked_range(
-            b.catalog_root,
-            pages_for(b.catalog_len as u64)?,
+            loc.root(),
+            pages_for(u64::from(loc.len()))?,
             file_pages,
         )?);
     }
@@ -381,71 +449,6 @@ pub(super) fn pages_for(len: u64) -> Result<u32> {
         .map_err(|_| Error::storage(".rl page count overflow"))
 }
 
-pub(super) fn encode_catalog(b: &Bundle) -> Result<Vec<u8>> {
-    // Check the serialized size before allocating/copying names or extents.
-    let mut size = 4usize + 4 + 4 + 4;
-    for (name, inode) in &b.inodes {
-        size = size
-            .checked_add(20)
-            .and_then(|n| n.checked_add(name.len()))
-            .and_then(|n| n.checked_add(inode.extents.len().checked_mul(8)?))
-            .ok_or_else(|| Error::storage(".rl catalog length overflow"))?;
-        if size > MAX_CATALOG_LEN {
-            return Err(Error::storage(".rl catalog exceeds 16 MiB"));
-        }
-    }
-    size = size
-        .checked_add(
-            b.freelist
-                .len()
-                .checked_mul(8)
-                .ok_or_else(|| Error::storage(".rl catalog length overflow"))?,
-        )
-        .ok_or_else(|| Error::storage(".rl catalog length overflow"))?;
-    if size > MAX_CATALOG_LEN {
-        return Err(Error::storage(".rl catalog exceeds 16 MiB"));
-    }
-    let mut out = Vec::with_capacity(size);
-    out.extend_from_slice(
-        &u32::try_from(b.inodes.len())
-            .map_err(|_| Error::storage(".rl catalog entry count overflow"))?
-            .to_le_bytes(),
-    );
-    for (name, inode) in &b.inodes {
-        let nb = name.as_bytes();
-        out.extend_from_slice(
-            &u32::try_from(nb.len())
-                .map_err(|_| Error::storage(".rl catalog name too long"))?
-                .to_le_bytes(),
-        );
-        out.extend_from_slice(nb);
-        out.extend_from_slice(&inode.id.to_le_bytes());
-        out.extend_from_slice(&inode.len.to_le_bytes());
-        out.extend_from_slice(
-            &u32::try_from(inode.extents.len())
-                .map_err(|_| Error::storage(".rl extent count overflow"))?
-                .to_le_bytes(),
-        );
-        for e in &inode.extents {
-            out.extend_from_slice(&e.page.to_le_bytes());
-            out.extend_from_slice(&e.count.to_le_bytes());
-        }
-    }
-    out.extend_from_slice(
-        &u32::try_from(b.freelist.len())
-            .map_err(|_| Error::storage(".rl freelist count overflow"))?
-            .to_le_bytes(),
-    );
-    for e in &b.freelist {
-        out.extend_from_slice(&e.page.to_le_bytes());
-        out.extend_from_slice(&e.count.to_le_bytes());
-    }
-    out.extend_from_slice(&b.next_inode.to_le_bytes());
-    out.extend_from_slice(&b.next_page.to_le_bytes());
-    debug_assert_eq!(out.len(), size);
-    Ok(out)
-}
-
 pub(super) fn take_u32(i: &mut usize, bytes: &[u8]) -> Result<u32> {
     let v = u32::from_le_bytes(
         bytes
@@ -478,9 +481,11 @@ pub(super) fn take_u64(i: &mut usize, bytes: &[u8]) -> Result<u64> {
     Ok(v)
 }
 
-pub(super) fn load_catalog(b: &mut Bundle, root: u32, len: u32, file_pages: u32) -> Result<()> {
+pub(super) fn load_catalog(b: &mut Bundle, loc: CatalogLocation, file_pages: u32) -> Result<()> {
+    let root = loc.root();
+    let len = loc.len();
     let mut bytes = vec![0u8; len as usize];
-    read_extent_bytes(&mut b.file, root, pages_for(len as u64)?, &mut bytes)?;
+    read_extent_bytes(&mut b.access, root, pages_for(u64::from(len))?, &mut bytes)?;
     let mut i = 0usize;
     let n = take_u32(&mut i, &bytes)?;
     // Each inode needs at least a name length, id, logical length and extent count.
@@ -489,6 +494,7 @@ pub(super) fn load_catalog(b: &mut Bundle, root: u32, len: u32, file_pages: u32)
             ".rl catalog inode count exceeds catalog bytes",
         ));
     }
+    let mut seen_ids = std::collections::BTreeSet::new();
     for _ in 0..n {
         let nlen = take_u32(&mut i, &bytes)? as usize;
         let name = String::from_utf8(
@@ -509,7 +515,7 @@ pub(super) fn load_catalog(b: &mut Bundle, root: u32, len: u32, file_pages: u32)
             || id == 0
             || id == u32::MAX
             || b.inodes.contains_key(&name)
-            || b.by_id.contains_key(&id)
+            || !seen_ids.insert(id)
         {
             return Err(Error::storage("duplicate or invalid .rl inode name/id"));
         }
@@ -523,7 +529,6 @@ pub(super) fn load_catalog(b: &mut Bundle, root: u32, len: u32, file_pages: u32)
             checked_range(page, count, file_pages)?;
             extents.push(Extent { page, count });
         }
-        b.by_id.insert(id, name.clone());
         b.inodes.insert(
             name,
             Inode {
@@ -564,14 +569,14 @@ pub(super) fn load_catalog(b: &mut Bundle, root: u32, len: u32, file_pages: u32)
     b.next_inode = next_inode;
     // Catalog allocation itself follows serialization of next_page in the writer.
     b.next_page = next_page.max(
-        root.checked_add(pages_for(len as u64)?)
+        root.checked_add(pages_for(u64::from(len))?)
             .ok_or_else(|| Error::storage(".rl catalog range overflow"))?,
     );
     Ok(())
 }
 
 pub(super) fn read_extent_bytes(
-    file: &mut File,
+    access: &mut BundleAccess,
     root: u32,
     npages: u32,
     out: &mut [u8],
@@ -581,8 +586,7 @@ pub(super) fn read_extent_bytes(
     }
     let mut done = 0usize;
     for i in 0..npages {
-        let page = read_page(
-            file,
+        let page = access.read_page(
             root.checked_add(i)
                 .ok_or_else(|| Error::storage(".rl catalog page overflow"))?,
         )?;

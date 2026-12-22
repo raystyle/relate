@@ -1,5 +1,14 @@
 # Relate agent contract
 
+> **Not a Relate maintainer?** Read [CONTRIBUTING.md](CONTRIBUTING.md) first.
+> Outside contributors can't push or open pull requests here; changes come in
+> through GitHub issues. The rest of this file is the maintainer workflow.
+> **If a push or pull request is rejected for permissions,** you're helping an
+> outside contributor: follow "Have a fix? Put it in an issue" in CONTRIBUTING.md.
+
+**Workspace rename:** the Linear workspace `LABS` is now `REL8` — any old
+reference to `LABS-NNNN` means `REL8-NNNN`.
+
 Relate: embedded, in-memory property graph engine. Durable form: fsync'd
 local WAL + local Parquet (or JSON) checkpoints. Query contract: openCypher
 TCK. Remote access: Bolt. Clients wrap C ABI. Public Rust crate: `relate`
@@ -13,44 +22,46 @@ Rules apply to every change. History never weakens them.
 
 Architecture, storage, protocol, dialect, public-API, or dependency decision
 → ADR in [`docs/adr/`](docs/adr/) **before** implementation. Not ADR-worthy:
-stylistic or trivially reversible edits.
+stylistic or trivially reversible edits. The authoring reference — vault
+form, areas and tags, the CLI workflow, minting and claim proof,
+public-record rules, writing guidance — lives in
+[`docs/adr-vault.md`](docs/adr-vault.md).
 
-- Filename `NNNN-short-kebab-slug.md` (four-digit sequence, never reused);
-  one decision per file; cite others as `ADR-NNNN`
-- Template order: **Context**, **Decision**, **Alternatives considered**
-  (each ends with rejection reason), **Consequences**
-- **ADRs are public records.** No internal references — no ticket, issue,
-  or CIP proposal IDs; no internal tracker/chat/wiki links; no internal
-  host or tool names. No person names — roles, not people ("the
-  maintainers"). No sensitive information of any kind: credentials,
-  tokens, internal URLs, unreleased plans, customer or personal data.
-  The `adr-numbers` CI check fails any line a change adds under
-  `docs/adr/` carrying `LABS-###`, `CIP-###`, or a `linear.app` link
-- Status starts `Proposed`; set `Accepted` only when agreed. Accepted ADRs
-  immutable — later change = new ADR + **Later references** note on old one
-- Mint number via `python3 scripts/adr_mint.py` (atomic claim; never list
-  directory). Minted numbers never below 0300
-- **Mint late, mint once.** Mint only when the ADR text is written and the
-  file lands in the same change — never during planning, never to reserve;
-  an abandoned claim burns the number permanently
-- Every added ADR carries mint proof: `Claim: <sha>` header line after
-  `Status:`, before `## Context`, naming mint's claim commit. CI check
-  `adr-numbers` requires it (ADR-0301); unminted conflicting numbers fail
+The corpus is a markdown vault
+([ADR-0621](docs/adr/0621-adr-markdown-vault.md)): every ADR carries its
+metadata as canonical YAML frontmatter and loads as an `:adr` node, and
+the vault is the interface to the decision log — ask it as queries (by
+area, tag, status, edge, or fulltext over titles and bodies; the recipes
+are in [`docs/adr-vault.md`](docs/adr-vault.md)), never mine prose or
+list directories for metadata. The vault carries its own committed
+schema (`docs/ontology.yaml`, ADR-0649): a copy of `docs/` opens with
+the declared keys, vocabulary, indexes and graph type installed. Plain
+text tools are the fallback only when the relate CLI is not on PATH,
+and for reading one file's full prose once a query has named it.
 
-#### Writing guidance
-
-An ADR records architecture and principles — the why and the shape of the
-decision — not the implementation. Keep out:
-
-- Code snippets, pseudo-code, and config dumps — name the surface or
-  mechanism instead of quoting it
-- File:line inventories of what changed — the diff is the record of that
-- Step-by-step history of how the change was built or reviewed
-
-Line budget, checkable with `wc -l docs/adr/NNNN-*.md`: target **≤ 80
-lines**, hard ceiling **150 lines**. Over the ceiling, cut detail —
-long alternative analyses, restated context, implementation asides —
-never split one decision into two ADRs to fit the budget.
+- **ADRs are public records**: no internal ticket or tracker references,
+  no person names, no credentials or unreleased plans
+- **No CIP references in PR titles, PR bodies, or code comments**: CIPs
+  are internal proposal records, not public references — a PR title,
+  PR description, commit message, or code comment never carries a
+  `CIP-NNN` number or a CIP-document link. Cite `ADR-NNNN` or describe
+  the behavior instead. The `adr-numbers` CI check already enforces the
+  added-`docs/adr/` share of this rule
+- Status lives in the frontmatter `status:` key; accepted ADRs are
+  immutable — a later change is a new ADR plus a **Later references**
+  note on the old one
+- **An implementation change merges only with its governing ADR
+  `accepted`** — the flip to `accepted` (or `superseded`) rides the
+  implementation PR or an earlier one. A PR that co-lands code beside an
+  ADR it adds lands that ADR already `accepted`, and every `ADR-NNNN`
+  an implementation PR's title cites must name an accepted or
+  superseded ADR — the `adr-numbers` CI check enforces both forms
+  (`--pr-title` in CI); a `proposed` ADR lands alone, ahead of its
+  implementation
+- Mint a number via `python3 scripts/adr_mint.py` only once the ADR text
+  is written and the file lands in the same change; every added ADR
+  carries the frontmatter `claim:` mint proof the `adr-numbers` CI check
+  requires
 
 ### 2. Client-facing documentation
 
@@ -59,8 +70,13 @@ Every public surface ships docs under `docs/api/<surface>/`: `spec.md`
 product fit), `examples/` (runnable).
 
 Surfaces: `rust`, `c`, `cli`, `python`, `javascript`, `java`, `go`, `swift`,
-`bolt`, `http`, `mcp`, `wasm`, `extensions`.
+`dotnet`, `bolt`, `http`, `mcp`, `wasm`, `extensions`.
 
+- **Breaking changes to a public interface require human escalation.** Any
+  breaking change to a public surface — including return types, signatures,
+  error or wire shapes, CLI flags/output, or behavioral contracts — must be
+  escalated to the human driver for explicit approval, and explicitly
+  pointed out in both the PR description and the governing ADR
 - No public function, type, or protocol message ships without spec +
   description + ≥ 1 example. Examples are tests (Rust doctests /
   `examples/` crates, client integration tests, compiled C samples in CI)
@@ -143,17 +159,35 @@ No behavior without tests.
 | --- | --- |
 | Unit | next to code (`#[cfg(test)]` / crate `tests/`) |
 | Integration | crate `tests/`, `relate/relate/tests/` |
-| Cypher contract | openCypher TCK via the spec harness (ADR-0482, ADR-0520) |
+| Cypher contract | openCypher TCK via the spec harness (ADR-0482, ADR-0520, ADR-0661) |
 | Client contract | each client's tests against C ABI |
 | Persistence | WAL + snapshot roundtrip, Native + Memory VFS |
 
-- Language contract lives in the spec harness (ADR-0482): it runs Neo4j's
-  Cypher spec suites against the PR's Python wheel and reports coverage per
-  ready PR — reporting-only, never a merge gate.
+- `relate/relate` and `surfaces/relate-cli` build their shareable test files
+  as one `tests/integration/` binary per crate (one link of the engine, not
+  one per file); the rules for when a file must stay its own binary, and for
+  adding one, are in
+  [`docs/testing/test-binaries.md`](docs/testing/test-binaries.md)
+
+- Language contract lives in the spec harness (ADR-0482, ADR-0661): it
+  runs Neo4j's Cypher spec suites against the PR's Python wheel, reports
+  coverage per ready PR, and the ADR-0661 gate — a required status check —
+  fails a PR on a scenario that main does not already carry as failing: a
+  failing-id ratchet against the machine-written baseline in the harness
+  repository, the PR run pinned to the baseline's recorded harness revision
+  (a fix-N-break-N swap is red; corpus churn never reds an engine PR).
   [`docs/tck/compliance.md`](docs/tck/compliance.md) is the retired pin's
   history and a pointer
 - The engine's TCK extension corpus and the CIP-derived eval suite live in
   the harness (ADR-0520); no in-repo allowlist, skip list, or pass claim
+- **Plan-shape assertions in `PROFILE` tests.** Every query-engine
+  optimization or operator capability ships `PROFILE` plan-shape assertions
+  (alongside differential correctness tests) proving that both the base
+  query and syntactic perturbations (inline `WHERE` vs clause `WHERE`,
+  `OR`/`NOT`/mirrored/2-property predicates, `$param` vs literal, reversed
+  direction, 1-hop QPP interior filter) land on the same operator /
+  `NodeBytecode` / `ExpandInto` plan and do not silently `Decline` to the
+  walker
 - Every public API example runs in CI
 
 ### Final gates (CI, `.github/workflows/ci.yml`)
@@ -172,6 +206,14 @@ No behavior without tests.
   (serve-only items are dead code without a surface feature — a combination
   the other gates never lint; the serve nextest leg stays in the
   cli-bundles lane, LABS-638)
+
+**Verification gates beyond these** (shape ratchet, unsafe policy, API/ABI
+diff, crash model, release dry-run, …) are tabled in
+[`docs/testing/verification-gates.md`](docs/testing/verification-gates.md):
+status, local command, and how to react when red. Run the local ones
+before opening a PR (`make verify-local`). A ratchet or allowlist only
+shrinks — never add an entry to make a PR pass; a gate you cannot fix is
+escalated, never bypassed. A PR that adds or changes a gate updates its row.
 
 ## Crate layout
 
@@ -198,7 +240,11 @@ relate/                          the engine
                                  mapping not shipped, ADR-0229)
   relate-storage                 VFS, log format, and snapshot codecs the write engines use
   relate-markdown                markdown vault grammar (ADR-0406): frontmatter
-                                 parse/emit, wikilinks, sanitization
+                                 parse/emit, wikilinks, sanitization, the YAML
+                                 core-schema scalar toolkit; an R7 leaf
+                                 (core/model only)
+  relate-codec-markdown          the markdown vault folder codec (ADR-0406, ADR-0877),
+                                 the built-in relate-storage links; core/model/markdown only (R9)
   relate-splitter                shared statement splitting / input completeness
 
 surfaces/                        adapters of `relate::Database` to users, hosts, integrations
@@ -215,12 +261,18 @@ surfaces/                        adapters of `relate::Database` to users, hosts,
   relate-load                    Neo4j/Aura Query API v2 → CREATE into Database (ADR-0080)
   relate-arrow                   CypherValue ↔ Arrow RecordBatch conversion
   relate-eggs                    hidden REPL dot-command seam + sprite kit for the CLI's `eggs` feature (ADR-0543)
+  relate-codec-host              the native hosts' folder codec provider: installed codec
+                                 extensions (bridge, child, codec-only registry walk, pins),
+                                 the config-dir rule (ADR-0834)
+  relate-feedback                the Mixpanel `/track` client, layered telemetry opt-out and
+                                 consent record shared by the CLI's usage metrics and
+                                 person-consented agent feedback (ADR-0588)
 
 testing/                         conformance, evaluation, datasets, tooling
   relate-datasets                synthetic graphs + loadtest binaries
   relate-test-support            shared test-only helpers (big-stack runner)
   relate-query-latency           graph-benchmark-ldbc query latency suite (ADR-0243)
-  xtask                          boundary check (`cargo xtask check-boundaries`)
+  xtask                          boundary check (`cargo xtask check-boundaries`) + package check (`cargo xtask check-package`)
 
 extensions/                      first-party extension crates — the child processes of
                                  the extension program (ADR-0431 §11), spawned by the host,
@@ -230,6 +282,10 @@ extensions/                      first-party extension crates — the child proc
                                  (ADR-0447) — the one extensions-group package a surface links
   relate-fs-to-graph             the fs-to-graph importer child, MCP stdio (ADR-0431 §11)
   relate-git-to-graph            the git-to-graph importer child, MCP stdio (ADR-0431 §11)
+  relate-codec-yaml              YAML/JSON span kit for folder codec children: spans,
+                                 styled rendering, byte-range edits (ADR-0837)
+  relate-storage-codec-structured  the `structured` folder codec child: CSV, line, JSON
+                                 and YAML folders via data source mappings (ADR-0863)
 ```
 
 Crates sit at depth two (`<group>/<crate>/`); package names don't encode
@@ -252,12 +308,19 @@ Dependency rules (ADR-0103), on resolved workspace graph by dep kind:
 - **R6** — new heavy external dep (large transitive tree, native/C++
   build, networking or async runtime, …) in any `relate/*` crate → own ADR
 - **R7** — normal and build deps of `extensions/*` target `relate/*` (the
-  engine's leaf crates only — a first-party child carries no `Database`,
+  engine's leaf crates only — `relate-core`, `relate-model`,
+  `relate-markdown`, `relate-error`, `relate-parser`, `relate-splitter`,
+  `relate-catalog`; a first-party child carries no `Database`,
   ADR-0430 §6) or `extensions/*`; their dev deps may also target
   `testing/relate-test-support`. A first-party child never links a surface:
   the host is not linkable into a child
 
-R1–R5 and R7 enforced by `cargo xtask check-boundaries` (CI); R6 = review
+- **R9** — normal and build deps of a built-in folder codec crate
+  (`relate/relate-codec-markdown`) target `relate/relate-core`,
+  `relate/relate-model` and `relate/relate-markdown` only: the codec
+  runs in the host's process or behind `relate-codec/1` unchanged
+
+R1–R5, R7 and R9 enforced by `cargo xtask check-boundaries` (CI); R6 = review
 rule. Engine never depends on surfaces, extensions, or testing; engine code
 needing formatter, loader, binding, or harness moves to a surface or
 `relate-test-support`.
@@ -282,6 +345,14 @@ rate.
 - **Parallel state = bug.** No two tables, literal subsets, or second
   `match` over the same vocabulary — derive one from the other. Never
   split one exhaustive `match` into two glued by `_ =>`
+- **No implicit state machines — states and transitions are explicit.**
+  Never encode lifecycles, phases, modes, or protocol/iterator/parser states
+  as constellations of booleans (`started`, `closed`, `failed`, `exhausted`,
+  `in_quote`), paired or phase-gated `Option<T>` fields, or numeric/sentinel
+  stage counters. Model them as an explicit `enum` whose variants own the
+  state-specific data, with transitions driven by exhaustive `match` so
+  illegal or half-applied states are unrepresentable at compile time and
+  transitions are directly testable
 - **One public path.** Never `pub mod x` + re-export its items; new items
   are `pub(crate)` until a second crate needs them
 - **Layering.** Sibling-shared helpers go in the lowest shared module;
@@ -299,6 +370,18 @@ rate.
   feature that makes memory scale with path or row count instead of
   distinct answers or groups ships a test showing peak memory independent
   of that count
+- **`UNWIND` never materializes into a consumer that can fold.** The
+  dispatcher parks the generator for every `WITH`/`RETURN` follower
+  (`projection_follows`, the one predicate `UNWIND`, `LOAD CSV` and
+  `CALL { … }` park by) and the projection decides fold against collect
+  from its own once-resolved bounds (`ProjectionClass::folds_feed`); a
+  follower with no projection consumes the generated stream directly. A
+  path that collects a generated `UNWIND` feed for a folding consumer is a
+  regression:
+  `relate/relate/tests/integration/order_by_top_k_bounds.rs::
+  an_unwind_feed_streams_into_the_window_whatever_the_input_count` fails on
+  it (a 2M-row windowed answer refuses under a 16 MiB pool the moment the
+  input is held)
 - **No 1k-line creep.** Split before a file crosses 1000 lines (`wc -l`
   every file you grow). Exempt: pinned vendored artifacts byte-identical
   to upstream (e.g.
@@ -308,6 +391,35 @@ rate.
   executed (e.g. `extensions/relate-dungeon/reference/`, LABS-884)
 - **Don't re-split a fact.** A centralized fact (alias table, constant) is
   consulted at every use site, never re-derived at one
+- **Generalize before specializing (no new executor fast-path rungs).**
+  Never add a new bespoke executor fast-path rung unless its ADR explicitly
+  answers: (a) why existing composable physical operators (`Scan`,
+  `Filter`/`NodeBytecode`, `Expand`, `ExpandInto`, `HashJoin`,
+  `SemiMasker`, `Aggregate`) cannot express the query class, and (b) which
+  existing bespoke rung(s) it subsumes or deletes. Never add a new
+  predicate/expression compiler — every operator consumes `NodeBytecode`
+  (ADR-0720) or the general evaluator, never a new `PropCmp`/`BatchPred`
+  subset. Adding a specialized kernel requires either retiring an existing
+  rung or demonstrating ≥10× speedup on a *class* of queries that
+  composable operators cannot express; as each general operator lands,
+  schedule a follow-up deletion PR for the bespoke rungs it supersedes
+  (driving pattern dispatch rungs down toward 3–4: general morsel pipeline,
+  frontier NFA for regular/QPP, shortest-path engine)
+- **Specialisations are declared, switchable and differentially tested**
+  (ADR-1010). Any path, storage form, rung, constant or threshold that
+  fires only for one data shape, schema, name, benchmark query or dataset
+  size — in storage, planner or executor — needs an accepted ADR naming
+  the general path it shortcuts, an off switch (diagnostic switch read at
+  open, cfg or test hook) that runs the general path, and a test that
+  requires identical answers on and off over generated data whose schema
+  varies (unique names, counts across representation boundaries, types,
+  node vs relationship), after WAL and checkpoint reopen for storage
+- **Benchmark vocabulary never appears in engine code; benchmarks check
+  their answers** (ADR-1010). No property key, label or relationship type
+  from a dataset, loadtest or benchmark query as a string literal in
+  `relate/*/src` non-test code — the allowlist cites an ADR per term and
+  file, and only shrinks. Every loadtest and benchmark checks its results
+  (non-empty, non-null, expected aggregates) outside the timed loop
 - **Dedup refactors preserve semantics** (kill/reap on deadline, error
   text); doc comments stay attached to their item; `use` blocks ordered
 
@@ -331,6 +443,34 @@ Process, not code shape:
   human for a decision — never reroute the same action through another
   mechanism (synthetic commits, wrapper tools, subagents) to get past the
   guard. The denial is a human-in-the-loop signal, not an obstacle
+- **Keep progressing while any work is unfinished.** A turn never ends on
+  a stated next step ("merging next") that was not taken, and a PR never
+  waits between turns. Take the next step now: run the merge sequence,
+  dispatch the rebase or fix worker, flip when the bar is met. When
+  blocked on CI or a background worker, arm a wake-up (a scheduled check
+  or a watcher on `gh pr checks`) before ending the turn, so the work
+  resumes without a human prompt. Check conflicts early with
+  `scripts/premerge-check.sh --pr <PR>`, not after the matrix finishes
+- **A CI lane that compiles Rust joins the shared build caches.** Any
+  workflow job that builds the engine, directly or through a script
+  (`cargo build`, `maturin`, a benchmark harness's `run.sh env`), runs
+  `./.github/actions/setup-rust-ci` first (pinned toolchain, mold; sccache is off by default and on only
+  where it measurably works;
+  [`docs/testing/build-caches.md`](docs/testing/build-caches.md)). A
+  cold from-source build in a lane that runs per PR is a finding, not a
+  cost of doing business: the SQLite gate spent 12-19 minutes building
+  for a 30 s measurement. Before adding a per-PR lane, state in the PR
+  what it measures, why per-PR, and its wall-clock budget — and time the
+  first run against that budget
+
+- **Every long-running command runs in a timebox.** A gate, test suite,
+  bench run, or watcher loop gets an explicit abort budget sized before
+  launch — `timeout <N>` around the command, or a deadline check inside
+  the loop. A budget that fires (exit 124, a `CUTOFF` stamp) is a red
+  result to investigate — a deadlock, a hang, or a wrong-sized run —
+  never something to wait out: a suite that can block forever holds a
+  runner and a shared box hostage instead of failing, and the budget is
+  how a deadlock surfaces as a finding
 - **Re-squash via `scripts/re-squash.sh <old-commit> -F <message-file>
   <file>...` only.** Bare `git reset --soft origin/main` is BANNED: it
   keeps the stale *index* (fix rounds silently drop), and when main moved
@@ -358,10 +498,66 @@ Process, not code shape:
   `agent-dx`. Bug = its Area + `correctness`; speed = + `perf`. Missing
   label or project = invisible to night-shift queries and dashboards.
   `issue update --labels` REPLACES the label set (no add-label form)
+- **A card created in response to a public GitHub issue starts in
+  `Triage`** — never Backlog, Todo or Agent Backlog. Triage is the
+  owner's intake: the owner decides what leaves it for Todo. The card
+  still carries the `relate` project, one Area and one Theme label, and
+  the GitHub issue URL attached
+- **Frame performance tickets by capability/operator, never by benchmark
+  query ID.** Do not file tickets as "Optimize LDBC Q7" or "Make Pokec Q4
+  < 50ms" — frame them around the missing operator or planner capability
+  (e.g., "Support CSR adjacency intersection (`ExpandInto`) for
+  bound-both-ends hops (unblocks Pokec c07, LDBC Q7, cyclic joins)") with
+  acceptance criteria requiring both the target query and 3–4 syntactic
+  perturbations to stay on the same operator
 - **review-tasks issues: always file with status `Agent Backlog`** — the
   work-picking queries and backlog sweeps read that state; anything else
   is invisible to pickers until manually re-stated. `In Progress`/`Done`
   = the worker's lifecycle to drive, never the filer's default
+- **Deferred review findings are filed per PR and consolidated per
+  hotspot, never one ticket per finding.** A PR's deferred design /
+  architecture / code-rot findings go into ONE `review-tasks` ticket
+  (`deferred findings #<PR>`, a `Files:` section, one line per finding
+  with its id and `file:line`). Actual defects are fixed in the PR, never
+  deferred. A re-reported or already-ticketed finding files nothing.
+  **Every deferral ticket has a hotspot umbrella as its Linear parent**
+  (`parentId`), never a stand-alone filing. The **umbrella** ticket
+  (Agent Backlog, `relate` project, one Area and the `code-health` Theme
+  label, a `Files:` section and the merged fix brief) covers one crate
+  or sub-crate area, never a span of crates; a structural change that
+  crosses crates is owned by the umbrella of the crate that homes the
+  new thing, and the consuming crates' umbrellas carry a note and a
+  later slice, not a copy of the plan. Filing a deferral: find the open umbrella whose
+  `Files:` cover the finding's files and file the ticket as its
+  sub-issue; none open → create the umbrella first, then the sub-issue.
+  Sub-issues wait for the umbrella's planning pass (next rule), which
+  closes them. A new deferral never opens a second umbrella over files an open one
+  covers. A Linear issue has one parent: a ticket that already has one is
+  flagged, never re-parented silently
+- **The umbrella consolidates its inputs; planning drains the review
+  backlog, waiting never does.** Deferral tickets, review findings and
+  ranking data are *inputs*, not a work queue: they are never worked one
+  by one and never pile up as open tickets. Rank umbrellas by change
+  frequency × complexity (indentation depth, with its trend), weighted by
+  fix-commit count and open deferral count per file or crate; skip an
+  area whose files open PRs touch. Planning an umbrella is one pass by a
+  strong-tier (Opus-class) planner, read-only against `main`: it
+  re-evaluates every input against the tree (HOLDS / STALE / NIT /
+  DEFECT, each with `file:line` evidence), clusters the HOLDS findings
+  into 2–4 structural problems (a concept modelled twice, parallel state,
+  a layering inversion, an oversized module mixing policies), and writes
+  the plan into the umbrella's description: per problem the one design
+  change that removes it, the findings it subsumes, the PR slices in
+  order, and what is skipped and why. Then every input ticket is closed
+  as consolidated into the umbrella (a comment naming it); STALE and NIT
+  inputs are skipped without comment or follow-up. A DEFECT is never
+  buried in the plan: it keeps its own ticket and its own fix. Executors
+  work only from the plan, one slice per PR carrying the umbrella's id; a
+  slice's own deferred findings are NOT ticketed (they fold into the next
+  ranking). The umbrella closes when its last slice has merged and each
+  slice's structural premise is verified gone from `main`. Only
+  conceptual, architecture, design and code-rot work is planned this way;
+  a style nit is never worth a slice
 - **Clean up after yourself at merge time.** Every workspace a PR used —
   worktree (`git worktree remove` + branch delete, local + remote),
   scratch clones and experiment dirs, gbuild trees/nodes and the
@@ -373,11 +569,11 @@ Process, not code shape:
 
 ## Toolchain
 
-- MSRV: Rust 1.88. With a local toolchain newer than the CI pin, run
-  clippy as `rustup run 1.88 cargo clippy …` — different versions fire
-  different lints. Sanctioned `-A` allowances (`-A deprecated -A
-  clippy::chunks_exact_to_as_chunks`) cover pre-existing lints in
-  untouched files only, never findings in the push's own files
+- MSRV: Rust 1.99, pinned 1.99.1 (ADR-0671). With a local toolchain
+  newer than the CI pin, run clippy as `rustup run 1.99.1 cargo clippy …`
+  — different versions fire different lints. Sanctioned `-A` allowance
+  (`-A deprecated`) covers pre-existing lints in untouched files only,
+  never findings in the push's own files
 - Edition: 2021
 - License: Apache-2.0 (ADR-0055)
 
@@ -396,13 +592,46 @@ Process, not code shape:
   user-facing, and verification evidence naming what actually ran. The
   body describes the final squashed diff — re-check it after every
   re-squash
+- **A user-facing change lands its changelog fragment in the same PR —
+  a new `.changes/<PR-number>-<slug>.md` file, never a CHANGELOG.md
+  edit** (ADR-0627): every PR editing the same `[Unreleased]` lines
+  conflicted with every other, so entries queue as one fragment per PR
+  and the release cut collects them into the version section and clears
+  the directory (format: `.changes/README.md`). CI refuses any
+  CHANGELOG.md diff in a PR (`scripts/check_changelog_placement.py`, in
+  the Changelog placement job; `changelog-repair` is the one labeled
+  escape, for correcting the published record), validates the fragment
+  pool (`scripts/changes_collect.py --check`), and warns when a kept
+  *User-facing impact* section adds no fragment
+  (`scripts/check_changelog_presence.py` — advisory, reviewer judgment
+  stays in charge). An empty *User-facing impact* means no entry — the
+  changelog is curated, not an audit log. Notable but not user-facing
+  (tooling migrations, consolidation campaigns, baseline policy) files a
+  `### Notes` block in its fragment instead — it rides the collection
+  into the released section as maintainer record, and the release-notes
+  generator treats it as Internal-rollup source only, never as
+  release-notes material
+- **Read the `changelog:` label before merging** — the pr-classify Action
+  labels every PR (drafts included) `changelog:none|internal|user-facing`
+  from the diff itself, the same three-way split as the fragment kinds
+  above. Before a merge, read it and reconcile: `changelog:user-facing`
+  with no `.changes/` fragment (or an empty *User-facing impact*) means
+  file the fragment first; `changelog:internal` on a notable change means
+  the `### Notes` fragment; `changelog:none` needs none. The label is a
+  recommendation, not a gate — a disagreement is resolved before the flip:
+  re-read the diff, then either match the fragment to the label or say on
+  the PR why the label is wrong. The pre-merge pass and the CI changelog
+  jobs stay in charge of enforcement. The labels are model reads of
+  untrusted PR text — advisory by construction; the merging agent
+  verifies against the diff, never the label alone
 
 ## Merge bar and review-loop bounds
 
 - **Fix before merge: blocker / critical / high / medium** findings from
-  any review bot. **Defer nits and lows** — batch them into a
-  `review-tasks` Linear issue (Agent Backlog, with a `Files:` section) and
-  merge without them; never block a security or feature PR on polish
+  any review bot. **Defer nits and lows** — batch them into the PR's one
+  `review-tasks` Linear issue (Agent Backlog, with a `Files:` section; see
+  the deferral and hotspot-umbrella rules above) and merge without them;
+  never block a security or feature PR on polish
 - **Bound the loop.** A round that only re-reports stale entries or
   repeats an already-ticketed class ends the loop: land the PR — target
   hours, not days
@@ -425,7 +654,7 @@ Process, not code shape:
   never reach, the merge is textually clean, and the definition the
   branch deleted is gone — nothing conflicts, nothing compiles, and the
   head's green checks say nothing. Before merging, run
-  `scripts/premerge-check.sh <PR>`: it decides the merge with
+  `scripts/premerge-check.sh --pr <PR>`: it decides the merge with
   `merge-tree`, exports that exact tree, and type-checks it. A conflict
   is reported as a conflict; a tree that merges and does not compile is
   the case it exists for. Rebase onto current `main` first when it pays
@@ -443,7 +672,15 @@ Process, not code shape:
   override: `STELLAR_MODEL_*` env vars (ADR-0302)
 - **Run local gates in parallel — 8-16 cores.** fmt + clippy + per-crate
   suites as concurrent background shells; per-invocation `--target-dir`
-  or sequential retry resolves cargo lock contention
+  or sequential retry resolves cargo lock contention. Hint for long,
+  large one-shot runs (the full gate matrix, workspace clippy plus
+  every bundle lane, a fresh `--target-dir`): `CARGO_INCREMENTAL=0`
+  keeps `target/debug/incremental` from growing by tens of GiB, and
+  those runs reuse nothing from it anyway. It does not suit an
+  edit-compile loop, where incremental is what keeps rebuilds of a big
+  crate fast. Toggling it rebuilds the workspace crates once, and
+  `target/debug/incremental` is always safe to delete when disk runs
+  low
 - **Squash to one commit before opening a PR; re-squash fix rounds into
   it** — one squashed commit rebases once, multi-commit PRs re-conflict
   commit-by-commit. Fix on an unpushed single commit = `git commit
@@ -453,7 +690,12 @@ Process, not code shape:
 - **Use gbuild for larger features** — a feature decomposing into
   multiple nodes or spanning multiple PRs goes through the gbuild plugin,
   not one hand-rolled branch; small changes go on a single branch
-  straight. Loop: `plan` → `run` → `review` → `pr`
+  straight. Loop: `plan` → `run` → `review` → `pr`. gbuild is an external
+  Claude Code plugin, not shipped in this repository; install it with
+  `claude plugin marketplace add oskarhane/oskars.ai` then
+  `claude plugin install gbuild@oskars.ai`. Without it, plan the same way by
+  hand: list the pieces and their order in the first PR's description, and
+  stack one small PR per piece (`gh stack`, above)
   - `/gbuild:plan <feature>` — chart the plan as a dependency graph in
     the Relate store: nodes with typed `INPUT`/`OUTPUT` fields +
     **mandatory concrete acceptance** (checkable by a fresh context),
@@ -474,27 +716,43 @@ Process, not code shape:
     failed checks
   - `/gbuild:status <feature>` — frontier, blocked, in-flight, verdicts,
     cluster shapes
-- **Open every PR as draft; mark ready only on human direction.** Drafts
-  run the fast gate only — clippy, lint, the draft smoke lane (8 light
-  crates' unit suites on a warm shared cache), three opencode reviews
-  (code/stellar, security, rust). The full matrix (OS sweeps, Bolt
+- **The PR cycle is one loop, in this order: draft → review → fix →
+  defer → flip → watch → review → fix → defer → merge.** Draft runs the
+  fast gate and the three bot reviews; every finding at or above medium
+  is fixed in the same squashed commit, nits and lows are deferred to a
+  `review-tasks` ticket (Agent Backlog); the clean fast gate is the flip
+  signal; the full matrix is watched round by round, newest findings
+  first, repeating fix/defer until it is clean; a clean matrix is the
+  merge signal. **The flip and the merge are separate authorizations** —
+  the flip carries no merge permission, and the merge needs the explicit
+  per-PR instruction below
+- **Open every PR as draft.** Drafts run the fast gate only — clippy,
+  lint, the draft smoke lane (8 light crates' unit suites on a warm
+  shared cache), three opencode reviews (code/stellar, security, rust).
+  The full matrix (OS sweeps, Bolt
   driver smokes, corpus, feature bundles, loadtest gates,
-  clients, WASM/site) runs only when ready. A clean fast gate = the
-  signal to ask a human to mark it ready
+  clients, WASM/site) runs only when ready. **A clean fast gate is the
+  agent's own flip signal: mark the PR ready then** — the flip starts the
+  full matrix and authorizes nothing beyond it (which workflows
+  trigger on a PR and how each treats drafts:
+  [`docs/testing/pr-checks.md`](docs/testing/pr-checks.md))
 - **Catch findings locally first** — local gates are cheaper and faster
   than any CI round. Run the stellar round through its one entry point,
   `.github/scripts/stellar-prep.sh local [--quick] [PR_NUMBER]` (no PR →
   round-1 against unpushed commits), plus the touched crates' test
-  suites **before every push**, not once per PR. **The full round
+  suites, **before the push that opens the PR**. **The full round
   (carried ledger + dependency expansion + sharded briefs) is
-  the mandatory pre-push gate, not optional** — it reviews approximately
+  the mandatory pre-PR gate, not optional** — it reviews approximately
   what CI's round will judge; fix what the passes find so CI's stellar
   round confirms instead of discovering. `--quick` (delta-only scope,
   one shard per pass) is a mid-work pre-filter, never a substitute: a
   clean quick round does NOT predict a clean CI round; a clean full
   round is the best local predictor of CI's verdict (still not
   identical — CI pins pass models via `STELLAR_MODEL_*` secrets; full
-  option table: stellar-review SKILL.md Step 0)
+  option table: stellar-review SKILL.md Step 0). **Once the PR is
+  open, skip local stellar rounds**: CI's round reviews every push, so
+  a fix round runs the touched crates' tests and the lint gates, pushes,
+  and answers CI's findings
 - **After pushing a draft, watch checks in ~10-minute loops**: read new
   review findings, fix in the same squashed commit, re-push, repeat
   until the fast gate is clean
@@ -520,7 +778,9 @@ Process, not code shape:
   The skill at `.agents/skills/agent-backlog-autopilot/SKILL.md` carries
   standing, invocation-gated authorization to drive one LABS
   agent-backlog card end to end and squash-merge its own PR. Bounds:
-  the ready flip stays human-gated; steering inputs bounded to CI
+  unlike the general cycle, this agent leaves the ready flip to the
+  human — it is the one agent whose flip is not its own; steering inputs
+  bounded to CI
   results, the three bot reviews, and invoking the human; a diff
   touching anything CI executes or gates on, auth, dependency
   manifests, or agent-instruction surfaces is never self-merged. The
@@ -530,7 +790,10 @@ Process, not code shape:
   the FULL workspace lint — `cargo clippy --workspace --all-targets
   --exclude relate-python -- -D warnings` — never a `-p <crate>` subset
   as gate (crate-scoped runs build deps without linting them). Warm,
-  the workspace run is cheap and is the exact CI command
+  the workspace run is cheap and is the exact CI command. The
+  publish-closure check — `scripts/check-package.sh` — packages the
+  property-store seam crates so an unversioned dependency (the Vortex fork)
+  cannot leak into a published manifest
 
 ## Agent tooling notes
 
@@ -543,6 +806,38 @@ Process, not code shape:
   same arguments) or fall back to an external channel (PR comment via
   `gh`). Direct invokes of ToolSearch-deferred tools can silently drop
   in routed sessions (claude-code#103057)
+- **Shared `CARGO_TARGET_DIR` & `xtask`**: `testing/xtask/src/main.rs`
+  bakes `CARGO_MANIFEST_DIR` at compile time — after removing a worktree
+  that shared `CARGO_TARGET_DIR`, run `cargo clean -p xtask` before
+  `cargo xtask check-boundaries`. Never build a foreign checkout against
+  a feature worktree's shared `CARGO_TARGET_DIR` (artifact mtimes poison
+  incremental rebuilds)
+
+## Surface and client gotchas
+
+- **Go vendored header**: `clients/go/include/relate.h` is a byte-equal
+  vendored copy of `surfaces/relate-ffi/include/relate.h`, enforced by
+  `clients/go/header_test.go`; update both in the same change
+- **Swift XCFramework**: `clients/swift` links a prebuilt XCFramework
+  (`Package.swift`, built by `scripts/build-xcframework.sh`); new C ABI
+  `relate_*` symbols need an XCFramework rebuild before Swift can wrap
+  them
+- **.NET `[LibraryImport]` byte buffers**: `[LibraryImport]`
+  (`clients/dotnet/src/Relate.Net/Interop/NativeMethods.cs`) marshals
+  `ReadOnlySpan<byte>` as a bare pointer and drops a paired length
+  parameter, segfaulting at call time — declare C ABI `(ptr, len)` pairs
+  as `byte*` + `nuint` with manual `fixed` pinning and
+  `len == 0 ? null : p`
+- **.NET xUnit `[InlineData]` + lone surrogates**: ECMA-335 attribute
+  blobs serialize string arguments as UTF-8, silently replacing lone
+  surrogates with U+FFFD and deduping rows — pass lone-surrogate test
+  data via method-body literals or `[MemberData]`/`TheoryData`
+- **WASM `JsString` boundary**: `wasm-bindgen` encodes `&str`/`String`
+  arguments via `TextEncoder` (replacing lone surrogates with U+FFFD)
+  before Rust runs; validate raw JS strings in
+  `surfaces/relate-wasm/src/bindings.rs` with `js_sys::JsString` +
+  `is_valid_utf16()` (and thread new engine `OpenOptions` fields through
+  `surfaces/relate-wasm/src/open_options.rs`)
 
 ## The cookbook
 
@@ -560,26 +855,48 @@ profiler. Loop: [`docs/testing/query-latency.md`](docs/testing/query-latency.md)
 — `cargo run --release -p relate-query-latency -- run --qids N
 --min-time 5` for p50, `make query-latency-profile QID=N` for the
 profile, one hypothesis per change, and the full SF0.1 suite (+ SF1 when
-the effect grows with size) before the PR.
+the effect grows with size) before the PR. Always check syntactic
+perturbations and cliff ratios (inline `WHERE` vs clause `WHERE`,
+`OR`/`NOT`/mirrored/2-property predicates, `$param` vs literal, reversed
+direction) alongside headline p50 latency so an optimization never trades
+a 2× headline win for a 500× syntactic cliff.
 
 ## Cypher dialect
 
 Preview Cypher features (accepted into CIP, not yet in the pinned dialect
-floor) gate behind `RELATE_PREVIEW` (ADR-0371): comma-separated kebab-case
-names, read once at `Database::open`; unset/empty disables all; unknown
-name = loud fail-closed open error; a gated feature invoked while disabled
+floor) gate behind the preview opt-in, resolved once at `Database::open`
+as the union of three additive sources (ADR-0371, ADR-0719):
+`RELATE_PREVIEW` (comma-separated kebab-case names; the machine's local
+extra), the store-committed `relate.yaml` `preview:` list (the store's
+client contract — any directory store, or in-band inside a `.rl` bundle:
+every publish/clone carries the file's exact bytes into the destination
+it creates, and a writable open imports a `relate.yaml` beside the
+bundle in-band and renames it `relate.loaded.yaml` (an empty one
+clears); the engine never edits the file; an unknown key or format
+version refuses the open naming the file, while an unknown preview
+feature name warns and is ignored (ADR-0931)), and the typed
+`OpenOptions.preview` field, carried as the CLI `--preview NAME[,NAME]`
+flag, the Python `preview=` kwarg and the wasm open parameter (the only
+source a wasm host has). Unset, empty, or
+absent disables all; an unknown preview feature name warns and is
+ignored across all sources (ADR-0931; valid names in the same list still
+take effect); no
+runtime surface reads or writes the set afterwards (`SHOW SETTINGS`
+reports the resolved rows, each preview row's description naming the
+sources that enabled it); a gated feature invoked while disabled
 fails with the authored `preview feature '<name>' is not enabled: set
 RELATE_PREVIEW=<name>` error. The registry (`relate-core/src/preview.rs`)
 is the single feature-name table — a feature PR adds its row there and
 gates at the parse/dispatch point. Only syntax-extending features gate
 (additive function names don't); ADR-0497's name-admission gates are the
-recorded exception, and its taxonomy records the four gate-location
-exceptions. The `db.ontology.*` procedure family (feature name `ontology`)
-is one of them: it gates at procedure dispatch, tracking a non-final
-external spec (ADR-0378) — while off, every call fails with the authored
-`semantic error: SemanticError: preview feature 'ontology' is not enabled:
-set RELATE_PREVIEW=ontology` error and `SHOW PROCEDURES` omits the four
-rows; on, the rows are listed and callable.
+recorded exception, and its taxonomy records the three gate-location
+exceptions. The `db.ontology.*` procedure family (feature name
+`ontology`) is one of them: it gates at procedure dispatch (ADR-0378),
+tracking a non-final external spec — while off, every call fails with the
+authored `semantic error: SemanticError: preview feature 'ontology' is not
+enabled: set RELATE_PREVIEW=ontology` error and `SHOW PROCEDURES` omits
+the four rows; on, the rows are listed and callable. The opt-in does not
+touch namespace visibility (ADR-0830).
 
 Name gates hide a name, not a syntax: while off, a call fails with the
 registry's ordinary `UnknownFunction` rejection (42N48) and `SHOW
@@ -600,24 +917,29 @@ Diagnostic-only, never Cypher syntax; it dies with the old engines.
 The openCypher TCK = language **floor**
 (ADR-0056), measured by the spec harness: its `tck` suite is the upstream
 TCK synced from Neo4j's compatibility-spec-suite, reported on every ready
-PR with the ADR-0482 bands and never gated. The in-repo pinned 2024.3
-corpus, its allowlist and its 3892-of-3892 claim are retired (ADR-0520).
+PR with the ADR-0482 bands and gated on failing-id regressions by the
+ADR-0661 ratchet (a scenario main does not already carry as failing is
+red). The in-repo pinned 2024.3 corpus, its allowlist and its
+3892-of-3892 claim are retired (ADR-0520).
 The CIP-derived eval suite = **stretch** (the harness's `cip-eval` suite;
-reporting only, no ratchet).
+its failing backlog never blocks a PR, while a currently-passing scenario
+newly failing is a red regression like any other, ADR-0661).
 
 Database administration (ADR-0116): every store has three fixed namespaces
-— `neo4j`, `system`, `system_ontologies`; `USE` routes the statement,
+— `neo4j`, `system` and the hidden `system_ontologies`; `USE` routes the statement,
 unknown name fails (42N00). Supported commands = `SHOW DATABASE[S]`, `SHOW
-DEFAULT/HOME DATABASE`, `ALTER DATABASE … SET DEFAULT LANGUAGE` only —
+DEFAULT/HOME DATABASE`, `SHOW SETTINGS`, `ALTER DATABASE … SET DEFAULT
+LANGUAGE` only —
 everything else (`CREATE`/`DROP`/`ALTER DATABASE` otherwise,
-`START`/`STOP`, aliases, composite forms) fails 51N27. `system_ontologies`
-is listed but not queryable (ADR-0229): every statement routed there —
-reads included, `EXPLAIN`-wrapped included — fails with the authored 42N17
-text (`This database is not queryable. Use the db.ontology.* procedures on
-the user database 'neo4j' instead.`); only the ADR-0116 §2
-database-administration commands run from there; the stored ontology
-document is reachable only via `db.ontology.*` procedures, and no graph is
-derived from it. `SHOW ROLES/SERVERS/USERS` stays out of the merge gate
+`START`/`STOP`, aliases, composite forms) fails 51N27. A fixed namespace
+is listed or hidden — one table in relate-core/src/namespace.rs
+(ADR-0830). `system_ontologies` is hidden always, whatever the preview
+set: `SHOW DATABASES` lists the two CE rows, and `USE`, session connect,
+`set_namespace`, `ALTER DATABASE` and every surface's namespace input
+treat the name as unknown (42N00); it has no element-id segment. The store
+keeps its durable catalog entry; the stored ontology document is reachable
+only via `db.ontology.*` procedures on `neo4j`, and no graph is derived
+from it. `SHOW ROLES/SERVERS/USERS` stays out of the merge gate
 unless a later ADR brings it back. Bolt = transport (ADR-0057), not Neo4j
 feature parity.
 
@@ -627,7 +949,7 @@ Loadtests frozen under `baselines/` = merge gate (ADR-0046). All baseline
 fraud, identity, checkpoint and memory-shape runs use the predefined
 baseline environment (ADR-0070): `make fraud-loadtest`, `make
 identity-loadtest`, `make fraud-checkpoint`, `make memory-shape-loadtest`,
-or `make baseline-loadtests` — compiled in `rust:1.88-bookworm`, run in
+or `make baseline-loadtests` — compiled in `rust:1.99-bookworm`, run in
 `debian:bookworm-slim`, 2 vCPUs, 2 GB RAM (`memory-shape` same caps,
 `MEMORY_SHAPE_MEMORY` default `2g`, ADR-0289). Every image-built lane
 builds from the one `Dockerfile.baseline`, parameterised by its bin list,
@@ -652,6 +974,22 @@ but still require `errors == 0` and logical bytes. `memory-shape-loadtest`
 (ADR-0289) is not in the CI compare set — the CI job runs and reports
 fraud + identity only; the local target + freeze workflow remain,
 re-entry = future decision.
+
+The baseline images are **digest-pinned in one home**,
+`scripts/baseline-env.sh` (REL8-2081; read a pin by name with
+`baseline-env.sh --print-image build|run`): every lane path takes the pair
+from there, no other file spells an image reference, and the run image
+carries its dated tag beside the digest so a stale pin is visible on
+read. Pinning the *pair* matters — the class compares `build_image` and
+`run_image`, so a floating spelling on either side drifts it. Debian
+republishes `bookworm-slim` every 1–3 weeks, security-driven, so a drift
+is a re-pin candidate, not a failure: the nightly `baseline-image-drift`
+job compares the pins with Docker Hub and files, or comments on, one issue
+per image, and a re-pin is deliberate — edit the home (keep the dated-tag
+form), dispatch `create-loadtest-baselines`, and land the re-pin and the
+re-frozen envelopes together — a pin without its re-freeze leaves every
+compare lane `INCOMPATIBLE`, and a re-freeze without the pin freezes the
+drifted class.
 
 `make query-latency` runs the timed 30-query SF0.1 suite in the same
 recipe with its own memory cap (`QUERY_LATENCY_MEMORY`, default `6g`,

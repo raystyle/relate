@@ -1,8 +1,18 @@
+---
+type: adr
+area: engine
+claim: 78c41c205cd2fe12b2df727bdc1f839acec4e012
+name: 0466-traversal-depth-admission-limit
+status: proposed
+tags:
+  - memory
+  - pattern-matching
+title: Traversal depth is admission-limited, not left to the stack
+REFERENCES:
+  - "[[adr/0186-match-clause-shortest-path-bfs]]"
+---
+
 # ADR-0466: Traversal depth is admission-limited, not left to the stack
-
-Status: Proposed
-
-Claim: 78c41c205cd2fe12b2df727bdc1f839acec4e012
 
 ## Context
 
@@ -26,7 +36,7 @@ store handle is lost, and no surface can report anything.
 Two facts shape the fix.
 
 - **An explicit bound is reachable in two syntaxes.** Besides the legacy
-  bracket form (`-[*1..N]->`, `-[*..N]->`), a CIP-28 quantified path
+  bracket form (`-[*1..N]->`, `-[*..N]->`), a quantified path
   pattern carries a group quantifier (`((a)-[e]->(b)){1,N}`). The parser
   rejects only the *unbounded* group form under `REPEATABLE ELEMENTS`
   (`UnsafeRepeatableElements`, `parser/clauses.rs`). A bounded
@@ -43,7 +53,7 @@ There is an existing, undocumented cap on the *unbounded* classic walk:
 `cypherlite-executor`'s `DEFAULT_MAX_HOPS` (32, `ctx.rs::hop_bounds`).
 `docs/reference/cypher-syntax.md` said an unbounded `[*]` "has no hop
 limit in `MATCH`", which is false for classic `MATCH`: it stops at 32.
-Only the `MATCH p = shortestPath(...)` route (ADR-0186) explores without
+Only the `MATCH p = shortestPath(...)` route ([ADR-0186](./0186-match-clause-shortest-path-bfs.md)) explores without
 a hop cap, bounded instead by the relationship count. The reference is
 corrected here.
 
@@ -56,7 +66,8 @@ stack, and cannot rely on a server-sized thread stack.
 
 1. **Default limit 500.** `cypherlite_core::MAX_TRAVERSAL_DEPTH` is 500
    hops: an explicit `max_hops` (a `RelPattern`'s `max_hops`, including
-   CIP-28 Form 5, or a `QuantifiedPathPattern`'s `quantifier.max`) above
+   the postfix quantifier form, or a `QuantifiedPathPattern`'s
+   `quantifier.max`) above
    it fails at statement admission. 500 is five times the largest
    legitimate explicit bound anywhere in the repo, corpus, and docs
    (100), and far below every measured abort bound, including the
@@ -138,5 +149,27 @@ stack, and cannot rely on a server-sized thread stack.
   the parser's inaccurate "iteration cap" comment is corrected.
 - The unbounded classic-walk cap (32 hops) becomes documented; it was
   always the behavior. The `shortestPath` MATCH route remains uncapped
-  (ADR-0186), still bounded by the relationship count, not by this
+ ([ADR-0186](./0186-match-clause-shortest-path-bfs.md)), still bounded by the relationship count, not by this
   limit.
+
+## Later references
+
+- [ADR-0758](./0758-gpm-walk-explicit-stack-machine.md) makes the GPM
+  walk engines explicit-stack machines, so the stack hazard this ADR's
+  ceiling guards against is gone for every GPM-served shape (all
+  var-length `MATCH` spellings the frontier declines): the small-stack
+  caveat now covers the classic walker and the eval-side pattern
+  predicates alone, and an unbounded GPM walk no longer recurses at
+  all. The admission limit itself stands unchanged.
+- A bound above the 2000 ceiling is admitted by no setting, so its
+  rejection no longer offers `--max-traversal-depth` as a remedy: the
+  message states the flag's maximum and says to lower the path bound to
+  the resolved admission limit or less. The wording quoted in decision 4
+  is the one for a bound between the limit and the ceiling.
+- [ADR-0843](./0843-engine-aware-traversal-depth-limit.md) supersedes the
+  2,000-hop ceiling and the uniform rejection of shortest-path queries once
+  every remaining recursive walker moved onto an explicit heap stack:
+  trail-or-stricter shortest-path selectors and `shortestPath()` /
+  `allShortestPaths()` expressions are exempt from `max_traversal_depth`,
+  and `MAX_TRAVERSAL_DEPTH_CEILING` is raised to `10,000` (with the 500-hop
+  default retained for general enumeration).

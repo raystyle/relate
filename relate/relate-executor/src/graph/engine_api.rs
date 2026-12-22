@@ -1,11 +1,12 @@
 //! The in-memory graph as the snapshot contract other crates call.
 
-use std::collections::HashSet;
-
 use relate_catalog::{ConstraintDef, IndexDef};
 use relate_core::{Node, NodeId, RelId, Relationship, Result};
-use relate_engine_api::{CheckpointTheater, GraphExport, GraphImport, RedoOp};
-use relate_model::Constraint;
+use relate_engine_api::{
+    CheckpointDirty, CheckpointDirtyMarks, CheckpointTheater, GlobalCounts, GraphExport,
+    GraphImport, RedoOp,
+};
+use relate_model::{Constraint, EntityKind};
 
 use super::Graph;
 
@@ -22,11 +23,11 @@ impl GraphExport for Graph {
     fn live_node_count(&self) -> usize {
         Graph::live_node_count(self)
     }
-    fn dirty_node_ids(&self) -> HashSet<NodeId> {
-        Graph::dirty_node_ids(self)
-    }
-    fn dirty_rel_ids(&self) -> HashSet<RelId> {
-        Graph::dirty_rel_ids(self)
+    fn checkpoint_dirty(&self) -> CheckpointDirty {
+        CheckpointDirty {
+            nodes: Graph::dirty_node_ids(self),
+            rels: Graph::dirty_rel_ids(self),
+        }
     }
     fn all_node_ids_at(&self, ts: u64) -> Vec<NodeId> {
         Graph::all_node_ids_at(self, ts)
@@ -39,6 +40,9 @@ impl GraphExport for Graph {
     }
     fn rel_at(&self, id: RelId, ts: u64) -> Option<Relationship> {
         Graph::rel_at(self, id, ts)
+    }
+    fn global_property_counts(&self, kind: EntityKind) -> Option<GlobalCounts> {
+        Some(Graph::property_counts(self, kind))
     }
     fn node_checkpoint_bytes(&self, id: NodeId, ts: u64) -> Result<Option<u64>> {
         Graph::node_checkpoint_bytes(self, id, ts)
@@ -58,20 +62,26 @@ impl GraphExport for Graph {
     fn graph_type_spec(&self) -> Result<Option<String>> {
         Graph::graph_type_spec(self)
     }
-    fn clear_checkpoint_dirty(&self) {
-        Graph::clear_checkpoint_dirty(self)
-    }
     fn catalog_ddl(&self) -> Vec<String> {
         crate::catalog_create_statements(self)
     }
 }
 
-impl GraphImport for Graph {
-    fn set_next_node_id(&self, id: i64) {
-        Graph::set_next_node_id(self, id)
+impl CheckpointDirtyMarks for Graph {
+    fn take_checkpoint_dirty(&self) -> CheckpointDirty {
+        Graph::take_checkpoint_dirty(self)
     }
-    fn set_next_rel_id(&self, id: i64) {
-        Graph::set_next_rel_id(self, id)
+    fn merge_checkpoint_dirty(&self, dirty: &CheckpointDirty) {
+        Graph::merge_checkpoint_dirty(self, dirty)
+    }
+}
+
+impl GraphImport for Graph {
+    fn bump_next_node_id(&self, id: i64) {
+        Graph::bump_next_node_id(self, id)
+    }
+    fn bump_next_rel_id(&self, id: i64) {
+        Graph::bump_next_rel_id(self, id)
     }
     fn set_commit_ts(&self, ts: u64) {
         Graph::set_commit_ts(self, ts)
@@ -91,11 +101,11 @@ impl GraphImport for Graph {
     fn finish_restore(&self) {
         Graph::finish_restore(self)
     }
-    fn load_checkpoint_node(&self, node: Node) -> Result<()> {
-        Graph::load_checkpoint_node(self, node)
+    fn load_checkpoint_nodes(&self, nodes: &[Node]) -> Result<()> {
+        Graph::load_checkpoint_nodes(self, nodes)
     }
-    fn load_checkpoint_rel(&self, rel: Relationship) -> Result<()> {
-        Graph::load_checkpoint_rel(self, rel)
+    fn load_checkpoint_rels(&self, rels: &[Relationship]) -> Result<()> {
+        Graph::load_checkpoint_rels(self, rels)
     }
     fn apply_replayed_redo(&self, ops: Vec<RedoOp>, commit_ts: u64) -> Result<()> {
         Graph::apply_replayed_redo(self, ops, commit_ts)

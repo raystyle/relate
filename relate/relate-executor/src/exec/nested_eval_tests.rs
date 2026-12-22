@@ -8,33 +8,47 @@
 //! it). A UNION body ticks once per part, so a wide body driven by many
 //! rows spends rows × parts on the budget and crosses it instead of
 //! hiding its width inside one invocation tick. A statement whose
-//! passes exceed the fixed 100 000 budget fails with the typed
+//! passes exceed the fixed 1 000 000 budget fails with the typed
 //! `NestedEvaluationBudgetExceeded` execution error instead of running
 //! the exponentially compounding fan.
 //!
-//! The bomb tests drive each counting site past the budget; every bomb
-//! fails at the 100 001st pass, before its full theoretical fan runs.
+//! The bomb tests drive each counting site past the budget: each
+//! configures its store with `BOMB_BUDGET` and fails one past it,
+//! before its full theoretical fan runs — whatever the published
+//! constant (ADR-0670) says, the crossings stay cheap. Every bomb
+//! asserts through the shared
+//! [`assert_nested_eval_budget_error`](relate_test_support::nested_eval::assert_nested_eval_budget_error)
+//! helper over `error_of`'s extraction, so the enforced value and the
+//! asserted text read the same number.
 //! The counting-rule test pins each event's exact tick count — and, by
 //! running every case on one reused view, that the counter resets per
 //! statement and compounds only within one.
 
 use std::collections::BTreeMap;
 
-use relate_core::{Error, Value};
+use relate_core::Value;
+use relate_test_support::nested_eval::assert_nested_eval_budget_error;
 
+use super::frontier::with_frontier_disabled;
 use super::kernels::{take_kernel_engagements, with_kernels_disabled};
 use super::test_support::{
-    exec_write_unvalidated, try_exec_cypher, try_exec_cypher_on, write_scratch,
+    cycle_chords_31, error_of, exec_write, exec_write_unvalidated, reset_frontier_facts,
+    try_exec_cypher, try_exec_cypher_on, write_scratch,
 };
 use crate::graph::Graph;
 use crate::overlay::ExecGraph;
 
-/// The one budget-error assertion, typed for this crate's bombs: the
-/// shared `relate_test_support` helper checks the exact authored
-/// message (single-sourced from `NESTED_EVAL_BUDGET`) and the `Kind:`
-/// prefix's parse-back to the ADR-0395 `ErrorKind` row.
-fn assert_budget_error(error: Error) {
-    relate_test_support::nested_eval::assert_nested_eval_budget_error(&error.to_string());
+/// The bomb budget: small enough that five crossings cost nothing,
+/// large enough that the drivers' shapes (rows x parts, list items)
+/// still mean something.
+const BOMB_BUDGET: u64 = 1_000;
+
+/// The driver rows that spend one pass past the bomb budget, given the
+/// statement's per-row tick factor (1 for a single body, 2 for a
+/// two-part UNION or a two-subquery projection) — the one derivation
+/// every crossing driver reads.
+fn rows_past_the_budget(ticks_per_row: u64) -> u64 {
+    BOMB_BUDGET / ticks_per_row + 1
 }
 
 /// The doubling nested-CALL bomb (the LABS-416 shape): each level's body
@@ -92,13 +106,30 @@ fn exists_chain_bomb(depth: usize) -> String {
     format!("RETURN EXISTS {{ {body} }} AS bomb")
 }
 
-/// The nested CALL counting site: depth 16 (196 606 body passes) crosses
-/// the budget, and the error arrives at the 100 001st pass — before the
-/// fan completes — with the typed kind and the exact message.
+/// The nested-CALL counting site: one `CALL (i) { … }` body pass per
+/// imported row — under the seam's budget, a driver one row past it
+/// crosses at the next pass with the typed kind and the exact message.
+/// The doubling fan form (`nested_call_bomb`, driven by the
+/// counting-rule test below) pins the compounding-per-level counts
+/// exactly; past half a million passes its retained row product meets
+/// the ADR-0463 expression cap first — the two guards are coupled
+/// through the retained rows — so the budget's own crossing is shown by
+/// this flat read-only form: a `RETURN`-body `CALL` per row, ticking per
+/// row while retaining no graph writes.
 #[test]
-fn nested_call_bomb_exceeds_the_budget() {
-    let g = Graph::default();
-    assert_budget_error(try_exec_cypher(&g, &nested_call_bomb(16)).err().unwrap());
+fn per_row_call_body_exceeds_the_budget() {
+    let mut g = Graph::default();
+    g.set_nested_eval_budget(BOMB_BUDGET);
+    assert_nested_eval_budget_error(
+        &error_of(try_exec_cypher(
+            &g,
+            &format!(
+                "UNWIND range(1, {}) AS i CALL (i) {{ RETURN i AS x }} RETURN count(*) AS c",
+                rows_past_the_budget(1)
+            ),
+        )),
+        BOMB_BUDGET,
+    )
 }
 
 /// The EXISTS clause-engine counting site (`subquery_eval`): the
@@ -106,59 +137,79 @@ fn nested_call_bomb_exceeds_the_budget() {
 /// the budget with the same typed error.
 #[test]
 fn exists_chain_bomb_exceeds_the_budget() {
-    let g = label_graph();
-    assert_budget_error(try_exec_cypher(&g, &exists_chain_bomb(9)).err().unwrap());
+    let mut g = label_graph();
+    g.set_nested_eval_budget(BOMB_BUDGET);
+    // Four candidates per level: depth 5's 1 + 4 + ... + 4^5 = 1 365
+    // passes cross a thousand.
+    assert_nested_eval_budget_error(
+        &error_of(try_exec_cypher(&g, &exists_chain_bomb(5))),
+        BOMB_BUDGET,
+    )
 }
 
 /// The wide-UNION counting rule (the granularity the security review
 /// pinned): a body's UNION parts each tick, so a two-part body driven
-/// by 60 000 rows spends 120 000 part passes on the budget and crosses
-/// it at the 100 001st — the rows × parts product lands on the
-/// counter, not just the row axis.
+/// by half-the-budget-plus-one rows spends one-past-budget part passes
+/// on the counter and crosses — the rows × parts product lands on the
+/// budget, not just the row axis.
 #[test]
 fn wide_union_body_driven_by_rows_exceeds_the_budget() {
-    let g = Graph::default();
-    assert_budget_error(
-        try_exec_cypher(
+    let mut g = Graph::default();
+    g.set_nested_eval_budget(BOMB_BUDGET);
+    assert_nested_eval_budget_error(
+        &error_of(try_exec_cypher(
             &g,
-            "UNWIND range(1, 60000) AS i \
-             CALL (i) { RETURN i AS x UNION ALL RETURN i + 1 AS x } \
+            &format!(
+                "UNWIND range(1, {}) AS i \
+             CALL (i) {{ RETURN i AS x UNION ALL RETURN i + 1 AS x }} \
              RETURN count(*) AS c",
-        )
-        .err()
-        .unwrap(),
-    );
+                rows_past_the_budget(2)
+            ),
+        )),
+        BOMB_BUDGET,
+    )
 }
 
 /// The omitted-RETURN COUNT counting site (`subquery_eval`): a COUNT
 /// body with no RETURN runs the clause engine directly, once per
-/// subquery per row — two per row over 60 000 rows crosses the budget.
+/// subquery per row — two per row, so a half-the-budget-plus-one-row
+/// driver crosses.
 #[test]
 fn omitted_return_count_bomb_exceeds_the_budget() {
-    let g = label_graph();
-    assert_budget_error(
-        try_exec_cypher(
+    let mut g = label_graph();
+    g.set_nested_eval_budget(BOMB_BUDGET);
+    assert_nested_eval_budget_error(
+        &error_of(try_exec_cypher(
             &g,
-            "UNWIND range(1, 60000) AS i \
-             RETURN COUNT { MATCH (n:L0) } + COUNT { MATCH (n:L1) } AS x",
-        )
-        .err()
-        .unwrap(),
-    );
+            &format!(
+                "UNWIND range(1, {}) AS i \
+             RETURN COUNT {{ MATCH (n:L0) }} + COUNT {{ MATCH (n:L1) }} AS x",
+                rows_past_the_budget(2)
+            ),
+        )),
+        BOMB_BUDGET,
+    )
 }
 
 /// The FOREACH counting site (`dispatch`): the clause list runs once per
-/// list item per row, so a 100 001-item list crosses the budget before
-/// its last pass.
+/// list item per row, so a one-past-budget-item list crosses before its
+/// last pass.
 #[test]
 fn foreach_bomb_exceeds_the_budget() {
-    let g = Graph::default();
+    let mut g = Graph::default();
+    g.set_nested_eval_budget(BOMB_BUDGET);
     let scratch = write_scratch(&g);
-    assert_budget_error(
-        exec_write_unvalidated(&g, &scratch, "FOREACH (i IN range(1, 100001) | CREATE ())")
-            .err()
-            .unwrap(),
-    );
+    assert_nested_eval_budget_error(
+        &error_of(exec_write_unvalidated(
+            &g,
+            &scratch,
+            &format!(
+                "FOREACH (i IN range(1, {}) | CREATE ())",
+                rows_past_the_budget(1)
+            ),
+        )),
+        BOMB_BUDGET,
+    )
 }
 
 /// The counting rule (ADR-0395), pinned per event on one reused view: each
@@ -200,15 +251,24 @@ fn the_counting_rule_ticks_each_event_once() {
         ),
         // A conditional's taken branch body is one nested pass.
         ("WHEN true THEN { RETURN 1 AS x } ELSE { RETURN 2 AS x }", 1),
-        // A nested body plus its NEXT-stage recursion: two passes.
+        // A body whose `RETURN … NEXT` boundary fuses into a `WITH`
+        // (REL8-2651) is one pass, not a pass per stage.
         (
             "CALL { RETURN 1 AS a NEXT RETURN a + 1 AS b } RETURN b",
-            2,
+            1,
         ),
-        // The COLLECT expression-subquery engine plus its NEXT stage.
+        // The COLLECT expression-subquery engine plus its NEXT stage: a
+        // subquery-expression body keeps its stage boundary (ADR-0766),
+        // so two passes.
         (
             "RETURN COLLECT { RETURN 1 AS a NEXT RETURN a + 1 AS b } AS c",
             2,
+        ),
+        // A stage that cannot fuse (a UNION arm) keeps its NEXT-stage
+        // recursion: one pass per UNION part plus the NEXT stage.
+        (
+            "CALL { RETURN 1 AS a UNION ALL RETURN 2 AS a NEXT RETURN a + 1 AS b } RETURN b",
+            3,
         ),
         // The EXISTS clause-engine path compounds across nesting levels:
         // 1 + 4 + 16 + 64 = 85 passes at depth 3 (four candidates per
@@ -233,6 +293,36 @@ fn the_counting_rule_ticks_each_event_once() {
     let wview = ExecGraph::write(&g, &scratch);
     try_exec_cypher_on(&wview, "FOREACH (i IN range(1, 5) | CREATE ())").unwrap();
     assert_eq!(wview.nested_evals().count(), 5);
+    // `CALL { … } IN TRANSACTIONS` (ADR-0669, narrowed by ADR-0748): a
+    // write-only body costs one pass per batch — 10 rows at OF 3 ROWS
+    // being four batches; a body mixing graph reads with graph writes
+    // runs per row for Neo4j parity (10 here), as a `WITH`-carrying
+    // body always has.
+    try_exec_cypher_on(
+        &wview,
+        "UNWIND range(1, 10) AS id CALL (id) { CREATE (:P {i: id}) } \
+         IN TRANSACTIONS OF 3 ROWS",
+    )
+    .unwrap();
+    // The counter is the last batch's window (ADR-0845): each batch
+    // restarts it, so the read is that final batch's passes.
+    assert_eq!(wview.nested_evals().count(), 1);
+    try_exec_cypher_on(
+        &wview,
+        "UNWIND range(1, 10) AS id \
+         CALL (id) { CREATE (:Q {i: id}) MATCH (x:Q) DELETE x } \
+         IN TRANSACTIONS OF 3 ROWS",
+    )
+    .unwrap();
+    assert_eq!(wview.nested_evals().count(), 1);
+    try_exec_cypher_on(
+        &wview,
+        "UNWIND range(1, 10) AS id \
+         CALL (id) { WITH id CREATE (:W {i: id}) } \
+         IN TRANSACTIONS OF 3 ROWS",
+    )
+    .unwrap();
+    assert_eq!(wview.nested_evals().count(), 1);
 }
 
 /// A chain corridor for the kernel arm's EXISTS shape: two
@@ -277,4 +367,169 @@ fn kernel_served_exists_walk_ticks_the_budget_once() {
     assert_eq!(take_kernel_engagements(), 0);
     assert_eq!(probed.rows, vec![vec![Value::Bool(true)]]);
     assert_eq!(view.nested_evals().count(), 1);
+}
+
+/// The widened frontier-EXISTS arms (REL8-2951): the pair-level conjunct,
+/// the `MATCH … RETURN 1` body, the sole quantified group and its attach
+/// form — whichever arm serves one evaluation, the frontier's pair-level
+/// run or, with the family stood down, the depth-first seek, the nested
+/// budget ticks exactly once (ADR-0395's contract over the widened
+/// admission): no widened arm is an evaluation route that escapes the
+/// accounting or double-ticks it. Each leg runs on its own fresh view —
+/// the counter accumulates within a statement, never across them.
+#[test]
+fn the_widened_exists_arms_tick_the_nested_budget_once_whichever_arm_serves() {
+    for (leg, query) in [
+        (
+            "the pair-conjunct arm",
+            "MATCH (a:N {id:0}) \
+             RETURN EXISTS { (a)-[:R]->+(c) WHERE c.id = 5 } AS e",
+        ),
+        (
+            "the MATCH-body arm",
+            "MATCH (a:N {id:0}) \
+             RETURN EXISTS { MATCH (a)-[:R*]->(b) WHERE b.id = 5 RETURN 1 } AS e",
+        ),
+        (
+            "the sole-group arm",
+            "RETURN EXISTS { ((x)-[:R]->(y)){1,} } AS e",
+        ),
+        (
+            "the attach-form arm",
+            "MATCH (a:N {id:0}), (b:N {id:5}) \
+             RETURN EXISTS { (a)((x)-[:R]->(y)){1,}(b) } AS e",
+        ),
+    ] {
+        let engaged_graph = cycle_chords_31();
+        let engaged_view = ExecGraph::read(&engaged_graph);
+        reset_frontier_facts();
+        let engaged = try_exec_cypher_on(&engaged_view, query).unwrap();
+        assert_eq!(engaged.rows, vec![vec![Value::Bool(true)]], "{leg}");
+        assert_eq!(
+            take_kernel_engagements(),
+            1,
+            "{leg}: the frontier arm served the evaluation"
+        );
+        assert_eq!(
+            engaged_view.nested_evals().count(),
+            1,
+            "{leg}: one tick on the frontier arm"
+        );
+        let sought_graph = cycle_chords_31();
+        let sought_view = ExecGraph::read(&sought_graph);
+        reset_frontier_facts();
+        let sought = with_frontier_disabled(|| try_exec_cypher_on(&sought_view, query).unwrap());
+        assert_eq!(sought.rows, vec![vec![Value::Bool(true)]], "{leg}");
+        assert_eq!(
+            take_kernel_engagements(),
+            0,
+            "{leg}: the stood-down run sought"
+        );
+        assert_eq!(
+            sought_view.nested_evals().count(),
+            1,
+            "{leg}: one tick on the seek arm"
+        );
+    }
+}
+
+/// The local-callable counting site (LABS-416's residue): a procedure
+/// body is a nested statement-engine pass, once per calling row. Under
+/// the seam's budget a flat driver crosses it — the cheapest shape that
+/// pins the site's crossing; the relate-crate twin this replaces drove
+/// the real million-pass budget at a per-pass cost no suite should pay
+/// on every run.
+#[test]
+fn local_callable_bomb_exceeds_the_budget() {
+    let mut g = Graph::default();
+    g.set_nested_eval_budget(BOMB_BUDGET);
+    assert_nested_eval_budget_error(
+        &error_of(try_exec_cypher(
+            &g,
+            &format!(
+                "DEFINE PROCEDURE p1() {{ RETURN 1 AS v }} \
+                 UNWIND range(1, {}) AS i CALL p1() YIELD v RETURN count(v) AS c",
+                rows_past_the_budget(1)
+            ),
+        )),
+        BOMB_BUDGET,
+    );
+}
+
+/// ADR-0845: each `IN TRANSACTIONS` batch is its own budget window. A
+/// one-row-batch loop whose total passes exceed the budget but whose
+/// per-batch passes do not runs to the end — the statement-wide counter
+/// that refused mid-loop is gone.
+#[test]
+fn each_in_transactions_batch_restarts_the_budget() {
+    let mut g = Graph::default();
+    g.set_nested_eval_budget(BOMB_BUDGET);
+    let scratch = write_scratch(&g);
+    let rounds = rows_past_the_budget(1) + 500;
+    let result = exec_write(
+        &g,
+        &scratch,
+        &format!(
+            "UNWIND range(1, {rounds}) AS i CALL (i) {{ CREATE (:P {{i: i}}) }} \
+             IN TRANSACTIONS OF 1 ROW ON ERROR BREAK REPORT STATUS AS s \
+             RETURN count(*) AS c, sum(CASE WHEN s.committed THEN 1 ELSE 0 END) AS ok"
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        result.rows,
+        vec![vec![Value::Int(rounds as i64), Value::Int(rounds as i64)]]
+    );
+}
+
+/// A budget refusal inside one batch is the statement's error under every
+/// `ON ERROR` policy — never a reported row error that `BREAK`/`CONTINUE`
+/// run past. The mixed read/write body runs per row (ADR-0748), so one
+/// batch of more rows than the budget crosses it inside a single window
+/// (ADR-0845).
+#[test]
+fn on_error_policies_never_absorb_the_budget_refusal() {
+    for policy in ["BREAK", "CONTINUE", "FAIL"] {
+        let mut g = Graph::default();
+        g.set_nested_eval_budget(BOMB_BUDGET);
+        let scratch = write_scratch(&g);
+        let rows = rows_past_the_budget(1);
+        assert_nested_eval_budget_error(
+            &error_of(exec_write(
+                &g,
+                &scratch,
+                &format!(
+                    "UNWIND range(1, {rows}) AS id \
+                     CALL (id) {{ CREATE (:Q {{i: id}}) MATCH (x:Q) DELETE x }} \
+                     IN TRANSACTIONS OF {rows} ROWS ON ERROR {policy} \
+                     RETURN count(*) AS c"
+                ),
+            )),
+            BOMB_BUDGET,
+        );
+    }
+}
+
+/// ADR-0845: a batched call inside an enclosing body (a `WHEN` arm of a
+/// per-row `CALL`) opens its window on the enclosing count, so its
+/// batches never erase the passes the outer loop already spent: the
+/// outer rows' own ticks plus one batch's stay bounded together.
+#[test]
+fn a_batch_window_never_erases_an_enclosing_count() {
+    let mut g = Graph::default();
+    g.set_nested_eval_budget(BOMB_BUDGET);
+    let scratch = write_scratch(&g);
+    let outer = rows_past_the_budget(1);
+    assert_nested_eval_budget_error(
+        &error_of(exec_write_unvalidated(
+            &g,
+            &scratch,
+            &format!(
+                "UNWIND range(1, {outer}) AS i CALL (i) {{ WHEN true THEN {{ \
+                 UNWIND [1] AS j CALL (j) {{ CREATE (:Z {{j: j}}) }} \
+                 IN TRANSACTIONS OF 1 ROW }} }} RETURN count(*) AS c"
+            ),
+        )),
+        BOMB_BUDGET,
+    );
 }

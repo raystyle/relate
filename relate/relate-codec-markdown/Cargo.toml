@@ -1,0 +1,21 @@
+[package]
+name = "relate-codec-markdown"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The markdown vault folder codec (frontmatter notes as a graph) for the Relate graph database"
+
+# Workspace deps are limited to relate-core, relate-model and
+# relate-markdown (`cargo xtask check-boundaries`, R9).
+[lints]
+workspace = true
+
+[dependencies]
+relate-core = { workspace = true }
+relate-model = { workspace = true }
+relate-markdown = { workspace = true }
+ontology-graph-spec = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+web-time = { workspace = true }

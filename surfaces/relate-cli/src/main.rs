@@ -16,17 +16,24 @@ mod agent_vars;
 #[cfg(feature = "staging")]
 mod atomic_file;
 mod clone_cmd;
+mod colon;
 // The config directory (ADR-0079 §3's resolution): shared by telemetry's
-// state walk and the extension registry's discovery (ADR-0429 §6) —
-// the eggs' first-run banner marker (ADR-0543) — compiled exactly when
-// one of them is.
-#[cfg(any(feature = "telemetry", feature = "extensions", feature = "eggs"))]
+// state walk, the feedback consent record (ADR-0588), the extension
+// registry's discovery (ADR-0429 §6) and the eggs' first-run banner marker
+// (ADR-0543). The feedback verbs compile in every bundle, so it does too.
 mod config_dir;
+mod csv_remote;
 mod dot_info;
 mod eggs;
+mod env;
 mod errors;
 mod examples;
 mod exec_query;
+// The per-user base reads (`$HOME`, `%USERPROFILE%`, the absolute rule):
+// shared by the config directory (itself in every build) and the agent
+// catalog's `~` expansion.
+mod history;
+mod home_dir;
 // The usage(2)/runtime(1) exit split, stated once for every typed error
 // carrier (round 4, F-2-12): `--load`'s errors and the extension install
 // flow's classify through the same class, each adding only its own
@@ -49,18 +56,52 @@ mod extension_init;
 // the install flow). `full` + `agent` bundles (ADR-0429 §8).
 #[cfg(feature = "extensions")]
 mod extensions;
+// The two feedback channels (ADR-0588 §3): `feedback` is the person's —
+// a prefilled GitHub issue plus the agent grant's action words; the new
+// `agent_feedback_cmd` is the agent's — one consented report under that
+// grant. The crate owns the report model, the submit pipeline and the
+// consent record; these modules own the grammar, the sender-owned context
+// and the exit codes. A first-party command group of the product binary, so
+// they carry no feature and compile in every bundle; `main` gates each to
+// its mode.
+mod agent_feedback_cmd;
+mod agent_feedback_hint;
+mod feedback_cmd;
+mod lifecycle;
+// The feedback grant ask (ADR-0588 §3 as revised): one module for both ask
+// surfaces — the first-run ask and the windowed install/upgrade resurface —
+// so their preconditions and persistence are one shape.
+mod feedback_ask;
 #[cfg(feature = "fetch-params")]
 mod fetch_params;
 mod flags;
+// The one GitHub web-URL vocabulary: the host recognition and
+// owner/repo/verb/tail split every fetcher that accepts a pasted
+// github.com URL shares (`--load`'s store rule and the extension
+// install's package rule each state their policy over it).
+mod github_url;
 mod help;
+#[cfg(feature = "import")]
+mod import_cmd;
 #[cfg(feature = "info")]
 mod info_cmd;
+mod param_cmd;
 mod params;
 mod parse_error;
+// The ADR-0199 statement-progress report: Position and Progress, the
+// arithmetic of how far a failed multi-statement run got and what of it is
+// durable. The error envelope renders its fields, the stderr line its
+// prose, the ADR-0402 zero-effect note its position.
+mod progress;
+// The one terminal-prompt answer kit (fail-closed): skill refresh's ask and
+// the feedback grant ask share it, so an unrecognized answer can never
+// grant anything.
+mod prompt;
 // The CLI's one plaintext-transport vocabulary (LABS-872): the
 // authority→host extraction and the loopback predicates every `http://` gate
 // states its policy in terms of.
 mod plaintext;
+mod platform;
 #[cfg(feature = "pull")]
 mod pull_cmd;
 #[cfg(feature = "push")]
@@ -69,6 +110,9 @@ mod push_cmd;
 // half — the memory turn-into and the durable-target load — resolved for
 // the query session and `serve` alike (the remote fetch is `remote_db`'s).
 mod load;
+// The built-in snapshot-codec vocabulary (ADR-0163, ADR-0834 §2): one owner
+// below the argv grammar and the extension registry.
+mod snapshot_codecs;
 // The remote `--load` source (LABS-872, ADR-0496): the remote `.rl` bundle —
 // parsed and refused in every build, fetched only with the
 // `remote-database` feature.
@@ -93,10 +137,9 @@ mod serve_args;
 #[cfg(feature = "serve")]
 mod serve_cmd;
 mod session;
-// The one capped HTTP GET every CLI-process fetch rides (`--fetch-params`
-// sources and the remote `--database` bundle, LABS-872): compiled when
-// either capability is.
-#[cfg(any(feature = "fetch-params", feature = "remote-database"))]
+// The one capped HTTP GET every CLI-process fetch rides: compiled with the
+// `http-fetch` capability, whose dependency set Cargo.toml states once.
+#[cfg(feature = "http-fetch")]
 mod url_fetch;
 // The one `StoreInfo` projection every info surface renders (ADR-0165);
 // ungated because `.info` compiles in every build.
@@ -138,164 +181,115 @@ const LICENSE: &str = "Apache 2.0 (binary)";
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
-    // Parse once; the access slot's one resolution (ADR-0480) — the
-    // memory turn-into's mode implication included (LABS-903, ADR-0500) —
-    // is taken before the destructure moves the fields.
-    let flags = flags::parse(&args);
+    let flags::ParsedCli { agent, invocation } = flags::parse(&args);
 
-    // The product-rename guard (ADR-0517): a still-set CYPHERLITE_* name
-    // fails closed before any env-reading surface (telemetry, agent mode,
-    // the open path) can resolve it as unset.
     if let Err(e) = relate::reject_cypherlite_env() {
         print_error(format!("Error: {e}"));
         std::process::exit(1);
     }
+    #[cfg(feature = "extensions")]
+    relate_codec_host::register(flags::reserved_word);
+
+    let mut telemetry = telemetry::Telemetry::new();
+    let stdout_is_tty = io::stdout().is_terminal();
+
+    let agent_mode_resolved = agent_mode::effective_agent_mode_from_env(agent, stdout_is_tty);
+    let feedback_surface = match &agent_mode_resolved {
+        Ok(mode) => agent_mode::FeedbackSurface::of(*mode),
+        Err(_) => agent_mode::FeedbackSurface::Human,
+    };
+    if matches!(feedback_surface, agent_mode::FeedbackSurface::Agent) {
+        agent_feedback_hint::arm();
+    }
+
+    let flags = match invocation {
+        flags::Invocation::Help => {
+            exit_help(&mut telemetry, &help::top_level(feedback_surface));
+        }
+        flags::Invocation::Version { mode } => {
+            telemetry.deliver_backlog_at_exit();
+            telemetry.emit(telemetry::Event::Startup {
+                kind: telemetry::StartupKind::Version,
+            });
+            println!("{}", version_output(mode.as_ref()));
+            exit_flushed(&mut telemetry, 0);
+        }
+        flags::Invocation::Lifecycle(command) => {
+            lifecycle::run_lifecycle_command(*command, &mut telemetry, feedback_surface);
+        }
+        flags::Invocation::Session(flags) => *flags,
+    };
+
     let open_mode = flags.open_mode();
-    let flags::Flags {
-        db_path,
+    let db_path = flags.db_target().to_string();
+    let flags::SessionFlags {
+        db_path: _,
         access: _,
-        query,
-        explicit_query,
+        input,
         mode,
         no_header,
         pretty,
-        show_version,
-        show_help,
-        lifecycle,
+        timings,
         assignments,
         snapshot_format,
         markdown_body_properties,
         wal_dir,
         checkpoint_interval_secs,
-        durability_mode,
-        logical_graph_size_limit,
-        expression_memory_limit,
-        concurrent_logical_workspace_limit,
-        max_traversal_depth,
-        safe,
+        knobs,
+        vortex_store,
+        preview,
         max_rows,
-        agent,
         width,
         timeout,
         load_csv_dir,
+        load_csv_max_bytes,
+        load_csv_remote,
         namespace,
         load,
+        classify,
+        history,
     } = flags;
 
-    // Telemetry handle (ADR-0079): resolves the opt-out layers; when
-    // disabled it touches nothing (no state file, no thread, no network).
-    // Constructed after argument parsing, so usage-error exits above need
-    // no telemetry; every exit path below flushes before exiting.
-    let mut telemetry = telemetry::Telemetry::new();
-
-    // Help wins over --version when both are set: `-h` breaks out of the
-    // parse loop the moment it is seen, exactly like the old mid-parse exit.
-    if show_help {
-        exit_help(&mut telemetry, &help::top_level());
-    }
-
-    if show_version {
-        telemetry.emit(telemetry::Event::Startup {
-            kind: telemetry::StartupKind::Version,
-        });
-        println!("{}", version_output(mode.as_ref()));
-        exit_flushed(&mut telemetry, 0);
-    }
-
-    // A query or a pre-verb access slot riding a lifecycle command has
-    // already exited inside flags::parse — see `conflict_error`'s doc for
-    // the ADR-0306 §6 policy.
-    if let Some(cmd) = lifecycle {
-        run_lifecycle_command(cmd, &mut telemetry);
-    }
-
-    // Stdin terminal-ness is read once per run so the classification below
-    // decides on one fact, read at one moment.
     let stdin_is_tty = is_terminal();
 
-    // The invocation is classified exactly once, here (ADR-0231): a bare
-    // form on piped or redirected stdin prints help and exits, so a
-    // scripted or harness-driven bare invocation never blocks; every other
-    // shape is the `Session` `run_relate` dispatches on. The telemetry
-    // `QuerySource` label is derived from that same `Session`, so the
-    // dispatch and the label can never disagree.
-    let session = match classify_session(query.as_deref(), explicit_query, stdin_is_tty) {
+    let session = match classify_session(&input, stdin_is_tty) {
         Some(session) => session,
-        None => exit_help(&mut telemetry, &help::top_level()),
+        None => exit_help(&mut telemetry, &help::top_level(feedback_surface)),
     };
 
-    // stdout's terminal-ness is read once per run, before the
-    // resolutions that need it (the agent-mode ladder's gate, the output
-    // mode, the pretty default) — one fact, one moment (the stdin
-    // classification above reads its own once, for the same reason).
-    let stdout_is_tty = io::stdout().is_terminal();
-
-    // The env var is the default for `--logical-graph-size-limit`, resolved
-    // only once help, version, and lifecycle commands have exited. A bad
-    // value takes the same exit-2 path as a bad flag — the one resolve-or-exit
-    // scaffold every post-parse resolution rides (ADR-0407's round:
-    // one convention, no per-site exiting wrappers).
-    let logical_graph_size_limit = resolve_or_exit(
-        flags::logical_graph_size_limit_from_env_checked(logical_graph_size_limit),
-        &mut telemetry,
-        2,
-    );
-    // ADR-0463: the per-allocation expression cap. Unset keeps the engine
-    // default; an explicit none/0 disables it. A bad value exits 2 before
-    // the store opens, like the other memory knobs.
-    let expression_memory_limit = resolve_or_exit(
-        flags::expression_memory_limit_from_env_checked(expression_memory_limit),
-        &mut telemetry,
-        2,
-    );
-    // ADR-0452: the workspace pool is the same kind of open knob. A positive
-    // value turns admission on; unset leaves it off. A bad value exits 2
-    // before the store opens, the same path as the live-graph cap.
-    let concurrent_logical_workspace_limit = resolve_or_exit(
-        flags::concurrent_logical_workspace_limit_from_env_checked(
-            concurrent_logical_workspace_limit,
-        ),
-        &mut telemetry,
-        2,
-    );
-    // LABS-610: the traversal-depth admission limit is the same kind of open
-    // knob. Unset is the engine default (500); a bad flag or env value exits
-    // 2 before the store opens.
-    let max_traversal_depth = resolve_or_exit(
-        flags::max_traversal_depth_from_env_checked(max_traversal_depth),
-        &mut telemetry,
-        2,
-    );
-    // LABS-680 (ADR-0477): safe mode is the same kind of open knob —
-    // `--safe`/`--no-safe`, then `RELATE_SAFE_MODE=1/0`, then off. A bad
-    // environment value exits 2 before the store opens.
-    let safe_mode = resolve_or_exit(flags::safe_mode_from_env_checked(safe), &mut telemetry, 2);
-    // ADR-0470: the commit durability policy is the same kind of open knob.
-    // Unset is the engine default (full); a bad flag or env value exits 2
-    // before the store opens.
-    let durability_mode = resolve_or_exit(
-        flags::durability_mode_from_env_checked(durability_mode),
-        &mut telemetry,
-        2,
-    );
+    // The six env-backed open knobs (the live-graph cap, the expression
+    // cap, the workspace pool, the traversal-depth limit, safe mode, the
+    // durability policy) resolve together, through the one owner
+    // (`flags::env::resolve_open_knobs`), only once help, version, and
+    // lifecycle commands have exited. A bad value — flag or env — takes
+    // the same exit-2 path as a bad flag: the one resolve-or-exit
+    // scaffold every post-parse resolution rides (ADR-0407's round: one
+    // convention, no per-site exiting wrappers).
+    let knobs = resolve_or_exit(flags::env::resolve_open_knobs(&knobs), &mut telemetry, 2);
     // The agent mode (ADR-0407) resolves here for the same reason: a bad
     // RELATE_AGENT_MODE exits 2 only on a run that executes statements.
     // One resolution feeds its three consumers — the announcement, the row
     // cap's default, and the piped output-mode default (ADR-0426) — so they
     // can never disagree.
-    let agent_mode = resolve_or_exit(
-        agent_mode::effective_agent_mode_from_env(agent, stdout_is_tty),
-        &mut telemetry,
-        2,
-    );
+    let agent_mode = resolve_or_exit(agent_mode_resolved, &mut telemetry, 2);
     // ADR-0407: the one-line announcement — the deliberate acts confirm
     // themselves; detection stays silent (a per-command CLI never repeats
     // a banner). The mode owns the line whole; `main` only prints it.
     if let Some(line) = agent_mode.announcement() {
-        print_error(line);
+        // Not a diagnostic: the announcement is a success line, so it
+        // prints through the notice sink and never spends the
+        // agent-feedback pointer's once-per-run latch.
+        print_notice(line);
     }
     // The row cap (ADR-0196) resolves from the decided mode: a bad
     // RELATE_MAX_ROWS exits 2 only on a run that executes statements.
+    // The byte budget (ADR-0880) resolves from the flag as given, before
+    // the row cap collapses it: `--max-rows 0` lifts both bounds.
+    let max_bytes = resolve_or_exit(
+        row_cap::effective_max_bytes_from_env(max_rows, agent_mode.is_on()),
+        &mut telemetry,
+        2,
+    );
     let max_rows = resolve_or_exit(
         row_cap::effective_max_rows_from_env(max_rows, agent_mode.is_on()),
         &mut telemetry,
@@ -308,21 +302,52 @@ fn main() {
     // runtime errors (exit 1).
     let params = resolve_or_exit(params::resolve(assignments), &mut telemetry, 1);
 
-    // LABS-903 (ADR-0500): the two-axis store grammar resolves into the
-    // store to open — `--load`'s source against `--database`'s target —
-    // by its own module, so `main` stays dispatch-only. The fetch is a
-    // runtime error (exit 1); a refused value shape, safe mode, or an
-    // existing durable target is a usage error (exit 2). A durable-target
-    // load creates the store with the run's codec knobs (R-M2), so the
-    // created store and the open below agree.
+    // The remote LOAD CSV opt-in (ADR-0723), resolved with the other knobs —
+    // after every no-side-effect exit, so `--load-csv-remote --help` prints
+    // help in any build — and before any store is opened: the CLI's fetcher
+    // when the flag is set and compiled in, an exit-1 refusal (ADR-0270)
+    // when it is set in a build without it.
+    let load_csv_remote =
+        resolve_or_exit(csv_remote::from_flag(load_csv_remote), &mut telemetry, 1);
+
+    // LABS-903 (ADR-0500), ADR-0163, ADR-0834: the open plan — the
+    // `--database` target's refusal, `--snapshot-format` onto the run's
+    // open (a built-in codec, or a folder codec extension resolved and
+    // launched), then the two-axis store grammar into the store to open —
+    // is `load`'s one owner, so `main` stays dispatch-only. The fetch and
+    // a failed codec handshake are runtime errors (exit 1); a refused value
+    // shape, safe mode, an unknown format, or an existing durable target
+    // is a usage error (exit 2). A durable-target load creates the store
+    // with the run's codec knobs (R-M2), so the created store and the open
+    // agree. The open is built whole first, so the plan reads a finished
+    // value (its safe mode, its markdown body properties).
+    let mut open = relate::OpenOptions::with_mode(open_mode);
+    open.markdown_body_properties = markdown_body_properties;
+    // The run's open: the non-knob fields set here, the six env-backed
+    // knobs applied from the one resolved bundle (its `apply` owns the
+    // knobs→OpenOptions mapping for both surfaces). The fields with no
+    // CLI flag stay the constructor's defaults: their values resolve
+    // through the open preflight's own RELATE_* reads (RELATE_LOAD_THREADS,
+    // RELATE_WAL_PAYLOAD_LIMIT ADR-0650, RELATE_EXPRESSION_MEMO_BUDGET
+    // ADR-0657). The plan below writes the two codec fields it owns.
+    open.wal_dir = wal_dir;
+    open.checkpoint_interval = checkpoint_interval_secs.map(std::time::Duration::from_secs);
+    open.load_csv_dir = load_csv_dir;
+    // ADR-0081: the per-file cap, range-checked at the flag's arm; `None`
+    // leaves the open's own resolution (`RELATE_LOAD_CSV_MAX_BYTES`, then
+    // the 8 MiB default).
+    open.load_csv_max_bytes = load_csv_max_bytes;
+    open.load_csv_remote = load_csv_remote;
+    // ADR-0703: the experimental store's opt-in (the flag exists
+    // only in feature builds; `false` carries nothing).
+    open.vortex_store = vortex_store;
+    open.preview = preview.features();
+    knobs.apply(&mut open);
     let db_path = resolve_store(
-        db_path,
+        &db_path,
         load.as_deref(),
-        safe_mode,
-        load::CreateCodecs {
-            to_snapshot_format: snapshot_format,
-            markdown_body_properties: markdown_body_properties.clone(),
-        },
+        snapshot_format,
+        &mut open,
         &mut telemetry,
     );
 
@@ -343,6 +368,9 @@ fn main() {
     // the resolutions that needed it first.
     let output_mode_choice =
         mode.unwrap_or_else(|| default_mode(stdout_is_tty, agent_mode.is_on()));
+    // The hint's prefill fact: a statement run's failures name the query
+    // surface, the one visible command a statement run is.
+    agent_feedback_hint::set_run_command("query");
     run_relate(RunOpts {
         db_path: &db_path,
         session,
@@ -352,28 +380,22 @@ fn main() {
         // ADR-0240: indented JSON is a terminal courtesy; piped or
         // redirected stdout gets one compact line unless --pretty asks.
         pretty: pretty || stdout_is_tty,
+        // ADR-0581: the jsonl terminal timing line's opt-in; off by
+        // default, so the piped default's stream is pure rows.
+        timings,
         max_rows,
+        max_bytes,
         // LABS-399: an explicit --width wins; otherwise the grid wraps to
         // the terminal width (COLUMNS) on a TTY — a piped run keeps the
         // natural width so its output stays stable.
         width: width::effective_width(width),
         timeout,
-        open: relate::OpenOptions {
-            wal_dir,
-            checkpoint_interval: checkpoint_interval_secs.map(std::time::Duration::from_secs),
-            durability_mode,
-            logical_graph_size_limit,
-            expression_memory_limit,
-            snapshot_codec: snapshot_format,
-            markdown_body_properties,
-            load_csv_dir,
-            load_csv_max_bytes: None,
-            mode: open_mode,
-            concurrent_logical_workspace_limit,
-            max_traversal_depth,
-            safe_mode,
-            follow_gap: Default::default(),
-        },
+        // ADR-0773: the `query` verb's plan-only classification run.
+        classify,
+        // ADR-0945: the flag, else RELATE_HISTORY, else the location rule.
+        history: history::HistorySetting::resolve(history),
+        open,
+        preview: &preview,
         namespace,
         telemetry: &mut telemetry,
         query_ctx: QueryContext {
@@ -419,16 +441,14 @@ fn is_terminal() -> bool {
 /// `query` with no STATEMENT runs; a statement (positional or `-c`) is a
 /// oneshot either way. Pure so the decision table is unit-testable without
 /// a PTY.
-fn classify_session(
-    query: Option<&str>,
-    explicit_query: bool,
-    stdin_is_tty: bool,
-) -> Option<Session<'_>> {
-    match (query, explicit_query, stdin_is_tty) {
-        (Some(q), _, _) => Some(Session::Oneshot(q)),
-        (None, _, true) => Some(Session::Repl),
-        (None, true, false) => Some(Session::Stdin),
-        (None, false, false) => None,
+fn classify_session(input: &flags::SessionInput, stdin_is_tty: bool) -> Option<Session<'_>> {
+    match (input, stdin_is_tty) {
+        (flags::SessionInput::Statement(q), _) => Some(Session::Oneshot(q)),
+        (flags::SessionInput::Bare | flags::SessionInput::ExplicitQuery, true) => {
+            Some(Session::Repl)
+        }
+        (flags::SessionInput::ExplicitQuery, false) => Some(Session::Stdin),
+        (flags::SessionInput::Bare, false) => None,
     }
 }
 
@@ -485,27 +505,25 @@ fn resolve_or_exit_coded<T, E: std::fmt::Display>(
     }
 }
 
-/// The store to open (LABS-903, ADR-0500): `--load`'s source resolved
-/// against `--database`'s target by the one shared resolution
-/// ([`load::resolve`] — the memory turn-into, the durable-target load, or
-/// the plain target passthrough with its remote-URL refusal), reported
-/// through the one resolve-or-exit scaffold's code-carrying form: a usage
-/// error (exit 2) for a refused value shape, safe mode, or an existing
-/// durable target, and a runtime error (exit 1) for the fetch or the
-/// clone, like a `--fetch-params` source. The resolved path travels to
-/// the open and the storage classification, so neither re-derives it.
-/// `create` is the codec knobs a durable-target load creates the store
-/// with — the run's `--snapshot-format` and
-/// `--markdown-body-properties`, so the created store and the open agree.
+/// The store to open (LABS-903, ADR-0500) and its codecs (ADR-0163,
+/// ADR-0834), by the one open plan ([`load::resolve`] — the remote-URL
+/// target refusal, `--snapshot-format` onto `open`, then the memory
+/// turn-into, the durable-target load, or the plain target passthrough),
+/// reported through the one resolve-or-exit scaffold's code-carrying form:
+/// a usage error (exit 2) for a refused value shape, safe mode, an unknown
+/// format, or an existing durable target, and a runtime error (exit 1) for
+/// the fetch, the clone or a failed codec handshake, like a
+/// `--fetch-params` source. The resolved path travels to the open and the
+/// storage classification, so neither re-derives it.
 fn resolve_store(
-    db_path: String,
+    db_path: &str,
     load: Option<&str>,
-    safe_mode: bool,
-    create: load::CreateCodecs,
+    snapshot_format: Option<flags::SnapshotFormat>,
+    open: &mut relate::OpenOptions,
     telemetry: &mut telemetry::Telemetry,
 ) -> String {
     resolve_or_exit_coded(
-        load::resolve(&db_path, load, safe_mode, create),
+        load::resolve(db_path, load, snapshot_format, open),
         telemetry,
         |e| e.code(),
     )
@@ -513,8 +531,11 @@ fn resolve_store(
 
 /// Flush pending telemetry events, then exit with `code`. Every exit path
 /// after the shared handle is constructed goes through this helper. The
-/// flush is one local spool append — never a network wait (ADR-0079 §5,
-/// ADR-0545): pending events are delivered by the next enabled run.
+/// flush is one local spool append wherever no exit join applied — never
+/// a network wait (ADR-0079 §5, ADR-0545 §1) — and where the run's shape
+/// earned one, the bounded join has already happened inside `flush`
+/// (ADR-0615): pending events are confirmed at this exit or ride the next
+/// enabled run.
 fn exit_flushed(telemetry: &mut telemetry::Telemetry, code: i32) -> ! {
     // A remote `--load` source's staged bundle is this process's temp file
     // (LABS-872); every post-fetch exit — success, a failed open, a failed
@@ -530,7 +551,10 @@ fn exit_flushed(telemetry: &mut telemetry::Telemetry, code: i32) -> ! {
 /// The one help-exit sequence, shared by the top-level `--help` path and a
 /// per-command `--help`: `Startup{kind: Help}`, the `RELATE-CLI_HELP`
 /// event (ADR-0079 §4), the page, then exit 0 through the shared flush path.
+/// A non-query exit (ADR-0615): the delivery window opens before the page
+/// prints, and the exit joins the drain, bounded.
 fn exit_help(telemetry: &mut telemetry::Telemetry, page: &str) -> ! {
+    telemetry.deliver_backlog_at_exit();
     telemetry.emit(telemetry::Event::Startup {
         kind: telemetry::StartupKind::Help,
     });
@@ -558,8 +582,56 @@ fn exit_help(telemetry: &mut telemetry::Telemetry, page: &str) -> ! {
 /// already sanitized (e.g. the multi-line skill error — see its call site).
 /// New code: if the message interpolates anything, call `print_error`, not
 /// `eprintln!`.
+///
+/// `print_error` is a *diagnostic* sink — it also emits the once-per-run
+/// agent-feedback pointer (LABS-1736). A success or notice announcement
+/// (`--load …: loaded into …`, `serve: … listening on …`, the bare
+/// Neo4j-format `Bolt enabled on …` / `HTTP enabled on …` startup lines of
+/// REL8-1762) is not a diagnostic and must not spend that pointer's
+/// once-per-run latch: print it through [`print_notice`] instead.
 pub(crate) fn print_error(msg: impl std::fmt::Display) {
     write_error(&mut io::stderr(), msg);
+    // LABS-1736: the pointer is the agent channel's own concern — the hint
+    // call owns its gate and latch (see `agent_feedback_cmd`). This sink
+    // holds no classified code, so the prefill carries the run's command
+    // word alone; the classified report paths pass their own code.
+    agent_feedback_hint::write_hint(&mut io::stderr(), None);
+}
+
+/// The sanitized stderr line for a success or notice announcement —
+/// [`print_error`]'s rendering without its pointer: the pointer rides the
+/// run's first diagnostic, so a load or serve announcement on a successful
+/// run must leave the latch unspent for the error that may still come.
+pub(crate) fn print_notice(msg: impl std::fmt::Display) {
+    write_error(&mut io::stderr(), msg);
+}
+
+/// The one emission of a probe's optional advisory note (ADR-0358 §6): a
+/// proceeding run's note goes through the notice sink, so the
+/// agent-feedback hint's once-per-run latch stays for a failure that may
+/// still come. The route/probe sites hand their `note` here instead of
+/// each re-spelling the guard.
+pub(crate) fn print_advisory_note(note: Option<&str>) {
+    if let Some(note) = note {
+        print_notice(note);
+    }
+}
+
+pub(crate) fn open_cli_database(
+    uri: &str,
+    options: relate::OpenOptions,
+    parsed_preview: Option<&relate::ParsedPreview>,
+) -> relate::Result<relate::Database> {
+    let db = relate::Database::open_with(uri, options)?;
+    if let Some(parsed) = parsed_preview {
+        for warning in parsed.warnings() {
+            print_notice(warning);
+        }
+    }
+    for warning in db.preview_warnings() {
+        print_notice(warning);
+    }
+    Ok(db)
 }
 
 /// [`print_error`]'s writer form: the one sanitized rendering of a
@@ -580,123 +652,6 @@ pub(crate) fn write_error(sink: &mut dyn std::io::Write, msg: impl std::fmt::Dis
 /// dropped-on-failure rule.
 pub(crate) fn write_report(sink: &mut dyn std::io::Write, line: impl std::fmt::Display) {
     let _ = writeln!(sink, "{line}");
-}
-
-/// Run a parsed lifecycle command and exit with its status code: 0 on
-/// success, 2 for usage errors (unknown agent) and commands not included in
-/// this build, 1 for runtime errors. Emits `RELATE-CLI_COMMAND`
-/// (ADR-0079 §4) and flushes before exiting.
-fn run_lifecycle_command(cmd: LifecycleCommand, telemetry: &mut telemetry::Telemetry) -> ! {
-    // The command word for the RELATE-CLI_COMMAND event, captured before
-    // the match consumes cmd.
-    let name = cmd.name();
-    match cmd {
-        // A per-command `--help` (after a compiled-in command word) prints
-        // the command's help page and exits 0 through the shared flush path:
-        // the same two events as the top-level help, no COMMAND event, and
-        // nothing after the word parsed or executed.
-        LifecycleCommand::Help { topic } => exit_help(telemetry, &help::command_help(topic)),
-        // The resolved action's pre-scanned page (`run <name> --help`):
-        // the same help-exit sequence as every command's page — the two
-        // help events, no COMMAND event, nothing runs (LABS-552).
-        #[cfg(feature = "extensions")]
-        LifecycleCommand::RunHelp { page } => exit_help(telemetry, &page),
-        LifecycleCommand::NotIncluded { command } => {
-            print_error(format!(
-                "Error: the '{command}' command is not included in this build of relate"
-            ));
-            exit_flushed(telemetry, 2);
-        }
-        #[cfg(feature = "skill")]
-        LifecycleCommand::Skill { args } => {
-            let action = args.action.as_str();
-            let exit_code = skill_cmd::run(args);
-            finish_command(telemetry, name, Some(action), exit_code);
-        }
-        #[cfg(feature = "upgrade")]
-        LifecycleCommand::Upgrade { opts } => {
-            let action = if opts.check { Some("check") } else { None };
-            let exit_code = upgrade_cmd::run(opts);
-            finish_command(telemetry, name, action, exit_code);
-        }
-        #[cfg(feature = "telemetry")]
-        LifecycleCommand::Telemetry { action } => {
-            // The command owns the handle: `off` disarms it (one ordered
-            // transition, ADR-0545 §5) and `status` reports the state
-            // this same handle resolved, so env layers override the
-            // config file exactly as in Telemetry::new.
-            let exit_code = telemetry_cmd::run(action, telemetry);
-            finish_command(telemetry, name, Some(action.as_str()), exit_code);
-        }
-        #[cfg(feature = "pull")]
-        LifecycleCommand::Pull { cmd } => {
-            let exit_code = pull_cmd::run(cmd);
-            finish_command(telemetry, name, None, exit_code);
-        }
-        #[cfg(feature = "push")]
-        LifecycleCommand::Push { cmd } => {
-            let exit_code = push_cmd::run(cmd);
-            finish_command(telemetry, name, None, exit_code);
-        }
-        LifecycleCommand::Clone { cmd } => {
-            let exit_code = clone_cmd::run(cmd);
-            finish_command(telemetry, name, None, exit_code);
-        }
-        #[cfg(feature = "extensions")]
-        LifecycleCommand::Run { cmd } => {
-            // ADR-0429 §9: the report says command `run`, action
-            // `extension` — never a user-chosen name (ADR-0079
-            // anonymity), which is also what keeps the event's
-            // `&'static str` fields honest: the installed name is
-            // data, not a static.
-            let exit_code = crate::extensions::run::run(cmd, telemetry);
-            finish_command(telemetry, name, Some("extension"), exit_code);
-        }
-        #[cfg(feature = "info")]
-        LifecycleCommand::Info { cmd } => {
-            let exit_code = info_cmd::run(cmd);
-            finish_command(telemetry, name, None, exit_code);
-        }
-        #[cfg(feature = "serve")]
-        LifecycleCommand::Serve { cmd } => {
-            // `serve` runs until SIGINT/SIGTERM (ADR-0232), then returns the
-            // shutdown code; the COMMAND event and exit happen here.
-            let exit_code = serve_cmd::run(cmd);
-            finish_command(telemetry, name, None, exit_code);
-        }
-        #[cfg(feature = "agent-context")]
-        LifecycleCommand::AgentContext { command } => {
-            let exit_code = agent_context_cmd::run(command);
-            finish_command(telemetry, name, command.map(|spec| spec.word), exit_code);
-        }
-        #[cfg(feature = "extensions")]
-        LifecycleCommand::Extension { action } => {
-            // ADR-0431 §3: the action word is the event's action — an
-            // `&'static str`, never a package name (ADR-0079 anonymity),
-            // the `skill` command's pattern.
-            let action_word = action.as_str();
-            let exit_code = extension_cmd::run(action);
-            finish_command(telemetry, name, Some(action_word), exit_code);
-        }
-    }
-}
-
-/// The shared tail of every [`run_lifecycle_command`] arm that ran a
-/// command: emit `RELATE-CLI_COMMAND` (ADR-0079 §4) and exit through
-/// [`exit_flushed`]. `name` is the command word as telemetry reports it
-/// (`update` reports "upgrade"); `action` is the sub-action, if any.
-fn finish_command(
-    telemetry: &mut telemetry::Telemetry,
-    name: &'static str,
-    action: Option<&'static str>,
-    exit_code: i32,
-) -> ! {
-    telemetry.emit(telemetry::Event::Command {
-        command: name,
-        action,
-        success: exit_code == 0,
-    });
-    exit_flushed(telemetry, exit_code);
 }
 
 /// The one argv builder for the command-parser unit tests (the `*_cmd`

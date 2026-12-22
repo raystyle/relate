@@ -81,8 +81,7 @@ impl RedoPreflight<'_> {
             }
             RedoOp::SetCurrentGraphType { body } => {
                 self.reset_derived = true;
-                self.derived = crate::graph_type::derived_constraints_map(&body.to_body())
-                    .map_err(crate::graph_type::persisted_derive_error)?
+                self.derived = crate::graph_type::persisted_derived_map(body)?
                     .into_iter()
                     .map(|(name, constraint)| (name, Some(constraint)))
                     .collect();
@@ -153,19 +152,14 @@ impl RedoPreflight<'_> {
                 *state = None;
             }
         }
-        for (map, sealed) in [
-            (&self.graph.out_adj, &self.graph.sealed_out),
-            (&self.graph.in_adj, &self.graph.sealed_in),
-        ] {
+        for side in [self.graph.out_side(), self.graph.in_side()] {
             // The merged delta+sealed stream (ADR-0551): copy the hop ids
             // out under the store guard, then probe `rel_ends`, which takes
             // the rels store's lock (never re-enter the adjacency store).
             let mut hops = Vec::new();
-            if let Some(by_type) = map.get(&id) {
-                by_type.for_each_hop(sealed.get(&id).as_deref(), self.base_ts, |hop| {
-                    hops.push(hop.id)
-                });
-            }
+            side.with_adj(id, |by_type, region| {
+                by_type.for_each_hop(region, self.base_ts, |hop| hops.push(hop.id));
+            });
             for rid in hops {
                 if self.rel_ends(rid).is_some() {
                     self.rels.insert(rid, None);
@@ -229,11 +223,26 @@ impl RedoPreflight<'_> {
     }
 }
 
+pub(super) fn check_commit_ts_advances(commit_ts: u64, last_ts: u64) -> Result<()> {
+    if commit_ts == 0 || commit_ts == u64::MAX || commit_ts <= last_ts {
+        return Err(relate_core::Error::storage(format!(
+            "WAL commit timestamp {commit_ts} must advance past {last_ts} and be below u64::MAX"
+        )));
+    }
+    Ok(())
+}
+
 impl Graph {
     /// Read-only ordered applicability check for a record against a stable
     /// graph. The caller serializes it with writers.
     pub fn validate_redo_applicability(&self, ops: &[RedoOp], commit_ts: u64) -> Result<()> {
         self.validate_redo_group_applicability(std::iter::once((ops, commit_ts)))
+    }
+
+    /// Read-only ordered applicability check for a legacy WAL replay record,
+    /// preserving historical unknown constraint enforcement.
+    pub(super) fn validate_legacy_redo(&self, ops: &[RedoOp], commit_ts: u64) -> Result<()> {
+        self.validate_redo_group(std::iter::once((ops, commit_ts)), false)
     }
 
     /// Validate independent records in commit order against one touched-state
@@ -280,11 +289,7 @@ impl Graph {
         };
         let mut last_ts = state.base_ts;
         for (ops, commit_ts) in records {
-            if commit_ts == 0 || commit_ts == u64::MAX || commit_ts <= last_ts {
-                return Err(relate_core::Error::storage(format!(
-                    "WAL commit timestamp {commit_ts} must advance past {last_ts} and be below u64::MAX"
-                )));
-            }
+            check_commit_ts_advances(commit_ts, last_ts)?;
             // Installation checks endpoints at the proposed write timestamp.
             // Untouched baseline versions must be read at the same timestamp;
             // touched entries still take precedence in the ordered scratch view.

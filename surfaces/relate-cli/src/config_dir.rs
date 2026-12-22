@@ -6,24 +6,22 @@
 //! opt-out, and spool files (ADR-0079, ADR-0545) and the extension
 //! registry's discovery directory (ADR-0429 §6). The two consumers
 //! walked their own copy of this rule before the extension program
-//! needed a third; the fact now lives here, once.
+//! needed a third; the fact now lives in `relate_codec_host::config_dir`,
+//! once, where every surface's codec registry reads it too.
 
 use std::path::PathBuf;
 
-/// The config directory's name under whichever base resolves — the one
-/// segment every config-dir join shares (the resolution below, the
-/// registry's extensions dir, the test kit's fixture installs), so the
-/// name cannot be re-spelled per join site.
-pub(crate) const CONFIG_DIR_NAME: &str = "relate";
+pub(crate) use relate_codec_host::config_dir::config_dir_with;
 
 /// The config directory: `$XDG_CONFIG_HOME/relate/` when
 /// `$XDG_CONFIG_HOME` is set, non-empty, and absolute, else
 /// `~/.config/relate/`, else `%APPDATA%\relate\`, else
 /// `%USERPROFILE%\.config\relate\`. `None` when no base resolves.
 ///
-/// A relative `$XDG_CONFIG_HOME` is treated as unset, exactly like an
-/// empty one: a config dir resolved against the current working
-/// directory would make every consumer of this rule cwd-dependent —
+/// A relative `$XDG_CONFIG_HOME` (or any other base, through the shared
+/// `absolute_base` rule), or any base holding a `..` component, is treated
+/// as unset, exactly like an empty one: a config dir resolved against the
+/// current working directory would make every consumer of this rule cwd-dependent —
 /// for the registry's walk that is the drive-by-execution guard undone
 /// (ADR-0429 §6: the grammar is a property of the machine, never of the
 /// directory the command runs in), so a relative value never names a
@@ -40,63 +38,51 @@ pub(crate) const CONFIG_DIR_NAME: &str = "relate";
 /// it.
 ///
 /// The real-env twin of [`config_dir_with`], called by the telemetry
-/// surfaces (`telemetry_cmd`'s runs, the handle's event walks) and by
-/// the registry's real-env entry (`ActionRegistry::load` in
-/// `extensions::registry`, ADR-0429 §6).
-#[cfg(any(feature = "telemetry", feature = "extensions"))]
+/// surfaces (`telemetry_cmd`'s runs, the handle's event walks), the
+/// feedback verbs (ADR-0588) and the registry's real-env entry
+/// (`PackageRegistry::load` in `extensions::registry`, ADR-0429 §6).
 pub(crate) fn config_dir() -> Option<PathBuf> {
-    config_dir_with(&|k| std::env::var(k).ok())
+    config_dir_with(&crate::env::real_env)
 }
 
 /// The user-facing hint for the unresolved-base error, stated once
 /// beside the resolution it names so the advertised bases cannot drift
 /// from the chain. Consumed by the `telemetry` command and the
-/// extension surfaces' no-base refusals, hence the gate.
-#[cfg(any(feature = "telemetry", feature = "extensions"))]
+/// extension surfaces' no-base refusals.
 pub(crate) const NO_BASE_HINT: &str = "set $XDG_CONFIG_HOME, $HOME, $APPDATA, or $USERPROFILE";
 
-/// One base read's shared half: set and non-empty — the module's one
-/// spelling of that rule (see the module doc for why an empty value
-/// never names a base).
-fn non_empty(env: &dyn Fn(&str) -> Option<String>, key: &str) -> Option<String> {
-    env(key).filter(|v| !v.is_empty())
+/// The unresolved-base failure text the extension surfaces return as an
+/// `Err` (the install, list and remove verbs): one spelling beside the
+/// hint it carries.
+#[cfg(feature = "extensions")]
+pub(crate) fn no_config_dir_text() -> String {
+    format!("no config directory resolves: {NO_BASE_HINT}")
 }
 
-/// The absolute-reading tiers' shared read: set, non-empty, and absolute
-/// — a relative value never names a base, and a Windows host's native
-/// `%APPDATA%` / `%USERPROFILE%` values are absolute by construction.
-/// `$HOME` deliberately reads through [`non_empty`] alone: its
-/// pre-ADR-0545 contract accepts any non-empty value, including the
-/// POSIX-shell spellings (`/c/Users/…`) a Windows host cannot classify
-/// as absolute.
-fn absolute_base(env: &dyn Fn(&str) -> Option<String>, key: &str) -> Option<PathBuf> {
-    non_empty(env, key)
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
+/// The unresolved-base refusal, printed and answered with exit 1: one
+/// message and one exit code for every config writer, `command` naming the
+/// verb whose write could not start (e.g. `telemetry`, `feedback enable`).
+pub(crate) fn no_base(command: &str) -> i32 {
+    crate::print_error(format!(
+        "Error: {command}: cannot resolve a config directory ({NO_BASE_HINT})"
+    ));
+    1
 }
 
-/// Injectable-env variant of [`config_dir`]: the same resolution with
-/// the base read through `env`, so tests and the registry's injectable
-/// loader can pin it against a fixture environment.
-pub(crate) fn config_dir_with(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    if let Some(xdg) = absolute_base(env, "XDG_CONFIG_HOME") {
-        return Some(xdg.join(CONFIG_DIR_NAME));
+/// Resolve the config directory a stateful command lives in and run it
+/// there, or answer the unresolved-base refusal ([`no_base`], exit 1):
+/// the one resolve-or-refuse for every config-dir verb.
+pub(crate) fn with_config_dir(command: &str, run: impl FnOnce(&std::path::Path) -> i32) -> i32 {
+    match config_dir() {
+        Some(dir) => run(&dir),
+        None => no_base(command),
     }
-    if let Some(home) = non_empty(env, "HOME") {
-        return Some(PathBuf::from(home).join(".config").join(CONFIG_DIR_NAME));
-    }
-    // The Windows bases (ADR-0545 §6), reached only when the POSIX pair
-    // is absent — stock Windows sets neither, and its native values are
-    // absolute by construction.
-    if let Some(appdata) = absolute_base(env, "APPDATA") {
-        return Some(appdata.join(CONFIG_DIR_NAME));
-    }
-    absolute_base(env, "USERPROFILE").map(|profile| profile.join(".config").join(CONFIG_DIR_NAME))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::home_dir::host_absolute;
     use crate::telemetry::env_of;
 
     #[test]
@@ -150,6 +136,27 @@ mod tests {
         let appdata = host_absolute("appdata");
         let dir = config_dir_with(&env_of(&[("APPDATA", appdata.as_str())]));
         assert_eq!(dir, Some(PathBuf::from(appdata).join("relate")));
+    }
+
+    #[test]
+    fn a_traversing_base_falls_through_to_the_next_tier() {
+        // CWE-22: a `..` component disqualifies a base (the shared
+        // home_dir rule), so APPDATA's traversing value yields to
+        // USERPROFILE instead of steering the config dir elsewhere.
+        let appdata = host_absolute("appdata/../windows");
+        let profile = host_absolute("users/u");
+        let pairs = [
+            ("APPDATA", appdata.as_str()),
+            ("USERPROFILE", profile.as_str()),
+        ];
+        assert_eq!(
+            config_dir_with(&env_of(&pairs)),
+            Some(
+                PathBuf::from(profile.as_str())
+                    .join(".config")
+                    .join("relate")
+            )
+        );
     }
 
     #[test]
@@ -209,15 +216,5 @@ mod tests {
             None,
             "a relative USERPROFILE must not resolve"
         );
-    }
-
-    /// A base value `is_absolute` accepts on the host running the test:
-    /// Windows wants a drive prefix, everything else a leading slash.
-    fn host_absolute(rest: &str) -> String {
-        if cfg!(windows) {
-            format!("C:\\{rest}")
-        } else {
-            format!("/{rest}")
-        }
     }
 }

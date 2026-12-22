@@ -5,22 +5,32 @@
  * and Swift clients via their FFI mechanisms. relate_abi_version()
  * returns 2.
  *
- * Error channel (ADR-0502 §2): one error shape travels with the call that
- * failed — there is no thread-local error slot.
+ * Error channel (ADR-0502 §2, ADR-0745): one error shape travels with
+ * the call that failed — there is no thread-local error slot.
  *
  *   {"code":"<Neo4j status code>","gql_status":"<GQLSTATUS>",
  *    "stage":"compile|runtime|internal","retryable":<bool>,
- *    "message":"<message>"}
+ *    "kind":"<binding kind>","message":"<message>"}
+ *
+ * An error raised at a source position (ADR-0824) adds, after message,
+ * the integers "line", "column" (both 1-based; the column counts
+ * characters) and "offset" (byte offset), statement-relative; they are
+ * absent otherwise, never null. Decoders ignore keys they do not know.
  *
  * The classification — code, gql_status, stage, retryable — is the
- * engine's single table (`relate::error_info`); the message is the
- * engine's own for a compile/runtime failure, the boundary's own for a
- * failure the engine never saw (a null or poisoned handle, an argument
- * that failed to decode), and the fixed "internal error" text for
- * engine-internal, IO/storage/locked failures and caught panics
- * (ADR-0260): paths and panic payloads never cross the ABI. The
- * redacted original is logged to the host's stderr only when the host
- * opts in by setting RELATE_FFI_LOG=1 (read once per process).
+ * engine's single table (`relate::error_info`), and kind is the binding
+ * kind from the engine's one binding table (`relate::binding_error_metadata`,
+ * ADR-0745: "StorageError", "InternalError", "SyntaxError", ...). The
+ * message is the in-process embedder's policy (ADR-0745): the
+ * engine's own text for every engine error but the engine-internal
+ * variant and caught panics, which keep the fixed "internal error"
+ * (panic payloads never cross the ABI; RELATE_FFI_LOG=1 logs the
+ * genericized original to the host's stderr, read once per process).
+ * The boundary's own failures (a null or poisoned handle, an argument
+ * that failed to decode) carry their own message with kind
+ * "InternalError". The boundary taxonomy's one canonical statement,
+ * including the recorded wasm divergence, is
+ * relate_error::embedded_message's doc.
  *   - A statement failure rides the result: relate_query_params
  *     returns RELATE_OK with an error result —
  *     relate_result_is_error(r) is 1 and
@@ -60,6 +70,11 @@
  *   connections may be used from distinct threads. Because every failure
  *   travels with the call that produced it, the error channel is
  *   async-safe: a call run on a worker thread reports its own error.
+ *   The one exception is the cancel handle: relate_cancel_handle_cancel
+ *   may be called from any thread, concurrently with a call running on
+ *   the handle's connection (that is its purpose). Taking the handle with
+ *   relate_conn_cancel_handle follows the connection rule above, so take
+ *   it before the connection is shared with the canceller's thread.
  *
  * Panic safety:
  *   Every entry point catches Rust panics at the FFI boundary (an unwind
@@ -100,12 +115,12 @@ void relate_free_string(char *s);
  * RELATE_OK = 0, RELATE_ERROR = 1.
  *
  * Handle ownership: close the database with relate_database_close(),
- * disconnect the connection with relate_disconnect(), and destroy
- * every query result with relate_destroy_result(). Only
- * relate_destroy_result() accepts NULL as a no-op; passing NULL to
- * relate_database_close() or relate_disconnect() returns
- * RELATE_ERROR (no detail — the error_json channel belongs to the
- * fallible calls below).
+ * disconnect the connection with relate_disconnect(), free every
+ * cancel handle with relate_cancel_handle_free(), and destroy every
+ * query result with relate_destroy_result(). relate_cancel_handle_free()
+ * and relate_destroy_result() accept NULL as a no-op; passing NULL to relate_database_close() or
+ * relate_disconnect() returns RELATE_ERROR (no detail — the
+ * error_json channel belongs to the fallible calls below).
  *
  * Values: result cells are read through the typed value walker below
  * (ADR-0502 §1) — relate_value_at() and the relate_value_*
@@ -121,6 +136,7 @@ void relate_free_string(char *s);
  */
 typedef struct relate_database_s *relate_database;
 typedef struct relate_connection_s *relate_connection;
+typedef struct relate_cancel_handle_s *relate_cancel_handle;
 typedef struct relate_query_result_s *relate_query_result;
 typedef struct relate_params_s *relate_params;
 typedef enum relate_status {
@@ -129,7 +145,7 @@ typedef enum relate_status {
 } relate_status;
 
 /*
- * Open a database: ":memory:", a Native directory, or a file://… / *.cl
+ * Open a database: ":memory:", a Native directory, or a file://… / *.rl
  * URI. On RELATE_ERROR, *out is NULL and *error_json (unless the
  * out-param itself is NULL) carries the ADR-0502 §2 shape; free it with
  * relate_free_string().
@@ -137,17 +153,90 @@ typedef enum relate_status {
 relate_status relate_database_open(const char *uri, relate_database *out, char **error_json);
 
 /*
+ * The writable open carrying a create mode (ADR-0890), the ABI spelling of
+ * the Rust OpenOptions::create field. Explicit values: the ABI never
+ * depends on declaration order. relate_database_open stays the
+ * RELATE_CREATE_IF_MISSING spelling and is unchanged.
+ *
+ *   RELATE_CREATE_IF_MISSING    adopt an existing store, create a missing
+ *                               one (today's behavior)
+ *   RELATE_CREATE_MUST_EXIST    never create: a missing store fails with
+ *                               kind "StoreNotFound", a zero-length .rl
+ *                               file with the invalid-store-file refusal —
+ *                               never initialized as a fresh store
+ *   RELATE_CREATE_MUST_NOT_EXIST create only: an existing store fails with
+ *                               kind "StoreAlreadyExists"; of N concurrent
+ *                               opens exactly one wins
+ *
+ * An unknown enum value is a refused call (the error channel carries the
+ * boundary refusal). Same out-param and error channel rules as
+ * relate_database_open.
+ */
+typedef enum relate_create_mode {
+    RELATE_CREATE_IF_MISSING = 0,
+    RELATE_CREATE_MUST_EXIST = 1,
+    RELATE_CREATE_MUST_NOT_EXIST = 2
+} relate_create_mode;
+relate_status relate_database_open_with_create(const char *uri, relate_create_mode mode,
+                                               relate_database *out, char **error_json);
+
+/*
  * Open an existing database without writing, checkpointing, or creating a
  * missing store (ADR-0136). Same out-param and error channel rules as
- * relate_database_open. Reads succeed; writes and checkpoints fail
- * with "database is read-only".
+ * relate_database_open. Reads succeed. A write is a statement failure that
+ * rides the result, and relate_checkpoint a status failure on its error
+ * channel; both carry the engine's read-only refusal (kind
+ * "WriteOnReadOnlyAccessDatabase", gql_status "42N18", the engine's own
+ * message).
  */
 relate_status relate_database_open_read_only(const char *uri, relate_database *out, char **error_json);
+
+/*
+ * The ephemeral bytes grammar (ADR-0835): open the store a .rl bundle's
+ * bytes carry — the exact contents of a .rl single-file bundle, a
+ * downloaded file, an attachment, an in-process buffer — as a read-only
+ * view with no host file, no lock and no filesystem touch on the source
+ * side. The snapshot loads, any in-bundle WAL past the checkpoint
+ * replays, and the bytes are released once the load completes: the
+ * handle keeps nothing of the buffer, which is read-only input. Reads
+ * succeed; writes and checkpoints are refused exactly like
+ * relate_database_open_read_only. A writable store from
+ * the same bytes is relate_database_clone_from_bytes below.
+ *
+ * ptr/len follow the params builder's trusted-length contract: the
+ * buffer behind ptr must hold len bytes — a short buffer is undefined
+ * behaviour the library cannot detect. A NULL ptr with len 0 is the
+ * canonical C spelling of the empty buffer (the engine refuses it as a
+ * store); a NULL ptr with bytes to read is a refused call.
+ *
+ * On RELATE_ERROR, *out is NULL and *error_json (unless the out-param
+ * itself is NULL) carries the ADR-0502 §2 shape; free it with
+ * relate_free_string().
+ */
+relate_status relate_database_open_bytes(const uint8_t *ptr, size_t len, relate_database *out, char **error_json);
+
+/*
+ * The durable-target bytes grammar (ADR-0835): publish the store a .rl
+ * bundle's bytes carry into a new store at dest — the same bytes
+ * relate_database_open_bytes reads, cloned through the engine's clone
+ * machinery. dest follows the suffix rule of every store destination:
+ * a path ending .rl (or the legacy .cl) is a single-file bundle,
+ * anything else a Native directory. dest must not already exist; a
+ * failure after dest is created removes it; the clone is a writable
+ * store whose next commit is the loaded sequence plus one. The source
+ * bytes are validated before dest is created — a refused source never
+ * leaves a destination behind.
+ *
+ * ptr/len carry relate_database_open_bytes's trusted-length contract and
+ * NULL rule. Same error channel rules: on RELATE_ERROR *error_json
+ * carries the shape.
+ */
+relate_status relate_database_clone_from_bytes(const uint8_t *ptr, size_t len, const char *dest, char **error_json);
 relate_status relate_database_close(relate_database db);
 
 /*
  * The one connect entry point (ADR-0220), with a session namespace
- * (ADR-0117): "neo4j", "system" or "system_ontologies", matched
+ * (ADR-0117): "neo4j" or "system", matched
  * case-insensitively. The namespace is the session default for statements
  * that carry no USE clause. A NULL name selects the default "neo4j"
  * namespace.
@@ -173,6 +262,73 @@ relate_status relate_connect_namespace(relate_database db, const char *name, rel
  */
 relate_status relate_conn_set_namespace(relate_connection conn, const char *name, char **error_json);
 
+/*
+ * Bound each following statement on this connection to timeout_ms
+ * milliseconds (ADR-0692). A statement still running past its budget is
+ * cancelled: its relate_query_result is an error result whose
+ * error_json carries the code
+ *   Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration
+ * and the message "query timed out after <N>s|<N>ms", and the connection
+ * stays usable. 0 clears the bound (the default: a connection has none).
+ * The embedded library applies no default timeout; the network surfaces
+ * (Bolt, HTTP, MCP) default to 30 s.
+ */
+relate_status relate_conn_set_statement_timeout(relate_connection conn, uint64_t timeout_ms, char **error_json);
+
+/*
+ * The connection's access mode (ADR-0742, ADR-0887). Under
+ * RELATE_ACCESS_READ the plan gate refuses, at admission and before any
+ * work, every statement that would change the graph or the catalog (a
+ * CREATE/SET/DELETE/MERGE, a writing CALL { ... }, schema statements,
+ * db.createLabel, db.checkpoint, EXPLAIN of a write): the statement's
+ * relate_query_result is an error result with the code
+ *   Neo.ClientError.Statement.AccessMode   (GQLSTATUS 42N02)
+ * and the connection stays usable. Reads, SHOW and EXPLAIN of a read run.
+ * This is a different class from a read-only open's refusal
+ * (WriteOnReadOnlyAccessDatabase, 42N18), which the setter never lifts:
+ * RELATE_ACCESS_WRITE on a read-only handle still refuses writes.
+ *
+ * The setter is sticky, beside the statement timeout: it holds until set
+ * again, and a caller that arms it for one statement or transaction
+ * restores the mode it read with relate_conn_access_mode (the language
+ * clients wrap this in a scoped helper). An unknown mode fails with
+ * RELATE_ERROR.
+ */
+typedef enum relate_access_mode {
+    RELATE_ACCESS_WRITE = 0,
+    RELATE_ACCESS_READ = 1
+} relate_access_mode;
+
+relate_status relate_conn_set_access_mode(relate_connection conn, int32_t mode, char **error_json);
+
+/*
+ * The mode armed by relate_conn_set_access_mode: RELATE_ACCESS_WRITE (0,
+ * the default) or RELATE_ACCESS_READ (1); -1 for a NULL or poisoned
+ * connection.
+ */
+int relate_conn_access_mode(relate_connection conn);
+
+/*
+ * Cancel handle (ADR-0906): ends the statement running on a connection from
+ * another thread. Each relate_conn_cancel_handle call (serialized with the
+ * connection's other calls, like any call on it) returns a fresh handle onto
+ * the same connection, which the caller frees with relate_cancel_handle_free
+ * (NULL is a no-op). relate_cancel_handle_cancel is safe from any thread,
+ * concurrently with a running statement, and takes no connection lock: the running statement ends at its next poll with
+ * an ordinary cancellation (the same error result a cancelled statement
+ * always carries, never a timeout), and the connection stays usable. A
+ * cancel while no statement is running is dropped, not remembered, so a
+ * late cancel never aborts the next statement; the caller learns the
+ * outcome from the statement's own result. A cancelled statement inside an
+ * explicit transaction fails it like any failed statement (roll it back).
+ * A handle may outlive relate_disconnect of its connection, where cancelling
+ * it does nothing. Freeing a handle twice, or using it after freeing it, is
+ * undefined behaviour.
+ */
+relate_status relate_conn_cancel_handle(relate_connection conn, relate_cancel_handle *out, char **error_json);
+void relate_cancel_handle_cancel(relate_cancel_handle handle);
+void relate_cancel_handle_free(relate_cancel_handle handle);
+
 relate_status relate_disconnect(relate_connection conn);
 
 /*
@@ -191,6 +347,26 @@ relate_status relate_disconnect(relate_connection conn);
  * on RELATE_ERROR, *out is NULL.
  */
 relate_status relate_query_params(relate_connection conn, const char *cypher, const relate_params params, relate_query_result *out, char **error_json);
+
+/*
+ * Classify a statement without executing it (ADR-0773): the plan-derived
+ * query type (relate_result_query_type), the structured plan tree
+ * (relate_result_plan_json) and the plan-time notifications
+ * (relate_result_notifications) of the statement AS SENT — the EXPLAIN
+ * run's result shape with no EXPLAIN keyword wrapped around the caller's
+ * text, so a syntax error echoes the caller's own statement with the
+ * caret at the caller's own column, byte-identical to what
+ * relate_query_params reports for it. params binds like
+ * relate_query_params's (NULL for none), so the plan is exactly the
+ * run's. Nothing executes under any preamble: classifying
+ * "PROFILE CREATE (n)" answers query type "w" and leaves the graph
+ * untouched.
+ *
+ * The result and error channels are relate_query_params's exactly: a
+ * statement failure rides the result (RELATE_OK with an error result);
+ * RELATE_ERROR is connection-level only, with *out NULL.
+ */
+relate_status relate_classify_params(relate_connection conn, const char *cypher, const relate_params params, relate_query_result *out, char **error_json);
 
 relate_status relate_conn_begin(relate_connection conn, char **error_json);
 relate_status relate_conn_rollback(relate_connection conn, char **error_json);
@@ -263,8 +439,27 @@ const char *relate_column_name(relate_query_result result, long long col);
 const char *relate_result_query_type(relate_query_result result);
 
 /*
- * The statement's resolved namespace (ADR-0117): exactly "neo4j", "system"
- * or "system_ontologies". This is the namespace the statement ran in -- the
+ * Whether the statement routes through the write engine (ADR-0937): 1 when
+ * it does (including constant-false dead writes and read-only LOAD CSV whose
+ * relate_result_query_type() is "r"), 0 otherwise, on an error result, or
+ * when result is NULL. Use this alongside relate_result_query_type() when
+ * enforcing read-only gates.
+ */
+uint8_t relate_result_is_write_routed(relate_query_result result);
+
+/*
+ * The statement's plan-cache stage (ADR-0503, ADR-0687, ADR-0700): exactly
+ * "hit-template", "hit-raw-fastpath", "replan", "miss" or "bypassed".
+ *
+ * The returned pointer is owned by the result and valid until
+ * relate_destroy_result(); it must NOT be freed (same convention as
+ * relate_column_name). NULL on an error result. NULL result -> NULL.
+ */
+const char *relate_result_plan_cache(relate_query_result result);
+
+/*
+ * The statement's resolved namespace (ADR-0117): exactly "neo4j" or
+ * "system". This is the namespace the statement ran in -- the
  * USE target when the statement carries a USE clause, otherwise the session
  * namespace; it never reflects a session-namespace change by itself.
  *
@@ -363,8 +558,10 @@ double relate_result_execute_ms(relate_query_result result);
  * like a node, an entity is NODE / RELATIONSHIP, a nested path is PATH, a
  * Cypher null is a handle of kind NULL (never a NULL handle). TIME and
  * DATETIME carry an offset (and DATETIME possibly a zone id); LOCAL_TIME
- * and LOCAL_DATETIME carry neither. Byte arrays cross as LIST of INT and
- * UUIDs as STRING. A client meeting an enumerator it does not know (a
+ * and LOCAL_DATETIME carry neither. A byte array is BYTES (ADR-0915;
+ * relate_value_bytes reads it); a UUID carries its own
+ * kind (ADR-0747) and relate_value_string serves its canonical
+ * hyphenated text. A client meeting an enumerator it does not know (a
  * later, additive ABI) treats it as a defined, reportable case.
  *
  * Out-of-kind access is a DEFINED REFUSAL, never undefined behaviour.
@@ -402,7 +599,9 @@ enum relate_value_kind {
     RELATE_V_DATETIME = 14,
     RELATE_V_LOCAL_DATETIME = 15,
     RELATE_V_DURATION = 16,
-    RELATE_V_VECTOR = 17
+    RELATE_V_VECTOR = 17,
+    RELATE_V_UUID = 18,
+    RELATE_V_BYTES = 19
 };
 
 /*
@@ -423,12 +622,20 @@ relate_status relate_value_is_nan(relate_value v, uint8_t *out);
 relate_status relate_value_is_inf(relate_value v, uint8_t *out);
 
 /*
- * STRING: the payload; RELATIONSHIP: the relationship type. NUL-terminated
+ * STRING: the payload; RELATIONSHIP: the relationship type; UUID: the
+ * canonical lowercase hyphenated text. NUL-terminated
  * UTF-8, result-owned. When len is non-NULL it receives the byte length
  * (excluding the terminator) — a string carrying an interior NUL crosses
  * whole.
  */
 const char *relate_value_string(relate_value v, size_t *len);
+
+/*
+ * BYTES (ADR-0915): *data receives a result-owned pointer to the payload
+ * (non-NULL, also for an empty array) and *len its length. Any other kind,
+ * a NULL handle or a NULL out-param is RELATE_ERROR with both untouched.
+ */
+relate_status relate_value_bytes(relate_value v, const uint8_t **data, size_t *len);
 
 /*
  * Entities (ADR-0502 §6). NODE / RELATIONSHIP: the element id, spelled
@@ -488,8 +695,9 @@ relate_value relate_value_map_get(relate_value v, const char *key);
  *   hour, minute, second, nanosecond (sub-second, 0-999999999):
  *     TIME, LOCAL_TIME, DATETIME, LOCAL_DATETIME
  *   offset_seconds (UTC offset): TIME, DATETIME
- *   zone: TIME, DATETIME — the IANA zone id ("Europe/Stockholm"), or ""
- *     when the value carries only an offset (always "" for TIME).
+ *   zone: TIME, DATETIME — the named-zone id ("Europe/Stockholm",
+ *     "UTC"), or "" when the value carries only an offset (always ""
+ *     for TIME).
  *     Result-owned.
  */
 relate_status relate_value_year(relate_value v, int64_t *out);
@@ -587,16 +795,21 @@ relate_status relate_params_put_float(relate_params p, const char *name, double 
  * zero-length buffer over as NULL (koffi does); NULL with bytes to read
  * refuses. */
 relate_status relate_params_put_string(relate_params p, const char *name, const char *v, size_t len, char **error_json);
+/* BYTES (ADR-0915): len bytes at v, any value (an interior zero crosses
+ * whole). A NULL v with no bytes binds the empty byte array; NULL with
+ * bytes to read refuses. */
+relate_status relate_params_put_bytes(relate_params p, const char *name, const uint8_t *v, size_t len, char **error_json);
 
 /*
  * Temporals from components.
  *   DATE, LOCAL_TIME, LOCAL_DATETIME: the wall clock only.
- *   TIME: the wall clock and offset_seconds. A non-NULL zone (an IANA
- *     region id, "America/New_York") supplies the offset instead, resolved
- *     at the current instant as Cypher's time({timezone: ...}) does; a
- *     TIME keeps no zone id (the walker's zone reads "").
+ *   TIME: the wall clock and offset_seconds. A non-NULL zone (a named
+ *     zone id, "America/New_York" or "UTC") supplies the offset instead,
+ *     resolved at the current instant as Cypher's time({timezone: ...})
+ *     does; a TIME keeps no zone id (the walker's zone reads "").
  *   DATETIME: the local wall clock and offset_seconds — or, with a
- *     non-NULL zone (an IANA region id, "Europe/Stockholm"), the zone,
+ *     non-NULL zone (a named zone id: an IANA region "Europe/Stockholm",
+ *     or a UTC/GMT-prefixed zone "UTC", "GMT+03:00"), the zone,
  *     which the value keeps (relate_value_zone reads it back). The
  *     offset is then resolved from the zone at that wall clock and
  *     offset_seconds is ignored: a DST overlap takes the earlier offset

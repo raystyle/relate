@@ -1,5 +1,5 @@
 use crate::LoadError;
-use relate_parser::{parse, Clause, Expr, ReturnItem};
+use relate_parser::{parse, Clause, Expr, ExprKind, ReturnItem};
 
 /// Reject a non-graph `RETURN` before any network call (ADR-0080).
 pub fn assert_graph_shape(query: &str) -> Result<(), LoadError> {
@@ -35,14 +35,14 @@ fn is_graph_return_item(item: &ReturnItem) -> bool {
 }
 
 fn is_graph_expr(expr: &Expr) -> bool {
-    match expr {
-        Expr::Variable(_) => true,
-        Expr::Paren(inner) => is_graph_expr(inner),
-        Expr::FunctionCall(fc) => matches!(
+    match &expr.kind {
+        ExprKind::Variable(_) => true,
+        ExprKind::Paren(inner) => is_graph_expr(inner),
+        ExprKind::FunctionCall(fc) => matches!(
             fc.name.with_str(str::to_ascii_lowercase).as_str(),
             "nodes" | "relationships" | "paths" | "shortestpath" | "allshortestpaths"
         ),
-        Expr::ShortestPath(_) => true,
+        ExprKind::ShortestPath(_) => true,
         _ => false,
     }
 }

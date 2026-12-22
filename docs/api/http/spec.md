@@ -82,7 +82,7 @@ serve(db, listener, config)?;           // blocking accept loop (diverges)
   `is_public` names those paths that skip the credential check. A query
   route stays authenticated even when `is_public` matches it.
 - Engine `Capacity` (the graph cap, the per-allocation 256 MiB expression
-  cap, ADR-0463, or the per-record 64 MiB WAL payload cap, ADR-0494) is
+  cap, ADR-0463, or the per-record WAL payload cap, 256 MiB by default, `RELATE_WAL_PAYLOAD_LIMIT`, ADR-0494, ADR-0650) is
   **507**. A `concurrent-logical-workspace-limit` refusal,
   and any retryable `ResourceLimit`, is **429**. A receipt adds
   `metrics.peakLogicalBytes` and `metrics.retryable`
@@ -193,10 +193,10 @@ from browser tooling on loopback. On a state-changing method:
   property this guard owns (ADR-0425). Every non-simple type passes to
   the statement route, which owns the media-type **vocabulary**: the
   accepted request types and their dialects are `application/json`
-  (plain parameters) and `application/vnd.neo4j.query.v1.2` (typed
-  envelopes); anything else — the unversioned
-  `application/vnd.neo4j.query`, which no real server accepts, included —
-  is a route-level **400** naming the two accepted spellings. The
+  (plain parameters), `application/vnd.neo4j.query` (the legacy v1.0 typed
+  alias), and its versioned family, including `.v1.0` and `.v1.2` (typed
+  envelopes). Other non-simple statement request types receive a
+  route-level **400** naming the accepted spellings. The
   content-type rule is **POST-specific** (ADR-0425, ADR-0455): a
   cross-origin form can only submit as `POST`, and the body-less `DELETE`
   rollback carries no body.
@@ -223,8 +223,9 @@ serve`, repeatable):
 
 - **Default** (no `--origin`): the loopback set (`http(s)://localhost`,
   `127.0.0.1`, `[::1]`, any port) **plus `https://browser.neo4j.io` and
-  `https://console.neo4j.io`**, so
-  the hosted Neo4j Browser works out of the box.
+  `https://console.neo4j.io`**, so the hosted pages' Origin is admitted. That
+  is the CORS/guard half only: those pages are https-only and `serve` has no
+  TLS, so they reach `serve` through a TLS-terminating proxy, not directly.
 - An explicit `--origin URL` list **replaces** the default — loopback
   origins are no longer implied.
 - `--origin *` allows every Origin. Risk: with `--auth none`, any website
@@ -251,7 +252,7 @@ CORS behavior:
   when that origin is allowlisted, and no such header otherwise (a 403 for
   a non-allowlisted origin stays unreadable by the browser).
 - `OPTIONS` on any route is a preflight: **204**, unauthenticated and
-  body-free, with `Access-Control-Allow-Methods: GET, POST, OPTIONS` and
+  body-free, with `Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS` and
   `Access-Control-Allow-Headers: Authorization, Content-Type, sentry-trace, baggage`, plus the
   ACAO echo when the origin is allowlisted.
 
@@ -293,10 +294,50 @@ Transactions are the engine's real explicit transactions (ADR-0028) —
 commit persists, rollback discards. There is no cross-server affinity
 (`tx_host` is omitted).
 `accessMode: "READ"` is honored on tx routes: write and schema
-statements are rejected (classified through `EXPLAIN`) and the
+statements are rejected (classified through `Connection::classify`
+(ADR-0773) on the
+statement as sent, its parameters bound, never executed by the guard — a
+`PROFILE`-prefixed
+write is rejected as the write it wraps) and the
 transaction stays open for the client to close; it is still ignored on
-the auto-commit route (a documented charter exclusion). A failing begin
+the auto-commit route (a documented charter exclusion). A syntax error
+quotes the statement as sent, with the caret at the caller's own column —
+the same text the CLI reports for it. A failing begin
 statement rolls the fresh transaction back instead of leaking it.
+
+### Statement timeout (ADR-0692)
+
+The budget bounds the whole statement, planning included: a statement still being parsed, bound or planned when the deadline passes (or a host cancel arrives) is stopped the same way and returns the same error, not only one that is executing (ADR-0979).
+
+Every statement runs under a wall-clock budget, enforced through the
+engine's `CancelToken` (ADR-0111): the request's `maxExecutionTime`
+(seconds), else the server default `--query-timeout-secs N`
+(`RELATE_QUERY_TIMEOUT_SECS`, default `30`, `0` disables the default),
+under the optional ceiling `--query-timeout-max-secs N`
+(`RELATE_QUERY_TIMEOUT_MAX_SECS`, default none). The clock covers the whole
+statement, up to the last row handed to the socket, so a client that reads a
+streamed answer too slowly loses the statement at its budget — the socket
+write timeout bounds each stalled write, the statement budget bounds the
+transfer. A statement past its budget is cancelled and its snapshot pin is
+released.
+
+- Before the first row the reply is the error envelope with status **408**
+  and the message `query timed out after <N>s` (`<N>ms` when not a whole
+  second).
+- After the chunked head has gone out the `200` stands; the timeout is the
+  in-band `errors` member of the body ([Response framing](#response-framing-adr-0386)),
+  and the body then ends.
+- In an explicit transaction each statement has its own clock; the
+  transaction stays open for the client to roll back.
+- Inside `CALL { … } IN TRANSACTIONS` the budget covers all batches: the
+  in-flight batch is rolled back, batches that already committed stay
+  committed, and `ON ERROR CONTINUE` does not absorb the timeout.
+
+```sh
+curl -s -u neo4j:pw -H 'Content-Type: application/json' \
+  -d '{"statement":"UNWIND range(1,2000000000) AS x RETURN count(x)","maxExecutionTime":0.5}' \
+  http://127.0.0.1:7474/db/neo4j/query/v2    # 408, query timed out after 500ms
+```
 
 ### Idle expiry and the registry cap (ADR-0435)
 
@@ -374,8 +415,8 @@ the cap) until the next such operation or shutdown.
 
 ## Namespaces and expected client noise
 
-`{databaseName}` selects one of the fixed namespaces `neo4j`, `system`,
-`system_ontologies` (ADR-0116). An unknown name fails with **404** and code
+`{databaseName}` selects one of the fixed namespaces `neo4j` or `system`
+(ADR-0116, ADR-0830). An unknown name fails with **404** and code
 `42N00` in the error envelope.
 
 Expected client noise: Neo4j Browser probes `https://<host>:<port>/` before
@@ -389,15 +430,17 @@ a server error. No server-side flag silences it.
 {
   "statement": "MATCH (c:City {name: $name}) RETURN c",
   "parameters": {"name": "Oslo"},
-  "includeCounters": false
+  "includeCounters": false,
+  "maxExecutionTime": 10
 }
 ```
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `statement` | string | required | One Cypher statement |
-| `parameters` | object | none | `$name` bindings. The request's **Content-Type selects the parameter dialect** (ADR-0425): under `application/vnd.neo4j.query.v1.2` values may be plain JSON **or** the typed form `{"$type": …, "_value": …}` the official clients send (decoded per ADR-0236's encoding, recursively; an object is typed only when its keys are exactly `$type` and `_value` — a user map with a `$type` key among others stays a map); under plain `application/json` values are plain JSON — an envelope-shaped object stays a user **map**, byte-for-byte what a real server delivers. Temporal payloads decode to their ISO strings (build typed values in Cypher, e.g. `date($p)`), a Point to its `{coordinates, crs}` map, a Vector to its number list; graph entities and unknown `$type`s are a 400. Any other request Content-Type — the unversioned `application/vnd.neo4j.query` included, which no real server accepts — is a **400** naming the two accepted spellings |
+| `parameters` | object | none | `$name` bindings. The request's **Content-Type selects the parameter dialect** (ADR-0425): under `application/vnd.neo4j.query` (the legacy v1.0 alias) or its versioned family, including `.v1.0` and `.v1.2`, values may be plain JSON **or** the typed form `{"$type": …, "_value": …}` the official clients send (decoded by the one typed-value decoder shared with `relate pull`, ADR-0743; an object is typed only when its keys are exactly `$type` and `_value` — a user map with a `$type` key among others stays a map); under plain `application/json` values are plain JSON — an envelope-shaped object stays a user **map**, byte-for-byte what a real server delivers. A typed value binds the engine value its tag names, so a parameter keeps its Cypher type: a temporal payload (its ISO-8601 string) binds `DATE`/`TIME`/`LOCAL TIME`/`LOCAL DATETIME`/`ZONED DATETIME`/`DURATION`, a Point's EWKT string an engine point, a UUID its canonical hyphenated string a `UUID`, a `Base64` payload (standard padded base64) a byte array (ADR-0915), and a Vector its `coordinatesType`-declared kind (integer kinds keep integers); a non-finite Float is exactly `Infinity`/`-Infinity`/`NaN`. Numeric payloads are strings, a Point is the EWKT string (not the legacy `{coordinates, crs}` object), and a Vector requires its `coordinatesType` — any other payload shape, graph entities, `Unsupported` and unknown `$type`s are a **400** naming the parameter and tag. Other non-simple request Content-Types receive a **400** naming the accepted spellings; browser-simple or missing types are rejected by the guard described above |
 | `includeCounters` | boolean | `false` | Force the `counters` object onto the response |
+| `maxExecutionTime` | number (seconds) | server default (30 s) | The statement's time budget (ADR-0692; the Query API v2 field of the same name). It replaces the server default — shorter or longer — and `0` asks for no bound; the operator's `--query-timeout-max-secs` ceiling, when set, bounds every value. A negative, non-finite or non-numeric value is a **400**. A statement past its budget is cancelled and answers **408** (see [Statement timeout](#statement-timeout-adr-0692)). Also accepted on the transaction routes: on a begin it is the budget of each statement of the transaction (each with its own clock), on a later statement that statement's own |
 
 A malformed body (not JSON, or missing `statement`) is **400** with code
 `42N06`; parameters that do not decode — an unknown `$type` under the
@@ -538,14 +581,39 @@ carry `framing::BodyEncoding` (`identity` or `gzip`).
   the tx routes. The order is
   the same for the one-shot and the chunked path, so a below-threshold reply
   carries exactly the bytes a streamed one does. The serializer feeds the
-  rows to the writer one at a time and never rebuilds the rows array; what
+  rows to the writer one at a time, encoding each from the engine's own value
+  and never building a JSON tree of the rows (ADR-0675); what
   the pre-ADR-0386 writer did with `serde_json::to_vec` — a body-sized
   serialized copy on top of the reply — is gone above the threshold, where
-  the body goes straight into the frame writer. The rows, the envelope's
-  parts and the whole-object replies are still materialized before the reply
-  seam (ADR-0386 §6). Every other in-seam body (error envelopes, a
+  the body goes straight into the frame writer. The whole-object
+  replies are still materialized before the reply seam (ADR-0386 §6); an
+  auto-commit statement's rows are not, as the next item states. Every other in-seam body (error envelopes, a
   statement-less transaction answer) is serialized as one JSON object,
   chunked when it clears the threshold.
+- **An auto-commit statement streams as the engine produces its rows**
+  (ADR-0682). `POST /db/{databaseName}/query/v2` runs the statement while it
+  writes the reply: the engine hands its result batches (at most 1024 rows
+  each) to the writer, which holds the rows until their encoding reaches
+  `STREAM_THRESHOLD_BYTES`, then sends the chunked head and the opening of
+  the envelope and encodes every later batch straight into the frame
+  writer — the server holds one batch at a time, so peak memory does not grow
+  with the row count. A statement whose whole answer stays below the
+  threshold is collected and answered one-shot, exactly as before. The tx
+  routes' statements are collected, not streamed.
+  - **An error after the chunked head is in-band.** The `200` and the head
+    are already sent, so the failure is written as the envelope's `errors`
+    member after the rows, and the body ends there (with its last chunk, no
+    `bookmarks`/`counters` tail):
+    `{"data":{"fields":[...],"values":[...]},"errors":[{"code":"...","message":"..."}]}`.
+    A client that reads `data.values` must check for `errors` before treating
+    the rows as the complete answer. An error before the head — a failure
+    ahead of the first byte of an answer that never reached the threshold —
+    is the ordinary error reply with its own status.
+  - **A peer that stops reading ends the statement.** The socket write
+    timeout (`HttpConfig::write_timeout`, default 30 s like the read timeout)
+    fails a stalled write, the writer answers the engine "stop", and the
+    statement is cancelled and its connection dropped, rather than the engine
+    producing rows for a client that is not reading.
 - **The `GET /` discovery document is excluded from the seam**: it is
   one-shot identity — never gzipped and never chunked, whatever its
   serialized size — and carries no `Vary` (ADR-0385 §2, ADR-0386 §7). Its
@@ -578,7 +646,7 @@ de-chunk the frames first, and inflate when gzip was negotiated.
 {
   "data": {
     "fields": ["c"],
-    "values": [[{"elementId": "0", "labels": ["City"], "properties": {"name": "Oslo"}}]]
+    "values": [[{"elementId": "4:rl-id:n0", "labels": ["City"], "properties": {"name": "Oslo"}}]]
   },
   "counters": {"nodes_created": 0, "nodes_deleted": 0, "relationships_created": 0,
                "relationships_deleted": 0, "properties_set": 0, "labels_added": 0,
@@ -602,26 +670,37 @@ de-chunk the frames first, and inflate when gzip was negotiated.
   (`Node`: `{"elementId", "labels", "properties"}`; `Relationship`:
   `{"elementId", "startNodeElementId", "endNodeElementId", "type",
   "properties"}`; `Path`: a JSON array alternating node/relationship;
-  temporals are ISO-8601 strings; points are `{"type": "Point",
-  "coordinates", "crs"}`). Under the negotiated typed form
+  temporals are ISO-8601 strings; points are their EWKT string
+  (`"SRID=7203;POINT (1.0 2.0)"`); non-finite floats are the strings
+  `"Infinity"`, `"-Infinity"` and `"NaN"`). An entity's element id is the
+  ADR-0554 form `elementId()` returns (`4:rl-id:n5`, `5:rl-id:r9`), so a
+  client can send it back as `$id`. Under the negotiated typed form
   (`application/vnd.neo4j.query`) every value is
   `{"$type": <Cypher type>, "_value": …}` with the Neo4j field names
   (`_element_id`, `_labels`, `_properties`, …), integers/floats as strings
   inside `_value`, and graph entities under their `_value`. Geometry (a
   Relate extension the Neo4j codecs do not know) is
-  `{"$type": "Unsupported", "_value": "…"}` when typed.
-- Byte arrays (ADR-0327) — the engine's statement-scoped byte array enters
-  only through Bolt or a Rust `Value::Bytes` parameter, never through this
-  surface's JSON parameters. A result value holding one is a list of
-  integers 0–255 (a `List` of `Integer` when typed); byte arrays cannot be
-  stored as properties.
+  `{"$type": "Unsupported", "_value": "…"}` when typed. A UUID — a `uuid()`
+  result or a stored UUID property — is `{"$type": "UUID", "_value": "<the
+  canonical lowercase hyphenated text>"}` when typed and the bare text
+  under `application/json` (ADR-0747); the typed request's `UUID`
+  parameter tag binds a UUID (ADR-0743), so a parameter echoes under the
+  same tag it arrived under.
+- Byte arrays (ADR-0915) — a stored or returned byte array is standard
+  padded base64: a bare JSON string on the plain form, `{"$type": "Base64",
+  "_value": "AP8="}` on the typed form, and its column stamps `BINARY`. The
+  engine's byte array still enters only through Bolt or a Rust
+  `Value::Bytes` parameter: this surface's JSON parameters have no byte
+  array form. It stores as a node or relationship property; a list holding
+  one is the typed `TypeError`.
 - `counters` — the 11 snake_case mutation counters (zeros included); present
   when `includeCounters` was true **or** the statement updated the graph.
 - `bookmarks` — always the empty array; there is no bookmark manager.
 - `notifications` — the query notifications of an `EXPLAIN`/`PROFILE`
   statement (ADR-0363), absent entirely when the list is empty (a plain run
   carries none). Each entry is the Neo4j-shaped record with keys `code`,
-  `description`, `severity`, `title`, `category`, built through the engine's
+  `title`, `description`, `severity`, `category` (the emission order,
+  ADR-0634), built through the engine's
   one Neo4j serializer (`relate_model::wire::notification_to_neo4j_json`).
   Neo4j's key order also has a `position` slot: no position value exists, so
   the slot is **omitted**, never emitted as null. `description` is the
@@ -634,9 +713,9 @@ de-chunk the frames first, and inflate when gzip was negotiated.
   ```json
   {
     "code": "Neo.ClientNotification.Statement.CartesianProduct",
+    "title": "Cartesian product",
     "description": "the MATCH patterns share no join anchor (remedy: Give the patterns a join anchor: …)",
     "severity": "INFORMATION",
-    "title": "Cartesian product",
     "category": "PERFORMANCE"
   }
   ```
@@ -644,7 +723,7 @@ de-chunk the frames first, and inflate when gzip was negotiated.
   ADR-0357)
   when the statement was `EXPLAIN` / `PROFILE`, in the Neo4j Query API v2
   node shape (LABS-376, verified against Neo4j 5.26's own response): the
-  node's metrics ride as FIELDS — `dbHits`, `records`, `time` (ms),
+  node's metrics ride as FIELDS — `dbHits`, `records` (omitted when the engine did not count the operator's rows, ADR-0866), `time` (ms),
   `hasPageCacheStats` (always `false`; the engine is in-memory),
   `pageCacheHits` / `pageCacheMisses` (always 0) and `pageCacheHitRatio`
   (0.0) — the args map is named **`arguments`** (never the Bolt wire's
@@ -656,27 +735,58 @@ de-chunk the frames first, and inflate when gzip was negotiated.
   pair, `NodeIndexSeekByRange` for a comparison window, the `Details`
   string reading `RANGE INDEX <var>:<Label>(<prop>) WHERE <prop> <op>
   <bound>` and `EstimatedRows` carrying the seek's own count — the same
-  names and details every plan surface renders.
+  names and details every plan surface renders. A POINT-indexed
+  `point.distance`/`point.withinBBox` window is a `NodeIndexSeekByRange` too,
+  its `Details` reading `POINT INDEX <var>:<Label>(<prop>) WHERE <predicate>`
+  (ADR-0838). A `STARTS WITH` on a range- or TEXT-indexed property narrates `NodeIndexSeekByRange` too (details `RANGE INDEX` or `TEXT INDEX <var>:<Label>(<prop>) WHERE <predicate>`; a TEXT-only pair serves the prefix from its trigrams); a `CONTAINS` or `ENDS WITH` on a TEXT-indexed property narrates `NodeIndexContainsScan` or `NodeIndexEndsWithScan` (details `TEXT INDEX <var>:<Label>(<prop>) WHERE <predicate>`), each with the index's candidate count as the estimate and the scan's strategy and batch facts kept (ADR-0902).
+  A seek-started `MATCH` with at least one relationship also nests display-only
+  children — the seek step and one `Expand` per hop: a fused virtual child (ADR-0622) is an ordinary child node whose `arguments` carry `FusedInto` (the parent operator's `Id`; the key's presence is what marks the node fused) and, only on the seek step of a PROFILE tree, the pair `SeekTimeNs` + `NodeReads`. It never carries `Rows`/`TimeNs`/`DbHits`/`MemoryBytes`/`ExpressionBuiltBytes`: those stay the parent clause's totals. A hop `Expand` child carries no metrics (no per-hop counter exists).
   `arguments` carries the engine's own args map as-is — the richer internal
   form: `Id` (the pre-order operator number), `Details` (the one-line
   details string), `EstimatedRows` (an integer on children; on the root the
-  Neo4j-facing float the decoration writes, ADR-0357), the PROFILE metric
+  Neo4j-facing float the decoration writes, ADR-0357), `EstimateProvenance`
+  (`measured`, `sampled`, `statistic` or `defaulted`: the planner ladder level behind the
+  estimate, present exactly when `EstimatedRows` is, ADR-0708), the PROFILE metric
   entries (`Rows`, `TimeNs`, `DbHits`, `MemoryBytes`, `ExpressionBuiltBytes` —
-  Neo4j's own
-  `arguments` keeps its `Rows`/`DbHits` there too), the ADR-0538
+  plus `PeakWorkingSetBytes` when nonzero and `StatementPeakWorkingSetBytes` on
+  the root when nonzero, ADR-0871; Neo4j's own
+  `arguments` keeps its `Rows`/`DbHits` there too), the expression-memo
+  entries when a memo was probed on the operator (ADR-0654, presence-only:
+  `MemoProbes`, `MemoHits`, `MemoInserts`, `MemoRefused`, `MemoBytes` — never
+  part of `MemoryBytes` — and `MemoDisabledCount`, with the root's
+  `MemoKinds` list of `node-label`/`datetime`), the ADR-0538
   traversal-rung entries on a `MATCH` operator (`PatternEngine`, the
   store's `RELATE_PATTERN_ENGINE` mode; and on a PROFILE tree the served
   clause's `KernelRung` — `chain` with `KernelHops`, `hub-star`,
-  `frontier-nfa`, or `walker`), and on the root the
+  `frontier-nfa`, `shortest-route`, or `walker`), the ADR-0424 vector-scan entries on an
+  operator that ran a vector similarity scan (`VectorScanValue`,
+  `VectorScanCompanion` and `VectorScanFilterFirst` together: the scans the
+  exact `Value` sweep and the binary companion each served, and the sweeps
+  the filter-first pre-filter engaged, ADR-0894 — the companion's ids are approximate and its
+  scores exact, recall set by the expansion factor, ADR-0801; the packed
+  matrix was deleted, ADR-0786), the ADR-0897 entries (the twelve `FulltextScan*` keys together on an operator that ran a fulltext scan:
+  `FulltextScanPostingsRead`, `FulltextScanDocsScored`, `FulltextScanCorpusWarm`,
+  `FulltextScanCorpusBuilt` (derived: the sum of the three build outcomes),
+  `FulltextScanCorpusCold`, `FulltextScanCorpusRebuilt`,
+  `FulltextScanCorpusStatementBuilt`, `FulltextScanCorpusDelta` (an exact-term
+  hit ranked from the stale cached corpus plus the edited documents, no build;
+  ADR-0973), `FulltextScanCorpusDocuments` and the
+  nanosecond build phases `FulltextScanBuildEnumerateNs`,
+  `FulltextScanBuildReadTokenizeNs`, `FulltextScanBuildAssembleNs`, ADR-0930;
+  on a `COMBINE` operator `CombineFusedEntries`, `CombineFusedBytes` and a
+  `CombineSources` list of per-source maps — `Source`, `Kind`, `Index`,
+  `Candidates` and the `VectorScan*` or `FulltextScan*` keys of the source's
+  kind), and on the root the
   Neo4j-facing args (`version`, `planner*`, `runtime*`, `Memory`,
   `GlobalMemory`, `string-representation`). The metric fields above are
   projected from the same values, so both carry the metric (Neo4j's own
   response does exactly this). Each node also carries `identifiers` (list
   of strings, possibly empty), `children` (a list of child nodes; a
   childless node carries the empty list, matching Neo4j 5.26's own
-  response), and `warnings` (the warning maps — `{"name": …}` plus the
+  response), and `warnings` (the warning maps — `{"name": …, "severity": …}` plus the
   `index` payload when the warning has one — on warned nodes, absent
-  otherwise). The node is read from the engine's
+  otherwise; `severity` is the matching notification's severity,
+  ADR-0916). The node is read from the engine's
   own wire form (`PlanNode::to_value`) through the canonical typed accessor
   (`wire::plan_node_wire`) and encoded through the same `v2_value_json`
   the row values use; the root's Neo4j-facing args (ADR-0357) come from
@@ -716,7 +826,7 @@ always-on `parse_ms` / `plan_ms` / `execute_ms` split (ADR-0491) and the
 fine sub-split `lex_parse_ms` / `rewrite_ms` / `lower_ms` /
 `result_generation_ms`, all in milliseconds — plus a `planCache` string,
 the plan-cache outcome (`miss` / `hit-raw-fastpath` / `hit-template` /
-`replan-generation-mismatch` / `bypassed`), which explains a hit's
+`replan` / `bypassed`, the vocabulary of ADR-0687), which explains a hit's
 near-zero parse window. These are Relate extension keys the reference
 server does not send: they sit after `bookmarks` (the Neo4j members keep
 their exact reference order), official drivers ignore unknown members, and
@@ -731,6 +841,14 @@ timing block.
 {"errors": [{"code": "42N00", "message": "semantic error: DatabaseNotFound: Graph not found: movies"}]}
 ```
 
+An error the engine raised at a source position (ADR-0824) ends its `message`
+with the Neo4j suffix `(line L, column C (offset: O))` and carries the same
+numbers as a structured member, absent otherwise:
+
+```json
+{"errors": [{"code": "22G03", "message": "type error: … (line 1, column 8 (offset: 7))", "position": {"line": 1, "column": 8, "offset": 7}}]}
+```
+
 HTTP status and `code` by failure:
 
 | Status | Code | Failure |
@@ -738,6 +856,7 @@ HTTP status and `code` by failure:
 | 401 | `42NFF` | missing or wrong credential |
 | 404 | `42N00` | unknown `{databaseName}`, or any unknown route |
 | 404 | `42N90` | managed transaction the operation's lease found idle past the deadline (ADR-0435) |
+| 408 | `42000` | the statement ran past its time budget (`maxExecutionTime` or `--query-timeout-secs`, ADR-0692) |
 | 429 | `42N91` | begin refused: the open-transaction cap (`--max-open-transactions`) is reached (ADR-0435) |
 | 405 | `42000` | wrong method on the route |
 | 400 | `42N06` | malformed request body / Cypher syntax error |
@@ -745,10 +864,21 @@ HTTP status and `code` by failure:
 | 400 | `42N02` | a statement references a parameter missing from `parameters` |
 | 400 | `22G03` | type error |
 | 400 | `51N27` | unsupported database-administration command (ADR-0116) |
-| 400 | `42N18` | write against the read-only `system_ontologies` namespace |
+| 400 | `42N18` | write against a read-only store |
+| 400 | `22N20` / `22N21` / `22N23` / `22N24` / `22G03` | a `point()` map rejection at its own site: dimension mismatch, unknown srid or crs, latitude out of range, non-finite coordinate, wrong-typed argument (code `Neo.ClientError.Statement.ArgumentError`, ADR-0559) |
 | 400 | `42000` | any other caller-facing engine error |
+| 507 | `42000` | engine `Capacity`: the graph cap, the 256 MiB expression cap, or the per-commit WAL payload cap (256 MiB by default, `RELATE_WAL_PAYLOAD_LIMIT`, ADR-0494, ADR-0650) — the message names the cap and, for the commit cap, the batching remedy (`CALL { … } IN TRANSACTIONS OF n ROWS` or client-side batches); never the generic 500. Inside a transaction the commit cap is refused on the statement that takes the transaction's redo over it (ADR-0604), so the reply carries the refusal, not the later commit |
 | 500 | `50N42` | engine-internal error; the message is genericized per the ADR-0260 trust-boundary rule (OPLANE_REQ-00340359) |
 | 500 | `42000` | IO, storage and locked failures — the server's own failure, previously mis-filed as a 400; the message is genericized the same way |
+
+## Query input limits (ADR-0257)
+
+The `statement` of every request on the auto-commit and transaction routes is subject to two hard input limits, enforced in the engine's parser before planning or execution (the request-body cap is separate and larger by default):
+
+- **Query text size: 4 MiB (4 194 304 bytes).** The cap counts the UTF-8 bytes of one statement's text and is checked before lexing: a text of exactly 4 194 304 bytes is accepted, 4 194 305 bytes is refused.
+- **Nesting depth: 500.** Parser nesting (parenthesized expressions, list and map literals, `NOT` and unary-minus chains, function arguments, `CASE`, subqueries and similar) is capped at 500 levels; the front-end lowering boundary enforces the same cap again. The enclosing clause occupies levels of the 500, so the deepest nesting that is accepted depends on the construct and on the clauses around it (between 497 and 501 of the construct itself, for example 499 nested parentheses in `RETURN`), and one level more is refused.
+
+A refused statement is answered **400** with code `42N06` (the *malformed request body / Cypher syntax error* row of the table above) and a message that names the exceeded limit. In a managed transaction the transaction stays open for the client to close.
 
 ## Lifecycle
 

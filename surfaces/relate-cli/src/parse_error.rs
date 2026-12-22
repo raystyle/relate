@@ -129,13 +129,14 @@ pub(crate) fn flag_value<'a>(
 /// `serve` composes the same policy through its own `value_flag` arm
 /// (flag_value + set_once) rather than this helper, so it is not a
 /// consumer here. Gated with the grammars that call it: a bundle that
-/// compiles none of `pull`, `push`, `info` or `extensions` never parses
+/// compiles none of `pull`, `push`, `info`, `import` or `extensions` never parses
 /// a store flag.
 #[cfg(any(
     feature = "pull",
     feature = "push",
     feature = "info",
-    feature = "extensions"
+    feature = "extensions",
+    feature = "import"
 ))]
 pub(crate) fn database_flag<'a>(
     args: &mut impl Iterator<Item = &'a String>,
@@ -149,6 +150,67 @@ pub(crate) fn database_flag<'a>(
 /// naming. Ungated: the shared conflict half reads it in serve-off builds
 /// too.
 pub(crate) const ACCESS_FLAG: &str = "--read-only";
+
+/// The store flag's canonical spelling — the name every message that
+/// names the store slot prints for both spellings (`-d` and
+/// `--database`, ADR-0200): the pre-verb riders' conflict messages. The
+/// value grammar itself is [`database_flag`]'s.
+pub(crate) const STORE_FLAG: &str = "--database";
+
+/// The snapshot-format flag's spelling — the vocabulary fact behind the
+/// pre-verb rider's conflict message (REL8-1207). The statement session
+/// and `--load` consume the pre-verb flag; every lifecycle verb that
+/// refuses riders names it from here, and a verb with its own spelling
+/// after the verb (`serve --snapshot-format`, `clone
+/// --to-snapshot-format`) homes it as an example on its row.
+pub(crate) const FORMAT_FLAG: &str = "--snapshot-format";
+
+/// `clone`'s own spelling of the codec flag — the destination side, since
+/// the verb's source codec is never chosen (ADR-0163). The second half of
+/// the snapshot-format vocabulary: the rider table homes a pre-verb
+/// [`FORMAT_FLAG`] on `clone` through it.
+pub(crate) const DEST_FORMAT_FLAG: &str = "--to-snapshot-format";
+
+/// The riders a command line can carry before a lifecycle verb (ADR-0306
+/// §6, REL8-2959, REL8-1207) — one typed vocabulary behind the sightings,
+/// the descriptor rows' homes, the conflict walk and the row-table test,
+/// so a new rider is one variant here and its row data, never a parallel
+/// bool, `Option` and branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rider {
+    /// The access flag ([`ACCESS_FLAG`]).
+    Access,
+    /// The store flag (`-d`/`--database`, [`STORE_FLAG`]).
+    Store,
+    /// The snapshot-format flag ([`FORMAT_FLAG`]).
+    Format,
+    /// A query (`-c` or a positional statement).
+    Query,
+}
+
+impl Rider {
+    /// The conflict walk's order: the access fence first (never swallowed
+    /// by another rider's redirect), then the store flag, the snapshot
+    /// format, and the query.
+    pub(crate) const WALK: [Rider; 4] = [Rider::Access, Rider::Store, Rider::Format, Rider::Query];
+
+    /// The spellings a verb's own grammar takes this rider under after
+    /// the verb — what a row's flag list is checked against to home it;
+    /// empty for the query, which no grammar takes after a verb.
+    #[cfg(test)]
+    pub(crate) fn post_verb_flags(self) -> &'static [&'static str] {
+        match self {
+            Rider::Access => &[ACCESS_FLAG],
+            Rider::Store => &["-d", STORE_FLAG],
+            Rider::Format => &[FORMAT_FLAG, DEST_FORMAT_FLAG],
+            Rider::Query => &[],
+        }
+    }
+}
+
+/// The `--preview` value's description (ADR-0719) — the one spelling the
+/// query session's and `serve`'s missing-value messages both name.
+pub(crate) const PREVIEW_HINT: &str = "a comma-separated list of preview feature names";
 
 /// The freshness value of the one access flag (ADR-0480): `--read-only`
 /// opens a frozen snapshot (ADR-0136, the default), `--read-only=live`
@@ -280,39 +342,67 @@ pub(crate) fn resolve_access(slot: Option<relate::OpenMode>) -> relate::OpenMode
     slot.unwrap_or(relate::OpenMode::Writable)
 }
 
-/// The once-only policy for a repeated value flag, stated once (the
-/// LABS-465 finding: the guard was hand-rolled per flag and per command).
-/// Value flags park their value in the slot; the valueless spelling is
-/// [`flag_once`]. `command` prefixes the usage error (`push --to may be
-/// given only once`). Ungated: the access flag's slot parks through it
-/// (`set_access_once`) in every build, which keeps it live in singleton
-/// bundles; the command grammars that call it directly are `push`, `info`,
-/// `extensions`, and `serve` (every serve value flag parks through it
-/// since LABS-638) — the `extension` grammars (`install`'s
-/// `--url`/`--from`/`--version`, `init`'s `--lang`) parse in every build
-/// that carries the command (ADR-0137), not only in the one that carries
-/// the capability, and `extension-install` reaches them through its own
-/// `extensions` dependency (the arms list only the entry features).
+/// The once-only policy's single guard, consulted by both helpers below
+/// (the LABS-465 finding: the guard was hand-rolled per flag and per
+/// command). A flag sighted when it was already taken is a usage error
+/// naming the `command` and the `flag` (`push --to may be given only
+/// once`) — the policy's one spelling of its prose, so [`set_once`] and
+/// [`flag_once`] cannot drift apart.
+fn once(command: &str, flag: &str, taken: bool) -> Result<(), ParseError> {
+    if taken {
+        return Err(repeat_error(command, flag));
+    }
+    Ok(())
+}
+
+/// The once-only policy's one prose (LABS-465): the usage error for a
+/// flag that was already taken — [`once`], [`set_once`] and [`flag_once`]
+/// all word it through here, and a grammar that parks a **typed** value
+/// (the install grammar's source flags) consults it directly, so the
+/// policy's spelling has one home.
+pub(crate) fn repeat_error(command: &str, flag: &str) -> ParseError {
+    format!("{command} {flag} may be given only once").into()
+}
+
+/// The once-only policy for a repeated **value** flag: park `value` in
+/// `slot`, or refuse through [`once`] when the slot already holds one.
+/// `command` and `flag` name the offender in the usage error. The `T` is
+/// the flag's value type — one generic helper serves every value flag
+/// (`String`, an enum, a parsed size), inferred at each call site.
+///
+/// Ungated: the access flag's slot parks through it (`set_access_once`) in
+/// every build, which keeps it live in singleton bundles. The command
+/// grammars that call it directly are `push`, `info`, `extensions`, and
+/// `serve` (every serve value flag parks through it since LABS-638) — the
+/// `extension` grammars (`install`'s `--url`/`--from`/`--version`,
+/// `init`'s `--lang`) parse in every build that carries the command
+/// (ADR-0137), not only in the one that carries the capability, and
+/// `extension-install` reaches them through its own `extensions`
+/// dependency (the arms list only the entry features).
 pub(crate) fn set_once<T>(
     command: &str,
     slot: &mut Option<T>,
     flag: &str,
     value: T,
 ) -> Result<(), ParseError> {
-    if slot.is_some() {
-        return Err(format!("{command} {flag} may be given only once").into());
-    }
+    once(command, flag, slot.is_some())?;
     *slot = Some(value);
     Ok(())
 }
 
-/// The valueless spelling of [`set_once`]'s policy: a repeated boolean
-/// flag is a once-only usage error naming it.
-#[cfg(any(feature = "push", feature = "info", feature = "extensions"))]
+/// The once-only policy for a repeated **valueless** flag (a boolean
+/// rider): refuse through [`once`] when `seen` is already set, else set
+/// it. Gated with the grammars that call it — `push`, `info`,
+/// `import`, `extensions`; a bundle that carries none of them never parses a
+/// valueless flag.
+#[cfg(any(
+    feature = "push",
+    feature = "info",
+    feature = "extensions",
+    feature = "import"
+))]
 pub(crate) fn flag_once(command: &str, flag: &str, seen: &mut bool) -> Result<(), ParseError> {
-    if *seen {
-        return Err(format!("{command} {flag} may be given only once").into());
-    }
+    once(command, flag, *seen)?;
     *seen = true;
     Ok(())
 }

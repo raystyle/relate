@@ -3,6 +3,8 @@
 //! instead of keeping local copies, so what front validation accepts and
 //! what `SHOW FUNCTIONS` advertises is exactly what the binder accepts.
 
+#![forbid(unsafe_code)]
+
 fn planned(src: &str) -> Result<relate_planner::LogicalPlan, relate_core::Error> {
     let query = relate_front::parse_and_lower(src)?;
     relate_planner::plan(query, &mut |_| false)
@@ -51,7 +53,8 @@ fn planner_accepts_every_advertised_nullary_function() {
     // Systemic drift guard: every advertised function name (the `SHOW
     // FUNCTIONS` source) must bind when called in a plausible shape. Names
     // that need arguments are called with a single literal; the point is the
-    // known-function check, not arity.
+    // known-function check, not arity. (The advertised grammar-form rows
+    // live in their own table, `SYNTAX_FORM_FUNCTIONS`: not callable.)
     for name in relate_front::KNOWN_FUNCTIONS {
         for call in [format!("RETURN {name}()"), format!("RETURN {name}(1)")] {
             let query = match relate_front::parse_and_lower(&call) {

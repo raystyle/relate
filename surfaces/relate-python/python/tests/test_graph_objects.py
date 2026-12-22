@@ -142,6 +142,22 @@ def test_point_param_roundtrip(db):
     assert abs(back.y - 40.75) < 1e-9
 
 
+def test_point_hash_agrees_with_eq():
+    a = relate.Point(7203, 0.0, 1.0)
+    b = relate.Point(7203, -0.0, 1.0)
+    assert a == b and hash(a) == hash(b)
+    assert len({a, b, relate.Point(7203, 0.0, 1.0, 2.0)}) == 2
+    assert {relate.Point(4326, 1.0, 2.0): "k"}[relate.Point(4326, 1.0, 2.0)] == "k"
+
+
+def test_relationship_supports_contains(db):
+    rel = db.execute(
+        "CREATE (:A)-[r:R {w: 1}]->(:B) RETURN r"
+    ).fetchone()["r"]
+    assert "w" in rel and "missing" not in rel
+    assert rel["w"] == 1
+
+
 def test_point_3d(db):
     p = db.execute("RETURN point({x: 1.0, y: 2.0, z: 3.0}) AS p").fetchone()["p"]
     assert p.z == 3.0

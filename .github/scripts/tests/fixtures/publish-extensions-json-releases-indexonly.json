@@ -1,0 +1,17 @@
+[
+  {
+    "tagName": "relate-extensions-idxonly-0.1.0",
+    "publishedAt": "2026-10-20T09:30:00Z",
+    "isDraft": false,
+    "isPrerelease": false,
+    "body": "",
+    "assets": [
+      {
+        "name": "extensions.json"
+      },
+      {
+        "name": "extensions.json.sig"
+      }
+    ]
+  }
+]

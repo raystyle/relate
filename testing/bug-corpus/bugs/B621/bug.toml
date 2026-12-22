@@ -1,0 +1,12 @@
+id = "B621"
+prs = [2203]
+fix_sha = "c23cfec0d3ed90abe7120b5e6e62293c44b6e049"
+class = "RESOURCE-BOUND"
+components = ["relate-storage"]
+kind = "switch"
+base_sha = "ddaa520f288d26e4fe572915eb19dcd09c34c678"
+port_tier = 1
+witness = ["relate-storage::follow_walk_delivers_a_long_backlog_in_bounded_batches"]
+fix_tests = ["follow_walk_delivers_a_long_backlog_in_bounded_batches"]
+predicate_kind = "reach-only"
+status = "verified"

@@ -1,0 +1,219 @@
+//! The order a clause's candidate stream already arrives in, so a full
+//! `ORDER BY … LIMIT` window can stop the stream (ADR-0853).
+
+use std::collections::HashSet;
+
+use relate_ir::{
+    cannot_fail_over_node, collect_safe_element_vars, id_call_variable, var_prop, Expr, OrderItem,
+    Projection,
+};
+use relate_names::SmallName;
+
+use super::classification::ProjectionFields;
+use super::scope::{names_output, reads_incoming_only};
+use crate::graph::Extremum;
+
+/// What a start-node or relationship candidate stream is ordered by — the first
+/// sort key of a window the walk may stop once it is full.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum OrderBasis {
+    /// `id(var)` ascending (`Min`) or descending (`Max`): the order an
+    /// id-ordered node or relationship scan delivers. A full window stops the
+    /// scan at once — no later id enters it. `extra_vars` names any other
+    /// variables projected by safe element expressions (e.g. `a`, `b` in
+    /// `MATCH (a)-[r]->(b) RETURN id(r), id(a), id(b) ORDER BY id(r)`).
+    Id {
+        var: SmallName,
+        direction: Extremum,
+        extra_vars: Vec<SmallName>,
+    },
+    /// All candidates through the kth distance, including the cutoff ties,
+    /// `k` being the page's `skip + limit`. The bound expressions stay
+    /// unresolved (like `origin`) until the arm evaluates them.
+    Nearest {
+        var: SmallName,
+        key: SmallName,
+        origin: Box<Expr>,
+        skip: Option<Box<Expr>>,
+        limit: Box<Expr>,
+    },
+    /// `var.key` from its smallest (`Min`) or largest (`Max`) end: the order a range index walk
+    /// delivers its buckets in. A full window stops the walk at a bucket
+    /// boundary, where every later candidate is strictly worse on the first
+    /// key.
+    Property {
+        var: SmallName,
+        key: SmallName,
+        direction: Extremum,
+    },
+}
+
+impl OrderBasis {
+    /// The node variable the basis orders.
+    pub(crate) fn var(&self) -> &SmallName {
+        match self {
+            OrderBasis::Id { var, .. }
+            | OrderBasis::Nearest { var, .. }
+            | OrderBasis::Property { var, .. } => var,
+        }
+    }
+}
+
+/// The nearest shape: two aliased projections (the key property and its
+/// distance to a constant origin), ordered by the distance and optionally the
+/// property, with a constant page. Only the shape is decided here; the POINT
+/// pair serves it at run time (a missing or foreign value has a null distance
+/// that sorts after every real one).
+pub(super) fn nearest_basis(fields: &ProjectionFields<'_>) -> Option<OrderBasis> {
+    let ([id, distance], [first, rest @ ..]) = (fields.items, fields.order) else {
+        return None;
+    };
+    if fields.distinct
+        || fields.group_by.is_some()
+        || fields.where_clause.is_some()
+        || !first.ascending
+        || !matches!(&first.expr, Expr::Variable(v) if Some(v) == distance.alias.as_ref())
+    {
+        return None;
+    }
+    // The only tie-break the walk keeps whole is the projected property:
+    // every tie at the cutoff is read, so the window orders them.
+    match rest {
+        [] => {}
+        [second]
+            if second.ascending
+                && matches!(&second.expr, Expr::Variable(v) if Some(v) == id.alias.as_ref()) => {}
+        _ => return None,
+    }
+    let (var, _) = var_prop(&id.expr)?;
+    let args = crate::eval::named_call(&distance.expr, "point.distance", 2)?;
+    let (key, origin) = crate::eval::var_key_side(var, &args[0], &args[1])?;
+    if !origin.is_seek_const() {
+        let [Expr::Map(coords)] = crate::eval::named_call(origin, "point", 1)? else {
+            return None;
+        };
+        if coords.len() != 2 || !coords.iter().all(|(_, v)| v.is_seek_const()) {
+            return None;
+        }
+    }
+    let limit = fields.limit?;
+    if !limit.is_seek_const() || !fields.skip.is_none_or(Expr::is_seek_const) {
+        return None;
+    }
+    Some(OrderBasis::Nearest {
+        var: var.clone(),
+        key: key.clone(),
+        origin: Box::new(origin.clone()),
+        skip: fields.skip.map(|skip| Box::new(skip.clone())),
+        limit: Box::new(limit.clone()),
+    })
+}
+
+/// The basis a clause's `ORDER BY` names, when a candidate stream of that
+/// order exists and stopping it cannot change what the clause raises.
+///
+/// Every sort key must resolve to an expression over the incoming node alone —
+/// either directly (referencing no variable in `shadowed`), or by resolving
+/// bare variable keys that unambiguously name a projected alias (e.g.
+/// `RETURN n.k AS val ORDER BY val` or `RETURN id(n) AS nid ORDER BY nid`)
+/// while declining compound expressions over shadowed names or ambiguous
+/// aliases. Every projected item and every resolved key must be an expression
+/// over the one node that cannot fail: the stream stops reading rows past the
+/// page, so an expression that could raise on one of them keeps the full scan.
+/// A first key `id(var)` ascending or descending is an id basis (further keys
+/// are not tolerated: ties on an id do not exist, so none appear); a first key
+/// `var.key` either way is a property basis, and later keys break ties inside
+/// a bucket.
+pub(crate) fn order_basis_of(
+    order: &[OrderItem],
+    items: &[Projection],
+    shadowed: &HashSet<String>,
+) -> Option<OrderBasis> {
+    let first = order.first()?;
+    let direction = if first.ascending {
+        Extremum::Min
+    } else {
+        Extremum::Max
+    };
+    let resolved: Vec<&Expr> = order
+        .iter()
+        .map(|k| resolve_projected_order_expr(&k.expr, items, shadowed))
+        .collect::<Option<Vec<_>>>()?;
+    let first_expr = *resolved.first()?;
+    if let Some(var) = id_call_variable(first_expr) {
+        return id_basis_of(var, direction, items, &resolved);
+    }
+    let (var, key) = var_prop(first_expr)?;
+    property_basis_of(var, key, direction, items, &resolved)
+}
+
+/// Resolve one `ORDER BY` key expression against the clause's projected items
+/// and precomputed `shadowed` name set:
+/// - A bare variable that unambiguously matches one item's explicit alias
+///   (or, unaliased, its output column name) resolves to that item's
+///   incoming expression (e.g. `n.k AS val` → `n.k`, `id(n) AS nid` → `id(n)`).
+/// - A bare variable matching multiple aliases is ambiguous and returns `None`.
+/// - Any other expression is accepted only if none of its referenced variables
+///   are in `shadowed` (so it reads the incoming row directly).
+fn resolve_projected_order_expr<'a>(
+    expr: &'a Expr,
+    items: &'a [Projection],
+    shadowed: &HashSet<String>,
+) -> Option<&'a Expr> {
+    if let Expr::Variable(name) = expr {
+        // A name two items answer to is ambiguous.
+        let named = name.with_str(|text| {
+            let mut named = items
+                .iter()
+                .enumerate()
+                .filter(|(index, item)| names_output(item, *index, text))
+                .map(|(_, item)| item);
+            (named.next(), named.next())
+        });
+        match named {
+            (Some(item), None) => return Some(&item.expr),
+            (None, None) => {}
+            _ => return None,
+        }
+    }
+    reads_incoming_only(expr, shadowed).then_some(expr)
+}
+
+fn id_basis_of(
+    var: &SmallName,
+    direction: Extremum,
+    items: &[Projection],
+    order: &[&Expr],
+) -> Option<OrderBasis> {
+    if order.len() != 1 {
+        return None;
+    }
+    let mut extra_vars = Vec::new();
+    for item in items {
+        if !collect_safe_element_vars(&item.expr, var, &mut extra_vars) {
+            return None;
+        }
+    }
+    Some(OrderBasis::Id {
+        var: var.clone(),
+        direction,
+        extra_vars,
+    })
+}
+
+fn property_basis_of(
+    var: &SmallName,
+    key: &SmallName,
+    direction: Extremum,
+    items: &[Projection],
+    order: &[&Expr],
+) -> Option<OrderBasis> {
+    let safe = |expr: &Expr| cannot_fail_over_node(expr, var);
+    (items.iter().all(|item| safe(&item.expr)) && order.iter().all(|k| safe(k))).then(|| {
+        OrderBasis::Property {
+            var: var.clone(),
+            key: key.clone(),
+            direction,
+        }
+    })
+}

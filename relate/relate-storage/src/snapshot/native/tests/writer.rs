@@ -1,7 +1,7 @@
 use super::super::*;
 use super::harness::checkpoint_at;
 use super::harness::*;
-use crate::codec::parquet::{with_test_file_ceiling, with_test_page_envelope_rows};
+use crate::codec::parquet::{with_test_file_ceiling, with_test_page_envelope_rows, MIN_COLUMN_CAP};
 use crate::{memory_store, open_store, Wal};
 use relate_executor::Graph;
 
@@ -68,8 +68,8 @@ fn real_page_and_decoded_envelopes_split_into_reopenable_parts() {
             let cut = wal.rotate().unwrap();
             wal.recycle(cut).unwrap();
             let (reopened, _) = open_store::<relate_executor::Graph>(&store).unwrap();
-            assert_eq!(reopened.node(0).unwrap().labels.as_ref(), &labels[0]);
-            assert_eq!(reopened.node(1).unwrap().labels.as_ref(), &labels[1]);
+            assert_eq!(reopened.node(0).unwrap().labels(), &labels[0]);
+            assert_eq!(reopened.node(1).unwrap().labels(), &labels[1]);
         });
     };
 
@@ -95,18 +95,15 @@ fn late_numeric_collections_preflight_before_encoding_and_split_reopen() {
 
     let rich = std::collections::BTreeMap::from([(
         "nested\"key".to_owned(),
-        Value::Map(
-            std::collections::BTreeMap::from([(
-                "numbers".to_owned(),
-                Value::List(
-                    (0..45)
-                        .map(|i| Value::Int(i64::MAX - i))
-                        .collect::<Vec<_>>()
-                        .into(),
-                ),
-            )])
-            .into(),
-        ),
+        Value::map(std::collections::BTreeMap::from([(
+            "numbers".to_owned(),
+            Value::List(
+                (0..45)
+                    .map(|i| Value::Int(i64::MAX - i))
+                    .collect::<Vec<_>>()
+                    .into(),
+            ),
+        )])),
     )]);
     let store = memory_store();
     let (vfs, prefix) = store.wal_vfs();
@@ -143,13 +140,9 @@ fn late_numeric_collections_preflight_before_encoding_and_split_reopen() {
             (
                 &nodes,
                 nodes_parquet_ids
-                    as fn(&dyn relate_engine_api::GraphImport, u64, &[i64]) -> Result<Vec<u8>>,
+                    as fn(&dyn relate_engine_api::GraphExport, u64, &[i64]) -> Result<Vec<u8>>,
             ),
-            (
-                &rels,
-                rels_parquet_ids
-                    as fn(&dyn relate_engine_api::GraphImport, u64, &[i64]) -> Result<Vec<u8>>,
-            ),
+            (&rels, rels_parquet_ids),
         ] {
             let err = encode(&graph, ts, ids).unwrap_err();
             assert!(err.to_string().contains("decoded row"), "{err}");
@@ -165,8 +158,8 @@ fn late_numeric_collections_preflight_before_encoding_and_split_reopen() {
         assert!(manifest.node_parts.len() > 1);
         assert!(manifest.rel_parts.len() > 1);
         let (reopened, _) = open_store::<relate_executor::Graph>(&store).unwrap();
-        assert_eq!(reopened.node(70).unwrap().properties.as_ref(), &rich);
-        assert_eq!(reopened.rel_at(70, ts).unwrap().properties.as_ref(), &rich);
+        assert_eq!(reopened.node(70).unwrap().properties(), &rich);
+        assert_eq!(reopened.rel_at(70, ts).unwrap().properties(), &rich);
     });
 }
 
@@ -188,7 +181,7 @@ fn a_seed_over_the_page_envelope_rows_is_cut_into_full_files() {
         let ts = apply_commit(&graph);
         checkpoint_at(&store, &graph, 0, ts, MAX_FILE).unwrap();
         let parts = manifest(&store).node_parts;
-        let cap = Kind::Node.page_envelope_rows();
+        let cap = Kind::Node.page_envelope_rows(MIN_COLUMN_CAP);
         assert_eq!(parts.len(), 120_000usize.div_ceil(cap), "{parts:?}");
         assert!(
             parts[..parts.len() - 1]
@@ -257,11 +250,13 @@ fn single_row_over_target_reopens_and_hard_page_or_row_failure_keeps_wal() {
             let old = get_object(&store, MANIFEST_JSON).unwrap();
 
             graph.begin_write().unwrap();
-            graph.set_property_node(
-                0,
-                "big",
-                relate_core::Value::String("x".repeat(payload_len).into()),
-            );
+            graph
+                .set_property_node(
+                    0,
+                    "big",
+                    relate_core::Value::String("x".repeat(payload_len).into()),
+                )
+                .unwrap();
             commit_open_write(&graph, &mut wal);
             let lsn = wal.lsn;
             let err = checkpoint_at(&store, &graph, lsn, graph.commit_ts(), MAX_FILE).unwrap_err();
@@ -274,7 +269,7 @@ fn single_row_over_target_reopens_and_hard_page_or_row_failure_keeps_wal() {
                     .0
                     .node(0)
                     .unwrap()
-                    .properties["big"],
+                    .properties()["big"],
                 relate_core::Value::String("x".repeat(payload_len).into())
             );
         });
@@ -297,8 +292,5 @@ fn single_row_over_target_reopens_and_hard_page_or_row_failure_keeps_wal() {
     checkpoint_at(&store, &graph, 0, ts, 1).unwrap();
     let part = &manifest(&store).node_parts[0];
     assert!(part.bytes > 1);
-    assert_eq!(
-        load(&store).unwrap().node(0).unwrap().labels.as_slice(),
-        ["A"]
-    );
+    assert_eq!(load(&store).unwrap().node(0).unwrap().labels(), ["A"]);
 }

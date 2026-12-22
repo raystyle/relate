@@ -11,6 +11,10 @@ use crate::load::LoadReport;
 use crate::run::{QueryOutcome, Status};
 use crate::Result;
 
+mod host_probe;
+
+pub use host_probe::detect_cpu_model;
+
 /// Bumped when a field changes meaning or disappears.
 pub const SCHEMA: u32 = 1;
 
@@ -33,6 +37,8 @@ pub struct Report {
     /// The process's peak RSS, or `null` when no sample was available
     /// (unsupported platform, or the platform query failed).
     pub peak_rss_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_model: Option<String>,
     pub queries: Vec<QueryOutcome>,
 }
 
@@ -89,20 +95,21 @@ impl Report {
     /// The console table: one line per query, engine-elapsed p50 and mean.
     pub fn table(&self) -> String {
         let mut s = format!(
-            "{:<5} {:<8} {:>6} {:>7} {:>12} {:>12} {:>12}\n",
-            "query", "status", "rows", "rounds", "p50 ms", "mean ms", "p99 ms"
+            "{:<5} {:<8} {:>6} {:>7} {:>12} {:>12} {:>12} {:>10}\n",
+            "query", "status", "rows", "rounds", "p50 ms", "mean ms", "p99 ms", "db hits"
         );
         let ms = |ns: u64| format!("{:.3}", ns as f64 / 1e6);
         for q in &self.queries {
             s += &format!(
-                "q{:<4} {:<8} {:>6} {:>7} {:>12} {:>12} {:>12}\n",
+                "q{:<4} {:<8} {:>6} {:>7} {:>12} {:>12} {:>12} {:>10}\n",
                 q.qid,
                 q.status,
                 q.rows,
                 q.rounds,
                 ms(q.engine.p50_ns),
                 ms(q.engine.mean_ns),
-                ms(q.engine.p99_ns)
+                ms(q.engine.p99_ns),
+                q.db_hits
             );
         }
         for q in self.failures() {
@@ -117,7 +124,7 @@ impl Report {
 /// Seconds since the Unix epoch now — a report's `started_unix`. A
 /// clock reading before the epoch is a broken-clock invariant, stated
 /// here and reported loudly — never fabricated as zero.
-pub(crate) fn started_unix() -> u64 {
+pub fn started_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("the system clock is set after the Unix epoch")
@@ -136,7 +143,7 @@ pub(crate) fn build_kind() -> &'static str {
 /// Write `value` as pretty JSON with a trailing newline, creating the
 /// report's parent directories — the one writer every report delegates
 /// to.
-pub(crate) fn write_pretty_json<T: Serialize>(value: &T, path: &Path) -> Result<()> {
+pub fn write_pretty_json<T: Serialize>(value: &T, path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("creating {}: {e}", parent.display()))?;
@@ -193,12 +200,14 @@ mod tests {
                 open_seconds: 2.5,
             },
             peak_rss_bytes: None,
+            cpu_model: None,
             queries: vec![QueryOutcome {
                 qid: 7,
                 query_sha256: "x".into(),
                 status,
                 rows: 1,
                 rounds: 5,
+                db_hits: 1234,
                 engine: Stats {
                     p50_ns: 1_500_000,
                     ..Stats::default()
@@ -229,6 +238,7 @@ mod tests {
         assert_eq!(v["schema"], SCHEMA);
         assert_eq!(v["queries"][0]["status"], "ok");
         assert_eq!(v["queries"][0]["engine"]["p50_ns"], 1_500_000);
+        assert_eq!(v["queries"][0]["db_hits"], 1234);
         assert_eq!(
             v["graph"],
             serde_json::json!({
@@ -238,5 +248,18 @@ mod tests {
             })
         );
         assert!(v["queries"][0].get("detail").is_none());
+        assert!(v.get("cpu_model").is_none());
+    }
+
+    #[test]
+    fn json_report_includes_cpu_model_when_present() {
+        let mut rep = report(Status::Ok);
+        rep.cpu_model = Some("AMD EPYC 7763 64-Core Processor".into());
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("report.json");
+        rep.write_json(&p).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(v["cpu_model"], "AMD EPYC 7763 64-Core Processor");
     }
 }

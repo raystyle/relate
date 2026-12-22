@@ -1,0 +1,164 @@
+name: Jepsen follower lane
+
+# The follower lane (ADR-1008): one writer and two `--read-only=live`
+# followers on one store, writer kill -9 on a 5s checkpoint period and
+# follower restarts, checked for monotonic reads, no phantoms and
+# convergence. DISPATCH ONLY, no schedule: a run pays the product image
+# build (~18 min) plus the timeboxed harness run. REL8-4098 is pinned as an
+# expected failure (testing/jepsen/src/jepsen/relate/follow.clj): the lane is
+# green while the known defect reproduces and red when it stops, which is the
+# signal to remove the pin (PIN_KNOWN_DEFECT=0 runs it unpinned).
+#
+#   gh workflow run jepsen-follow.yml --ref <branch> [-f rig=lazyfs] [-f time_limit=120] [-f pin=0|1]
+on:
+  workflow_dispatch:
+    inputs:
+      time_limit:
+        description: Harness time limit in seconds (run.sh TIME_LIMIT)
+        default: "120"
+      ref:
+        description: Branch or tag to run (blank = this workflow's ref)
+        default: ""
+      rig:
+        description: "volume (followers as containers, writer kill -9) or lazyfs (followers inside the lazyfs container, power-off faults; pins REL8-4098 by default)"
+        default: "volume"
+      pin:
+        description: "1 pins REL8-4098 as an expected failure; 0 (default) runs unpinned"
+        default: "0"
+
+concurrency:
+  group: jepsen-follow-${{ github.ref }}-${{ github.event.inputs.rig || 'volume' }}
+  cancel-in-progress: true
+
+env:
+  GITHUB_TOKEN: ${{ github.token }}
+
+jobs:
+  follow:
+    name: Jepsen follower lane
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    # Image build + first-run deps + the timeboxed run: bounded so a wedged
+    # `docker compose run` cannot hold a runner for the default 6 h.
+    timeout-minutes: 50
+    steps:
+      - name: Patch CVE-2026-111943 (eMudhra CA compromise)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --only-upgrade -y ca-certificates
+          sudo update-ca-certificates --fresh
+          # Post-condition (remediation assurance): the compromised root
+          # must be absent from the rebuilt store -- an on-path attacker
+          # replaying validly-signed metadata could otherwise make the
+          # upgrade a silent no-op behind a green check. A fixed runner
+          # image satisfies this too, so it never false-fails the lane.
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
+            echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
+            exit 1
+          fi
+          dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.inputs.ref || github.ref }}
+
+      # Seconds, paid before the ~18-minute image build: a topology YAML
+      # error fails here instead of after the build.
+      - name: Validate the harness topology
+        working-directory: testing/jepsen
+        run: docker compose config --quiet
+
+      # Same rate-limit relief as the docker-smoke lane (LABS-248): the
+      # product image build pulls rust:1.99-alpine, the control image
+      # pulls clojure:temurin-21-bookworm, and the first harness run
+      # downloads the Clojure/Maven deps.
+      - name: Log in to Docker Hub
+        if: env.DOCKERHUB_USERNAME != ''
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # The checker contracts are unit-tested inside the control container,
+      # before the ~18-minute product build pays for it: the suite needs
+      # only the control image (compose builds it on first use from
+      # clojure:temurin-21-bookworm) + the Clojure/Maven deps into the m2
+      # volume — no DB node, no FUSE. It pins the semantics a green live
+      # run never exercises (in-window loss PASSES, out-of-window FAILS —
+      # testing/jepsen/README.md), so a nonzero exit fails the lane. The
+      # README documents this exact invocation as the local gate.
+      - name: Checker-contract suite (clojure -M:test)
+        working-directory: testing/jepsen
+        run: docker compose run --rm --no-deps control clojure -M:test
+
+      # The docker-container driver is required for `make docker`'s build,
+      # and --load lands the image in the daemon store for compose.
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+        id: buildx
+
+      - name: Build the stock product image
+        env:
+          BUILDX_BUILDER: ${{ steps.buildx.outputs.name }}
+        run: make docker DOCKER_BUILD_FLAGS="--load"
+
+      - name: Run the follower lane on the lazyfs power-off rig
+        if: github.event.inputs.rig == 'lazyfs'
+        working-directory: testing/jepsen
+        env:
+          TIME_LIMIT: ${{ github.event.inputs.time_limit || '120' }}
+          # Power loss reproduces REL8-4098, so the pin defaults on here.
+          PIN_KNOWN_DEFECT: ${{ github.event.inputs.pin || '1' }}
+        run: |
+          set -uo pipefail
+          docker build -f db-lazyfs.Dockerfile -t relate-jepsen-db-lazyfs:latest .
+          rc=0
+          ./run-follow-poweroff.sh || rc=$?
+          if [[ "$rc" -ne 0 ]]; then
+            echo "::error::Jepsen follower lane (lazyfs) exit $rc (0 = checks passed or the pinned defect reproduced, 1 = a check failed or the pinned defect no longer reproduces, 77 = no /dev/fuse)"
+            exit "$rc"
+          fi
+
+      - name: Run the follower lane (writer kill -9, follower restarts)
+        if: github.event.inputs.rig != 'lazyfs'
+        working-directory: testing/jepsen
+        env:
+          WORKLOAD: follow
+          TIME_LIMIT: ${{ github.event.inputs.time_limit || '120' }}
+          PIN_KNOWN_DEFECT: ${{ github.event.inputs.pin || '0' }}
+        run: |
+          set -uo pipefail
+          rc=0
+          timeout 1800 ./run.sh || rc=$?
+          if [[ "$rc" -ne 0 ]]; then
+            echo "::error::Jepsen follower lane exit $rc (0 = checks passed or the pinned defect reproduced, 1 = a check failed or the pinned defect no longer reproduces, 2 = unknown, 124 = timebox, 254 = bad arguments)"
+            exit "$rc"
+          fi
+
+      # The jepsen store names its run directories with a colon timestamp,
+      # a character the artifact upload refuses: archive it first.
+      - name: Archive the jepsen store
+        if: always()
+        working-directory: testing/jepsen
+        run: |
+          mkdir -p runs
+          if [ -d store ]; then tar czf runs/jepsen-store.tgz store; fi
+
+      - name: Upload run log and store
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: jepsen-follow-run
+          path: |
+            testing/jepsen/runs/[0-9]*T[0-9]*Z-follow*.log
+            testing/jepsen/runs/jepsen-store.tgz
+          if-no-files-found: warn

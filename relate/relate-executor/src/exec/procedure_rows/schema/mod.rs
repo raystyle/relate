@@ -11,8 +11,10 @@ use relate_core::{value_type_name, Value};
 use crate::exec::catalog::string_list;
 use crate::overlay::ExecGraph;
 
+mod meta_schema;
 mod visualization;
 
+pub(super) use meta_schema::apoc_meta_schema_rows;
 pub(super) use visualization::schema_visualization_rows;
 
 /// Inferred property schema for one entity category: a node's full sorted
@@ -52,13 +54,13 @@ pub(super) fn schema_node_type_rows(graph: &ExecGraph<'_>) -> Vec<BTreeMap<Strin
         let Some(node) = graph.node(id) else {
             continue;
         };
-        let mut labels = (*node.labels).clone();
+        let mut labels = node.labels().to_vec();
         labels.sort();
         labels.dedup();
         categories
             .entry(labels)
             .or_default()
-            .observe(&node.properties);
+            .observe(node.properties());
     }
     let mut rows = Vec::new();
     for (labels, category) in categories {
@@ -84,9 +86,9 @@ pub(super) fn schema_rel_type_rows(graph: &ExecGraph<'_>) -> Vec<BTreeMap<String
             continue;
         };
         categories
-            .entry(rel.rel_type)
+            .entry(rel.rel_type().to_string())
             .or_default()
-            .observe(&rel.properties);
+            .observe(rel.properties());
     }
     let mut rows = Vec::new();
     for (rel_type, category) in categories {

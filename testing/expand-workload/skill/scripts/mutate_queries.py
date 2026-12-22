@@ -12,6 +12,7 @@ import argparse
 import json
 import re
 from pathlib import Path
+from typing import NamedTuple, Optional
 
 
 def flip_direction(query):
@@ -26,10 +27,14 @@ def opt_wrap(query):
     return (wrapped, {}) if n else None
 
 
+DISTINCT_RETURN = re.compile(r"\bRETURN\s+DISTINCT\b", re.I)
+LIMIT_CLAUSE = re.compile(r"\bLIMIT\s+(\d+)", re.I)
+
+
 def distinct(query):
     """distinct: add DISTINCT to the outermost RETURN (or remove an existing one)."""
-    if re.search(r"\bRETURN\s+DISTINCT\b", query, re.I):
-        return (re.sub(r"\bRETURN\s+DISTINCT\b", "RETURN", query, flags=re.I, count=1), {})
+    if DISTINCT_RETURN.search(query):
+        return (DISTINCT_RETURN.sub("RETURN", query, count=1), {})
     return (re.sub(r"\bRETURN\s", "RETURN DISTINCT ", query, flags=re.I, count=1), {})
 
 
@@ -42,14 +47,28 @@ def agg_swap(query):
     return None
 
 
-def limit_page(query):
-    """limit-page: LIMIT n -> SKIP k LIMIT k (k = n // 2)."""
-    m = re.search(r"\bLIMIT\s+(\d+)", query, re.I)
+class LimitSplit(NamedTuple):
+    before: str
+    n: int
+    k: int  # page size, n // 2
+    after: str
+
+
+def limit_split(query):
+    """The first `LIMIT n` of a query split around it; None without one."""
+    m = LIMIT_CLAUSE.search(query)
     if not m:
         return None
     n = int(m.group(1))
-    k = max(1, n // 2)
-    return (query[: m.start()] + f"SKIP {k} LIMIT {k}" + query[m.end():], {})
+    return LimitSplit(query[: m.start()], n, max(1, n // 2), query[m.end():])
+
+
+def limit_page(query):
+    """limit-page: LIMIT n -> SKIP k LIMIT k (k = n // 2)."""
+    split = limit_split(query)
+    if split is None:
+        return None
+    return (split.before + f"SKIP {split.k} LIMIT {split.k}" + split.after, {})
 
 
 def param_lift(query):
@@ -58,6 +77,48 @@ def param_lift(query):
     if not m:
         return None
     return query[: m.start()] + "$p1" + query[m.end():], {"p1": m.group(1)}
+
+
+# Path reversal (dir-flip's meaning-preserving form; a helper, not an operator).
+_NODE = r"\([^()]*\)"
+_REL = r"(?:<-|-)\[[^\[\]]*\](?:->|-)"
+_PATH = re.compile(rf"\bMATCH\s+({_NODE}(?:{_REL}{_NODE})+)")
+_TOKEN = re.compile(rf"{_NODE}|{_REL}")
+
+
+def _flip_rel(rel: str) -> Optional[str]:
+    inbound, outbound = rel.startswith("<-"), rel.endswith("->")
+    if inbound and outbound:
+        return None
+    if inbound:
+        return "-" + rel[2:-1] + "->"
+    if outbound:
+        return "<-" + rel[1:-2] + "-"
+    return rel
+
+
+def reverse_path(query: str) -> Optional[str]:
+    """Reverse the first MATCH path of `query`, or None when it is not a plain linear path."""
+    m = _PATH.search(query)
+    if not m:
+        return None
+    path = m.group(1)
+    tail = query[m.end():].lstrip()
+    if tail[:1] in ("-", "<"):
+        return None
+    tokens = _TOKEN.findall(path)
+    if any("*" in t for t in tokens):
+        return None
+    flipped = []
+    for t in reversed(tokens):
+        if t.startswith("("):
+            flipped.append(t)
+        else:
+            f = _flip_rel(t)
+            if f is None:
+                return None
+            flipped.append(f)
+    return query[: m.start(1)] + "".join(flipped) + query[m.end(1):]
 
 
 def with_split(query):

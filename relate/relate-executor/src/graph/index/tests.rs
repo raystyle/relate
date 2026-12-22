@@ -60,7 +60,7 @@ fn prop_index_gc_removes_normalized_dead_keys() {
         .unwrap();
     g.commit_write();
     g.begin_write().unwrap();
-    g.set_property_node(id, "x", Value::Float(2.0));
+    g.set_property_node(id, "x", Value::Float(2.0)).unwrap();
     g.commit_write();
     g.gc_versions();
     // The old Int(1) bucket no longer points at the node...
@@ -168,8 +168,8 @@ fn equality_postings_len_matches_the_bucket_without_cloning_it() {
 }
 
 /// Plan-time schema reads: the catalog knows labels/rel types from the
-/// first write, and a property-key miss is a true miss while labels and
-/// types share the interner (ADR-0363 decision 5).
+/// first write, and a property-key miss is a true miss (ADR-0363
+/// decision 5).
 #[test]
 fn schema_presence_reads_never_false_positive_an_absent_name() {
     let g = Graph::default();
@@ -190,8 +190,8 @@ fn schema_presence_reads_never_false_positive_an_absent_name() {
 
     assert!(g.has_label("N"));
     assert!(g.has_rel_type("T"));
-    // A key written by CREATE is known; the label/type share the interner,
-    // but the one thing the warning needs is the miss direction below.
+    // A key written by CREATE is known; the one thing the warning needs is
+    // the miss direction below.
     assert!(g.has_property_key("k"));
     assert!(!g.has_property_key("never_written"));
     assert!(!g.has_label("Never"));
@@ -199,8 +199,8 @@ fn schema_presence_reads_never_false_positive_an_absent_name() {
 
     // SET and MERGE-style writes intern their keys too.
     g.begin_write().unwrap();
-    g.set_property_node(a, "set_key", Value::Int(2));
-    g.merge_properties_node(b, &BTreeMap::from([("merge_key".into(), Value::Int(3))]));
+    g.set_property_node(a, "set_key", Value::Int(2)).unwrap();
+    g.set_property_node(b, "merge_key", Value::Int(3)).unwrap();
     g.commit_write();
     assert!(g.has_property_key("set_key"));
     assert!(g.has_property_key("merge_key"));
@@ -239,4 +239,33 @@ fn gc_prunes_the_adjacency_hops_of_collected_chains() {
     // The empty-chunk contract (F-1-23): the removed last hop drops its
     // chunk, so the chunk enumeration reports no phantom.
     assert!(g.out_chunks(a).is_empty());
+}
+
+/// The label-only multi-label lookup answers ascending — the contract
+/// `lookup_nodes_at` documents and its consumers (`union_ids`'s
+/// ascending merge, `far_probe`'s serve assumption) rely on. The
+/// label-index intersection is a `HashSet`; a restructure once let its
+/// iteration order leak as the answer (the rust-review round that
+/// caught it: row order for `MATCH (n:A:B)` went process-random).
+#[test]
+fn label_only_multi_label_lookup_answers_ascending() {
+    let g = Graph::default();
+    g.begin_write().unwrap();
+    for i in 0..25 {
+        g.create_node(
+            vec!["A".into(), "B".into()],
+            BTreeMap::from([("i".into(), Value::Int(i))]),
+        )
+        .unwrap();
+    }
+    g.commit_write();
+    let labels = vec!["A".to_string(), "B".to_string()];
+    let ids = g
+        .lookup_nodes(&labels, &BTreeMap::new())
+        .expect("the label-only lookup always serves");
+    assert_eq!(ids.len(), 25);
+    assert!(
+        ids.windows(2).all(|w| w[0] < w[1]),
+        "ascending and deduplicated: {ids:?}"
+    );
 }

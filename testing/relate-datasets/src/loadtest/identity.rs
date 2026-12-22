@@ -8,9 +8,10 @@ use rand::{Rng, SeedableRng};
 use relate::{Connection, Result};
 
 use super::{
-    choose_usecase, exec_statements, pick_one, scalar, Catalog, ExecOutcome, Knobs, LoadtestConfig,
+    choose_usecase, exec_statements, pick_one, Catalog, ExecOutcome, Knobs, LoadtestConfig,
     LoadtestDataset, OpKind, Param, PlannedSelection, PlannedStatement,
 };
+use crate::harness::scalar;
 use crate::identity::{generate, IdentityConfig, IdentityGraph, GRANTABLE_ROLE_IDS, ROOT_USER_ID};
 use crate::load::load_identity;
 
@@ -293,6 +294,14 @@ impl Workload {
             .filter(|g| g.planted.is_none())
             .map(|g| g.id.clone())
             .collect();
+        // LABS-1664: reporting_path draws its source from the ordinary pool
+        // minus the org root, and the root is itself ordinary — refuse a
+        // graph whose ordinary pool is only the root, or the source pick
+        // would spin.
+        assert!(
+            ordinary_users.iter().any(|uid| uid != ROOT_USER_ID),
+            "no ordinary user besides the org root to plan reporting_path from"
+        );
         Self {
             rng: StdRng::seed_from_u64(seed),
             ordinary_users,
@@ -313,6 +322,20 @@ impl Workload {
 
     fn pick_user(&mut self) -> String {
         pick_one(&mut self.rng, &self.ordinary_users)
+    }
+
+    /// The reporting path's source user: any ordinary user but the org
+    /// root — the destination is always the root, and a source that equals
+    /// it plans a same-node shortestPath, which raises 51N23 (LABS-1664).
+    /// Resampling keeps the pick uniform over the pool minus the root;
+    /// [`Workload::from_graph`] asserts the pool holds someone else.
+    fn pick_reporting_source(&mut self) -> String {
+        loop {
+            let uid = self.pick_user();
+            if uid != ROOT_USER_ID {
+                return uid;
+            }
+        }
     }
 
     fn pick_group(&mut self) -> String {
@@ -437,7 +460,7 @@ fn plan_access_review(work: &mut Workload) -> Planned {
 
 fn plan_reporting_path(work: &mut Workload) -> Planned {
     Planned::ReportingPath {
-        from: work.pick_user(),
+        from: work.pick_reporting_source(),
         to: ROOT_USER_ID.into(),
     }
 }
@@ -479,7 +502,7 @@ fn plan_clear_expiry(work: &mut Workload) -> Planned {
 /// One statement list per planned op: the single source of the identity
 /// catalog's Cypher. Identity runs in-crate only, so unlike fraud's shared
 /// dialect table this one feeds just the exec below.
-fn planned_cypher(planned: &Planned) -> Vec<PlannedStatement> {
+pub(super) fn planned_cypher(planned: &Planned) -> Vec<PlannedStatement> {
     match planned {
         Planned::Provision {
             uid,
@@ -641,6 +664,14 @@ impl LoadtestDataset for IdentityLoadtest {
         load_identity(conn, graph)
     }
 
+    fn verify_loaded(self, conn: &mut Connection) -> Result<()> {
+        assert_identity_invariants(conn)
+    }
+
+    fn verify_answers(self, conn: &mut Connection, graph: &IdentityGraph) -> Result<()> {
+        super::identity_audit::verify(conn, graph)
+    }
+
     fn snapshot_scalars(self, conn: &mut Connection) -> Result<BTreeMap<String, i64>> {
         Ok(BTreeMap::from([
             (
@@ -693,8 +724,151 @@ impl LoadtestDataset for IdentityLoadtest {
     }
 }
 
+/// Result-invariant assertions for identity dataset (ADR-1007, REL8-4073):
+/// Asserts that `User` (`id`, `name`, `email`, `status`), `Role` (`id`, `name`),
+/// `Permission` (`name`), `App` (`name`), and `HAS_ROLE` (`until` where present)
+/// read back non-null, and that representative read queries (`effective_permissions`,
+/// `group_members`, `user_email_search`) return non-null projected columns.
+pub fn assert_identity_invariants(conn: &mut Connection) -> Result<()> {
+    let invalid_users = scalar(
+        conn,
+        "MATCH (u:User) \
+         WHERE u.id IS NULL OR u.name IS NULL OR u.email IS NULL OR u.status IS NULL \
+         RETURN count(u) AS n",
+    )?;
+    if invalid_users > 0 {
+        return Err(relate::Error::semantic(format!(
+            "identity invariant violated: {invalid_users} User nodes have null required properties"
+        )));
+    }
+
+    let invalid_roles = scalar(
+        conn,
+        "MATCH (r:Role) \
+         WHERE r.id IS NULL OR r.name IS NULL \
+         RETURN count(r) AS n",
+    )?;
+    if invalid_roles > 0 {
+        return Err(relate::Error::semantic(format!(
+            "identity invariant violated: {invalid_roles} Role nodes have null required properties"
+        )));
+    }
+
+    let invalid_perms = scalar(
+        conn,
+        "MATCH (p:Permission) \
+         WHERE p.name IS NULL \
+         RETURN count(p) AS n",
+    )?;
+    if invalid_perms > 0 {
+        return Err(relate::Error::semantic(format!(
+            "identity invariant violated: {invalid_perms} Permission nodes have null name"
+        )));
+    }
+
+    let invalid_apps = scalar(
+        conn,
+        "MATCH (a:App) \
+         WHERE a.name IS NULL \
+         RETURN count(a) AS n",
+    )?;
+    if invalid_apps > 0 {
+        return Err(relate::Error::semantic(format!(
+            "identity invariant violated: {invalid_apps} App nodes have null name"
+        )));
+    }
+
+    // HAS_ROLE (`until` where present):
+    // When `until` is present in properties(g), it must read back non-null.
+    // If `clear_expiry` has run, the property is legitimately removed.
+    let until_mismatches = scalar(
+        conn,
+        "MATCH (:User)-[g:HAS_ROLE]->(:Role) \
+         WHERE properties(g)['until'] IS NOT NULL AND g.until IS NULL \
+         RETURN count(g) AS n",
+    )?;
+    if until_mismatches > 0 {
+        return Err(relate::Error::semantic(format!(
+            "identity invariant violated: {until_mismatches} HAS_ROLE edges have null `until` despite property presence"
+        )));
+    }
+
+    let stale_roles = conn.query(
+        "MATCH (:User)-[g:HAS_ROLE]->(:Role) \
+         WHERE g.until IS NOT NULL \
+         RETURN g.until AS until LIMIT 5",
+    )?;
+    for row in &stale_roles.rows {
+        if matches!(row.first(), Some(relate::Value::Null) | None) {
+            return Err(relate::Error::semantic(
+                "identity invariant violated: HAS_ROLE.until read back as null",
+            ));
+        }
+    }
+
+    // Representative read query 1: Effective access (effective_permissions)
+    let eff = conn.query(
+        "MATCH (u:User {id: 'nested-admin'})-[:MEMBER_OF*1..8]->(g:Group)-[:HAS_ROLE]->(r:Role)-[:GRANTS]->(perm:Permission)-[:ON]->(a:App) \
+         RETURN DISTINCT a.name AS app, perm.name AS perm",
+    )?;
+    if eff.rows.is_empty() {
+        return Err(relate::Error::semantic(
+            "identity invariant violated: EffectiveAccess query returned 0 rows for nested-admin",
+        ));
+    }
+    for row in &eff.rows {
+        if row.len() != 2 || row.iter().any(|v| matches!(v, relate::Value::Null)) {
+            return Err(relate::Error::semantic(
+                "identity invariant violated: EffectiveAccess query returned null or missing projected columns",
+            ));
+        }
+    }
+
+    // Representative read query 2: Group roster (group_members)
+    let roster = conn.query(
+        "MATCH (g:Group)<-[:MEMBER_OF]-(u:User) \
+         WITH g LIMIT 1 \
+         MATCH (g)<-[:MEMBER_OF]-(u:User) \
+         RETURN u.id AS id, u.name AS name, u.email AS email \
+         LIMIT 10",
+    )?;
+    if roster.rows.is_empty() {
+        return Err(relate::Error::semantic(
+            "identity invariant violated: GroupRoster query returned 0 rows despite memberships > 0",
+        ));
+    }
+    for row in &roster.rows {
+        if row.len() != 3 || row.iter().any(|v| matches!(v, relate::Value::Null)) {
+            return Err(relate::Error::semantic(
+                "identity invariant violated: GroupRoster query returned null or missing projected columns",
+            ));
+        }
+    }
+
+    // Representative read query 3: Directory search (user_email_search)
+    let search = conn.query(
+        "MATCH (u:User) WHERE u.email CONTAINS '0' \
+         RETURN u.id AS id, u.name AS name, u.email AS email \
+         LIMIT 10",
+    )?;
+    if search.rows.is_empty() {
+        return Err(relate::Error::semantic(
+            "identity invariant violated: SearchDirectory query returned 0 rows",
+        ));
+    }
+    for row in &search.rows {
+        if row.len() != 3 || row.iter().any(|v| matches!(v, relate::Value::Null)) {
+            return Err(relate::Error::semantic(
+                "identity invariant violated: SearchDirectory query returned null or missing projected columns",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 /// `user-42` → `42`. Planted / onboard ids are not numeric names.
-fn user_search_q(id: &str) -> Option<String> {
+pub(super) fn user_search_q(id: &str) -> Option<String> {
     let rest = id.strip_prefix("user-")?;
     if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
         Some(rest.to_string())
@@ -752,6 +926,24 @@ mod tests {
                 "{} planned zero statements",
                 c.id
             );
+        }
+    }
+
+    /// LABS-1664: `to` is always the root, and the root is a member of the
+    /// ordinary-user pool — a `from` that equals it plans a same-node
+    /// shortestPath, which the engine correctly rejects with 51N23. Pin
+    /// that no planned op ever does.
+    #[test]
+    fn reporting_path_never_plans_the_root_as_its_source() {
+        let graph = generate(&IdentityConfig::ci());
+        let mut work = Workload::from_graph(&graph, 7, 0.5);
+        // `user-0` must be in the pool for the pin to mean anything.
+        assert!(work.ordinary_users.iter().any(|uid| uid == ROOT_USER_ID));
+        for _ in 0..2_000 {
+            let Planned::ReportingPath { from, to } = plan_reporting_path(&mut work) else {
+                unreachable!("plan_reporting_path plans ReportingPath");
+            };
+            assert_ne!(from, to, "reporting_path planned a self-path");
         }
     }
 

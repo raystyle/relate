@@ -39,6 +39,14 @@ def three_rows(db):
     return cur
 
 
+@pytest.fixture
+def bare_node(db):
+    """A bare ``:P`` node, fetched as a rich ``Node`` whose properties the
+    tests set directly."""
+    db.execute("CREATE (:P)")
+    return db.execute("MATCH (a:P) RETURN a").fetchone()["a"]
+
+
 class TestRecord:
     def test_is_a_dict(self, three_rows):
         row = three_rows.fetchone()
@@ -74,6 +82,127 @@ class TestRecord:
         data = row.data()
         assert type(data) is dict
         assert data == {"name": "a", "score": 1}
+
+    def test_data_converts_graph_values_all_the_way_down(self, db):
+        db.execute("CREATE (:P {name: 'a', n: 1})-[:KNOWS {w: 2}]->(:P {name: 'b'})")
+        row = db.execute(
+            "MATCH p = (a:P {name: 'a'})-[r:KNOWS]->(b:P) "
+            "RETURN a, r, p, [a, {rel: r}] AS nested"
+        ).fetchone()
+        assert isinstance(row["a"], relate.Node)
+        assert row.data() == {
+            "a": {"name": "a", "n": 1},
+            "r": {"w": 2},
+            "p": [{"name": "a", "n": 1}, "KNOWS", {"name": "b"}],
+            "nested": [{"name": "a", "n": 1}, {"rel": {"w": 2}}],
+        }
+        # The row itself still holds the rich objects.
+        assert isinstance(row["r"], relate.Relationship)
+
+    def test_node_relationship_path_data(self, db):
+        db.execute("CREATE (:P {name: 'a'})-[:KNOWS {w: 2}]->(:P {name: 'b'})")
+        row = db.execute(
+            "MATCH p = (:P {name: 'a'})-[r]->() RETURN startNode(r) AS n, r, p"
+        ).fetchone()
+        assert row["n"].data() == {"name": "a"}
+        assert row["r"].data() == {"w": 2}
+        assert row["p"].data() == [{"name": "a"}, "KNOWS", {"name": "b"}]
+        # data() is a copy: mutating it never touches the node.
+        row["n"].data()["name"] = "x"
+        assert row["n"]["name"] == "a"
+
+    def test_to_dict_keeps_ids_labels_endpoints_and_properties(self, db):
+        db.execute("CREATE (:P {name: 'a'})-[:KNOWS {w: 2}]->(:P {name: 'b'})")
+        row = db.execute(
+            "MATCH p = (a:P {name: 'a'})-[r:KNOWS]->(b:P) RETURN a, r, p, [a] AS l"
+        ).fetchone()
+        a, r, p = row["a"], row["r"], row["p"]
+        assert a.to_dict() == {
+            "id": a.id,
+            "element_id": a.element_id,
+            "labels": ["P"],
+            "properties": {"name": "a"},
+        }
+        assert r.to_dict() == {
+            "id": r.id,
+            "element_id": r.element_id,
+            "type": "KNOWS",
+            "start_node": a.id,
+            "end_node": r.end_node,
+            "start_node_element_id": a.element_id,
+            "end_node_element_id": r.end_node_element_id,
+            "properties": {"w": 2},
+        }
+        assert p.to_dict() == {
+            "nodes": [a.to_dict(), p.nodes[1].to_dict()],
+            "relationships": [r.to_dict()],
+        }
+        assert row.to_dict() == {
+            "a": a.to_dict(),
+            "r": r.to_dict(),
+            "p": p.to_dict(),
+            "l": [a.to_dict()],
+        }
+        # JSON-ready, and a copy: mutating it never touches the node.
+        import json
+
+        json.dumps(row.to_dict())
+        a.to_dict()["properties"]["name"] = "x"
+        assert a["name"] == "a"
+
+    def test_dict_of_node_and_relationship_is_their_properties(self, db):
+        db.execute("CREATE (:P {name: 'a', n: 1})-[:KNOWS {w: 2}]->(:P)")
+        row = db.execute("MATCH (a:P {name: 'a'})-[r]->() RETURN a, r").fetchone()
+        assert dict(row["a"]) == {"name": "a", "n": 1}
+        assert dict(row["r"]) == {"w": 2}
+        assert {**row["a"]} == {"name": "a", "n": 1}
+
+    def test_data_and_to_dict_deep_copy_nested_properties(self, db):
+        db.execute("CREATE (:P {tags: ['x']})-[:R {t: ['y']}]->(:P)")
+        row = db.execute("MATCH p = (a:P)-[r:R]->() RETURN a, r, p").fetchone()
+        row.data()["a"]["tags"].append("z")
+        row.to_dict()["a"]["properties"]["tags"].append("z")
+        row.data()["p"][0]["tags"].append("z")
+        row.to_dict()["p"]["nodes"][0]["properties"]["tags"].append("z")
+        row.data()["r"]["t"].append("z")
+        assert row["a"]["tags"] == ["x"]
+        assert row["r"]["t"] == ["y"]
+
+    def test_data_and_to_dict_reject_self_referential_properties(self, bare_node):
+        tags = ["x"]
+        bare_node.properties["tags"] = tags
+        tags.append(tags)
+        with pytest.raises(ValueError, match="cycle"):
+            bare_node.data()
+        with pytest.raises(ValueError, match="cycle"):
+            bare_node.to_dict()
+
+    def test_data_rejects_over_deep_properties(self, bare_node):
+        deep = []
+        for _ in range(200):
+            deep = [deep]
+        bare_node.properties["deep"] = deep
+        with pytest.raises(ValueError, match="depth"):
+            bare_node.data()
+
+    def test_shared_substructure_in_properties_is_copied(self, bare_node):
+        shared = [1]
+        bare_node.properties["a"] = shared
+        bare_node.properties["b"] = shared
+        assert bare_node.data()["a"] == [1] and bare_node.data()["b"] == [1]
+
+    def test_data_and_to_dict_keep_points_and_vectors(self, db):
+        db.execute("CREATE (:G {p: point({x: 1.0, y: 2.0}), v: vector([1.0, 2.0], 2, FLOAT32)})")
+        row = db.execute("MATCH (g:G) RETURN g").fetchone()
+        assert row.data()["g"]["p"] == row["g"]["p"]
+        assert row.to_dict()["g"]["properties"]["v"] == row["g"]["v"]
+
+    def test_data_follows_column_order(self, db):
+        row = db.execute("RETURN 1 AS b, 2 AS a").fetchone()
+        assert list(row.data()) == ["b", "a"]
+        assert list(row.to_dict()) == ["b", "a"]
+        row["extra"] = 3
+        assert list(row.data()) == ["b", "a", "extra"]
 
     def test_pickle_round_trip(self, three_rows):
         row = three_rows.fetchone()
@@ -241,6 +370,7 @@ class TestConsume:
         summary = db.execute("CREATE (n:P {name: 'b'})").consume()
         assert summary.counters["nodes_created"] == 1
         assert summary.query_type == "w"
+        assert summary.write_routed is True
         assert summary.namespace == "neo4j"
         assert summary.elapsed_ms >= 0.0
         # ADR-0491: the phase split is engine-stamped and partitions the
@@ -249,6 +379,7 @@ class TestConsume:
         assert summary.plan_ms >= 0.0
         assert summary.execute_ms >= 0.0
         assert summary.parse_ms + summary.plan_ms + summary.execute_ms <= summary.elapsed_ms
+        assert summary.plan_cache in {"miss", "hit-template", "hit-raw-fastpath", "replan", "bypassed"}
         assert "ResultSummary" in repr(summary)
 
     def test_elapsed_ms_re_sources_the_engine_value(self, db, monkeypatch):
@@ -293,6 +424,38 @@ class TestConsume:
         with pytest.raises(relate.ProgrammingError):
             db.cursor().consume()
 
+    def test_summary_plan_cache_outcome_transitions(self, db):
+        # LABS-1120 / REL8-1426: ResultSummary.plan_cache reports the
+        # ADR-0503 cache outcome ("miss", "hit-raw-fastpath", "hit-template",
+        # "replan", "bypassed").
+        db.execute("CREATE (:Item {id: 1, name: 'widget'})")
+        db.execute("CREATE INDEX item_id FOR (n:Item) ON (n.id)")
+
+        # 1. First execution -> "miss"
+        s1 = db.execute("MATCH (n:Item {id: $id}) RETURN n.name", {"id": 1}).consume()
+        assert s1.plan_cache == "miss"
+
+        # 2. Second execution -> "hit-raw-fastpath"
+        s2 = db.execute("MATCH (n:Item {id: $id}) RETURN n.name", {"id": 1}).consume()
+        assert s2.plan_cache == "hit-raw-fastpath"
+
+        # 3. Same template with a different literal -> "hit-template"
+        t1 = db.execute("RETURN 10 AS x").consume()
+        assert t1.plan_cache == "miss"
+        t2 = db.execute("RETURN 20 AS x").consume()
+        assert t2.plan_cache == "hit-template"
+
+        # 4. After DDL invalidation on a cached statement -> "replan"
+        db.execute("CREATE INDEX item_name FOR (n:Item) ON (n.name)")
+        s3 = db.execute("MATCH (n:Item {id: $id}) RETURN n.name", {"id": 1}).consume()
+        assert s3.plan_cache == "replan"
+
+        # 5. Classification / bypass -> "bypassed"
+        cls = db.classify("RETURN 1")
+        assert cls.plan_cache == "bypassed"
+        byp = db.execute("RETURN 1", {"__AUTO_INT_0__": 1}).consume()
+        assert byp.plan_cache == "bypassed"
+
     def test_summary_constructor_is_keyword_only(self):
         # The constructor takes its fields by name only (LABS-944): four
         # adjacent millisecond floats and two optionals must never ride a
@@ -308,7 +471,20 @@ class TestConsume:
             notifications=[],
         )
         assert summary.counters["nodes_created"] == 1
+        assert summary.plan_cache == "bypassed"
         assert summary.plan is None and summary.bookmark is None
+        custom = relate.ResultSummary(
+            counters={"nodes_created": 1},
+            namespace="neo4j",
+            query_type="w",
+            elapsed_ms=3.0,
+            parse_ms=1.0,
+            plan_ms=1.0,
+            execute_ms=1.0,
+            notifications=[],
+            plan_cache="hit-template",
+        )
+        assert custom.plan_cache == "hit-template"
         with pytest.raises(TypeError):
             relate.ResultSummary(
                 {"nodes_created": 1}, "neo4j", "w", 3.0, 1.0, 1.0, 1.0, []

@@ -11,7 +11,6 @@ use crate::codec::parquet::{
 use crate::memory_store;
 use relate_core::Value;
 use relate_executor::Graph;
-use std::sync::atomic::Ordering;
 
 #[test]
 fn interleaved_dirty_clean_nodes_stay_one_shard() {
@@ -107,7 +106,7 @@ fn interleaved_dirty_clean_rels_stay_one_shard() {
     let ids = graph.all_rel_ids();
     graph.begin_write().unwrap();
     for id in ids.into_iter().filter(|id| id % 2 == 0) {
-        graph.set_property_rel(id, "round", Value::Int(1));
+        graph.set_property_rel(id, "round", Value::Int(1)).unwrap();
     }
     let ts = apply_commit(&graph);
     checkpoint_at(&store, &graph, 0, ts, MAX_FILE).unwrap();
@@ -276,7 +275,7 @@ fn mixed_file_envelope_retry_recopies_behind_cursor() {
 
         stage_dirty(&graph, 1, |id| id % 2 == dirty_parity);
         let ts = apply_commit(&graph);
-        let (watched, opens) = watch_opens(&store, &part.path);
+        let (watched, opens) = watch_opens(&store);
         with_test_file_ceiling(ceiling, || checkpoint_at(&watched, &graph, 0, ts, MAX_FILE))
             .unwrap();
         let parts = manifest(&store).node_parts;
@@ -286,7 +285,7 @@ fn mixed_file_envelope_retry_recopies_behind_cursor() {
         // Three opens: the kept part's schema read (ADR-0534 carry), the
         // failed file, and the first half's reopen — the second half
         // starts ahead of the first half's cursor and reuses it.
-        assert_eq!(opens.load(Ordering::SeqCst), 3, "parity {dirty_parity}");
+        assert_eq!(opens.opens(&part.path), 3, "parity {dirty_parity}");
         assert_reopens_as(&store, &graph);
     }
 }
@@ -313,7 +312,9 @@ fn overlapping_legacy_parts_heal_on_next_checkpoint() {
 
     // A write far from the overlap still heals it: node 5 is held once.
     opened.begin_write().unwrap();
-    opened.set_property_node(2_000_000, "round", Value::Int(1));
+    opened
+        .set_property_node(2_000_000, "round", Value::Int(1))
+        .unwrap();
     let ts = apply_commit(&opened);
     checkpoint_at(&store, &opened, 0, ts, MAX_FILE).unwrap();
     assert_healed(&store, &opened);
@@ -403,17 +404,18 @@ fn over_target_seed_copies_clean_rows_across_files() {
     stage_dirty(&graph, 1, |id| dirty.contains(&id));
     let ts = apply_commit(&graph);
     let target = 10 * 1024;
-    let (watched, opens) = watch_opens(&store, &part.path);
+    let (watched, opens) = watch_opens(&store);
     take_measured_rows();
     take_encoded_rows();
     checkpoint_at(&watched, &graph, 0, ts, target).unwrap();
     // One walk measures each row once and cuts the seed into files; the
-    // clean rows of every file are copied through one cursor, beside the
-    // kept part's one schema read (ADR-0534 carry).
+    // clean rows of every file are copied, each file task through its own
+    // cursor (ADR-0844), beside the kept part's one schema read
+    // (ADR-0534 carry).
     assert_eq!(take_measured_rows(), 2000);
     assert_eq!(take_encoded_rows(), dirty.len());
-    assert_eq!(opens.load(Ordering::SeqCst), 2);
     let parts = assert_tiles(&store, &graph, ts, part.id_lo..part.id_hi, target);
+    assert!(opens.opens(&part.path) <= 1 + parts.len());
     assert!(parts.len() > 1, "{parts:?}");
     assert_eq!(parts.iter().map(|p| p.rows).sum::<u64>(), 2000);
     assert_reopens_as(&store, &graph);
@@ -455,9 +457,10 @@ fn file_without_rows_is_refused() {
     let store = memory_store();
     let graph = Graph::default();
     let mut owned = Vec::new();
-    let mut ctx = ShardWrite::new(&store, &graph, 1, Kind::Node, 1, &mut owned);
+    let anchor = AnchorState::noop();
+    let mut ctx = ShardWrite::new(&store, &graph, 1, 1, Rewrite::Coalesce, &mut owned, &anchor);
     // Ids 7 and 8 get a new window [0, 4096), with no previous file.
-    let err = coalesce::rewrite(&mut ctx, Vec::new(), &[7, 8], &[], 4096).unwrap_err();
+    let err = coalesce::rewrite(&mut ctx, Kind::Node, Vec::new(), &[7, 8], &[], 4096).unwrap_err();
     assert!(matches!(err, Error::Storage(_)), "{err}");
     let refused = "Parquet shard [0, 4096) would hold no rows";
     assert!(err.to_string().contains(refused), "{err}");
@@ -489,4 +492,34 @@ fn native_store_holds_only_published_node_files() {
     assert_eq!(parts.len(), 1);
     assert_eq!(files(), parts.len());
     assert!(root.join(&parts[0].path).is_file());
+}
+
+#[test]
+fn parallel_file_writes_plan_and_publish_what_serial_writes_do() {
+    // ADR-0844: the pool changes the schedule, never the plan: the same
+    // files tile the same ranges with the same rows, and the store reads
+    // back as the graph.
+    let target = 10 * 1024;
+    let write = |parallel: bool| {
+        let store = memory_store();
+        let graph = Graph::default();
+        stage_nodes(&graph, 4000, 24);
+        let ts = apply_commit(&graph);
+        let run = || checkpoint_at(&store, &graph, 0, ts, target).unwrap();
+        if parallel {
+            coalesce::with_pool_width(4, run);
+        } else {
+            run();
+        }
+        assert_reopens_as(&store, &graph);
+        let parts = manifest(&store).node_parts;
+        assert_eq!(store.vfs.list_dir("nodes").unwrap().len(), parts.len());
+        parts
+            .iter()
+            .map(|p| (p.id_lo, p.id_hi, p.rows))
+            .collect::<Vec<_>>()
+    };
+    let serial = write(false);
+    assert!(serial.len() > 2, "{serial:?}");
+    assert_eq!(write(true), serial);
 }

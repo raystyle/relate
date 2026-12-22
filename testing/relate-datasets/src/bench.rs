@@ -322,12 +322,12 @@ fn str_value(s: &str) -> relate::Value {
 }
 
 fn map_value(pairs: &[(&str, relate::Value)]) -> relate::Value {
-    relate::Value::Map(Arc::new(
+    relate::Value::map(
         pairs
             .iter()
             .map(|(k, v)| ((*k).to_string(), v.clone()))
             .collect::<BTreeMap<_, _>>(),
-    ))
+    )
 }
 
 fn run_rows(

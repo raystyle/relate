@@ -165,7 +165,9 @@ fn sampled_contains_extrapolates_the_fraction_within_a_band() {
     g.commit_write();
     let rows = match g.pattern_contains_rows("Half", "name", "Copernicus") {
         ContainsCount::SampleScan { rows, .. } => rows,
-        other => panic!("expected the sampled estimate, got {other:?}"),
+        other @ ContainsCount::TextIndex(_) => {
+            panic!("expected the sampled estimate, got {other:?}")
+        }
     };
     // The sample's match share extrapolates to total/2; a bound-sized
     // sample's noise is orders of magnitude inside [total/4, 3*total/4].
@@ -351,6 +353,52 @@ fn degree_tail_follows_label_mutation() {
     assert_eq!(g.pattern_degree_tail("Hub", "R"), None);
 }
 
+/// A node id re-created over a deleted rel's retained out-adjacency hops
+/// (a replayed re-create) enters its labels in the degree histograms at
+/// create, so the later label removal releases what the create bumped:
+/// it neither panics on a vacant key nor, when another node already owns
+/// the (label, type) entry, drains that node's bucket.
+#[test]
+fn a_recreate_over_retained_hops_pairs_its_histogram_bump_with_the_release() {
+    use relate_engine_api::RedoOp;
+    let no_props = || relate_core::PropertyMap::default();
+    let g = Graph::default();
+    let commits = [
+        vec![
+            RedoOp::create_node(0, vec!["T".to_string()], no_props()),
+            RedoOp::create_node(1, Vec::new(), no_props()),
+            RedoOp::create_node(2, Vec::new(), no_props()),
+            RedoOp::create_node(3, Vec::new(), no_props()),
+            RedoOp::create_rel(0, 0, 1, "A".into(), no_props()),
+            RedoOp::create_rel(1, 3, 2, "A".into(), no_props()),
+        ],
+        vec![
+            RedoOp::delete_node(3),
+            RedoOp::create_node(3, vec!["T".to_string()], no_props()),
+        ],
+        vec![RedoOp::remove_labels(3, vec!["T".to_string()])],
+    ];
+    for (index, ops) in commits.into_iter().enumerate() {
+        g.apply_redo(ops, (index + 1) as u64).unwrap();
+    }
+    // Node 0's degree-1 bucket survives node 3's create/remove pair.
+    assert_eq!(g.pattern_degree_tail("T", "A"), Some(1));
+}
+
+/// A fresh id takes no rebucket path: creating labeled nodes before any
+/// rel exists leaves the degree histograms empty (no entry minted, none
+/// charged), so the re-create pairing costs a fresh create nothing.
+#[test]
+fn a_fresh_create_leaves_the_degree_histograms_untouched() {
+    let g = Graph::default();
+    g.begin_write().unwrap();
+    g.create_node(vec!["T".into()], BTreeMap::new()).unwrap();
+    g.create_node(vec!["T".into(), "U".into()], BTreeMap::new())
+        .unwrap();
+    g.commit_write();
+    assert!(g.degree_histogram_keys().is_empty());
+}
+
 /// LABS-370: the (start-label, rel-type, end-label) pair counts are
 /// exact — creates add, deletes remove, and the counting operator can
 /// answer from them byte-identically to a scan.
@@ -435,7 +483,10 @@ fn pair_counts_include_sealed_hops_after_a_fold() {
     let g = Graph::default();
     let (a, _, _, type_id) = crate::graph::test_support::folded_floor_chunk(&g);
     let floor = crate::adjacency::COMPACTION_DELTA_FLOOR;
-    assert_eq!(g.sealed_out.get(&a).unwrap().chunk_len(type_id), floor);
+    assert_eq!(
+        crate::graph::test_support::sealed_chunk_len(&g.out_side(), a, type_id),
+        floor
+    );
     assert_eq!(g.pattern_pair_rows("N", "T", "N"), Some(floor as u64));
 
     g.begin_write().unwrap();
@@ -653,13 +704,16 @@ fn stats_entry_growth_estimates_mixed_batches() {
         RedoOp::create_rel(1, a, b, "R".to_string(), BTreeMap::new()),
         RedoOp::add_labels(a, vec!["A2".to_string()]),
     ];
-    // CreateRel: the (A,R) histogram entry + the (A,R,B) pair entry.
+    // CreateRel: the (A,R) out-side + (B,R) in-side histogram entries + the (A,R,B) pair entry.
     // AddLabels on the start node, same batch: the A2 label count, the
     // (A2,R) histogram entry (the in-batch rel's out-degree), and the
     // (A2,R,B) pair entry (the in-batch rel's incident contribution).
-    let expected = (2 * Graph::HISTOGRAM_ENTRY_BYTES
+    let expected = (3 * Graph::HISTOGRAM_ENTRY_BYTES
         + 2 * Graph::PAIR_COUNT_ENTRY_BYTES
-        + Graph::LABEL_COUNT_ENTRY_BYTES) as i64;
+        + Graph::LABEL_COUNT_ENTRY_BYTES) as i64
+        // ADR-0589: the node's label set moves A -> A,A2; the new set's
+        // entry is one id wider than the drained old one.
+        + std::mem::size_of::<u32>() as i64;
     assert_eq!(g.estimate_stats_entry_growth(&ops), expected);
 }
 
@@ -683,7 +737,10 @@ fn stats_entry_growth_prices_a_committed_self_loop_on_both_sides() {
     // (A ∪ A2) \ A2 -> (A,R,A2).
     let expected = (Graph::HISTOGRAM_ENTRY_BYTES
         + 3 * Graph::PAIR_COUNT_ENTRY_BYTES
-        + Graph::LABEL_COUNT_ENTRY_BYTES) as i64;
+        + Graph::LABEL_COUNT_ENTRY_BYTES) as i64
+        // ADR-0589: the node's label set moves A -> A,A2; the new set's
+        // entry is one id wider than the drained old one.
+        + std::mem::size_of::<u32>() as i64;
     assert_eq!(g.estimate_stats_entry_growth(&ops), expected);
 }
 
@@ -705,7 +762,10 @@ fn stats_entry_growth_prices_a_reciprocal_pair_on_both_sides() {
     // entries: the out side's (A2,R,B) and the in side's (B,R,A2).
     let expected = (Graph::HISTOGRAM_ENTRY_BYTES
         + 2 * Graph::PAIR_COUNT_ENTRY_BYTES
-        + Graph::LABEL_COUNT_ENTRY_BYTES) as i64;
+        + Graph::LABEL_COUNT_ENTRY_BYTES) as i64
+        // ADR-0589: the node's label set moves A -> A,A2; the new set's
+        // entry is one id wider than the drained old one.
+        + std::mem::size_of::<u32>() as i64;
     assert_eq!(g.estimate_stats_entry_growth(&ops), expected);
 }
 
@@ -729,7 +789,10 @@ fn stats_entry_growth_prices_an_in_batch_self_loop_on_both_sides() {
     // realize (out A2 × (A ∪ A2), in (A ∪ A2) \ A2 × A2).
     let expected = (2 * Graph::HISTOGRAM_ENTRY_BYTES
         + 4 * Graph::PAIR_COUNT_ENTRY_BYTES
-        + Graph::LABEL_COUNT_ENTRY_BYTES) as i64;
+        + Graph::LABEL_COUNT_ENTRY_BYTES) as i64
+        // ADR-0589: the node's label set moves A -> A,A2; the new set's
+        // entry is one id wider than the drained old one.
+        + std::mem::size_of::<u32>() as i64;
     assert_eq!(g.estimate_stats_entry_growth(&ops), expected);
 }
 
@@ -761,12 +824,108 @@ fn any_degree_tail_is_the_highest_tail_across_labels_and_types() {
     g.commit_write();
 
     // Per type: the highest label's tail (Big's 16, not Small's 1).
-    assert_eq!(g.pattern_any_degree_tail(Some("R")), Some(16));
-    assert_eq!(g.pattern_any_degree_tail(Some("S")), Some(2));
+    let id = |name: &str| g.interner.rel_type_id(name).unwrap();
+    assert_eq!(g.pattern_type_degree_tail_by_id(id("R")), Some(16));
+    assert_eq!(g.pattern_type_degree_tail_by_id(id("S")), Some(2));
     // Any type: the per-type maxima summed (floors on the same scale).
-    assert_eq!(g.pattern_any_degree_tail(None), Some(18));
-    // A type never written answers None, not zero.
-    assert_eq!(g.pattern_any_degree_tail(Some("NEVER")), None);
+    assert_eq!(g.pattern_any_degree_tail(), Some(18));
+    // A type never written holds no histogram entry: None, not zero.
+    assert_eq!(
+        g.pattern_type_degree_tail_by_id(g.interner.intern_rel_type("NEVER")),
+        None
+    );
     // No histogram at all: None.
-    assert_eq!(Graph::default().pattern_any_degree_tail(None), None);
+    assert_eq!(Graph::default().pattern_any_degree_tail(), None);
+}
+
+/// The degree moments read each log2 bucket at the uniform mean of its
+/// degree range, summed over the selected labels and rel types.
+#[test]
+fn degree_moments_sum_the_selected_histograms() {
+    let g = Graph::default();
+    g.begin_write().unwrap();
+    let leaves: Vec<_> = (0..20)
+        .map(|_| g.create_node(vec!["Leaf".into()], BTreeMap::new()).unwrap())
+        .collect();
+    let small = g
+        .create_node(vec!["Small".into()], BTreeMap::new())
+        .unwrap();
+    let big = g.create_node(vec!["Big".into()], BTreeMap::new()).unwrap();
+    g.create_rel(small, leaves[0], "R".into(), BTreeMap::new())
+        .unwrap();
+    // Big: degree 20 on R (bucket [16, 31]), degree 3 on S (bucket [2, 3]).
+    for leaf in &leaves {
+        g.create_rel(big, *leaf, "R".into(), BTreeMap::new())
+            .unwrap();
+    }
+    for leaf in leaves.iter().take(3) {
+        g.create_rel(big, *leaf, "S".into(), BTreeMap::new())
+            .unwrap();
+    }
+    g.commit_write();
+    let label = |name: &str| g.interner.label_id(name).unwrap();
+    let id = |name: &str| g.interner.rel_type_id(name).unwrap();
+    let moments = |sum, sum_sq| DegreeMoments { sum, sum_sq };
+
+    // (Big, R): one node in [16, 31]: mean 23, mean square (256 + 496 + 961) / 3.
+    assert_eq!(
+        g.pattern_degree_moments(Some(label("Big")), Some(&[id("R")])),
+        moments(23, 571)
+    );
+    // Every label of R adds Small's degree-1 node.
+    assert_eq!(
+        g.pattern_degree_moments(None, Some(&[id("R")])),
+        moments(24, 572)
+    );
+    // Untyped: Big's S bucket joins (one node in [2, 3]: 2, (4 + 6 + 9) / 3)
+    // and the one node's two types cross: (23 + 2)^2 - 23^2 - 2^2 = 92.
+    assert_eq!(
+        g.pattern_degree_moments(Some(label("Big")), None),
+        moments(25, 577 + 92)
+    );
+    // No histogram entry: zero moments.
+    assert_eq!(
+        Graph::default().pattern_degree_moments(None, None),
+        DegreeMoments::default()
+    );
+}
+
+/// The in-degree sum reads the pair counts' end side: the rels arriving at
+/// a label's nodes, over the selected rel types — a sink label with no
+/// out-degree histogram still has one.
+#[test]
+fn in_degree_sum_reads_the_pair_counts_end_side() {
+    let g = Graph::default();
+    g.begin_write().unwrap();
+    let leaves: Vec<_> = (0..4)
+        .map(|_| g.create_node(vec!["Leaf".into()], BTreeMap::new()).unwrap())
+        .collect();
+    let hub = g.create_node(vec!["Hub".into()], BTreeMap::new()).unwrap();
+    let bare = g.create_node(vec![], BTreeMap::new()).unwrap();
+    for leaf in &leaves {
+        g.create_rel(hub, *leaf, "R".into(), BTreeMap::new())
+            .unwrap();
+    }
+    g.create_rel(hub, leaves[0], "S".into(), BTreeMap::new())
+        .unwrap();
+    // An unlabeled endpoint sits in no triple.
+    g.create_rel(hub, bare, "R".into(), BTreeMap::new())
+        .unwrap();
+    g.commit_write();
+    let label = |name: &str| g.interner.label_id(name).unwrap();
+    let id = |name: &str| g.interner.rel_type_id(name).unwrap();
+
+    assert_eq!(
+        g.pattern_in_degree_sum(Some(label("Leaf")), Some(&[id("R")])),
+        4
+    );
+    assert_eq!(
+        g.pattern_in_degree_sum(Some(label("Leaf")), Some(&[id("S")])),
+        1
+    );
+    assert_eq!(g.pattern_in_degree_sum(Some(label("Leaf")), None), 5);
+    assert_eq!(g.pattern_in_degree_sum(None, Some(&[id("R")])), 4);
+    // The source side has none: the pair counts' end is the hub's never.
+    assert_eq!(g.pattern_in_degree_sum(Some(label("Hub")), None), 0);
+    assert_eq!(Graph::default().pattern_in_degree_sum(None, None), 0);
 }

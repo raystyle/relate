@@ -1,0 +1,12 @@
+# Tests that fail by design in the unchecked-invariants build (ADR-0983,
+# docs/testing/invariant-checks.md). Each asserts that a switchable check
+# fires, so with the checks compiled out it fails. One entry per line:
+#   <binary-id> <test name>  # <reason>
+# The list only shrinks: an entry is removed together with the change to its
+# site, never because the test stopped failing, and is never added to make
+# the lane pass. The weekly lane fails on a listed test that is not failing.
+relate-executor exec::chunk_tests::a_chunk_built_from_disagreeing_names_and_columns_panics  # should_panic on the names-and-columns agreement check in Chunk::from_columns; off, no panic
+relate-executor exec::chunk_tests::a_column_built_from_disagreeing_parts_panics  # should_panic on the agree-in-length check in Column::from_parts; off, no panic
+relate-executor fulltext_corpus::tests::a_posting_without_a_position_panics  # should_panic on the one-position-minimum check in TermPostings::push_doc; off, no panic
+relate-executor graph::pair_postings::tests::posting_a_negative_node_id_panics  # should_panic on Slot::one's redundant negative-id check; off, no panic (the table entry guard stays on)
+relate-executor store::record::gather_str_tests::filling_a_block_past_its_capacity_panics  # should_panic pins the block-capacity message; off, an index-out-of-bounds panic with another message fires

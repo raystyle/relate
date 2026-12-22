@@ -35,9 +35,6 @@ pub(super) fn walk_clause_exprs_tree(
                     walk_expr_at(expr, depths, walk)
                 })?;
             }
-            if let Some(w) = &mc.where_expr {
-                walk_expr_at(w, depths, walk)?;
-            }
         }
         Clause::Create(cc) => {
             for path in &cc.pattern {
@@ -57,11 +54,15 @@ pub(super) fn walk_clause_exprs_tree(
         }
         Clause::Remove(rc) => {
             for item in &rc.items {
-                if let Some(p) = &item.property {
-                    walk_property_access_tree(p, depths, walk)?;
-                }
-                for label in &item.labels {
-                    walk_label_expr_tree(label, depths, walk, LabelSite::PatternOrWrite)?;
+                match &item.kind {
+                    relate_parser::RemoveItemKind::Property(p) => {
+                        walk_property_access_tree(p, depths, walk)?;
+                    }
+                    relate_parser::RemoveItemKind::Labels(set) => {
+                        for label in &set.labels {
+                            walk_label_expr_tree(label, depths, walk, LabelSite::PatternOrWrite)?;
+                        }
+                    }
                 }
             }
         }
@@ -73,6 +74,7 @@ pub(super) fn walk_clause_exprs_tree(
         Clause::Return(rc) => {
             walk_projection_exprs_tree(
                 &rc.items,
+                rc.group_by.as_ref(),
                 &rc.order_by,
                 rc.skip.as_ref(),
                 rc.limit.as_ref(),
@@ -83,15 +85,13 @@ pub(super) fn walk_clause_exprs_tree(
         Clause::With(wc) => {
             walk_projection_exprs_tree(
                 &wc.items,
+                wc.group_by.as_ref(),
                 &wc.order_by,
                 wc.skip.as_ref(),
                 wc.limit.as_ref(),
                 depths,
                 walk,
             )?;
-            if let Some(w) = &wc.where_expr {
-                walk_expr_at(w, depths, walk)?;
-            }
         }
         Clause::Unwind(uw) => {
             walk_expr_at(&uw.expr, depths, walk)?;
@@ -100,16 +100,13 @@ pub(super) fn walk_clause_exprs_tree(
             for arg in &cp.args {
                 walk_expr_at(arg, depths, walk)?;
             }
-            if let Some(w) = &cp.where_expr {
-                walk_expr_at(w, depths, walk)?;
-            }
         }
         Clause::CallSubquery(csq) => {
             if let Some(cit) = &csq.in_transactions {
                 // Every expression of the `IN TRANSACTIONS` tail, through the
                 // parser's one slot enumeration (`InTransactionsClause::exprs`):
                 // the concurrency value, the batch size, the retry duration and
-                // the CIP-260 `DISJOINT BY` keys.
+                // the `DISJOINT BY` keys.
                 for expr in cit.exprs() {
                     walk_expr_at(expr, depths, walk)?;
                 }
@@ -188,7 +185,16 @@ pub(super) fn walk_clause_exprs_tree(
         | Clause::AlterDatabase(_)
         | Clause::CreateGraphType(_)
         | Clause::AlterCurrentGraphType(_)
-        | Clause::Finish => {}
+        | Clause::Finish(_) => {}
+    }
+    // The predicate WHERE root, read once from the clause's one table
+    // ([`Clause::predicate_where`]) — the same source the validators'
+    // root rules read. Every clause that carries one walks it last in
+    // its arm above (MATCH: pattern, search spec; WITH: projection;
+    // CALL: arguments), so the visit order is unchanged by the single
+    // site.
+    if let Some(w) = clause.predicate_where() {
+        walk_expr_at(w, depths, walk)?;
     }
     Ok(())
 }

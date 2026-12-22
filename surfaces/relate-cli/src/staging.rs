@@ -25,15 +25,14 @@ use std::path::{Path, PathBuf};
 #[cfg(any(feature = "skill", feature = "extension-install"))]
 use std::time::{Duration, SystemTime};
 
-/// The staging-name prefix: ours by naming convention (ADR-0261;
-/// ADR-0431 §4 step 4).
-pub(crate) const STAGING_PREFIX: &str = ".relate-stage-";
+/// The two installer-sibling prefixes (staging, and the atomic replace's
+/// parked previous install) and the predicate every walk skips them by
+/// live with the codec host, whose codec-only registry walk skips them
+/// too.
+#[cfg(any(feature = "skill", feature = "extension-install"))]
+use relate_codec_host::registry::{REPLACED_PREFIX, STAGING_PREFIX};
 
-/// The parked-aside prefix: the atomic replace's previous install, moved
-/// aside while the new package lands. Distinct from [`STAGING_PREFIX`] so
-/// the sweep never reclaims a package that is only mid-replace (ADR-0431
-/// §4 step 4).
-pub(crate) const REPLACED_PREFIX: &str = ".relate-replaced-";
+pub(crate) use relate_codec_host::registry::is_staging_name;
 
 /// How long an installer temporary sibling must sit untouched before
 /// [`sweep_stale`] may treat it as a crashed install's residue. A live
@@ -70,15 +69,6 @@ pub(crate) fn staging_dir_name() -> String {
 #[cfg(any(feature = "skill", feature = "extension-install"))]
 pub(crate) fn replaced_dir_name() -> String {
     unique_sibling_name(REPLACED_PREFIX)
-}
-
-/// Whether `name` is an installer temporary sibling's name — a staging
-/// directory or the parked-aside previous install of an atomic replace.
-/// This is the one predicate the walks that must skip in-flight siblings
-/// consult, so neither prefix ever reads as a package.
-pub(crate) fn is_staging_name(name: &std::ffi::OsStr) -> bool {
-    let name = name.to_string_lossy();
-    name.starts_with(STAGING_PREFIX) || name.starts_with(REPLACED_PREFIX)
 }
 
 /// Best-effort removal of stale installer siblings in `dir` — staging

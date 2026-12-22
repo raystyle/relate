@@ -1,0 +1,34 @@
+[package]
+name = "relate-import"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Bulk import of CSV and Parquet files into a new Relate store (ADR-0724)"
+publish = false
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+relate-catalog = { workspace = true }
+relate-core = { workspace = true }
+relate-engine-api = { workspace = true }
+relate-executor = { workspace = true }
+relate-model = { workspace = true }
+relate-storage = { workspace = true, features = ["parquet"] }
+rustc-hash = { workspace = true }
+arrow-array = { workspace = true }
+arrow-schema = { workspace = true }
+parquet = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+ureq = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[dev-dependencies]
+relate = { workspace = true, features = ["parquet"] }
+tempfile = { workspace = true }

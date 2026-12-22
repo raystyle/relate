@@ -6,13 +6,12 @@
 //! supported: hour` on a date), two date forms mixed (`Cannot assign week to
 //! calendar date`), a component without its prerequisite (`day cannot be
 //! specified without month`), and a time zone beside other fields on a
-//! zoneless kind. [`validate`] is the one statement of that policy, consulted
-//! once per component-field map before construction; the constructors
-//! themselves then read only fields this policy admitted — and the date form
-//! and source temporals it resolved, so presence is decided once rather than
-//! re-inferred by the reader.
-
-use std::collections::BTreeMap;
+//! zoneless kind. [`validate_map`] is the one statement of that policy,
+//! consulted once per map argument a clock-capable constructor receives — the
+//! clock reading, the epoch form and the component fields — before
+//! construction; the constructors themselves then read only what this policy
+//! admitted, and the epoch field, date form and source temporals it resolved,
+//! so presence is decided once rather than re-inferred by the reader.
 
 use crate::{Error, Result, Value};
 
@@ -21,7 +20,7 @@ use super::Temporal;
 
 /// The component-field map type: the constructor maps, the epoch validator
 /// and the readers all spell this one map.
-pub(super) type Fields = BTreeMap<String, Value>;
+pub(super) type Fields = crate::value::ValueMap;
 
 /// The multi-spelling aliases of a component field, shared by every probe
 /// and read so the camelCase/lowercase pairs are never spelled twice. The
@@ -29,16 +28,22 @@ pub(super) type Fields = BTreeMap<String, Value>;
 pub(super) const DAY_OF_WEEK_KEYS: &[&str] = &["dayOfWeek", "dayofweek"];
 pub(super) const ORDINAL_DAY_KEYS: &[&str] = &["ordinalDay", "ordinalday"];
 pub(super) const DAY_OF_QUARTER_KEYS: &[&str] = &["dayOfQuarter", "dayofquarter"];
+/// The subsecond digit-group keys, coarsest first — the one ordered
+/// family the presence rule ([`check_time_fields`]), the truncation
+/// merge's consumed keys and the unit→group split all derive from.
+pub(super) const SUBSECOND_KEYS: [&str; 3] = ["millisecond", "microsecond", "nanosecond"];
 /// The epoch field spellings, shared by the form classifier, the exclusion
 /// policy and the reader so the three cannot disagree about what names an
 /// epoch.
 pub(super) const EPOCH_MILLIS_KEYS: &[&str] = &["epochMillis", "epochmillis"];
 pub(super) const EPOCH_SECONDS_KEYS: &[&str] = &["epochSeconds", "epochseconds"];
 
-/// The one presence notion: a field counts when it holds a non-null value. A
-/// null field is ignored by every reader, so it neither satisfies nor
-/// violates a rule, and the form classifier below decides presence the same
-/// way the reader does.
+/// The one presence notion: a field counts when it holds a non-null value.
+/// It reads a map after [`null_components_as_defaults`] has replaced every
+/// null component with its default (so none reaches it) and
+/// [`check_null_sources`] has rejected a null source key; the duration map is
+/// the one that still ignores null fields. The form classifier below decides
+/// presence the same way the reader does.
 fn present_value<'a>(m: &'a Fields, key: &str) -> Option<&'a Value> {
     m.get(key).filter(|value| !value.is_null())
 }
@@ -50,10 +55,33 @@ pub(super) fn present(m: &Fields, key: &str) -> bool {
     present_value(m, key).is_some()
 }
 
+/// Whether `key` is present holding null — the complement of [`present`]
+/// over a present key, read only by the one rule that rejects a null field
+/// ([`check_null_sources`]).
+fn holds_null(m: &Fields, key: &str) -> bool {
+    matches!(m.get(key), Some(Value::Null))
+}
+
+/// Whether the map holds any non-null value. A map without one names no
+/// temporal unit ([`at_least_one_unit`]), whatever its keys.
+fn names_any_value(m: &Fields) -> bool {
+    m.values().any(|value| !value.is_null())
+}
+
+/// Whether the map names nothing but, at most, a `timezone`: every other
+/// entry is null. The one test behind both the clock-reading form
+/// ([`is_clock_reading`]) and the zone-placement rule ([`check_timezone`]).
+fn names_nothing_besides_timezone(m: &Fields) -> bool {
+    m.iter()
+        .all(|(key, value)| key == "timezone" || value.is_null())
+}
+
 /// Whether any spelling of an aliased field carries a non-null value — the
-/// presence notion the form classifier and the epoch router both read, so a
-/// null-valued spelling neither selects a form nor routes a map to the epoch
-/// path.
+/// presence notion the form classifier and the epoch router both read. A
+/// null component spelling has already become its default
+/// ([`null_components_as_defaults`]) by the time they run, so a null that
+/// still reaches them (a `timezone`) is neither a form field nor an epoch
+/// spelling.
 pub(super) fn present_alias(m: &Fields, keys: &[&str]) -> bool {
     keys.iter().any(|key| present(m, key))
 }
@@ -70,10 +98,7 @@ fn is_date_field(key: &str) -> bool {
 
 /// The time-component spellings, shared by every kind that carries a time.
 fn is_time_field(key: &str) -> bool {
-    matches!(
-        key,
-        "hour" | "minute" | "second" | "millisecond" | "microsecond" | "nanosecond"
-    )
+    matches!(key, "hour" | "minute" | "second") || SUBSECOND_KEYS.contains(&key)
 }
 
 /// The epoch-component spellings, derived from the shared families. Only
@@ -105,7 +130,7 @@ fn accepts(kind: ClockKind, key: &str) -> bool {
 }
 
 /// The date form a component map's own fields select. Classified once in
-/// [`check_date_fields`] and returned by [`validate`], so the reader
+/// [`check_date_fields`] and returned by [`validate_fields`], so the reader
 /// (`construct::date_from_map`) consumes the same presence decision instead
 /// of re-inferring it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -260,24 +285,69 @@ impl Sources<'_> {
 }
 
 /// The resolved form of a component-field map: the date form the map's own
-/// fields selected and the source temporals supplying its halves.
+/// fields selected (the calendar default when none did, or the kind has no
+/// date) and the source temporals supplying its halves.
 pub(super) struct Validated<'a> {
-    pub(super) form: Option<DateForm>,
+    pub(super) form: DateForm,
     pub(super) sources: Sources<'a>,
 }
 
-/// Validate a component-field map for `kind` before it is constructed. The
-/// answer carries the date form the map's own fields resolved (`None` when a
-/// `date`/`datetime` source supplies the date or the kind carries no date)
-/// and the source temporals the later rules and readers consume.
-pub(super) fn validate(kind: ClockKind, m: &Fields) -> Result<Validated<'_>> {
+/// Whether a map is the clock-reading form: a `timezone` key and nothing
+/// else non-null (an empty map is no clock reading — it names no unit). A null
+/// `timezone` still counts, so it is rejected as a timezone rather than read
+/// as an absent field. The literal fold consults this: a clock reading
+/// samples the clock, so folding it would bake a lowering-time instant into
+/// the plan. A present epoch field is a non-null entry besides `timezone`,
+/// so an epoch map is never a clock reading.
+pub(super) fn is_clock_reading(m: &Fields) -> bool {
+    m.contains_key("timezone") && names_nothing_besides_timezone(m)
+}
+
+/// A map argument admitted by [`validate_map`], with what its constructor
+/// route reads.
+pub(super) enum ValidatedMap<'a> {
+    /// The clock reading: only a `timezone` is consumed.
+    Clock,
+    /// The instant the named epoch field holds.
+    Epoch(EpochField),
+    /// A component-field map with its resolved date form and sources.
+    Fields(Validated<'a>),
+}
+
+/// The one map-argument policy, in the reference engine's order: the
+/// vocabulary, the zone placement, then a source key holding null
+/// ([`check_null_sources`]) — for every route, so no route reads the null
+/// key as absent — and last the route's own rules. A present epoch field
+/// selects the epoch route ([`validate_epoch`]); a timezone-only map is the
+/// clock reading, which needs nothing more; every other map is the
+/// component-field route, which adds the no-unit rejection and
+/// [`validate_fields`]. A null-valued component field has already become its
+/// default ([`null_components_as_defaults`]); the remaining null entries (a
+/// `timezone`) are ignored by the classification, as every field reader
+/// ignores them.
+pub(super) fn validate_map<'a>(kind: ClockKind, m: &'a Fields) -> Result<ValidatedMap<'a>> {
     check_vocabulary(kind, m)?;
-    // `check_vocabulary` already proved every key is one this kind consumes,
-    // so emptiness is a value question.
-    if !m.values().any(|value| !value.is_null()) {
+    check_timezone(kind, m)?;
+    check_null_sources(kind, m)?;
+    if let Some(field) = validate_epoch(m)? {
+        return Ok(ValidatedMap::Epoch(field));
+    }
+    if is_clock_reading(m) {
+        return Ok(ValidatedMap::Clock);
+    }
+    if !names_any_value(m) {
         return Err(at_least_one_unit());
     }
-    check_timezone(kind, m)?;
+    validate_fields(kind, m).map(ValidatedMap::Fields)
+}
+
+/// The component-field rules of a map [`validate_map`] has already admitted
+/// by vocabulary, zone placement and unit: the `date`/`time`/`datetime`
+/// sources, the date-form rules, the time fields and `dayOfWeek`. The answer
+/// carries the date form the map's own fields resolved and the source
+/// temporals the readers consume. Also the second pass over an epoch map's
+/// instant-derived field map.
+pub(super) fn validate_fields<'a>(kind: ClockKind, m: &'a Fields) -> Result<Validated<'a>> {
     let sources = check_sources(m)?;
     let form = check_date_fields(kind, m, &sources)?;
     check_time_fields(m, &sources)?;
@@ -288,16 +358,88 @@ pub(super) fn validate(kind: ClockKind, m: &Fields) -> Result<Validated<'_>> {
 /// A clock-reading map is the `timezone` alone; beside any other field a
 /// zoneless kind cannot consume it.
 fn check_timezone(kind: ClockKind, m: &Fields) -> Result<()> {
-    if !kind.has_zone()
-        && present(m, "timezone")
-        && m.iter()
-            .any(|(key, value)| key != "timezone" && !value.is_null())
-    {
+    if !kind.has_zone() && present(m, "timezone") && !names_nothing_besides_timezone(m) {
         return Err(Error::ty(
             "Cannot assign time zone if also assigning other fields.",
         ));
     }
     Ok(())
+}
+
+/// A source key holding null — `date`, `time`, `datetime` or an epoch field —
+/// is the source the reference engine cannot construct: it selects a source
+/// by the key, not by the value (`datetime({date: d, time: null})` raises
+/// `Cannot construct time from: NO_VALUE`; `date({year: 2024, date: null})`,
+/// `time({hour: 1, time: null})` and `datetime({year: 2024, epochMillis:
+/// null})` are the same rejection, live-verified on 2026.11.0). Every kind
+/// the vocabulary lets carry the key rejects it, whatever else the map
+/// holds, so no route reads the null key as absent.
+fn check_null_sources(kind: ClockKind, m: &Fields) -> Result<()> {
+    let time_noun = kind.null_time_noun().unwrap_or("time");
+    let sources = [
+        ("date", "date"),
+        ("time", time_noun),
+        ("datetime", "datetime"),
+    ]
+    .into_iter()
+    .chain(
+        EPOCH_SECONDS_KEYS
+            .iter()
+            .chain(EPOCH_MILLIS_KEYS)
+            .map(|key| (*key, *key)),
+    );
+    for (key, noun) in sources {
+        if holds_null(m, key) {
+            return Err(Error::argument_error(format!(
+                "Cannot construct {noun} from: NO_VALUE"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The value a null-valued component field takes: the unit's default, as
+/// the reference engine reads it (live-verified on 2026.11.0: `year` is 0,
+/// the month, day, week, quarter, ordinal, day-of-week and day-of-quarter
+/// fields are 1, the time fields 0). `None` for a key that is no component
+/// field, so a null `timezone` or source key keeps its own rule.
+fn null_component_default(key: &str) -> Option<i64> {
+    let form_field = DATE_FORM_RULES
+        .iter()
+        .any(|rule| rule.primary_keys.contains(&key) || rule.day_keys.contains(&key));
+    match key {
+        "year" | "hour" | "minute" | "second" => Some(0),
+        _ if SUBSECOND_KEYS.contains(&key) => Some(0),
+        _ if form_field => Some(1),
+        _ => None,
+    }
+}
+
+/// The map with every null-valued component field replaced by its default,
+/// or `None` when there is none to replace. Neo4j counts a null-valued key
+/// as specified: it takes part in the presence and dependency rules (`day`
+/// without `month`, `second` without `minute`, two date forms mixed) and
+/// the one-unit rule (`date({year: null})` is `0000-01-01`, `date({})` is
+/// the missing-unit error), and its value is the unit's default. Reading
+/// the null as an absent field decided every one of those the other way.
+/// Applied once, before [`validate_map`] and the readers, so the policy and
+/// the reads see the same map; the duration map keeps its own rule (a null
+/// field there is ignored and a map of nulls names no unit).
+pub(super) fn null_components_as_defaults(m: &Fields) -> Option<Fields> {
+    if !m
+        .iter()
+        .any(|(key, value)| value.is_null() && null_component_default(key).is_some())
+    {
+        return None;
+    }
+    Some(
+        m.iter()
+            .map(|(key, value)| match (value, null_component_default(key)) {
+                (Value::Null, Some(default)) => (key.clone(), Value::Int(default)),
+                _ => (key.clone(), value.clone()),
+            })
+            .collect(),
+    )
 }
 
 /// The `date`/`time`/`datetime` source fields must hold the part they
@@ -348,22 +490,19 @@ fn source_field<'a>(
 
 /// The date-form rules: one form at a time, and a complete date when a time
 /// is present. A `date`/`datetime` source supplies the missing components,
-/// so its presence suspends both rules. `None` for a kind without a date.
-fn check_date_fields(
-    kind: ClockKind,
-    m: &Fields,
-    sources: &Sources<'_>,
-) -> Result<Option<DateForm>> {
+/// so its presence suspends both rules. A kind without a date, and a map no
+/// form field selects, resolve to the calendar default.
+fn check_date_fields(kind: ClockKind, m: &Fields, sources: &Sources<'_>) -> Result<DateForm> {
     if !kind.has_date() {
-        return Ok(None);
+        return Ok(DateForm::Calendar);
     }
     let rule = date_form(m)?;
     let time_present = is_time_field_present(m) || sources.has_time();
     if sources.has_date() {
-        return Ok(rule.map(|rule| rule.form));
+        return Ok(rule.map_or(DateForm::Calendar, |rule| rule.form));
     }
     if rule.is_none() && !present(m, "year") && !time_present {
-        return Ok(None);
+        return Ok(DateForm::Calendar);
     }
     if !present(m, "year") {
         return Err(required_year());
@@ -389,7 +528,7 @@ fn check_date_fields(
             }
         }
     }
-    Ok(Some(rule.form))
+    Ok(rule.form)
 }
 
 fn is_time_field_present(m: &Fields) -> bool {
@@ -402,8 +541,7 @@ fn check_time_fields(m: &Fields, sources: &Sources<'_>) -> Result<()> {
     if !is_time_field_present(m) || sources.has_time() {
         return Ok(());
     }
-    let subsecond =
-        present(m, "millisecond") || present(m, "microsecond") || present(m, "nanosecond");
+    let subsecond = SUBSECOND_KEYS.iter().any(|key| present(m, key));
     if !present(m, "hour") {
         return Err(required("hour"));
     }
@@ -417,18 +555,42 @@ fn check_time_fields(m: &Fields, sources: &Sources<'_>) -> Result<()> {
 }
 
 /// Neo4j's day-of-week range is 1..=7; the weekday selector otherwise maps
-/// modulo seven and would silently accept 0 and negatives.
+/// modulo seven and would silently accept 0 and negatives. The one range
+/// check, shared by the map constructors ([`check_day_of_week_value`])
+/// and the week-date string reader ([`check_day_of_week_text`]).
 fn check_day_of_week(m: &Fields) -> Result<()> {
     for key in DAY_OF_WEEK_KEYS {
-        if let Some(Value::Int(day)) = m.get(*key) {
-            if !(1..=7).contains(day) {
-                return Err(Error::argument_error(format!(
-                    "Invalid value for DayOfWeek (valid values 1 - 7): {day}"
-                )));
-            }
+        if let Some(Value::Int(day)) = m.get(key) {
+            check_day_of_week_value(*day)?;
         }
     }
     Ok(())
+}
+
+/// The one day-of-week value check: 1..=7 or the reference engine's
+/// `Invalid value for DayOfWeek` argument rejection, an `ArgumentError`
+/// for the map constructors.
+fn check_day_of_week_value(day: i64) -> Result<()> {
+    day_of_week_in_range(day).map_err(Error::argument_error)
+}
+
+/// The week-date string reader's day-of-week check: the same range and
+/// text as [`check_day_of_week_value`], on the temporal text family's
+/// parse-fault class ([`Error::ty`], as every unparseable temporal
+/// text in `rejection.rs`) — a literal's compile-time construction
+/// re-classes it to the reference engine's `SyntaxError`, a per-row
+/// value keeps the runtime class.
+pub(super) fn check_day_of_week_text(day: i64) -> Result<()> {
+    day_of_week_in_range(day).map_err(Error::ty)
+}
+
+fn day_of_week_in_range(day: i64) -> std::result::Result<(), String> {
+    if (1..=7).contains(&day) {
+        return Ok(());
+    }
+    Err(format!(
+        "Invalid value for DayOfWeek (valid values 1 - 7): {day}"
+    ))
 }
 
 /// Every key must be one the kind consumes. Non-`datetime` kinds do not
@@ -481,15 +643,18 @@ impl EpochField {
     }
 }
 
-/// Validate the epoch map form and answer which epoch field it selected: the
-/// two spellings exclude each other, neither combines with a date/time
-/// source, and at least one must be present. Plain component fields and
-/// `timezone` stay legal overrides — `construct_map` applies them over the
-/// instant's wall clock, so the validator's contract and the reader agree.
-pub(super) fn validate_epoch(kind: ClockKind, m: &Fields) -> Result<EpochField> {
-    check_vocabulary(kind, m)?;
+/// The epoch field a map selects, or `None` when it carries none (a null
+/// spelling is absent, so it neither selects the form nor hides the component
+/// fields beside it). The two spellings exclude each other and neither
+/// combines with a date/time source. Plain component fields and `timezone`
+/// stay legal overrides — `construct_map` applies them over the instant's
+/// wall clock, so the validator's contract and the reader agree.
+fn validate_epoch(m: &Fields) -> Result<Option<EpochField>> {
     let seconds = present_alias(m, EPOCH_SECONDS_KEYS);
     let millis = present_alias(m, EPOCH_MILLIS_KEYS);
+    if !seconds && !millis {
+        return Ok(None);
+    }
     if seconds && millis {
         return Err(Error::argument_error(
             "epochSeconds cannot be selected together with epochMillis.",
@@ -502,9 +667,9 @@ pub(super) fn validate_epoch(kind: ClockKind, m: &Fields) -> Result<EpochField> 
             )));
         }
     }
-    match (seconds, millis) {
-        (true, false) => Ok(EpochField::Seconds),
-        (false, true) => Ok(EpochField::Millis),
-        _ => Err(at_least_one_unit()),
-    }
+    Ok(Some(if seconds {
+        EpochField::Seconds
+    } else {
+        EpochField::Millis
+    }))
 }

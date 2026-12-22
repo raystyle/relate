@@ -8,12 +8,15 @@
 //! - `range()` / `substring()` / `left()` / `right()` / slice bounds coerce
 //!   runtime floats with Java `(long)`-cast semantics (truncate toward
 //!   zero, NaN → 0, ±Infinity and out-of-range saturate); `substring()` /
-//!   `left()` / `right()` then require [0, 2147483647] and a FLOAT slice
-//!   bound the int32 range, both raising NumberOutOfRange. An INTEGER slice
+//!   `left()` / `right()` then require [0, 2147483647], raising
+//!   NumberOutOfRange, while a FLOAT slice bound saturates into the int32
+//!   range (ADR-0631, superseding ADR-0175's int32-fit rejection — an
+//!   oversized bound reads as past-the-end). An INTEGER slice
 //!   bound is a long instead: it clamps across the whole i64 range (the
 //!   harness's ListSlicing pins Integer.MAX_VALUE+1 through Long.MAX/MIN).
-//!   A `range()` zero step raises NumberOutOfRange and a size overflow
-//!   raises `integer out of range`.
+//!   A `range()` zero step raises NumberOutOfRange, a range running away
+//!   from its end bound is empty, and a non-empty range whose size
+//!   overflows raises `integer out of range`.
 //! - `SKIP` / `LIMIT` and the list index reject every runtime float
 //!   (including 1.0, NaN, ±Infinity) with InvalidArgumentType.
 //! - A non-INTEGER *literal* at the `range()` / `substring()` / `left()` /
@@ -34,7 +37,7 @@
 //! (ADR-0175's recorded deviation); the table pins Relate's runtime
 //! error.
 
-use relate_core::{Error, Value};
+use relate_core::Value;
 
 use super::test_support::try_exec_cypher;
 use crate::graph::Graph;
@@ -158,10 +161,12 @@ fn adr0175_other_sites_probe_rows() {
             "RETURN range(1, 5, head([1.0/0.0, 'x'])) AS v",
             Expect::V(ints(&[1])),
         ),
-        // A size computation overflowing i64 is the arithmetic-overflow error.
+        // A range running away from its end bound is empty before any size
+        // arithmetic, a saturated bound included (ADR-0886, superseding
+        // ADR-0175's size-first row: this one used to error).
         (
             "RETURN range(1, head([-1.0/0.0, 'x'])) AS v",
-            Expect::Err("type error: integer out of range"),
+            Expect::V(ints(&[])),
         ),
         (
             "RETURN range(5, 1, head([-1.0/0.0, 'x'])) AS v",
@@ -172,10 +177,13 @@ fn adr0175_other_sites_probe_rows() {
             Expect::V(ints(&[i64::MAX])),
         ),
         // --- substring() ---
-        // Float literal: plan-time rejection.
+        // Float literal: compile-time rejection (live 2026.10.1 names the
+        // mismatch; the front's input table raises it before the plan).
         (
             "RETURN substring('abcdef', 1.5) AS v",
-            Expect::Err("type error: InvalidArgumentType: substring() start must be an integer"),
+            Expect::Err(
+                "syntax error: InvalidArgumentType: Type mismatch: expected Integer but was Float",
+            ),
         ),
         (
             "RETURN substring('abcdef', head([1.5, 'x'])) AS v",
@@ -376,10 +384,11 @@ fn adr0175_other_sites_probe_rows() {
             "RETURN [1,2,3][head([1.5, 'x'])..] AS v",
             Expect::V(ints(&[2, 3])),
         ),
-        // A FLOAT bound is int32-exact: beyond it raises NumberOutOfRange.
+        // A FLOAT bound saturates into the int32 range (ADR-0631): an
+        // oversized bound reads as past-the-end, never a range fault.
         (
             "RETURN [1,2,3][head([1.0/0.0, 'x'])..2] AS v",
-            Expect::Err("semantic error: NumberOutOfRange: slice start"),
+            Expect::V(ints(&[])),
         ),
         // Negative bounds keep the negative-index semantics.
         (
@@ -388,7 +397,7 @@ fn adr0175_other_sites_probe_rows() {
         ),
         (
             "RETURN [1,2,3][head([2147483648.0, 'x'])..] AS v",
-            Expect::Err("semantic error: NumberOutOfRange: slice start"),
+            Expect::V(ints(&[])),
         ),
         // An INTEGER bound is a long: it clamps across the whole i64 range
         // (the harness pins 2147483648, Long.MAX and Long.MIN).
@@ -464,43 +473,113 @@ fn adr0175_other_sites_probe_rows() {
     }
 }
 
+/// ADR-0886: the direction-empty rule runs on the bounds before any size
+/// arithmetic; only a non-empty range computes (and can overflow) its size.
+#[test]
+fn range_direction_empty_before_size_overflow() {
+    let g = Graph::default();
+    let rows: Vec<(&'static str, Expect)> = vec![
+        (
+            "RETURN range(1, -9223372036854775808) AS v",
+            Expect::V(ints(&[])),
+        ),
+        (
+            "RETURN range(-9223372036854775808, 1, -1) AS v",
+            Expect::V(ints(&[])),
+        ),
+        (
+            "RETURN range(9223372036854775807, -9223372036854775808) AS v",
+            Expect::V(ints(&[])),
+        ),
+        (
+            "RETURN range(-9223372036854775808, 9223372036854775807, -1) AS v",
+            Expect::V(ints(&[])),
+        ),
+        (
+            "RETURN range(0, 9223372036854775807, -9223372036854775808) AS v",
+            Expect::V(ints(&[])),
+        ),
+        (
+            "RETURN range(1, 5, head([-1.0/0.0, 'x'])) AS v",
+            Expect::V(ints(&[])),
+        ),
+        (
+            "RETURN range(head([-1.0/0.0, 'x']), -9223372036854775807) AS v",
+            Expect::V(ints(&[i64::MIN, i64::MIN + 1])),
+        ),
+        ("RETURN range(0, 0) AS v", Expect::V(ints(&[0]))),
+        (
+            "RETURN range(0, 9223372036854775807, 9223372036854775807) AS v",
+            Expect::V(ints(&[0, i64::MAX])),
+        ),
+        (
+            "RETURN range(0, -9223372036854775808, -9223372036854775808) AS v",
+            Expect::V(ints(&[0, i64::MIN])),
+        ),
+        // A non-empty range whose size computation leaves i64 is the
+        // arithmetic-overflow error.
+        (
+            "RETURN range(head([-1.0/0.0, 'x']), 5) AS v",
+            Expect::Err("type error: integer out of range"),
+        ),
+        (
+            "RETURN range(-9223372036854775808, 9223372036854775807) AS v",
+            Expect::Err("type error: integer out of range"),
+        ),
+        (
+            "RETURN range(-9223372036854775808, 0, 9223372036854775807) AS v",
+            Expect::Err("type error: integer out of range"),
+        ),
+        (
+            "RETURN range(9223372036854775807, -9223372036854775808, -9223372036854775808) AS v",
+            Expect::Err("type error: integer out of range"),
+        ),
+    ];
+    for (query, expect) in &rows {
+        check(&g, query, expect);
+    }
+}
+
 /// LABS-1306: a *present* start/length that is not a number is the call's
 /// type rejection, never the absent-argument default. Live Neo4j
-/// 2026.10.1 (probed 2026-11-10) reports a `SyntaxError` type mismatch for
-/// the literal spellings and a `TypeError` for the runtime-typed ones;
-/// Relate rejects the literal at plan time and the runtime value from the
-/// argument coercion. A null still nulls the call first, and an absent
-/// argument keeps the documented default.
+/// 2026.10.1 (probed 2026-11-10, re-probed 2026-12-04) reports a
+/// `SyntaxError` type mismatch for the statically-known spellings — a
+/// literal, a temporal constructor's declared return — during semantic
+/// analysis (the front's input table raises it: `Type mismatch: expected
+/// Integer but was …`), and a `TypeError` for the runtime-typed ones from
+/// the argument coercion. A null still nulls the call first, and an
+/// absent argument keeps the documented default.
 #[test]
 fn non_numeric_index_args_are_type_rejections() {
     let g = Graph::default();
     for (query, expect) in [
-        // Literals: plan-time rejection.
+        // Statically-known spellings: compile-time mismatch (the front's
+        // input table, live's sentence).
         (
             "RETURN substring('abcdef', 'x') AS v",
-            Expect::Err("type error: InvalidArgumentType: substring() start must be an integer"),
+            Expect::Err("syntax error: InvalidArgumentType: Type mismatch: expected Integer but was String"),
         ),
         (
             "RETURN substring('abcdef', 1, 'x') AS v",
-            Expect::Err("type error: InvalidArgumentType: substring() length must be an integer"),
+            Expect::Err("syntax error: InvalidArgumentType: Type mismatch: expected Integer but was String"),
         ),
         (
             "RETURN left('abcdef', 'x') AS v",
-            Expect::Err("type error: InvalidArgumentType: left() length must be an integer"),
+            Expect::Err("syntax error: InvalidArgumentType: Type mismatch: expected Integer but was String"),
         ),
         (
             "RETURN right('abcdef', 'x') AS v",
-            Expect::Err("type error: InvalidArgumentType: right() length must be an integer"),
+            Expect::Err("syntax error: InvalidArgumentType: Type mismatch: expected Integer but was String"),
         ),
         (
             "RETURN substring('abcdef', true) AS v",
-            Expect::Err("type error: InvalidArgumentType: substring() start must be an integer"),
+            Expect::Err("syntax error: InvalidArgumentType: Type mismatch: expected Integer but was Boolean"),
         ),
-        // A temporal constructor call the front end folds to an eager
-        // value is a literal too, not an INTEGER one.
+        // A temporal constructor call's declared return type is a
+        // statically-known kind too.
         (
             "RETURN substring('abcdef', date('2020-01-01')) AS v",
-            Expect::Err("type error: InvalidArgumentType: substring() start must be an integer"),
+            Expect::Err("syntax error: InvalidArgumentType: Type mismatch: expected Integer but was Date"),
         ),
         // Runtime-typed values: the coercion's rejection.
         (
@@ -532,69 +611,13 @@ fn non_numeric_index_args_are_type_rejections() {
     }
 }
 
-/// ADR-0463: `range()` knows its exact element count before it allocates,
-/// so an enormous result is refused up front with the expression-budget
-/// capacity error (the display names the attempt and the budget). A
-/// direction-inconsistent range is empty, so it allocates nothing and is
-/// not refused.
-/// ADR-0463 regression (round 2): an extreme range length must not wrap the
-/// byte formula to a small charge. `reserved_len(len) * size_of::<Value>()`
-/// overflows u64 above ~2^58 slots; saturating arithmetic turns that into
-/// the typed capacity refusal instead of a wrapped pass followed by a
-/// `Vec::with_capacity` abort (release) or arithmetic panic (debug).
+/// A direction-inconsistent range is empty (ADR-0463): it allocates
+/// nothing, so the expression budget never refuses it. The budget's own
+/// pins — the over-budget refusal, the extreme-length overflow, the exact
+/// buffer charge — live in `expression_budget_charge_tests`.
 #[test]
-fn adr0463_extreme_range_length_is_a_typed_refusal_not_an_overflow() {
+fn a_direction_inconsistent_range_is_empty_not_refused() {
     let g = Graph::default();
-    for n in [1_000_000_000_000_000_000_u64, 1_152_921_504_606_846_976_u64] {
-        let query = format!("RETURN range(1, {n}) AS v");
-        let error = try_exec_cypher(&g, &query)
-            .err()
-            .unwrap_or_else(|| panic!("range(1, {n}) must be refused"));
-        assert!(
-            matches!(
-                error,
-                Error::Capacity {
-                    used,
-                    limit,
-                    kind: relate_core::CapacityKind::Expression,
-                } if used > limit && limit == crate::memory::EXPRESSION_BUDGET_BYTES
-            ),
-            "range(1, {n}): {error}"
-        );
-    }
-}
-
-#[test]
-fn adr0463_range_is_refused_before_an_over_budget_allocation() {
-    let g = Graph::default();
-    // Assert the typed refusal, not its rendered message: the budget is a
-    // constant, and the message rendering has its own pin.
-    let error = try_exec_cypher(&g, "RETURN range(1, 1000000000) AS v")
-        .err()
-        .expect("an over-budget range must be refused");
-    let attempted =
-        crate::workspace::buffer_bytes(1_000_000_000, std::mem::size_of::<Value>() as u64);
-    assert!(
-        matches!(
-            error,
-            Error::Capacity {
-                used,
-                limit,
-                kind: relate_core::CapacityKind::Expression,
-            } if used == attempted && limit == crate::memory::EXPRESSION_BUDGET_BYTES
-        ),
-        "{error}"
-    );
-    // The refusal is the plain-language, three-part user message: what,
-    // that it is a protection, and how to raise it; GB/MB units, no jargon.
-    assert!(
-        error
-            .to_string()
-            .contains("tried to build a single value of")
-            && error.to_string().contains("not a database limit")
-            && error.to_string().contains("--expression-memory-limit"),
-        "{error}"
-    );
     check(
         &g,
         "RETURN range(1000000000, 1) AS v",

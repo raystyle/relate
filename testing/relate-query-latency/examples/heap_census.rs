@@ -20,25 +20,14 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use relate::{Database, DurabilityMode, HeapCensus, OpenMode, OpenOptions, SnapshotCodecKind};
+use relate::{DurabilityMode, HeapCensus, OpenMode, OpenOptions, SnapshotCodecKind};
 use relate_query_latency::load::{self, LoadReport};
 use relate_query_latency::workload::{IndexProfile, ScaleFactor};
+use relate_query_latency::{measured, open_store as open};
 use relate_test_support::sampling::{process_peak_rss_bytes, process_rss_bytes};
-
-/// A sampler's reading, or the harness's one explicit error: a measurement
-/// the process failed to take is never printed as a zero.
-fn measured(sample: Option<u64>, what: &str) -> Result<u64, String> {
-    sample.ok_or_else(|| format!("{what}: process RSS sampling unavailable"))
-}
 
 fn mb(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0)
-}
-
-/// Open `store` with `opts`; `what` names the operation in the error.
-fn open(store: &Path, opts: OpenOptions, what: &str) -> Result<Database, String> {
-    let path = store.to_str().ok_or("store path is not UTF-8")?;
-    Database::open_with(path, opts).map_err(|e| format!("{what} {}: {e}", store.display()))
 }
 
 fn build(csv_dir: &Path, store: &Path) -> Result<(), String> {
@@ -204,6 +193,11 @@ fn print_census(c: &HeapCensus) {
         ),
     );
     line(
+        "  of which prop vecs (capacity)",
+        c.node_prop_heap_bytes,
+        format!("{} props", c.node_props),
+    );
+    line(
         "rel slot array",
         c.rel_slot_bytes,
         format!(
@@ -224,22 +218,30 @@ fn print_census(c: &HeapCensus) {
         c.rel_record_bytes,
         format!("{} props, {} string bytes", c.rel_props, c.rel_string_bytes),
     );
-    line(
-        "out adjacency (slots+heap)",
-        c.out.slot_bytes + c.out.heap_bytes,
-        format!(
-            "{} nodes, {} hops, {} chunks ({} sealed)",
-            c.out.nodes, c.out.hops, c.out.chunks, c.out.sealed_chunks
-        ),
-    );
-    line(
-        "in adjacency (slots+heap)",
-        c.r#in.slot_bytes + c.r#in.heap_bytes,
-        format!(
-            "{} nodes, {} hops, {} chunks ({} sealed)",
-            c.r#in.nodes, c.r#in.hops, c.r#in.chunks, c.r#in.sealed_chunks
-        ),
-    );
+    for (direction, adjacency) in [("out", &c.out), ("in", &c.r#in)] {
+        line(
+            &format!("{direction} adjacency (delta)"),
+            adjacency.delta_bytes,
+            format!(
+                "{} nodes, {} hops ({} sealed), {} chunks ({} sealed)",
+                adjacency.nodes,
+                adjacency.hops,
+                adjacency.sealed_hops,
+                adjacency.chunks,
+                adjacency.sealed_chunks
+            ),
+        );
+        line(
+            &format!("{direction} adjacency (sealed)"),
+            adjacency.sealed_bytes(),
+            format!(
+                "arena {:.1} MB, index {:.1} MB, dead {:.1} MB",
+                mb(adjacency.arena_bytes),
+                mb(adjacency.index_bytes),
+                mb(adjacency.dead_bytes)
+            ),
+        );
+    }
     line(
         "label index (est.)",
         c.label_index_bytes,

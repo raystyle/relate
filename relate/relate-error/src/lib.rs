@@ -23,21 +23,29 @@
 //! shape. Changing an error *message* is not a breaking change; changing a
 //! *kind* is (per ADR 0003).
 
+#![forbid(unsafe_code)]
+
 use std::fmt;
 
 mod classification;
+mod nested_class;
+mod position;
 mod storage;
 
 pub use classification::{
-    client_message, error_info, log_internal_original, nested_error_class, ErrorInfo, ErrorStage,
-    NestedErrorClass, ARGUMENT_ERROR_CODE, ARGUMENT_VALUE_ERROR_CODE, ARITHMETIC_ERROR_CODE,
-    CONSTRAINT_VALIDATION_FAILED_CODE, DATABASE_NOT_FOUND_CODE, GQLSTATUS_DATABASE_NOT_FOUND,
-    GQLSTATUS_GENERAL, GQLSTATUS_SYNTAX, INTERNAL_ERROR_INFO, INTERNAL_MESSAGE,
-    MEMORY_POOL_OUT_OF_MEMORY_CODE, OUTDATED_CODE, PARAMETER_MISSING_CODE,
-    PROCEDURE_NOT_FOUND_CODE, SEMANTIC_ERROR_CODE, SYNTAX_ERROR_CODE,
-    TRANSACTION_OUT_OF_MEMORY_CODE, TRANSACTION_TIMED_OUT_CODE, TYPE_ERROR_CODE,
-    UNKNOWN_ERROR_CODE,
+    client_message, embedded_message, error_info, log_internal_original, ErrorInfo, ErrorStage,
+    ARGUMENT_ERROR_CODE, ARGUMENT_VALUE_ERROR_CODE, ARITHMETIC_ERROR_CODE,
+    CONSTRAINT_VALIDATION_FAILED_CODE, DATABASE_NOT_FOUND_CODE, INTERNAL_ERROR_INFO,
+    INTERNAL_MESSAGE, MEMORY_POOL_OUT_OF_MEMORY_CODE, OUTDATED_CODE, PARAMETER_MISSING_CODE,
+    PROCEDURE_CALL_FAILED_CODE, PROCEDURE_NOT_FOUND_CODE, SEMANTIC_ERROR_CODE, SYNTAX_ERROR_CODE,
+    TRANSACTION_OUT_OF_MEMORY_CODE, TRANSACTION_TIMED_OUT_CLIENT_CONFIGURATION_CODE,
+    TRANSACTION_TIMED_OUT_CODE, TYPE_ERROR_CODE, UNKNOWN_ERROR_CODE,
 };
+pub use nested_class::{
+    nested_error_class, NestedErrorClass, ACCESS_MODE_CODE, ENTITY_NOT_FOUND_CODE,
+    GQLSTATUS_DATABASE_NOT_FOUND, GQLSTATUS_GENERAL, GQLSTATUS_SYNTAX,
+};
+pub use position::{position_echo, position_suffix, sanitize_with_column, PositionEcho};
 pub use relate_core::{
     duplicate_variable_detail, undefined_variable_detail, unknown_function_detail, ErrorKind,
     TckErrorClass,
@@ -45,15 +53,19 @@ pub use relate_core::{
 pub use relate_parser::ParseError;
 pub use storage::StorageError;
 
-/// The two `COUNT { … }` statement-shape UNION rule message bodies (CIP-66),
-/// single-sourced because two layers raise them byte-identically after
-/// [`ErrorKind::DifferentColumnsInUnion`]'s name: the front's validate
-/// battery (`validate_count_subquery_union_shapes`, rejecting before
-/// lowering) and the executor's per-row defense-in-depth scan
+/// The `COUNT { … }` statement-shape UNION mix rule's message body
+/// (CIP-66), single-sourced because two layers raise it byte-identically
+/// after [`ErrorKind::DifferentColumnsInUnion`]'s name: the front's
+/// validate battery (`validate_count_subquery_union_shapes`, rejecting
+/// before lowering) and the executor's per-row defense-in-depth scan
 /// (`eval_count_query`, for callers that bypass validation). The rendered
 /// text is pinned contract (ADR-0003's message immutability rule).
+/// REL8-2678 retired the sibling constant this shared (an all-omitted
+/// distinct UNION is now judged arm-by-arm by the 42N71
+/// allowed-conclusion list — `relate_parser::error::conclusion_refusal_message`
+/// — not blanket-rejected), so this mix rule is the family's one
+/// remaining shared body.
 pub const COUNT_UNION_MIX_MESSAGE: &str = "cannot mix explicit and omitted RETURN";
-pub const COUNT_UNION_OMITTED_MESSAGE: &str = "omitted RETURN requires UNION ALL";
 
 /// The typed engine error channel. Per ADR 0003 it has four variants:
 ///
@@ -72,7 +84,16 @@ pub enum EngineError {
     /// A parse-time failure. Renders as `ParseError`'s `"parse error: …"`.
     Syntax(ParseError),
     /// A semantic (validation-time) failure.
-    Semantic { kind: ErrorKind, message: String },
+    ///
+    /// `span` is the source range the rejection is about (ADR-0800), `None`
+    /// for a check that has no position. It is data only: `Display`,
+    /// `kind()` and every classification ignore it, and equality compares it
+    /// like any field.
+    Semantic {
+        kind: ErrorKind,
+        message: String,
+        span: Option<relate_core::Span>,
+    },
     /// A runtime (row-evaluation-time) failure.
     Runtime { kind: ErrorKind, message: String },
     /// A storage-layer failure. Renders as `StorageError`'s message.
@@ -101,6 +122,34 @@ impl EngineError {
         EngineError::Semantic {
             kind,
             message: message.into(),
+            span: None,
+        }
+    }
+
+    /// Attaches `span` to a semantic error that carries none (ADR-0800): the
+    /// first, innermost position wins, and a `None` span or a non-semantic
+    /// error is returned unchanged.
+    #[must_use]
+    pub fn located(self, span: Option<relate_core::Span>) -> Self {
+        match self {
+            EngineError::Semantic {
+                kind,
+                message,
+                span: None,
+            } => EngineError::Semantic {
+                kind,
+                message,
+                span,
+            },
+            other => other,
+        }
+    }
+
+    /// The source span a semantic error is about, if it carries one.
+    pub fn span(&self) -> Option<relate_core::Span> {
+        match self {
+            EngineError::Semantic { span, .. } => *span,
+            _ => None,
         }
     }
 
@@ -187,7 +236,8 @@ impl fmt::Display for EngineError {
         match self {
             EngineError::Syntax(e) => write!(f, "{e}"),
             EngineError::Storage(e) => write!(f, "{e}"),
-            EngineError::Semantic { kind, message } | EngineError::Runtime { kind, message } => {
+            EngineError::Semantic { kind, message, .. }
+            | EngineError::Runtime { kind, message } => {
                 if *kind == ErrorKind::Uncategorized {
                     // Escape hatch: reproduce the raw legacy string verbatim.
                     f.write_str(message)

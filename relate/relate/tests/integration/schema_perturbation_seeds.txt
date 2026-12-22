@@ -1,0 +1,4 @@
+# Failing seeds of the schema perturbation gate, replayed on every run
+# (schema_perturbation.rs). One seed per line, decimal or 0x hex; a line
+# starting with # is a comment. A seed that ever failed is added here with
+# a comment naming the defect, and is never removed.

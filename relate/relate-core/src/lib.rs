@@ -6,11 +6,23 @@
 /// surfaces can never disagree). Fixed constant, no knob (ADR-0514).
 pub const MAX_WIRE_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 
+mod arity;
 mod auto_literal;
+mod byte_order_mark;
 mod cancel;
+mod cancellable_lock;
 pub mod ce_messages;
 mod convert;
+mod convert_walk;
+pub mod deadline;
+mod declared_returns;
+/// The builtin-name determinism rows — the statement-fixedness answer
+/// and the aggregate-argument pair — the one home the planner, the
+/// executor's registry and the front's aggregate-argument probe all
+/// read.
+mod determinism;
 mod dynamic;
+mod env_value;
 mod error;
 /// The shared error-kind vocabulary (ADR-0502 §2 moved it here from
 /// `relate-error`, which re-exports it): the finest TCK-aligned
@@ -18,70 +30,130 @@ mod error;
 /// helpers both error channels render through.
 mod error_kinds;
 pub mod file_identity;
+/// The one path-glob matcher (ADR-0804, ADR-0837).
+pub mod glob;
 pub mod integer_args;
+#[doc(hidden)]
+pub mod invariant;
+mod list_returns;
+mod literal;
+mod load_pool;
 mod memory_limit;
 mod namespace;
+mod output_safety;
+mod path_construct;
+mod plan_sample;
+mod planning_poll;
+mod point_construct;
+mod presence_bits;
 mod preview;
+mod query_threads;
+mod static_input_table;
+mod static_input_types;
 pub mod temporal;
 pub mod tokens;
 mod traversal;
 mod typename;
 mod value;
 
-pub use auto_literal::{auto_literal, AutoLiteralGuard};
-pub use cancel::CancelToken;
-pub use convert::{column_type_name, cypher_to_value, value_to_cypher};
-pub use dynamic::{
-    dynamic_label_names, dynamic_property_key, DynamicAccessError, DynamicNameToken,
+pub use arity::{
+    builtin_arity, front_arity, ArityContract, CHAR_LENGTH_ARITY, FORMAT_ARITY,
+    FUNCTION_REQUIRES_ONE_ARGUMENT, KEYS_ARITY, LENGTH_REQUIRES_A_PATH, NULLIF_ARITY,
+    STRING_INDEXOF_ARITY, STRING_JOIN_ARITY, STRING_REGEXREPLACE_ARITY, VECTOR_ARITY,
 };
+pub use auto_literal::{auto_literal, AutoLiteralGuard};
+pub use byte_order_mark::{strip_leading_bom, UTF8_BOM};
+#[cfg(target_arch = "wasm32")]
+pub use cancel::CancelSignal;
+pub use cancel::{
+    check_cancelled, current_memory_guard, CancelToken, MemoryGuardFn, MemoryGuardHandle,
+};
+pub use cancellable_lock::{CancellableGuard, CancellableLock, OnPanic};
+pub use convert::{
+    column_type_name, cypher_to_value, plan_value_to_cypher, value_to_cypher, MAX_PLAN_WIRE_DEPTH,
+};
+pub use declared_returns::{declared_return, static_call_return, DeclaredReturn, ListReturn};
+pub use determinism::{is_aggregate_nondeterministic, is_statement_volatile};
+pub use dynamic::{
+    dynamic_label_names, dynamic_property_key, is_valid_token_name, DynamicAccessError,
+    DynamicNameToken,
+};
+pub use env_value::{is_blank_env_value, present_env_value, EnvValueNotUtf8};
 pub use error::{
-    builtin_arity, expected_type_detail, negative_page_bound_text, uniqueness_violation_detail,
-    ArithmeticFailure, ArityContract, CapacityKind, Error, Result, CHAR_LENGTH_ARITY, FORMAT_ARITY,
-    FORMAT_REQUIRES_ONE_OR_TWO_ARGUMENTS, FUNCTION_REQUIRES_ONE_ARGUMENT, LENGTH_REQUIRES_A_PATH,
-    NEGATIVE_PAGE_BOUND_DETAIL, NULLIF_ARITY, NULLIF_REQUIRES_TWO_ARGUMENTS, VECTOR_ARITY,
-    VECTOR_REQUIRES_THREE_ARGUMENTS,
+    expected_type_detail, invalid_argument_text, map_entity_mismatch_detail,
+    negate_mismatch_detail, negative_page_bound_text, number_out_of_range_text,
+    uniqueness_violation_detail, ArgumentFault, ArithmeticFailure, CapacityKind, Error, Result,
+    TruncationCondition, NEGATIVE_PAGE_BOUND_DETAIL, SUBSCRIPT_LIST_OR_MAP_DETAIL,
 };
 pub use error_kinds::{
     duplicate_variable_detail, undefined_variable_detail, unknown_function_detail, ErrorKind,
     TckErrorClass,
+};
+pub use list_returns::{builtin_returns_list, list_returning_names};
+pub use literal::{
+    binary_operator_kind, negate_float, negate_number, shape_kind, unary_operator_kind,
+    DecidedShape, LiteralValueKind, TOSTRING_TYPE_ERROR_DETAIL,
+};
+pub use load_pool::{
+    current_load_threads, record_transient_lease, resolve_load_threads, run_load_tasks,
+    with_load_scope, LoadThreads, OpenTransientTracker, TransientLease,
 };
 pub use memory_limit::{
     parse_expression_memory_limit, parse_memory_limit, parse_positive_memory_limit,
     require_positive_memory_limit,
 };
 pub use namespace::{
-    graph_selector_arity, is_graph_selector_function_name, node_element_id, parse_node_element_id,
-    parse_rel_element_id, rel_element_id, ElementIdRef, Namespace, GRAPH_SELECTOR_FUNCTIONS,
+    is_graph_selector_function_name, node_element_id, parse_node_element_id, parse_rel_element_id,
+    rel_element_id, ElementIdRef, ListedNamespace, Namespace, GRAPH_SELECTOR_FUNCTIONS,
     GRAPH_SELECTOR_FUNCTION_NAMES,
 };
-pub use preview::{
-    preview_feature_disabled_text, PreviewFeature, PreviewFeatures, PREVIEW_FEATURES,
+pub use output_safety::{escape_unsafe_output, is_unsafe_output_char, quote_message};
+pub use path_construct::{
+    is_valid_path_construct_arity, path_element_expected_name, path_element_is_node,
+    PATH_CONSTRUCT_ARITY,
 };
-pub use temporal::{QueryClockGuard, Temporal};
+pub use plan_sample::{
+    plan_sample_budget_override, resolve_plan_sample_budget, with_plan_sample_budget,
+};
+pub use planning_poll::{arm_planning_poll, check_planning, planning_pruned, PlanningPollGuard};
+pub use point_construct::{point_from_map, Family, Srid};
+pub use presence_bits::PresenceBits;
+pub use preview::{
+    preview_feature_disabled_text, DetectorKind, GateOwner, GateSite, ParseOption, ParsedPreview,
+    PreviewFeature, PreviewFeatures, PreviewSource, PreviewSources, PreviewWarning,
+    ResolvedPreview, ONTOLOGY_JSON_FILE, ONTOLOGY_YAML_FILE, PREVIEW_ENV_VAR, PREVIEW_FEATURES,
+    STORE_CONFIG_FILE,
+};
+pub use query_threads::{resolve_query_threads, with_query_threads, QUERY_THREADS_ENV};
+/// The source span an [`Error::Located`] carries (ADR-0800), and its
+/// resolved position (ADR-0824).
+pub use relate_model::{HasSpan, Position, SourceSpan, Span};
+pub use static_input_types::{
+    static_input_rejection, static_input_signature, static_input_signatures,
+    static_path_element_rejection, StaticArgKind, StaticInputSignature,
+};
+pub use temporal::{QueryClockGuard, Temporal, TransactionClock};
 pub use tokens::{ExecutionReceipt, TokenEstimate, TokenOutcome};
 pub use traversal::{
     require_traversal_depth, traversal_depth_exceeded_message, MAX_TRAVERSAL_DEPTH,
     MAX_TRAVERSAL_DEPTH_CEILING,
 };
-pub use typename::{bare_type_name, expected_value_type_detail, value_type_name};
+pub use typename::{
+    bare_type_name, camel_value_name, expected_value_type_detail, property_value_type_name,
+    value_type_name,
+};
 pub use value::{
-    bytes_logical_bytes, logical_bytes_within, next_depth, point_component, str_logical_bytes,
-    tagged_str, uuid_hyphenated, uuid_parse, value_depth_exceeded, Node, Path, PointValue,
-    PropertyMap, Relationship, TaggedStr, Value, VectorCoordKind, MAX_VALUE_DEPTH,
+    bytes_logical_bytes, crosses_bytes, crosses_uuid, logical_bytes_within,
+    logical_bytes_within_memo, next_depth, pack_decoded_values, point_component,
+    point_to_string_text, shared_payload_key, str_logical_bytes, tagged_str, uuid_hyphenated,
+    uuid_parse, value_depth_exceeded, ExpansionMemo, Node, Path, PointValue, PropertyMap,
+    Relationship, SharedDepthScope, TaggedStr, Value, ValueMap, VectorCoordKind, MAX_VALUE_DEPTH,
 };
 
 pub type NodeId = i64;
 pub type RelId = i64;
 
-/// The dialect fact on its own: true when `cypher_version` is an explicit
-/// `CYPHER 5` preamble (CIP-150). The one spelling of the rule — the
-/// executor's evaluation context and the front end's dialect gates both read
-/// it, so the two cannot drift.
-pub fn is_cypher5(cypher_version: Option<u32>) -> bool {
-    cypher_version == Some(5)
-}
-
-/// Whether `id` belongs to a CIP-257 **virtual** entity — a graph-type
+/// Whether `id` belongs to a **virtual** entity — a graph-type
 /// projection synthesized with a negative id and carried by its value alone
 /// (it has no store entry). Persisted ids are non-negative
 /// ([`validate_persisted_id`]), so the sign is the one virtual-entity test.

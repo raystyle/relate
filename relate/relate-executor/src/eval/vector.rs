@@ -4,7 +4,8 @@ use relate_core::{Error, ErrorKind, Result, Value, VectorCoordKind};
 use relate_ir::VectorMetric;
 
 use crate::vector_config::{vector_dimension, VECTOR_DIMENSIONS_MAX, VECTOR_DIMENSIONS_MIN};
-use crate::vector_similarity::value_coords;
+use crate::vector_similarity::{value_coords, CandidateCoords};
+use relate_model::{CoordError, VectorCoords, DEFAULT_STORED_VECTOR_KIND};
 
 /// Why a list/VECTOR argument is not a valid vector. The faults stay
 /// distinct because live Neo4j 2026.10.1 classes them differently: a null
@@ -21,58 +22,92 @@ enum CoordFault {
 /// [`CoordFault`] rather than a bare `None`, so a caller never re-scans the
 /// value to recover which class the rejection carries.
 fn as_floats(v: &Value) -> std::result::Result<Vec<f64>, CoordFault> {
-    let Some(values) = value_coords(v) else {
+    let Some(coords) = value_coords(v) else {
         return Err(CoordFault::NotNumeric);
     };
-    let mut out = Vec::with_capacity(values.len());
-    // A null anywhere wins over every other fault, and a wrong-typed entry
-    // over a non-finite one, matching live's invalid-vector classification.
-    let (mut null, mut not_numeric, mut non_finite) = (false, false, false);
-    for value in values {
-        match value {
-            Value::Int(i) => out.push(*i as f64),
-            // A NaN or infinite coordinate is not a valid vector (live
-            // 2026.10.1: 22N38, the `ArgumentError` class).
-            Value::Float(f) => {
-                non_finite |= !f.is_finite();
-                out.push(*f);
+    // A packed VECTOR (ADR-0706) is homogeneous and finite by
+    // construction, so none of the fault classes can arise from it — its
+    // coordinates widen in one pass. A plain list keeps the classified
+    // walk: a null, a wrong type or a non-finite entry is live's
+    // invalid-vector classification.
+    match coords {
+        CandidateCoords::Vector(packed) => Ok(packed.to_f64_vec()),
+        CandidateCoords::List(values) => {
+            let mut out = Vec::with_capacity(values.len());
+            // A null anywhere wins over every other fault, and a
+            // wrong-typed entry over a non-finite one, matching live's
+            // invalid-vector classification.
+            let (mut null, mut not_numeric, mut non_finite) = (false, false, false);
+            for value in values {
+                match value {
+                    Value::Int(i) => out.push(*i as f64),
+                    // A NaN or infinite coordinate is not a valid vector
+                    // (live 2026.10.1: 22N38, the `ArgumentError` class).
+                    Value::Float(f) => {
+                        non_finite |= !f.is_finite();
+                        out.push(*f);
+                    }
+                    Value::Null => null = true,
+                    _ => not_numeric = true,
+                }
             }
-            Value::Null => null = true,
-            _ => not_numeric = true,
+            let fault = if null {
+                Some(CoordFault::NullCoordinate)
+            } else if not_numeric {
+                Some(CoordFault::NotNumeric)
+            } else if non_finite {
+                Some(CoordFault::NonFinite)
+            } else {
+                None
+            };
+            match fault {
+                Some(fault) => Err(fault),
+                None => Ok(out),
+            }
         }
     }
-    let fault = if null {
-        Some(CoordFault::NullCoordinate)
-    } else if not_numeric {
-        Some(CoordFault::NotNumeric)
-    } else if non_finite {
-        Some(CoordFault::NonFinite)
-    } else {
-        None
-    };
-    match fault {
-        Some(fault) => Err(fault),
-        None => Ok(out),
+}
+
+/// The `vector()` coordinate source: a borrowed list (the common literal
+/// path, never copied into a second buffer) or the floats a coordinate text
+/// parsed to. Both answer the one question the construction asks, by index.
+enum Coords<'a> {
+    List(&'a [Value]),
+    Parsed(Vec<f64>),
+}
+
+impl Coords<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::List(items) => items.len(),
+            Self::Parsed(floats) => floats.len(),
+        }
+    }
+
+    /// The `i`th coordinate as a number, `None` when a list entry is not one.
+    fn number_at(&self, i: usize) -> Option<f64> {
+        match self {
+            Self::List(items) => items[i].as_number(),
+            Self::Parsed(floats) => Some(floats[i]),
+        }
     }
 }
 
 pub(crate) fn vector_construct(vals: &[Value]) -> Result<Value> {
-    // The three-argument count is the registry row's contract, enforced
-    // before any argument is evaluated.
+    // The two-or-three-argument count is the registry row's contract,
+    // enforced before any argument is evaluated (ADR-0822 §1).
     if vals.iter().any(Value::is_null) {
         return Ok(Value::Null);
     }
-    let parsed;
-    let items: &[Value] = match &vals[0] {
-        Value::List(items) => items,
-        Value::String(s) => {
-            parsed = VectorCoordKind::parse_coordinates(s)
-                .ok_or_else(|| Error::ty("InvalidVectorCoordinates"))?
-                .into_iter()
-                .map(Value::Float)
-                .collect::<Vec<_>>();
-            &parsed
-        }
+    // Both sources are read through [`Coords`]: a coordinate text parses
+    // straight to floats, a list stays borrowed. A non-number is reported
+    // only after the dimension checks below.
+    let numbers = match &vals[0] {
+        Value::List(items) => Coords::List(items),
+        Value::String(s) => Coords::Parsed(
+            VectorCoordKind::parse_coordinates(s)
+                .ok_or_else(|| Error::ty("InvalidVectorCoordinates"))?,
+        ),
         _ => return Err(Error::ty("vector() requires a numeric list")),
     };
     let dim = vals[1]
@@ -91,88 +126,40 @@ pub(crate) fn vector_construct(vals: &[Value]) -> Result<Value> {
             ),
         ));
     };
-    if dimension != items.len() {
+    if dimension != numbers.len() {
         return Err(Error::ty("vector() dimension does not match list"));
     }
-    let coord_name = vals[2]
-        .as_string()
-        .ok_or_else(|| Error::ty("vector() coordinate type must be a keyword"))?
-        .to_ascii_uppercase();
-    let coord = VectorCoordKind::from_alias(&coord_name)
-        .ok_or_else(|| Error::ty("unknown vector coordinate type"))?;
-    // Choose the coordinate conversion once: it depends only on the
-    // loop-invariant `coord`, not on the element being converted.
-    let convert = coord_converter(coord);
-    let mut values = Vec::with_capacity(items.len());
-    for item in items {
-        let n = item
-            .as_number()
-            .ok_or_else(|| Error::ty("vector() coordinates must be numbers"))?;
-        values.push(convert(n)?);
-    }
-    Ok(Value::Vector {
-        coord,
-        values: values.into(),
-    })
-}
-
-/// The per-element coordinate conversion for one `VectorCoordKind`, chosen
-/// once per `vector()` call so the loop body never re-dispatches on the
-/// loop-invariant kind.
-fn coord_converter(coord: VectorCoordKind) -> fn(f64) -> Result<Value> {
-    match coord {
-        VectorCoordKind::Int8 => |n| int_coord(n, i8::MIN as f64, i8::MAX as f64),
-        VectorCoordKind::Int16 => |n| int_coord(n, i16::MIN as f64, i16::MAX as f64),
-        VectorCoordKind::Int32 => |n| int_coord(n, i32::MIN as f64, i32::MAX as f64),
-        VectorCoordKind::Int64 => |n| int_coord(n, i64::MIN as f64, i64::MAX as f64),
-        VectorCoordKind::Float16 => float16_coord,
-        VectorCoordKind::BFloat16 => bfloat16_coord,
-        VectorCoordKind::Float32 => float32_coord,
-        VectorCoordKind::Float64 => float64_coord,
-    }
-}
-
-/// Integer-family conversion: NaN coerces to 0, any other non-finite input
-/// is an error, and a finite out-of-range value is an `Overflow`.
-fn int_coord(n: f64, min: f64, max: f64) -> Result<Value> {
-    let n = if n.is_nan() { 0.0 } else { n };
-    if !n.is_finite() {
-        return Err(Error::ty("vector() coordinates must be finite numbers"));
-    }
-    if n < min || n > max {
-        return Err(Error::ty("Overflow"));
-    }
-    Ok(Value::Int(n as i64))
-}
-
-/// Float-family conversion: the input must be finite, and the value
-/// narrowed to the coordinate kind's precision must stay finite (and thus
-/// fit the kind's range). The narrowing itself is the model's one
-/// [`VectorCoordKind::narrow_float`].
-fn float_coord(n: f64, kind: VectorCoordKind) -> Result<Value> {
-    if !n.is_finite() {
-        return Err(Error::ty("vector() coordinates must be finite numbers"));
-    }
-    kind.narrow_float(n)
-        .map(Value::Float)
-        .ok_or_else(|| Error::ty("InvalidVectorCoordinates"))
-}
-
-fn float16_coord(n: f64) -> Result<Value> {
-    float_coord(n, VectorCoordKind::Float16)
-}
-
-fn bfloat16_coord(n: f64) -> Result<Value> {
-    float_coord(n, VectorCoordKind::BFloat16)
-}
-
-fn float32_coord(n: f64) -> Result<Value> {
-    float_coord(n, VectorCoordKind::Float32)
-}
-
-/// Float64 conversion: any finite `f64` is stored as-is.
-fn float64_coord(n: f64) -> Result<Value> {
-    float_coord(n, VectorCoordKind::Float64)
+    // An omitted kind is the stored default (ADR-0822 §1, ADR-0772 §1), so
+    // a two-argument construction is a FLOAT16 vector whose coordinates
+    // round at ingest through the same `coerce` a declared kind uses. A
+    // declared kind is honored exactly.
+    let coord = match vals.get(2) {
+        Some(kind) => {
+            let coord_name = kind
+                .as_string()
+                .ok_or_else(|| Error::ty("vector() coordinate type must be a keyword"))?
+                .to_ascii_uppercase();
+            VectorCoordKind::from_alias(&coord_name)
+                .ok_or_else(|| Error::ty("unknown vector coordinate type"))?
+        }
+        None => DEFAULT_STORED_VECTOR_KIND,
+    };
+    let ns = (0..numbers.len())
+        .map(|i| {
+            numbers
+                .number_at(i)
+                .ok_or_else(|| Error::ty("vector() coordinates must be numbers"))
+        })
+        .collect::<Result<Vec<f64>>>()?;
+    // The producer loop is the model's one coerce-then-pack spelling
+    // (ADR-0706): `coerce_f64s` owns the per-kind value rules and the
+    // family selection, so this boundary keeps only the per-reason message.
+    let coords = VectorCoords::coerce_f64s(coord, ns).map_err(|(_, reason)| match reason {
+        CoordError::NonFinite => Error::ty("vector() coordinates must be finite numbers"),
+        CoordError::Overflow => Error::ty("Overflow"),
+        CoordError::Inexact => Error::ty("InvalidVectorCoordinates"),
+    })?;
+    Ok(Value::vector(coord, coords))
 }
 
 pub(crate) fn vector_dimension_count(vals: &[Value]) -> Result<Value> {
@@ -185,11 +172,23 @@ pub(crate) fn vector_dimension_count(vals: &[Value]) -> Result<Value> {
 pub(crate) fn plain_vector(value: &Value) -> Result<Option<Vec<f64>>> {
     match value {
         Value::Null => Ok(None),
-        Value::Vector { .. } => Ok(as_floats(value).ok()),
+        // A stored vector's coordinates are numeric by construction; a
+        // fault is the same classed rejection a similarity call raises,
+        // never a silent NULL.
+        Value::Vector { .. } => as_floats(value).map(Some).map_err(|fault| match fault {
+            CoordFault::NotNumeric => Error::invalid_argument_type("expected a VECTOR"),
+            CoordFault::NullCoordinate | CoordFault::NonFinite => {
+                invalid_vector("not a valid vector")
+            }
+        }),
         _ => Err(Error::invalid_argument_type("expected a VECTOR")),
     }
 }
 
+#[expect(
+    clippy::redundant_type_annotations,
+    reason = "annotation kept for readers"
+)]
 pub(crate) fn vector_metric(a: &[f64], b: &[f64], metric: VectorMetric) -> Result<f64> {
     let round = |v: f64| v as f32 as f64;
     Ok(match metric {
@@ -215,10 +214,10 @@ pub(crate) fn vector_metric(a: &[f64], b: &[f64], metric: VectorMetric) -> Resul
     })
 }
 
-pub(crate) fn vector_distance_metric(vals: &[Value], metric: VectorMetric) -> Result<Value> {
-    // The arity is `MetricForm`'s contract alone (it strips the metric
-    // literal before calling here), so this target carries no second
-    // user-facing arity error.
+pub(crate) fn vector_distance_metric(vals: &[Value; 2], metric: VectorMetric) -> Result<Value> {
+    // The two fixed operands are the form row's structural contract (it
+    // strips the metric literal before calling here), so this target
+    // carries no second user-facing arity error.
     match (plain_vector(&vals[0])?, plain_vector(&vals[1])?) {
         (None, _) | (_, None) => Ok(Value::Null),
         (Some(a), Some(b)) => {
@@ -230,13 +229,13 @@ pub(crate) fn vector_distance_metric(vals: &[Value], metric: VectorMetric) -> Re
     }
 }
 
-pub(crate) fn vector_norm_metric(vals: &[Value], metric: VectorMetric) -> Result<Value> {
-    // The arity is `MetricForm`'s contract alone (see
+pub(crate) fn vector_norm_metric(val: &Value, metric: VectorMetric) -> Result<Value> {
+    // The single fixed operand is the form row's structural contract (see
     // [`vector_distance_metric`]).
     if !matches!(metric, VectorMetric::Euclidean | VectorMetric::Manhattan) {
         return Err(Error::syntax("UnknownDistanceMetric"));
     }
-    match plain_vector(&vals[0])? {
+    match plain_vector(val)? {
         None => Ok(Value::Null),
         Some(a) => {
             let zero = vec![0.0; a.len()];
@@ -273,6 +272,10 @@ fn similarity_coords(a: &Value, b: &Value, wrong_type: &str) -> Result<(Vec<f64>
     }
 }
 
+#[expect(
+    clippy::redundant_type_annotations,
+    reason = "annotation kept for readers"
+)]
 pub(crate) fn vector_cosine(vals: &[Value]) -> Result<Value> {
     let (Some(a), Some(b)) = (vals.first(), vals.get(1)) else {
         return Err(Error::ty("vector.similarity.cosine needs two lists"));
@@ -285,13 +288,17 @@ pub(crate) fn vector_cosine(vals: &[Value]) -> Result<Value> {
         return Err(dimension_mismatch());
     }
     // A non-finite coordinate was already rejected as a `CoordFault`;
-    // cosine keeps only its zero-vector rule.
+    // cosine keeps only its zero-vector rule: the one rejection of a vector
+    // whose coordinates are all zero.
     if x.iter().all(|f| *f == 0.0) || y.iter().all(|f| *f == 0.0) {
         return Err(invalid_vector("not a valid vector"));
     }
     let dot: f64 = x.iter().zip(&y).map(|(a, b)| a * b).sum();
     let nx: f64 = x.iter().map(|a| a * a).sum::<f64>().sqrt();
     let ny: f64 = y.iter().map(|a| a * a).sum::<f64>().sqrt();
+    // Not the zero-vector rule above (every such vector was rejected): a
+    // nonzero vector whose squared coordinates underflow has a zero norm
+    // and a defined similarity of zero.
     if nx == 0.0 || ny == 0.0 {
         return Ok(Value::Float(0.0));
     }
@@ -320,6 +327,7 @@ pub(crate) fn vector_euclidean(vals: &[Value]) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use relate_model::VectorCoords;
 
     fn list(xs: &[f64]) -> Value {
         Value::List(
@@ -334,15 +342,55 @@ mod tests {
         vector_construct(&[items, Value::Int(dim), Value::String(coord.into())])
     }
 
+    /// The two-argument form: the kind is omitted and resolves to the
+    /// stored default (ADR-0822 §1).
+    fn construct_default_kind(items: Value, dim: i64) -> Result<Value> {
+        vector_construct(&[items, Value::Int(dim)])
+    }
+
+    #[test]
+    fn omitted_kind_is_the_default_stored_kind_and_rounds_at_ingest() {
+        let kind = relate_model::DEFAULT_STORED_VECTOR_KIND;
+        assert_eq!(kind, VectorCoordKind::Float16);
+        let rounded = kind.narrow_float(0.1).expect("0.1 is in range");
+        // The rounding ADR-0772 §3 states: binary16 nearest-even.
+        assert_eq!(rounded, 0.0999755859375);
+        assert_eq!(
+            construct_default_kind(list(&[0.1]), 1).unwrap(),
+            Value::vector(
+                kind,
+                VectorCoords::from_coords(kind, [relate_model::Coord::F(rounded)].into_iter())
+                    .expect("the coerced coordinate conforms")
+            )
+        );
+    }
+
+    #[test]
+    fn omitted_kind_rejects_non_finite_and_out_of_range_coordinates() {
+        assert!(construct_default_kind(list(&[f64::NAN]), 1).is_err());
+        assert!(construct_default_kind(list(&[f64::INFINITY]), 1).is_err());
+        // 70,000 is finite in f64 but overflows binary16's +-65504 range.
+        assert!(construct_default_kind(list(&[70_000.0]), 1).is_err());
+    }
+
+    #[test]
+    fn declared_kind_is_honored_exactly() {
+        // A declared FLOAT32 keeps the exact f64-matching value where the
+        // default half-width kind would round it.
+        let v = construct(list(&[0.1]), 1, "FLOAT32").unwrap();
+        assert_eq!(
+            v,
+            Value::vector(VectorCoordKind::Float32, VectorCoords::from_f32(vec![0.1]))
+        );
+        assert_ne!(v, construct_default_kind(list(&[0.1]), 1).unwrap());
+    }
+
     #[test]
     fn integer_coord_coerces_nan_to_zero() {
         let v = construct(list(&[f64::NAN, 2.0]), 2, "INT8").unwrap();
         assert_eq!(
             v,
-            Value::Vector {
-                coord: VectorCoordKind::Int8,
-                values: vec![Value::Int(0), Value::Int(2)].into(),
-            }
+            Value::vector(VectorCoordKind::Int8, VectorCoords::from_int(vec![0, 2]))
         );
     }
 
@@ -352,15 +400,38 @@ mod tests {
         assert!(construct(list(&[f64::INFINITY]), 1, "INT64").is_err());
     }
 
+    /// Live Neo4j 2026.10 truncates toward zero before the width test, so
+    /// a fractional coordinate just inside a bound is the truncated
+    /// integer, not an overflow; INT64's upper bound is `i64::MAX as f64`
+    /// (2^63), so exactly 2^63 is in range and clamps to `i64::MAX`.
+    #[test]
+    fn integer_coord_truncates_toward_zero_within_the_kind_width() {
+        let one = |coord: &str, n: f64| construct(list(&[n]), 1, coord);
+        let int = |coord, value| Value::vector(coord, VectorCoords::from_int(vec![value]));
+        assert_eq!(one("INT8", 127.9).unwrap(), int(VectorCoordKind::Int8, 127));
+        assert_eq!(
+            one("INT8", -128.9).unwrap(),
+            int(VectorCoordKind::Int8, -128)
+        );
+        assert!(one("INT8", 128.0).is_err());
+        assert!(one("INT8", -129.0).is_err());
+        assert_eq!(
+            one("INT64", 9_223_372_036_854_775_808.0).unwrap(),
+            int(VectorCoordKind::Int64, i64::MAX)
+        );
+        assert!(one("INT64", 9.3e18).is_err());
+        assert_eq!(
+            one("INT64", -9_223_372_036_854_775_808.0).unwrap(),
+            int(VectorCoordKind::Int64, i64::MIN)
+        );
+    }
+
     #[test]
     fn float32_coord_narrows_but_must_stay_finite() {
         let v = construct(list(&[1.5]), 1, "FLOAT32").unwrap();
         assert_eq!(
             v,
-            Value::Vector {
-                coord: VectorCoordKind::Float32,
-                values: vec![Value::Float(1.5)].into(),
-            }
+            Value::vector(VectorCoordKind::Float32, VectorCoords::from_f32(vec![1.5]))
         );
         // 1e300 is a finite f64 but overflows f32.
         assert!(construct(list(&[1e300]), 1, "FLOAT32").is_err());
@@ -372,10 +443,10 @@ mod tests {
         let v = construct(list(&[1e300]), 1, "FLOAT64").unwrap();
         assert_eq!(
             v,
-            Value::Vector {
-                coord: VectorCoordKind::Float64,
-                values: vec![Value::Float(1e300)].into(),
-            }
+            Value::vector(
+                VectorCoordKind::Float64,
+                VectorCoords::from_f64(vec![1e300])
+            )
         );
         assert!(construct(list(&[f64::NAN]), 1, "FLOAT64").is_err());
         assert!(construct(list(&[f64::NEG_INFINITY]), 1, "FLOAT64").is_err());
@@ -409,19 +480,20 @@ mod tests {
         // FLOAT16: 10 mantissa bits, range +-65504.
         assert_eq!(
             construct(list(&[1.0, 0.1]), 2, "FLOAT16").unwrap(),
-            Value::Vector {
-                coord: VectorCoordKind::Float16,
-                values: vec![Value::Float(1.0), Value::Float(0.0999755859375)].into(),
-            }
+            Value::vector(
+                VectorCoordKind::Float16,
+                // 1.0 and 0.1 rounded to binary16 (0.0999755859375).
+                VectorCoords::from_f16_bits(vec![0x3c00u16, 0x2e66]),
+            )
         );
         assert!(construct(list(&[65520.0]), 1, "FLOAT16").is_err());
         // BFLOAT16: the top 16 bits of a binary32.
         assert_eq!(
             construct(list(&[257.0]), 1, "BFLOAT16").unwrap(),
-            Value::Vector {
-                coord: VectorCoordKind::BFloat16,
-                values: vec![Value::Float(256.0)].into(),
-            }
+            Value::vector(
+                VectorCoordKind::BFloat16,
+                VectorCoords::from_bf16_bits(vec![0x4380u16])
+            )
         );
         assert!(construct(list(&[1e39]), 1, "BFLOAT16").is_err());
     }

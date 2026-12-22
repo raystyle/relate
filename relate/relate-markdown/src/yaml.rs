@@ -20,7 +20,7 @@
 use relate_core::{Error, Result};
 use saphyr_parser::{Event, Parser, ScalarStyle};
 
-use crate::is_c0_del;
+use crate::yaml_scalar::{self, double_quoted, Context, Forms, Plain};
 
 /// The deepest nesting a frontmatter document may use — the frontmatter
 /// screen's own cap. It is equal by value, not by reference, to
@@ -38,8 +38,32 @@ fn yaml_error(message: impl Into<String>) -> Error {
 ///
 /// Empty input is the empty mapping (a node file without frontmatter
 /// content). Fails closed on anything the restricted grammar above does
-/// not admit.
+/// not admit — a document of comments only included.
 pub fn parse_yaml_value(text: &str) -> Result<serde_json::Value> {
+    match parse_yaml_document(text)? {
+        YamlDocument::Value(value) => Ok(value),
+        YamlDocument::Blank => Ok(serde_json::Value::Object(Default::default())),
+        YamlDocument::CommentsOnly => Err(yaml_error("no YAML value in document")),
+    }
+}
+
+/// What one YAML document holds — the grammar's own answer, so a caller
+/// maps it once instead of re-inspecting the input text.
+#[derive(Debug, PartialEq)]
+pub enum YamlDocument {
+    /// A value — the document declares something.
+    Value(serde_json::Value),
+    /// Nothing at all: empty or whitespace.
+    Blank,
+    /// Comments and whitespace only, no value.
+    CommentsOnly,
+}
+
+/// Parse a single YAML document into [`YamlDocument`] — for a caller
+/// whose format gives "declares nothing" a meaning (the store config's
+/// clear spelling, ADR-0719). Fails closed on anything the restricted
+/// grammar does not admit.
+pub fn parse_yaml_document(text: &str) -> Result<YamlDocument> {
     let mut parser = Parser::new_from_str(text);
     let mut stack: Vec<Frame> = vec![Frame::Root];
     let mut documents = 0usize;
@@ -147,16 +171,36 @@ pub fn parse_yaml_value(text: &str) -> Result<serde_json::Value> {
         return Err(yaml_error("unexpected end of YAML input"));
     }
     match done {
-        Some(value) => Ok(value),
-        None if text.trim().is_empty() => Ok(serde_json::Value::Object(Default::default())),
-        None => Err(yaml_error("no YAML value in document")),
+        Some(mut value) => {
+            // The one parse boundary every vault value crosses: object
+            // key order is canonicalized here, so every downstream
+            // consumer — the renderer, the checkpoint planner — sees one
+            // order whatever the file spelled. serde_json keeps
+            // insertion order under `preserve_order` (ADR-0634), so the
+            // sort is explicit — the primitive is serde_json's own
+            // `sort_all_objects` (a no-op without the feature); it
+            // restores the sorted order all consumers had before that
+            // feature made the file's spelling survive the parse.
+            value.sort_all_objects();
+            Ok(YamlDocument::Value(value))
+        }
+        None if text.trim().is_empty() => Ok(YamlDocument::Blank),
+        None => Ok(YamlDocument::CommentsOnly),
     }
 }
 
 /// Deterministically render ordered mapping entries as YAML block-style
-/// text, preserving the caller's key order (frontmatter order is part of
-/// the format contract; `serde_json::Map` would re-sort it).
-pub(crate) fn emit_yaml_entries(entries: &[(String, serde_json::Value)]) -> String {
+/// text, preserving the caller's top-level key order — frontmatter order
+/// is part of the format contract. Every nested object is canonicalized
+/// here (keys sorted, the one primitive): this is the boundary all
+/// emitted values cross, so a value built in code (the checkpoint
+/// planner's engine-order properties) and the same value re-read from a
+/// file render byte-identically — parse-then-render is a fixed point
+/// (ADR-0406 §2, ADR-0634).
+pub(crate) fn emit_yaml_entries(mut entries: Vec<(String, serde_json::Value)>) -> String {
+    for (_, value) in &mut entries {
+        value.sort_all_objects();
+    }
     let mut out = String::new();
     emit_mapping(entries.iter().map(|(k, v)| (k, v)), 0, &mut out);
     out
@@ -257,32 +301,20 @@ fn scalar_key(value: &serde_json::Value) -> Result<String> {
     }
 }
 
-/// YAML 1.2 core-schema resolution for plain scalars.
+/// YAML 1.2 core-schema resolution for plain scalars (the shared
+/// toolkit's core forms), as a frontmatter value.
 fn resolve_plain(raw: &str) -> Result<serde_json::Value> {
-    match raw {
-        "" | "~" | "null" | "Null" | "NULL" => return Ok(serde_json::Value::Null),
-        "true" | "True" | "TRUE" => return Ok(serde_json::Value::Bool(true)),
-        "false" | "False" | "FALSE" => return Ok(serde_json::Value::Bool(false)),
-        _ => {}
-    }
-    if let Some(int) = parse_yaml_integer(raw) {
-        return Ok(serde_json::Value::Number(int));
-    }
-    if let Some(float) = parse_yaml_float(raw) {
-        return serde_json::Number::from_f64(float)
-            .map(serde_json::Value::Number)
-            .ok_or_else(|| yaml_error(format!("number '{raw}' is not representable")));
-    }
-    Ok(serde_json::Value::String(raw.to_string()))
-}
-
-fn parse_yaml_integer(raw: &str) -> Option<serde_json::Number> {
-    raw.parse::<i64>().ok().map(serde_json::Number::from)
-}
-
-fn parse_yaml_float(raw: &str) -> Option<f64> {
-    let value: f64 = raw.parse().ok()?;
-    value.is_finite().then_some(value)
+    Ok(
+        match yaml_scalar::resolve_plain(raw, Forms::Core).map_err(|e| yaml_error(e.to_string()))? {
+            Plain::Null => serde_json::Value::Null,
+            Plain::Bool(b) => serde_json::Value::Bool(b),
+            Plain::Int(int) => serde_json::Value::Number(int.into()),
+            Plain::Float(float) => serde_json::Number::from_f64(float)
+                .map(serde_json::Value::Number)
+                .expect("the core forms resolve only finite floats"),
+            Plain::Str => serde_json::Value::String(raw.to_string()),
+        },
+    )
 }
 
 /// Split a markdown file into its YAML frontmatter text and body.
@@ -312,6 +344,27 @@ pub fn split_frontmatter(text: &str) -> (Option<&str>, &str) {
     }
     // An unclosed fence is not frontmatter; the whole file is body.
     (None, text)
+}
+
+/// The one split-and-parse boundary (ADR-0406 §6, as amended by
+/// ADR-0746): split the file, parse a present frontmatter block, and
+/// refuse one that does not parse — the error names `file` and carries
+/// the parser's message with its line, the same fail-closed shape as
+/// the key-mismatch refusal. Every caller crosses here — the storage
+/// codec's load and the text entry point
+/// ([`crate::parse_node_doc`]) — never re-spelling the wrap; a file
+/// with no frontmatter block parses as `None` (the body-only file, a
+/// shape of the grammar, not a failure).
+pub fn parse_frontmatter<'a>(
+    text: &'a str,
+    file: &str,
+) -> Result<(Option<serde_json::Value>, &'a str)> {
+    let (yaml, body) = split_frontmatter(text);
+    let root = yaml
+        .map(parse_yaml_value)
+        .transpose()
+        .map_err(|e| crate::vault_error(format!("{file}: {e}")))?;
+    Ok((root, body))
 }
 
 /// Re-join frontmatter YAML and body into file text (the inverse of
@@ -389,25 +442,31 @@ fn emit_sequence(items: &[serde_json::Value], indent: usize, out: &mut String) {
         out.push_str("- ");
         match nested(item) {
             Nested::Mapping(inner) => {
-                let mut block = String::new();
-                emit_mapping(inner.iter(), indent + 2, &mut block);
-                out.push_str(inline_after_marker(&block, indent + 2));
+                push_inline_block(out, |block| emit_mapping(inner.iter(), indent + 2, block));
             }
             Nested::Sequence(inner) => {
-                let mut block = String::new();
-                emit_sequence(inner, indent + 2, &mut block);
-                out.push_str(inline_after_marker(&block, indent + 2));
+                push_inline_block(out, |block| emit_sequence(inner, indent + 2, block));
             }
             Nested::Flow => write_scalar(out, &emit_scalar(item), indent + 2),
         }
     }
 }
 
+/// Emit a nested block with `emit` and place it after the `- ` marker
+/// already in `out` — the one render-then-inline step both nested arms
+/// of a sequence item share.
+fn push_inline_block(out: &mut String, emit: impl FnOnce(&mut String)) {
+    let mut block = String::new();
+    emit(&mut block);
+    out.push_str(inline_after_marker(&block));
+}
+
 /// Place a nested block's first line inline after the `- ` marker: the
-/// block was emitted fully padded at `indent`, so exactly the first
-/// line's pad is sliced away (every emitted line begins with it).
-fn inline_after_marker(block: &str, indent: usize) -> &str {
-    block[indent..].trim_start_matches(' ')
+/// block was emitted fully padded, so the first line's pad is the
+/// leading run of spaces (an emitted key or marker never begins with
+/// one).
+fn inline_after_marker(block: &str) -> &str {
+    block.trim_start_matches(' ')
 }
 
 /// Write one scalar's text, indenting a block scalar's continuation
@@ -469,7 +528,7 @@ const BLOCK_SCALAR_THRESHOLD: usize = 80;
 /// A mapping key's spelling: plain when safe, double-quoted otherwise —
 /// never the `|-` block form, which is invalid in key position (a
 /// checkpoint that wrote one would produce a file the next open
-/// demotes to raw passthrough, silently losing the node).
+/// refuses, naming the file and line — ADR-0746).
 fn emit_key(text: &str) -> String {
     if is_plain_safe(text) {
         text.to_string()
@@ -509,11 +568,11 @@ fn block_scalar(text: &str) -> Option<String> {
     // would silently rewrite a `|-` block on reload, a lossy round-trip
     // the double-quoted \r escape preserves instead — and the other
     // controls, which the quoted form escapes as \uXXXX. Both gates
-    // consult the one control vocabulary (`is_c0_del`), so they cannot
-    // drift apart.
+    // consult the one control set (`char::is_ascii_control`), so they
+    // cannot drift apart.
     if text
         .chars()
-        .any(|ch| is_c0_del(ch) && !matches!(ch, '\n' | '\t'))
+        .any(|ch| ch.is_ascii_control() && !matches!(ch, '\n' | '\t'))
     {
         return None;
     }
@@ -526,71 +585,7 @@ fn block_scalar(text: &str) -> Option<String> {
 }
 
 fn is_plain_safe(text: &str) -> bool {
-    if text.is_empty() {
-        return false;
-    }
-    let first = text.as_bytes()[0];
-    if matches!(
-        first,
-        b'!' | b'&'
-            | b'*'
-            | b'['
-            | b']'
-            | b'{'
-            | b'}'
-            | b'#'
-            | b'|'
-            | b'>'
-            | b'@'
-            | b'`'
-            | b'"'
-            | b'\''
-            | b'%'
-            | b','
-            | b'-'
-            | b'?'
-            | b':'
-            | b' '
-    ) {
-        return false;
-    }
-    if text.ends_with([':', ' ', '\t']) {
-        return false;
-    }
-    if text.chars().any(is_c0_del) {
-        return false;
-    }
-    if text.contains(": ") || text.contains(" #") {
-        return false;
-    }
-    // A plain scalar that would resolve to null, a bool or a number on
-    // reload is a different value — quote it so it stays a string.
-    !matches!(
-        resolve_plain(text),
-        Ok(serde_json::Value::Null)
-            | Ok(serde_json::Value::Bool(_))
-            | Ok(serde_json::Value::Number(_))
-    )
-}
-
-fn double_quoted(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 2);
-    out.push('"');
-    for ch in text.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if is_c0_del(c) => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+    yaml_scalar::is_plain_safe(text, Context::Block, Forms::Core)
 }
 
 #[cfg(test)]

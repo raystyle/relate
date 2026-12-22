@@ -105,7 +105,13 @@ fi
 
 owner=${repo%%/*}
 name=${repo#*/}
-if [ -z "$owner" ] || [ -z "$name" ] || [ "$owner" = "$name" ]; then
+# A repository named like its owner (gitleaks/gitleaks) is valid; the only
+# malformed spellings are no slash, or an empty side.
+case "$repo" in
+  */*) ;;
+  *) owner="" ;;
+esac
+if [ -z "$owner" ] || [ -z "$name" ]; then
   echo "github-download: --repo must be OWNER/NAME" >&2
   exit 2
 fi

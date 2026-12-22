@@ -256,10 +256,13 @@ fn wal_commit_workspace_refusal_happens_before_commit() {
 fn cached_peak_is_reserved_and_a_commit_misses() {
     // The sort's real peak sits above the admit ceiling and inside the
     // pool, so the first run finishes by spending the tail and the retry
-    // is refused at the door. The sorted rows carry their parked
-    // `ORDER BY` key beside the projected value, which is what lifts the
-    // peak above the ceiling.
-    let capacity = 272 * Q;
+    // is refused at the door. The sorted rows carry their parked `ORDER BY`
+    // key beside the projected value (streaming `UNWIND` drops the separate
+    // materialized-input charge) — the assertion below prints the peak the
+    // calibration lands on. The 32-byte `Value` (ADR-0904) shrinks the
+    // sort's row buffer, so the pool is 224 quanta (was 280) to keep the
+    // peak between the ceiling and the pool.
+    let capacity = 224 * Q;
     let ceiling = capacity - capacity / 8;
     let db = open_tokens(capacity);
     let mut conn = db.connect().unwrap();
@@ -408,7 +411,7 @@ fn a_rewritten_parse_failure_runs_the_original_and_stores_nothing() {
     conn.query("CREATE ()").unwrap();
     assert_eq!(reserved(&db), 0);
     let ran = conn
-        .query("CYPHER 5 MATCH (n) RETURN count(n) AS c")
+        .query("CYPHER 25 MATCH (n) RETURN count(n) AS c")
         .unwrap();
     assert_eq!(ran.rows, vec![vec![Value::Int(1)]]);
     assert_eq!(cache_len(&db), 0);
@@ -451,4 +454,18 @@ fn an_original_plan_is_reserved_and_refused_when_it_does_not_fit() {
         "{err}"
     );
     assert_eq!(cache_len(&tight), 0);
+}
+
+/// ADR-0642: a statement that cannot join the pipelined batch ends it and
+/// runs as the auto-commit write it then is — so its result rows are charged
+/// before its WAL boundary, and the result charge must not run a second time
+/// on the state the connection had *before* the batch transition.
+#[test]
+fn a_statement_that_ends_a_pipelined_batch_is_charged_once() {
+    let db = open_tokens(3 * Q);
+    let mut conn = db.connect().unwrap();
+    conn.begin_write_batch();
+    conn.query("CREATE (:N)").unwrap();
+    conn.query("CREATE (:M) RETURN range(1, 128) AS rows")
+        .unwrap();
 }

@@ -22,27 +22,33 @@ fn parse_skill_args_reads_the_grammar_in_any_order() {
     assert_eq!(
         parsed,
         SkillArgs {
-            action: SkillAction::Mutate(MutateAction::Install),
+            action: SkillAction::Mutate {
+                action: MutateAction::Install,
+                force: true,
+            },
             agent: Some("claude".to_string()),
-            force: true,
         }
     );
     let parsed = parse_skill_args(&args(&["remove", "--force", "--agent", "codex"])).unwrap();
     assert_eq!(
         parsed,
         SkillArgs {
-            action: SkillAction::Mutate(MutateAction::Remove),
+            action: SkillAction::Mutate {
+                action: MutateAction::Remove,
+                force: true,
+            },
             agent: Some("codex".to_string()),
-            force: true,
         }
     );
     let parsed = parse_skill_args(&args(&["install"])).unwrap();
     assert_eq!(
         parsed,
         SkillArgs {
-            action: SkillAction::Mutate(MutateAction::Install),
+            action: SkillAction::Mutate {
+                action: MutateAction::Install,
+                force: false,
+            },
             agent: None,
-            force: false,
         }
     );
 }
@@ -203,6 +209,24 @@ fn every_bundle_source_file_is_embedded() {
         on_disk, embedded,
         "skill/bundle/ files and BUNDLE_FILES keys differ; list every \
              bundle file in BUNDLE_FILES in skill_cmd.rs"
+    );
+}
+
+#[test]
+fn bundle_description_carries_the_canonical_product_phrase() {
+    // The docs' agent-surface check finds the product in a skill's
+    // description by this exact phrase; keep it stable across releases.
+    let (_, skill_md) = BUNDLE_FILES
+        .iter()
+        .find(|(rel_path, _)| *rel_path == "SKILL.md")
+        .expect("SKILL.md is in BUNDLE_FILES");
+    let description = skill_md
+        .lines()
+        .find(|l| l.starts_with("description:"))
+        .expect("SKILL.md frontmatter has a description");
+    assert!(
+        description.contains("relate, the embedded Cypher graph database (relatedb.ai)"),
+        "bundle description lost the canonical phrase: {description}"
     );
 }
 

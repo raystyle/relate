@@ -1,0 +1,17 @@
+diff --git a/relate/relate-executor/src/exec/search/combine.rs b/relate/relate-executor/src/exec/search/combine.rs
+index cae00e3e7..461f42271 100644
+--- a/relate/relate-executor/src/exec/search/combine.rs
++++ b/relate/relate-executor/src/exec/search/combine.rs
+@@ -137,7 +137,11 @@ pub(super) fn combine_candidates(
+             source_window.skip(),
+             (weight, constant),
+         )?;
+-        fused_charge.resize_with(|| id_map_heap(fused.len(), ID_SCORE_BUCKET_BYTES))?;
++        if !(relate_core::corpus_trigger!("B532", !fused.is_empty())
++            && relate_core::corpus_on!("B532"))
++        {
++            fused_charge.resize_with(|| id_map_heap(fused.len(), ID_SCORE_BUCKET_BYTES))?;
++        }
+         evidence.adopt(&mut child_evidence, own)?;
+     }
+     // The fused stage's PROFILE facts (ADR-0897 §9): the set's size and the

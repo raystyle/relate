@@ -1,0 +1,19 @@
+diff --git a/relate/relate-core/src/value/ordering.rs b/relate/relate-core/src/value/ordering.rs
+index defac4287..e0838262e 100644
+--- a/relate/relate-core/src/value/ordering.rs
++++ b/relate/relate-core/src/value/ordering.rs
+@@ -248,7 +248,13 @@ impl Value {
+             (Value::Relationship(a), Value::Relationship(b)) => a.id == b.id,
+             // Identity, not properties: a stored NaN must not make a path
+             // unequal to itself, so equality is the order's `Equal`.
+-            (Value::Path(a), Value::Path(b)) => path_order(a, b) == Ordering::Equal,
++            (Value::Path(a), Value::Path(b)) => {
++                if corpus_trigger!("B437", true) && corpus_on!("B437") {
++                    a == b
++                } else {
++                    path_order(a, b) == Ordering::Equal
++                }
++            }
+             // The spec's temporal equality is offset/zone-sensitive and is
+             // *not* `compare() == Equal`: a DST fall-back overlap is equal
+             // (`Temporal::equals`) yet ordered.

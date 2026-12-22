@@ -46,6 +46,7 @@ fn create_dir_all_refuses_a_symlinked_directory_below_the_root() {
 }
 
 #[test]
+#[expect(clippy::undocumented_unsafe_blocks, reason = "predates the lint")]
 fn metadata_reports_a_fifo_as_the_other_kind() {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -64,4 +65,67 @@ fn metadata_reports_a_fifo_as_the_other_kind() {
     assert!(!meta.is_dir());
     // And it is never opened through: the regular-file open refuses it.
     assert!(vfs.open("pipe", VfsOpen::read_only()).is_err());
+}
+
+#[test]
+fn empty_namespace_removes_the_roots_entries_and_keeps_the_callers_root() {
+    // ADR-0836's contract on the one backend whose root is a real host
+    // directory: every entry goes — files, nested families, a symlink
+    // removed as the file it is with its target untouched — and the
+    // root itself survives, because the engine never removes a
+    // directory it did not create.
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("pool");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("graph.json"), b"{}").unwrap();
+    std::fs::create_dir(root.join("wal")).unwrap();
+    std::fs::write(root.join("wal").join("00000001.log"), b"segment").unwrap();
+    let target = dir.path().join("elsewhere.txt");
+    std::fs::write(&target, b"kept").unwrap();
+    symlink(&target, root.join("link")).unwrap();
+
+    let vfs = NativeVfs::new(root.clone());
+    vfs.empty_namespace().unwrap();
+
+    assert!(root.exists(), "the caller's root directory survives");
+    assert_eq!(
+        std::fs::read_dir(&root).unwrap().count(),
+        0,
+        "every entry under the root is removed"
+    );
+    assert_eq!(
+        std::fs::read(&target).unwrap(),
+        b"kept",
+        "the symlink's target is untouched"
+    );
+    // The root refusal and the no-op rule: the emptied root refuses a
+    // remove_dir_all at itself, and a second emptying is a clean no-op.
+    assert!(vfs.remove_dir_all("").is_err());
+    vfs.empty_namespace().unwrap();
+}
+
+#[test]
+fn remove_dir_all_honors_the_entry_or_family_contract_on_files() {
+    // The trait's contract says "the entry at path and, for a directory,
+    // its whole family" — a file entry is removed as a file, never
+    // refused with NotADirectory, and a symlink goes as the file it is.
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = NativeVfs::new(dir.path());
+    std::fs::write(dir.path().join("plain"), b"file").unwrap();
+    std::fs::create_dir(dir.path().join("fam")).unwrap();
+    std::fs::write(dir.path().join("fam").join("child"), b"child").unwrap();
+    let target = dir.path().join("target.txt");
+    std::fs::write(&target, b"kept").unwrap();
+    symlink(&target, dir.path().join("alias")).unwrap();
+
+    vfs.remove_dir_all("plain").unwrap();
+    vfs.remove_dir_all("fam").unwrap();
+    vfs.remove_dir_all("alias").unwrap();
+
+    assert!(!dir.path().join("plain").exists());
+    assert!(!dir.path().join("fam").exists());
+    assert!(!dir.path().join("alias").exists());
+    assert_eq!(std::fs::read(&target).unwrap(), b"kept", "target untouched");
 }

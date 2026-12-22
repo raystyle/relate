@@ -1,6 +1,6 @@
 {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "https://neo4j.com/docs/ontology-graph-spec/1.1.0/schema.json",
+    "$id": "https://neo4j.com/docs/ontology-graph-spec/2.0.0/schema.json",
     "title": "GraphModel",
     "type": "object",
     "properties": {
@@ -40,7 +40,7 @@
         },
         "extensions": {
             "$ref": "#/$defs/GraphModelExtensions",
-            "description": "Extensions to the model: data source tables, mappings and external custom data."
+            "description": "Extensions to the model: data source tables, mappings, tools and external custom data."
         }
     },
     "additionalProperties": false,
@@ -187,13 +187,6 @@
                 "extensions": {
                     "$ref": "#/$defs/PropertyExtensions",
                     "description": "Extensions for the property."
-                },
-                "name": {
-                    "type": [
-                        "string",
-                        "null"
-                    ],
-                    "description": "Name of the property in the database, when different from its id."
                 },
                 "description": {
                     "type": "string",
@@ -360,6 +353,16 @@
                         }
                     ],
                     "description": "Optional visual information of this node."
+                },
+                "tools": {
+                    "type": "object",
+                    "description": "Tools that can be run against the graph, keyed by id.",
+                    "additionalProperties": {
+                        "$ref": "#/$defs/Tool"
+                    },
+                    "propertyNames": {
+                        "pattern": "^[a-zA-Z0-9_-]{1,64}$"
+                    }
                 },
                 "custom": {
                     "type": "object",
@@ -643,6 +646,82 @@
             ],
             "additionalProperties": false
         },
+        "Tool": {
+            "type": "object",
+            "description": "A named query that can be run against the graph. Descriptive only, nothing in the format executes it.",
+            "properties": {
+                "type": {
+                    "$ref": "#/$defs/ToolType",
+                    "description": "Type of the tool."
+                },
+                "name": {
+                    "type": "string",
+                    "description": "Display name of the tool."
+                },
+                "description": {
+                    "type": "string",
+                    "description": "Description of what the tool does."
+                },
+                "query": {
+                    "type": "string",
+                    "description": "The Cypher query the tool runs."
+                },
+                "parameters": {
+                    "type": "object",
+                    "description": "Parameters of the query keyed by parameter name.",
+                    "additionalProperties": {
+                        "$ref": "#/$defs/ToolParameter"
+                    }
+                }
+            },
+            "required": [
+                "type",
+                "name",
+                "description",
+                "query"
+            ],
+            "additionalProperties": false
+        },
+        "ToolType": {
+            "type": "string",
+            "description": "The type of a tool.",
+            "enum": [
+                "CANONICAL_READ_QUERY",
+                "CANONICAL_WRITE_QUERY"
+            ]
+        },
+        "ToolParameter": {
+            "type": "object",
+            "description": "A parameter of a tool's query.",
+            "properties": {
+                "type": {
+                    "$ref": "#/$defs/ToolParameterType",
+                    "description": "Type of the parameter."
+                },
+                "description": {
+                    "type": "string",
+                    "description": "Description of the parameter."
+                }
+            },
+            "required": [
+                "type"
+            ],
+            "additionalProperties": false
+        },
+        "ToolParameterType": {
+            "type": "string",
+            "description": "The type of a tool parameter, a subset of the Neo4j property types.",
+            "enum": [
+                "STRING",
+                "INTEGER",
+                "FLOAT",
+                "BOOLEAN",
+                "LIST<STRING>",
+                "LIST<INTEGER>",
+                "LIST<FLOAT>",
+                "LIST<BOOLEAN>"
+            ]
+        },
         "Relationship": {
             "type": "object",
             "description": "A relationship of the graph.",
@@ -794,6 +873,16 @@
                         "$ref": "#/$defs/RelationshipIndex"
                     }
                 },
+                "tools": {
+                    "type": "object",
+                    "description": "Tools that can be run against the graph, keyed by id.",
+                    "additionalProperties": {
+                        "$ref": "#/$defs/Tool"
+                    },
+                    "propertyNames": {
+                        "pattern": "^[a-zA-Z0-9_-]{1,64}$"
+                    }
+                },
                 "custom": {
                     "type": "object",
                     "description": "User-defined arbitrary data.",
@@ -867,6 +956,16 @@
                         "items": {
                             "$ref": "#/$defs/Mapping"
                         }
+                    }
+                },
+                "tools": {
+                    "type": "object",
+                    "description": "Tools that can be run against the graph, keyed by id.",
+                    "additionalProperties": {
+                        "$ref": "#/$defs/Tool"
+                    },
+                    "propertyNames": {
+                        "pattern": "^[a-zA-Z0-9_-]{1,64}$"
                     }
                 },
                 "custom": {
@@ -1066,9 +1165,16 @@
                     ],
                     "description": "Label used to match existing nodes."
                 },
-                "key": {
+                "identifying_properties": {
                     "type": "array",
-                    "description": "Ids of the properties which identify a node.",
+                    "description": "Ids of the properties which identify a node. Only one of identifying_properties and identifying_columns is used across the mappings of a model.",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "identifying_columns": {
+                    "type": "array",
+                    "description": "Names of the source columns which identify a node, which don't need to be mapped to a property. Only one of identifying_properties and identifying_columns is used across the mappings of a model.",
                     "items": {
                         "type": "string"
                     }
@@ -1080,6 +1186,11 @@
                 "id": {
                     "type": "string",
                     "description": "Optional id of this mapping, so other mappings in the same list can reference it in depends_on."
+                },
+                "custom": {
+                    "type": "object",
+                    "description": "User-defined arbitrary data.",
+                    "additionalProperties": {}
                 }
             },
             "required": [
@@ -1135,6 +1246,11 @@
                 "id": {
                     "type": "string",
                     "description": "Optional id of this mapping, so other mappings in the same list can reference it in depends_on."
+                },
+                "custom": {
+                    "type": "object",
+                    "description": "User-defined arbitrary data.",
+                    "additionalProperties": {}
                 }
             },
             "required": [
@@ -1160,13 +1276,19 @@
                     "type": "string",
                     "description": "Id of the source table."
                 },
-                "from_node": {
-                    "$ref": "#/$defs/TargetMapping",
-                    "description": "How the start node of the relationship is matched."
+                "from_node_identifier": {
+                    "type": "array",
+                    "description": "How the start node of the relationship is matched, one entry per identifying property or column.",
+                    "items": {
+                        "$ref": "#/$defs/IdentifierMapping"
+                    }
                 },
-                "to_node": {
-                    "$ref": "#/$defs/TargetMapping",
-                    "description": "How the end node of the relationship is matched."
+                "to_node_identifier": {
+                    "type": "array",
+                    "description": "How the end node of the relationship is matched, one entry per identifying property or column.",
+                    "items": {
+                        "$ref": "#/$defs/IdentifierMapping"
+                    }
                 },
                 "match_label": {
                     "type": [
@@ -1186,9 +1308,16 @@
                     "$ref": "#/$defs/MappingMode",
                     "description": "Whether relationships are merged with existing relationships or always created."
                 },
-                "key": {
+                "identifying_properties": {
                     "type": "array",
-                    "description": "Ids of the properties which identify a relationship.",
+                    "description": "Ids of the properties which identify a relationship. Only one of identifying_properties and identifying_columns is used across the mappings of a model.",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "identifying_columns": {
+                    "type": "array",
+                    "description": "Names of the source columns which identify a relationship, which don't need to be mapped to a property. Only one of identifying_properties and identifying_columns is used across the mappings of a model.",
                     "items": {
                         "type": "string"
                     }
@@ -1200,34 +1329,46 @@
                 "id": {
                     "type": "string",
                     "description": "Optional id of this mapping, so other mappings in the same list can reference it in depends_on."
+                },
+                "custom": {
+                    "type": "object",
+                    "description": "User-defined arbitrary data.",
+                    "additionalProperties": {}
                 }
             },
             "required": [
                 "type",
                 "relationship",
-                "table",
-                "from_node",
-                "to_node"
+                "table"
             ],
             "additionalProperties": false
         },
-        "TargetMapping": {
+        "IdentifierMapping": {
             "type": "object",
-            "description": "Identifies a node at one end of a mapped relationship.",
+            "description": "Matches a node at one end of a mapped relationship, by one of its identifying properties or columns, to a column of the relationship's table. Exactly one of node_property and node_column is set.",
             "properties": {
-                "label": {
-                    "type": "string",
-                    "description": "Label of the node."
+                "node_property": {
+                    "type": [
+                        "string",
+                        "null"
+                    ],
+                    "description": "Id of an identifying property of the node."
                 },
-                "properties": {
-                    "type": "object",
-                    "description": "Mappings from property ids to source columns used to match the node.",
-                    "additionalProperties": {
-                        "$ref": "#/$defs/PropertyMapping"
-                    }
+                "node_column": {
+                    "type": [
+                        "string",
+                        "null"
+                    ],
+                    "description": "Name of an identifying column of the node's table."
+                },
+                "relationship_column": {
+                    "type": "string",
+                    "description": "Name of the column of the relationship's table holding the node's value."
                 }
             },
-            "required": [],
+            "required": [
+                "relationship_column"
+            ],
             "additionalProperties": false
         }
     }

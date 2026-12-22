@@ -121,6 +121,14 @@ fn main() {
                         .unwrap_or(0)
                 )
             );
+            // A failed entry (a statement error, or the answer audit's wrong
+            // graph, ADR-1010) is a failed run: the report is written first
+            // so the failure stays inspectable.
+            let failed = report.results.iter().filter(|e| e.error.is_some()).count();
+            if failed > 0 {
+                eprintln!("{failed} measurement(s) failed");
+                std::process::exit(1);
+            }
         }
         Err(e) => {
             eprintln!("{e}");

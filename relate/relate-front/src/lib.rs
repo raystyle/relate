@@ -1,13 +1,23 @@
 //! Relate parser front-end lowered to the Relate IR (ADR-0046).
 
+// ADR-0963: every waiver is a reasoned `#[expect]`; the workspace table
+// adopts this once every crate is converted.
+#![deny(clippy::allow_attributes, clippy::allow_attributes_without_reason)]
+
 pub mod agg;
 pub(crate) mod ast;
 mod call_scope;
+pub mod compat_callables;
 mod ident_hash;
 pub(crate) mod local_callables;
 mod lower;
 mod output_vars;
+mod preview_gate;
 pub mod show_columns;
+#[cfg(test)]
+mod test_gates;
+#[cfg(test)]
+mod test_support;
 pub mod validate;
 
 use std::time::Duration;
@@ -16,30 +26,38 @@ use relate_core::{Error, Result};
 use relate_ir::Query;
 use web_time::Instant;
 
-pub use lower::{lower_expr, lower_statement, lower_statement_with_limits, lower_type_expr};
-pub use validate::{is_known_function, KNOWN_FUNCTIONS};
+pub use lower::{
+    lower_expr, lower_order, lower_statement, lower_statement_with_limits, lower_type_expr,
+};
+pub use validate::{is_known_function, KNOWN_FUNCTIONS, SYNTAX_FORM_FUNCTIONS};
 
 // `StatementPolicy` is reached through its home module, `validate`, so the
 // type has one public path rather than a second re-export alias (LABS-311).
+use preview_gate::parse_options;
 use validate::StatementPolicy;
 
 /// A parsed and lowered top-level statement: the planner input plus the
-/// statement's `EXPLAIN`/`PROFILE` preamble flags.
+/// statement's `EXPLAIN`/`PROFILE` preamble mode.
 ///
-/// Only the top-level statement carries the flags (the preamble grammar is
+/// Only the top-level statement carries the mode (the preamble grammar is
 /// top-level only); nested bodies (`CALL { }`, `NEXT` stages, expression
-/// subqueries) always report `false`. The flags are deliberately *not* part
-/// of [`Query`]: honoring them happens above planning, at the connection
-/// layer, so no execution path can mistake an `EXPLAIN` for its wrapped
-/// statement.
+/// subqueries) always report
+/// [`PreambleMode::Execute`](relate_parser::PreambleMode::Execute). The
+/// mode is deliberately *not* part of [`Query`]: honoring it happens above
+/// planning, at the connection layer, so no execution path can mistake an
+/// `EXPLAIN` for its wrapped statement.
 pub struct LoweredStatement {
     pub query: Query,
-    pub explain: bool,
-    pub profile: bool,
+    pub preamble: relate_parser::PreambleMode,
     /// The PARSE stage's fine sub-split (LABS-1120), stamped always-on by
     /// the entry that lowered the statement. Zero on every field only when
     /// nothing ran there — there is no second spelling of the windows.
     pub stages: ParseStages,
+    /// Variable-length hop bounds resolved from bound parameters during parse
+    /// (`*1..$n`, ADR-0869, REL8-3435), sorted and deduplicated by parameter
+    /// name so the plan cache can key variants on them. Always empty from an
+    /// entry that takes no parameters.
+    pub hop_param_bounds: Vec<relate_parser::parser::ResolvedHopParam>,
 }
 
 /// The PARSE stage's always-on fine sub-split (LABS-1120): three sub-windows
@@ -88,85 +106,103 @@ impl ParseStages {
 /// *semantic* error. Every other parse failure stays a syntax error,
 /// prepending the TCK error-detail tag when one is present.
 fn map_parse_error(e: relate_parser::ParseError) -> Error {
-    if e.detail == Some(relate_parser::parser::UNSUPPORTED_ADMINISTRATION_DETAIL) {
-        return relate_core::ce_messages::unsupported_administration_command(&e.message);
-    }
-    if let Some(detail) = e.detail {
-        Error::syntax(format!("{detail}: {e}"))
-    } else {
-        Error::syntax(e.to_string())
-    }
+    let error = match e.detail {
+        Some(relate_parser::parser::UNSUPPORTED_ADMINISTRATION_DETAIL) => {
+            return relate_core::ce_messages::unsupported_administration_command(&e.message);
+        }
+        Some(detail) => Error::syntax(format!("{detail}: {e}")),
+        None => Error::syntax(e.to_string()),
+    };
+    // ADR-0800 / ADR-0824: the token's byte range, so `span()` and the
+    // resolved `position()` fill for a parse error like any other located one.
+    error.at_option(e.span)
 }
 
 /// Parse with `relate-parser`, resolve CIP-231 local callables away
 /// (the rewrite pass that eliminates `DEFINE` blocks and their call
-/// sites, ADR-0382), and lower into a planner-IR `Query`.
+/// sites, ADR-0382), and lower into a planner-IR `Query`. Rides the same
+/// resolve-and-lower tail as every statement entry, so compat-callables
+/// injection (ADR-0699) applies here too.
 pub fn parse_and_lower(src: &str) -> Result<Query> {
-    let mut stmt = relate_parser::parse(src).map_err(map_parse_error)?;
-    // The ADR-0257 depth guard runs before the CIP-231 resolver walks the
-    // tree: a too-deep body gets the typed depth error here, never a
-    // stack overflow inside the resolver's own recursion.
-    crate::validate::validate_nesting_depth(&stmt)
-        .map_err(|error| Error::syntax(error.to_string()))?;
-    local_callables::resolve(&mut stmt)?;
-    lower_statement(&stmt)
+    Ok(parse_and_lower_statement(src)?.query)
 }
 
-/// The resolve-then-lower tail every top-level entry shares: the CIP-231
-/// rewrite pass (ADR-0382) eliminates `DEFINE` blocks and their call
-/// sites, then lowering runs on the plain pre-existing Cypher that
-/// remains, keeping the statement's own `EXPLAIN`/`PROFILE` flags.
-/// `params` are the statement's bound parameters, which the dynamic-operand
-/// admission rule treats as compile-time constants (LABS-709).
+/// The storeless entries' injection predicate (ADR-0699): no store, so
+/// no store-registered procedure can be shadowed and every compat table
+/// name stays injectable — one named fact for the storeless call sites,
+/// in place of the same closure literal re-spelled per entry.
+fn storeless_procedure(_: &str) -> bool {
+    false
+}
+
+/// The resolve-then-lower tail every top-level entry shares: the
+/// compat-callables injection (ADR-0699) and the CIP-231 rewrite pass
+/// (ADR-0382) eliminate foreign procedure calls and `DEFINE` blocks with
+/// their call sites, then lowering runs on the plain pre-existing Cypher
+/// that remains, keeping the statement's own `EXPLAIN`/`PROFILE` preamble
+/// mode. `params` are the statement's bound parameters, which the
+/// dynamic-operand admission rule treats as compile-time constants
+/// (LABS-709).
 /// `lex_parse` is the caller's already-closed parse window (tokenize plus
 /// the AST build — the one meaning, measured at the parse call in every
 /// entry, never re-closed here), so the PARSE stage's fine sub-split
 /// (LABS-1120, [`ParseStages`]) is stamped at the boundaries this tail
 /// owns.
+/// `store_has_procedure` answers whether the store has registered the
+/// name — `true` declines the compat-callables table entry for it
+/// (ADR-0699 precedence); storeless entries pass
+/// [`storeless_procedure`].
 fn resolve_and_lower(
-    mut stmt: relate_parser::Statement,
-    lex_parse: Duration,
+    parsed: TimedParse,
     options: validate::ValidateOptions,
     policy: StatementPolicy,
     params: &std::collections::BTreeMap<String, relate_core::Value>,
+    store_has_procedure: &dyn Fn(&str) -> bool,
 ) -> Result<LoweredStatement> {
+    let TimedParse {
+        mut stmt,
+        lex_parse,
+        hop_param_bounds,
+    } = parsed;
     let rewrite_started = Instant::now();
-    crate::validate::validate_nesting_depth(&stmt)
-        .map_err(|error| Error::syntax(error.to_string()))?;
+    crate::validate::validate_nesting_depth(&stmt).map_err(ast::tree::walker_error)?;
+    // ADR-0699: the compat-callables injection runs in this shared tail,
+    // so no parse entry can omit it — an injected definition is
+    // engine-provided, not a user `DEFINE`, and in the gated entries the
+    // preview gate has already run on the user's AST before this tail, so
+    // an injected definition never trips the `local-callables` gate.
+    compat_callables::inject(&mut stmt, store_has_procedure)?;
     local_callables::resolve(&mut stmt)?;
+    // `lower_statement_with_options_and_policy`'s validation battery runs
+    // `validate_nesting_depth(stmt)` at its head, guarding any expanded tree.
     let rewrite = rewrite_started.elapsed();
     let lower_started = Instant::now();
     let query = lower::lower_statement_with_options_and_policy(&stmt, options, policy, params)?;
     let lower = lower_started.elapsed();
     Ok(LoweredStatement {
-        explain: stmt.explain,
-        profile: stmt.profile,
+        preamble: stmt.preamble,
         query,
         stages: ParseStages {
             lex_parse,
             rewrite,
             lower,
         },
+        hop_param_bounds,
     })
 }
 
 /// Parse and lower a top-level statement, keeping its `EXPLAIN`/`PROFILE`
-/// preamble flags alongside the lowered query.
+/// preamble mode alongside the lowered query.
 pub fn parse_and_lower_statement(src: &str) -> Result<LoweredStatement> {
-    // ADR-0257: enforce the query-size limit before parsing. The parser
-    // enforces the same cap; this check keeps the error on the front-end
-    // path even if a caller reaches lowering another way. LABS-1120: the
-    // lex_parse sub-window is the parse call's own window, closed at the
-    // call — the one meaning every entry stamps.
-    let parse_started = Instant::now();
-    let stmt = parse_sized(src)?;
-    let lex_parse = parse_started.elapsed();
+    // The size-capped, timed parse — [`parse_timed`] owns the window's
+    // definition and the cap's rationale.
+    let parsed = parse_timed(src, relate_parser::lexer::ParseOptions::default(), None)?;
     resolve_and_lower(
-        stmt,
-        lex_parse,
+        parsed,
         validate::ValidateOptions::default(),
         StatementPolicy::default(),
         &std::collections::BTreeMap::new(),
+        &storeless_procedure,
     )
 }
 
@@ -217,117 +253,109 @@ pub fn parse_and_lower_statement_with_policy(
         preview,
         policy,
         &std::collections::BTreeMap::new(),
+        &storeless_procedure,
     )
 }
 
 /// [`parse_and_lower_statement_with_policy`] with the statement's bound
-/// parameter values: the engine's admission path, which has them and must
-/// pass them so a parameter-typed dynamic operand of the wrong type fails
-/// before execution (LABS-709) instead of hiding behind a zero-row `MATCH`.
+/// parameter values and the store's procedure-registry predicate: the
+/// engine's admission path, which has them and must pass them so a
+/// parameter-typed dynamic operand of the wrong type fails before
+/// execution (LABS-709) instead of hiding behind a zero-row `MATCH`, and
+/// passes `store_has_procedure` so a compat-callables injection
+/// (ADR-0699, [`compat_callables`]) never shadows a procedure the store
+/// registered. The predicate answers whether the store HAS the name —
+/// `true` declines the table entry for it; `false` (also the storeless
+/// entries' constant answer) leaves it injectable.
 pub fn parse_and_lower_statement_with_policy_and_params(
     src: &str,
     preview: relate_core::PreviewFeatures,
     policy: StatementPolicy,
     params: &std::collections::BTreeMap<String, relate_core::Value>,
+    store_has_procedure: &dyn Fn(&str) -> bool,
 ) -> Result<LoweredStatement> {
     // Plan-cache placeholders are the literals they replaced. Compile-time
     // literal checks (boolean operands, SKIP/LIMIT, variable types) read
     // them for this parse only.
     let _auto = relate_core::AutoLiteralGuard::install(params);
-    // LABS-1120: the lex_parse sub-window is the parse call's own window,
-    // closed at the call — before the preview-gate walk below, which stays
-    // in the coarse PARSE window alone (an inter-stage gap, like the
-    // engine's post-EXPLAIN gates).
-    let parse_started = Instant::now();
+    // The preview-gate walk below stays in the coarse PARSE window alone
+    // (an inter-stage gap, like the engine's post-EXPLAIN gates), after
+    // [`parse_timed`]'s window has closed.
     // The `mixed-label-syntax` gate widens what the parser accepts (the
     // floor's CIP-40/CIP-14 mixing rejections lift), so it threads into
     // the parse itself as `ParseOptions` -- unlike the AST-detector gates
     // below, there is no floor AST to detect the construct in.
-    let stmt = parse_sized_with_options(src, parse_options(preview))?;
-    let lex_parse = parse_started.elapsed();
-    // The one gate loop, derived from the registry itself: every row's
-    // detector is consulted here, so a detector-less registry row is a
-    // compile error. The graph-type trio's AST walk runs once, before the
-    // loop, and its arms report membership instead of a second loop.
-    let graph_type_gates = validate::statement_graph_type_gates(&stmt)
-        .map_err(|error| Error::syntax(error.to_string()))?;
-    for feature in relate_core::PREVIEW_FEATURES {
-        let feature = *feature;
-        let uses = match feature {
-            relate_core::PreviewFeature::HybridSearch => {
-                validate::statement_uses_hybrid_search(&stmt)
-            }
-            relate_core::PreviewFeature::LocalCallables => {
-                local_callables::statement_uses_local_callables(&stmt)
-            }
-            relate_core::PreviewFeature::Float16CoordinateTypes => {
-                validate::statement_uses_float16_coordinate_types(&stmt)
-            }
-            relate_core::PreviewFeature::ChronologicalComparisons => {
-                validate::statement_uses_chronological_comparisons(&stmt)
-            }
-            // `obfuscated-literals` gates at the lexer (the disabled form
-            // is Neo4j's own syntax error, not the authored preview error),
-            // so a parsed statement never carries a gate to detect here.
-            relate_core::PreviewFeature::ObfuscatedLiterals => Ok(false),
-            // `mixed-label-syntax` gates at parse (the `ParseOptions`
-            // threading above) and `complex-search-patterns` at validation
-            // (the `ValidateOptions` threading below), never post-parse, so
-            // neither is an AST detector here. ADR-0378: `ontology` gates
-            // at procedure dispatch (`procedure_gate.rs`), never at parse,
-            // so it has no AST detector here either. The three ADR-0497
-            // name-gate features (six gated names) gate a function *name*,
-            // not a construct
-            // (`validate::validate_function_admission` in the lowering
-            // battery), and their disabled form is the ordinary
-            // unknown-function rejection rather than the authored preview
-            // error a detector would raise.
-            relate_core::PreviewFeature::GraphTypeOptProps
-            | relate_core::PreviewFeature::GraphTypeDefaultValues
-            | relate_core::PreviewFeature::GraphTypeImpliedLabels => {
-                Ok(graph_type_gates.contains(&feature))
-            }
-            relate_core::PreviewFeature::MixedLabelSyntax
-            | relate_core::PreviewFeature::ComplexSearchPatterns
-            | relate_core::PreviewFeature::Ontology
-            | relate_core::PreviewFeature::CollectionZip
-            | relate_core::PreviewFeature::CollectionHas
-            | relate_core::PreviewFeature::GqlStddevAliases => Ok(false),
-        };
-        if uses.map_err(|error| Error::syntax(error.to_string()))? {
-            preview.require(feature)?;
-        }
-    }
-    // The constructs that only materialize against stored graph-type state
-    // fail closed in the executor's graph-type layer with the same authored
-    // error.
+    let parsed = parse_timed(src, parse_options(preview), Some(params))?;
+    // The preview gate runs on the user's AST (ADR-0371): a gated preview
+    // construct fails closed with the authored disabled-feature error
+    // before anything of it lowers or plans.
+    preview_gate::require_detected_gates(&parsed.stmt, preview)?;
+    // The compat-callables injection then happens inside the shared
+    // resolve-and-lower tail below — an injected definition is
+    // engine-provided, not a user `DEFINE`, so it cannot trip the
+    // `local-callables` gate that already ran. The constructs that only
+    // materialize against stored graph-type state fail closed in the
+    // executor's graph-type layer with the same authored error.
     resolve_and_lower(
-        stmt,
-        lex_parse,
+        parsed,
         validate::ValidateOptions { preview },
         policy,
         params,
+        store_has_procedure,
     )
 }
 
-/// The shared size-capped parse of [`parse_and_lower_statement`] and
-/// [`parse_and_lower_statement_with_preview`]: ADR-0079's query-size limit
-/// before parsing (the parser enforces the same cap; this check keeps the
-/// error on the front-end path even if a caller reaches lowering another
-/// way), then the parse itself. Every gate closed.
-fn parse_sized(src: &str) -> Result<relate_parser::Statement> {
-    parse_sized_with_options(src, relate_parser::lexer::ParseOptions::default())
+/// One statement's size-capped, timed parse: the statement, the lex_parse
+/// window, and whether a variable-length hop bound was read from a bound
+/// parameter (`*1..$n`, ADR-0869 — the plan then depends on parameter
+/// values, so the plan cache must not keep it).
+struct TimedParse {
+    stmt: relate_parser::Statement,
+    lex_parse: Duration,
+    hop_param_bounds: Vec<relate_parser::parser::ResolvedHopParam>,
 }
 
-/// The parse-affecting options derived from the store's preview set: the
-/// registered features that change what the parser accepts rather than
-/// something an AST walk can detect -- the token stream
-/// (`obfuscated-literals`) and the parser's grammar (`mixed-label-syntax`).
-fn parse_options(preview: relate_core::PreviewFeatures) -> relate_parser::lexer::ParseOptions {
-    relate_parser::lexer::ParseOptions {
-        obfuscated_literals: preview.enabled(relate_core::PreviewFeature::ObfuscatedLiterals),
-        mixed_label_syntax: preview.enabled(relate_core::PreviewFeature::MixedLabelSyntax),
-    }
+/// The shared size-capped, timed parse every statement entry stamps:
+/// ADR-0079's query-size limit before parsing (the parser enforces the
+/// same cap; this check keeps the error on the front-end path even if a
+/// caller reaches lowering another way), then the parse itself, closing
+/// the lex_parse window — the parse call's own window, the one meaning
+/// every entry stamps (LABS-1120) — so the window's definition has one
+/// home instead of a copy per entry. Every gate closed unless `options`
+/// opens one. `params` is the parameterized entry's bound values, from
+/// which the parse resolves a hop bound written as a parameter; the
+/// storeless entries pass `None`.
+fn parse_timed(
+    src: &str,
+    options: relate_parser::lexer::ParseOptions,
+    params: Option<&std::collections::BTreeMap<String, relate_core::Value>>,
+) -> Result<TimedParse> {
+    let parse_started = Instant::now();
+    let parsed = match params {
+        None => relate_parser::parser::ParsedStatement {
+            statement: parse_sized_with_options(src, options)?,
+            hop_param_bounds: Vec::new(),
+        },
+        Some(params) => {
+            check_query_size(src)?;
+            let hop_arg = |name: &str| match params.get(name) {
+                None => relate_parser::parser::HopArg::Unbound,
+                Some(relate_core::Value::Null) => relate_parser::parser::HopArg::Null,
+                Some(relate_core::Value::Int(value)) => relate_parser::parser::HopArg::Int(*value),
+                // Every other value is named by the one canonical type-name helper.
+                Some(other) => {
+                    relate_parser::parser::HopArg::NotInteger(relate_core::bare_type_name(other))
+                }
+            };
+            relate_parser::parser::parse_with_hop_args(src, options, &hop_arg)
+                .map_err(map_parse_error)?
+        }
+    };
+    Ok(TimedParse {
+        stmt: parsed.statement,
+        lex_parse: parse_started.elapsed(),
+        hop_param_bounds: parsed.hop_param_bounds,
+    })
 }
 
 /// Normalize a statement for the plan cache (ADR-0503): the engine
@@ -338,18 +366,17 @@ fn parse_options(preview: relate_core::PreviewFeatures) -> relate_parser::lexer:
 /// participation is decided where it must be, in the cache's own lookup
 /// before any stage runs; a statement *referencing* an `__AUTO_*` name
 /// still bails inside the normalizer, for the same reserved-name reason.
-pub fn normalize_statement(
-    src: &str,
+pub fn normalize_statement<'a>(
+    src: &'a str,
     preview: relate_core::PreviewFeatures,
-) -> relate_parser::NormalizeOutcome {
+) -> relate_parser::NormalizeOutcome<'a> {
     relate_parser::normalize_statement(src, parse_options(preview))
 }
 
-/// [`parse_sized`] with explicit parse-affecting options.
-fn parse_sized_with_options(
-    src: &str,
-    options: relate_parser::lexer::ParseOptions,
-) -> Result<relate_parser::Statement> {
+/// ADR-0079's query-size limit, the one check both parse entries run before
+/// parsing (the parser enforces the same cap; this keeps the error on the
+/// front-end path).
+fn check_query_size(src: &str) -> Result<()> {
     if src.len() > relate_parser::parser::MAX_QUERY_BYTES {
         return Err(Error::syntax(format!(
             "query text of {} bytes exceeds the maximum query size of {} bytes",
@@ -357,6 +384,15 @@ fn parse_sized_with_options(
             relate_parser::parser::MAX_QUERY_BYTES
         )));
     }
+    Ok(())
+}
+
+/// [`parse_sized`] with explicit parse-affecting options.
+fn parse_sized_with_options(
+    src: &str,
+    options: relate_parser::lexer::ParseOptions,
+) -> Result<relate_parser::Statement> {
+    check_query_size(src)?;
     relate_parser::parse_with_options(src, options).map_err(map_parse_error)
 }
 
@@ -372,351 +408,8 @@ pub fn parse_cypher(src: &str) -> Result<Query> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use relate_ir::{Clause, Expr};
-
-    #[test]
-    fn oversized_query_is_rejected() {
-        let oversized = "a".repeat(relate_parser::parser::MAX_QUERY_BYTES + 1);
-        let error = match parse_and_lower_statement(&oversized) {
-            Ok(_) => panic!("oversized query unexpectedly parsed"),
-            Err(error) => error.to_string(),
-        };
-        assert!(error.contains("maximum query size"), "{error}");
-        assert!(
-            error.contains(&relate_parser::parser::MAX_QUERY_BYTES.to_string()),
-            "{error}"
-        );
-    }
-
-    /// The CIP-278 showcase query, shared by the two preview-gate tests.
-    const COMBINE_QUERY: &str = "MATCH (node) \
-        SEARCH node IN ( \
-          COMBINE ( \
-            VECTOR INDEX v FOR [1.0] LIMIT 10 WEIGHT 0.7, \
-            FULLTEXT INDEX f FOR 'text' LIMIT 10 WEIGHT 0.3 \
-          ) USING WRRF WITH CONSTANT 60 \
-        ) SCORE AS score \
-        RETURN node, score";
-
-    #[test]
-    fn hybrid_search_gate_fails_closed_without_the_opt_in() {
-        // ADR-0371: a COMBINE query behind a preview set that does not
-        // include `hybrid-search` fails with the authored error, before
-        // anything of it lowers.
-        let error = match parse_and_lower_statement_with_preview(
-            COMBINE_QUERY,
-            relate_core::PreviewFeatures::none(),
-        ) {
-            Ok(_) => panic!("a gated query unexpectedly lowered without the opt-in"),
-            Err(error) => error.to_string(),
-        };
-        assert!(
-            error.contains(
-                "preview feature 'hybrid-search' is not enabled: \
-                 set RELATE_PREVIEW=hybrid-search"
-            ),
-            "{error}"
-        );
-        // An ungated query lowers unchanged through the same entry.
-        parse_and_lower_statement_with_preview("RETURN 1", relate_core::PreviewFeatures::none())
-            .unwrap();
-    }
-
-    #[test]
-    fn hybrid_search_gate_admits_the_opt_in() {
-        let enabled = relate_core::PreviewFeatures::parse("hybrid-search").unwrap();
-        let lowered = parse_and_lower_statement_with_preview(COMBINE_QUERY, enabled)
-            .expect("the gated entry lowers a COMBINE under the opt-in");
-        assert!(!lowered.explain && !lowered.profile);
-        let relate_ir::Clause::Match {
-            search: Some(_), ..
-        } = &lowered.query.parts[0].clauses[0]
-        else {
-            panic!("expected a MATCH with a SEARCH clause");
-        };
-    }
-
-    /// The CIP-231 showcase query, shared by the two preview-gate tests.
-    const LOCAL_CALLABLES_QUERY: &str = "DEFINE FUNCTION isEven(num) = \
-        CASE WHEN num % 2 = 0 THEN true ELSE false END \
-        UNWIND range(1,4) AS x RETURN x, isEven(x) AS isEven";
-
-    #[test]
-    fn local_callables_gate_fails_closed_without_the_opt_in() {
-        // ADR-0371: a DEFINE query behind a preview set that does not
-        // include `local-callables` fails with the authored error, before
-        // anything of it rewrites or lowers.
-        let error = match parse_and_lower_statement_with_preview(
-            LOCAL_CALLABLES_QUERY,
-            relate_core::PreviewFeatures::none(),
-        ) {
-            Ok(_) => panic!("a gated query unexpectedly lowered without the opt-in"),
-            Err(error) => error.to_string(),
-        };
-        assert!(
-            error.contains(
-                "preview feature 'local-callables' is not enabled: \
-                 set RELATE_PREVIEW=local-callables"
-            ),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn local_callables_gate_admits_the_opt_in() {
-        let enabled = relate_core::PreviewFeatures::parse("local-callables").unwrap();
-        let lowered = parse_and_lower_statement_with_preview(LOCAL_CALLABLES_QUERY, enabled)
-            .expect("the gated entry lowers a local callable under the opt-in");
-        assert!(!lowered.explain && !lowered.profile);
-        // The rewrite eliminated the definition: the lowered query is
-        // plain pre-existing Cypher (a COLLECT subquery under `head`).
-        assert!(lowered.query.parts[0]
-            .clauses
-            .iter()
-            .any(|clause| matches!(clause, relate_ir::Clause::Unwind { .. })));
-    }
-
-    /// Invariant (LABS-1120): `lex_parse` has ONE meaning — the parse
-    /// call's own window — so the two stamping entries (the plain entry
-    /// and the engine's gated entry) must measure the same work under the
-    /// name. Pinned by comparing both entries' `lex_parse` on the same
-    /// statement: the gated entry additionally runs the preview-detector
-    /// walk after its parse, so if either entry ever again closes the
-    /// window late (swallowing that walk, which the local-callables
-    /// statement makes real work), the ratio diverges past the bound.
-    #[test]
-    fn both_entries_lex_parse_measure_the_same_span() {
-        for src in [
-            "MATCH (n:Person) WHERE n.name = 'a' RETURN n.name",
-            LOCAL_CALLABLES_QUERY,
-        ] {
-            let enabled = relate_core::PreviewFeatures::parse("local-callables").unwrap();
-            // Min of three per entry: the first call through a cold path
-            // pays warmup the second entry does not, and min-of-same-work
-            // is the stable estimator of the span itself.
-            let min_lex_parse = |gated: bool| {
-                (0..3)
-                    .map(|_| {
-                        let lowered = if gated {
-                            parse_and_lower_statement_with_preview(src, enabled)
-                        } else {
-                            parse_and_lower_statement(src)
-                        };
-                        lowered
-                            .expect("the sample statement lowers")
-                            .stages
-                            .lex_parse
-                            .as_nanos()
-                    })
-                    .min()
-                    .expect("three samples")
-            };
-            let (plain_ns, gated_ns) = (min_lex_parse(false), min_lex_parse(true));
-            let ratio = plain_ns.max(gated_ns) as f64 / plain_ns.min(gated_ns).max(1) as f64;
-            assert!(
-                ratio <= 3.0,
-                "{src}: the entries' lex_parse windows diverged ({plain_ns} ns vs                  {gated_ns} ns, ratio {ratio}) — they no longer measure the same span"
-            );
-        }
-    }
-
-    /// Invariant (LABS-1120): the PARSE stage's fine sub-split partitions
-    /// the entry's own measured window — `lex_parse + rewrite + lower`
-    /// never exceeds the whole entry call's duration, and each sub-window
-    /// is non-negative. Pinned over a plain statement and a local-callables
-    /// statement so the rewrite window is exercised with real work in it.
-    #[test]
-    fn parse_stages_partition_the_entry_window() {
-        let samples = [
-            "MATCH (n:Person) WHERE n.name = 'a' RETURN n.name",
-            LOCAL_CALLABLES_QUERY,
-        ];
-        for src in samples {
-            let enabled = relate_core::PreviewFeatures::parse("local-callables").unwrap();
-            let started = Instant::now();
-            let lowered = parse_and_lower_statement_with_preview(src, enabled)
-                .expect("the sample statement lowers");
-            let whole = started.elapsed();
-            let sum = lowered.stages.lex_parse + lowered.stages.rewrite + lowered.stages.lower;
-            assert!(
-                sum <= whole,
-                "{src}: stages {sum:?} exceed the entry window {whole:?}"
-            );
-        }
-    }
-
-    /// The CIP-250 showcase query: the graduated `FOR` clause is default
-    /// dialect, so it lowers with no preview opt-in.
-    const GQL_FOR_QUERY: &str = "FOR x IN [1, 2, 3] RETURN x";
-
-    #[test]
-    fn gql_for_lowers_onto_unwind_without_a_gate() {
-        let lowered = parse_and_lower_statement_with_preview(
-            GQL_FOR_QUERY,
-            relate_core::PreviewFeatures::none(),
-        )
-        .expect("the graduated FOR clause lowers without any opt-in");
-        assert!(!lowered.explain && !lowered.profile);
-        // CIP-250: the FOR clause lowers onto the existing UNWIND
-        // operator -- no new IR clause shape.
-        assert!(matches!(
-            &lowered.query.parts[0].clauses[0],
-            relate_ir::Clause::Unwind { .. }
-        ));
-    }
-
-    /// The four Cypher 25 chronological operators, in one showcase query.
-    const CHRONOLOGICAL_QUERY: &str = "RETURN date('2020-01-01') IS BEFORE date('2020-01-02') \
-        AS result";
-
-    #[test]
-    fn chronological_comparisons_gate_fails_closed_without_the_opt_in() {
-        // ADR-0371: a chronological operator behind a preview set that does
-        // not include `chronological-comparisons` fails with the authored
-        // error before anything lowers.
-        let error = match parse_and_lower_statement_with_preview(
-            CHRONOLOGICAL_QUERY,
-            relate_core::PreviewFeatures::none(),
-        ) {
-            Ok(_) => panic!("a gated query unexpectedly lowered without the opt-in"),
-            Err(error) => error.to_string(),
-        };
-        assert!(
-            error.contains(
-                "preview feature 'chronological-comparisons' is not enabled: \
-                 set RELATE_PREVIEW=chronological-comparisons"
-            ),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn chronological_comparisons_gate_admits_the_opt_in() {
-        let enabled = relate_core::PreviewFeatures::parse("chronological-comparisons").unwrap();
-        let lowered = parse_and_lower_statement_with_preview(CHRONOLOGICAL_QUERY, enabled)
-            .expect("the gated entry lowers a chronological comparison under the opt-in");
-        let Clause::Return { items, .. } = &lowered.query.parts[0].clauses[0] else {
-            panic!("expected a RETURN clause");
-        };
-        assert!(
-            matches!(items[0].expr, Expr::ChronoCompare { .. }),
-            "expected the chronological comparison, got {:?}",
-            items[0].expr
-        );
-    }
-
-    /// The CIP-225 Rule 0 showcase: two components and a two-hop pattern, the
-    /// shape `FulltextSearchWithComplexPatternAcceptance` admits under
-    /// Neo4j's complex-pattern mode.
-    const COMPLEX_SEARCH_QUERY: &str = "MATCH (seed:Person {name: 'Alice'}), (p:Person) \
-        SEARCH p IN (FULLTEXT INDEX personBios FOR 'brave' LIMIT 5) \
-        RETURN p.name AS person";
-
-    #[test]
-    fn complex_search_patterns_gate_keeps_rule_0_without_the_opt_in() {
-        // The gate widens validation instead of detecting a construct: with
-        // the row off, CIP-225 Rule 0's own rejection is what a complex
-        // SEARCH pattern gets.
-        let error = match parse_and_lower_statement_with_preview(
-            COMPLEX_SEARCH_QUERY,
-            relate_core::PreviewFeatures::none(),
-        ) {
-            Ok(_) => panic!("a complex SEARCH pattern unexpectedly lowered without the opt-in"),
-            Err(error) => error.to_string(),
-        };
-        assert!(error.contains("SearchClauseTooComplexPattern"), "{error}");
-    }
-
-    #[test]
-    fn complex_search_patterns_gate_admits_the_opt_in() {
-        let enabled = relate_core::PreviewFeatures::parse("complex-search-patterns").unwrap();
-        let lowered = parse_and_lower_statement_with_preview(COMPLEX_SEARCH_QUERY, enabled)
-            .expect("the gated entry lowers a complex SEARCH pattern under the opt-in");
-        let Clause::Match {
-            search: Some(_), ..
-        } = &lowered.query.parts[0].clauses[0]
-        else {
-            panic!("expected a MATCH with a SEARCH clause");
-        };
-    }
-
-    #[test]
-    fn return_one() {
-        let q = parse_and_lower("RETURN 1 AS n").unwrap();
-        assert!(matches!(q.parts[0].clauses[0], Clause::Return { .. }));
-        let Clause::Return { items, .. } = &q.parts[0].clauses[0] else {
-            panic!("expected return");
-        };
-        assert!(matches!(items[0].expr, Expr::Int(1)));
-        assert!(items[0].alias.as_ref().is_some_and(|a| a == "n"));
-    }
-
-    #[test]
-    fn create_match_roundtrip_shape() {
-        let q = parse_and_lower("CREATE (a:Person {name: 'Ada'}) RETURN a.name").unwrap();
-        assert!(matches!(q.parts[0].clauses[0], Clause::Create { .. }));
-        assert!(matches!(q.parts[0].clauses[1], Clause::Return { .. }));
-    }
-
-    #[test]
-    fn rejects_parameter_maps_in_patterns() {
-        for cypher in [
-            "MATCH (n $param) RETURN n",
-            "MATCH ()-[r:FOO $param]->() RETURN r",
-            "MERGE (n $param)",
-        ] {
-            let error = parse_and_lower(cypher).unwrap_err().to_string();
-            assert!(
-                error.contains("InvalidParameterUse"),
-                "wrong error for {cypher}: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn yield_star_is_marked_on_call() {
-        let q = parse_and_lower("CALL test.my.proc() YIELD *").unwrap();
-        let Clause::Call { yield_items, .. } = &q.parts[0].clauses[0] else {
-            panic!("expected call");
-        };
-        assert!(matches!(yield_items, relate_ir::YieldItems::Star));
-    }
-
-    #[test]
-    fn malformed_var_length_is_invalid_relationship_pattern() {
-        let error = parse_and_lower("MATCH (a)-[:LIKES..]->(c) RETURN a")
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("InvalidRelationshipPattern"), "{error}");
-    }
-
-    #[test]
-    fn with_order_by_complex_agg_is_ambiguous() {
-        // The non-aggregate side is NOT a projection item, so mixing it with
-        // the aggregation stays the ambiguous shape.
-        let error = parse_and_lower(
-            "MATCH (me: Person)--(you: Person)
-             WITH me.age + you.age AS agg, count(*) AS cnt
-             ORDER BY me.age + you.age * 2 + count(*)
-             RETURN *",
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("AmbiguousAggregationExpression"), "{error}");
-    }
-
-    #[test]
-    fn with_order_by_may_decompose_a_projected_expression() {
-        // The non-aggregate side is verbatim a projection item, which is the
-        // grouping key (ReturnOrderBy6 [5]'s WITH spelling).
-        parse_and_lower(
-            "MATCH (me: Person)--(you: Person)
-             WITH me.age + you.age AS agg, count(*) AS cnt
-             ORDER BY me.age + you.age + count(*)
-             RETURN *",
-        )
-        .unwrap();
-    }
-}
+mod located_tests;
+#[cfg(test)]
+mod raise_sites_tests;
+#[cfg(test)]
+mod tests;

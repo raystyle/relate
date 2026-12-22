@@ -42,11 +42,11 @@ impl ScratchItem for Node {
     type Id = NodeId;
 
     fn properties(&self) -> &relate_core::PropertyMap {
-        &self.properties
+        Node::properties(self)
     }
 
     fn has_class(&self, class: &str) -> bool {
-        class == ANY_LABEL || self.labels.iter().any(|l| l == class)
+        class == ANY_LABEL || self.labels().iter().any(|l| l == class)
     }
 }
 
@@ -54,11 +54,11 @@ impl ScratchItem for Relationship {
     type Id = RelId;
 
     fn properties(&self) -> &relate_core::PropertyMap {
-        &self.properties
+        Relationship::properties(self)
     }
 
     fn has_class(&self, class: &str) -> bool {
-        self.rel_type == class
+        self.rel_type() == class
     }
 }
 

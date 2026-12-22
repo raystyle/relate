@@ -3,6 +3,15 @@ use super::fixtures::*;
 use crate::record_batch::{result_to_record_batch, result_to_string_batch};
 use chrono::TimeZone;
 use relate_model::value::{GeometryValue, IsoDuration, PointValue};
+use relate_model::{Coord, VectorCoords};
+
+/// `[0.5, -2.0]` packed for `kind`: exact in every float kind, so
+/// `from_coords` picks the kind's own family (the 16-bit ones hold two bytes,
+/// ADR-0736). The one two-coordinate fixture of this file.
+fn exact_float_coords(kind: VectorCoordKind) -> VectorCoords {
+    let tokens = [Coord::F(0.5), Coord::F(-2.0)].into_iter();
+    VectorCoords::from_coords(kind, tokens).expect("0.5 and -2.0 are exact in every float kind")
+}
 
 #[test]
 fn test_record_batch_to_rows_basic() {
@@ -94,17 +103,159 @@ fn duration_roundtrips() {
 
 #[test]
 fn vector_roundtrips() {
-    let v = CypherValue::Vector {
-        coord: VectorCoordKind::Int8,
-        dim: 3,
-        values: vec![
-            CypherValue::Int(1),
-            CypherValue::Int(-2),
-            CypherValue::Int(3),
-        ],
-    };
+    let v = CypherValue::vector(
+        VectorCoordKind::Int8,
+        VectorCoords::from_int(vec![1, -2, 3]),
+    );
     let out = roundtrip(vec![v.clone()]);
     assert_eq!(out[0], v);
+}
+
+#[test]
+fn every_vector_kind_roundtrips_with_its_declared_kind() {
+    let int = |k| CypherValue::vector(k, VectorCoords::from_int(vec![1, -2]));
+    let floats = |k| CypherValue::vector(k, exact_float_coords(k));
+    for v in [
+        int(VectorCoordKind::Int8),
+        int(VectorCoordKind::Int16),
+        int(VectorCoordKind::Int32),
+        int(VectorCoordKind::Int64),
+        floats(VectorCoordKind::Float16),
+        floats(VectorCoordKind::BFloat16),
+        floats(VectorCoordKind::Float32),
+        CypherValue::vector(
+            VectorCoordKind::Float64,
+            VectorCoords::from_f64(vec![0.1, 2.0]),
+        ),
+    ] {
+        let (cols, rows) = one_col("x", vec![v.clone()]);
+        let batch = result_to_record_batch(&cols, &rows).unwrap();
+        let CypherValue::Vector { coord, .. } = &v else {
+            unreachable!()
+        };
+        assert_eq!(
+            batch
+                .schema()
+                .field(0)
+                .metadata()
+                .get(RELATE_VALUE_TYPE_KEY),
+            Some(&format!("vector-v1:{}", coord.canonical_name()))
+        );
+        let (_, out) = record_batch_to_rows(&batch).unwrap();
+        assert_eq!(out[0]["x"], v);
+    }
+}
+
+/// The legacy unkinded marker over a float child stores under
+/// `DEFAULT_STORED_VECTOR_KIND` (ADR-0772): FLOAT16, each coordinate rounded
+/// to the nearest binary16. `0.1` is the rounding probe: the f32 nearest it,
+/// narrowed, is `0.0999755859375`. A Float64 child narrows the same way — the
+/// default is the stored kind, not the child dtype.
+#[test]
+fn legacy_unkinded_marker_stores_float_children_under_the_default_kind() {
+    for (child, values) in [
+        (
+            VectorCoordKind::Float32,
+            VectorCoords::from_f32(vec![0.5, 0.1]),
+        ),
+        (
+            VectorCoordKind::Float64,
+            VectorCoords::from_f64(vec![0.25, 0.1]),
+        ),
+    ] {
+        let out = legacy_roundtrip(vec![CypherValue::vector(child, values)]).unwrap();
+        let CypherValue::Vector { coord, coords } = &out[0] else {
+            panic!("not a vector");
+        };
+        assert_eq!(*coord, VectorCoordKind::Float16, "{child:?}");
+        let rounded = if child == VectorCoordKind::Float32 {
+            vec![0.5, 0.0999755859375]
+        } else {
+            vec![0.25, 0.0999755859375]
+        };
+        assert_eq!(coords.to_f64_vec(), rounded, "{child:?}");
+    }
+}
+
+/// An integer child under the unkinded marker keeps its integer kind: an
+/// `Int` family is legal under every kind and exact, never re-typed.
+#[test]
+fn legacy_unkinded_marker_keeps_an_integer_child_kind() {
+    let v = CypherValue::vector(VectorCoordKind::Int8, VectorCoords::from_int(vec![1, -2]));
+    assert_eq!(legacy_roundtrip(vec![v.clone()]).unwrap()[0], v);
+}
+
+/// The undeclared default refuses a coordinate outside the FLOAT16 range with
+/// the typed error — no clamp, no widening.
+#[test]
+fn legacy_unkinded_marker_refuses_a_coordinate_the_default_kind_cannot_hold() {
+    let v = CypherValue::vector(
+        VectorCoordKind::Float32,
+        VectorCoords::from_f32(vec![0.5, 70_000.0]),
+    );
+    let err = legacy_roundtrip(vec![v]).unwrap_err();
+    assert!(
+        err.to_string().contains("outside the kind's range"),
+        "{err}"
+    );
+}
+
+/// A kinded marker is honored exactly as before: FLOAT32 stays FLOAT32 even
+/// though an unkinded marker would store FLOAT16.
+#[test]
+fn kinded_marker_is_unchanged_beside_the_default() {
+    let v = CypherValue::vector(
+        VectorCoordKind::Float32,
+        VectorCoords::from_f32(vec![0.5, 0.1]),
+    );
+    let out = roundtrip(vec![v.clone()]);
+    assert_eq!(out[0], v);
+    let CypherValue::Vector { coord, .. } = &out[0] else {
+        panic!("not a vector");
+    };
+    assert_eq!(*coord, VectorCoordKind::Float32);
+}
+
+#[test]
+fn vector_marker_kind_must_match_the_physical_dtype() {
+    let (cols, rows) = one_col(
+        "x",
+        vec![CypherValue::vector(
+            VectorCoordKind::Float32,
+            VectorCoords::from_f32(vec![0.5]),
+        )],
+    );
+    let source = result_to_record_batch(&cols, &rows).unwrap();
+    for marker in [
+        "vector-v1:INTEGER8",
+        "vector-v1:FLOAT",
+        "vector-v1:NOPE",
+        "vector-v1:",
+    ] {
+        let bad = batch(
+            with_metadata(source.schema().field(0), RELATE_VALUE_TYPE_KEY, marker),
+            std::sync::Arc::<dyn arrow_array::Array>::clone(source.column(0)),
+        );
+        assert!(record_batch_to_rows(&bad).is_err(), "{marker}");
+    }
+    // A Float32 coordinate that FLOAT16 cannot hold exactly is rejected.
+    let (cols, rows) = one_col(
+        "x",
+        vec![CypherValue::vector(
+            VectorCoordKind::Float32,
+            VectorCoords::from_f32(vec![0.1]),
+        )],
+    );
+    let inexact = result_to_record_batch(&cols, &rows).unwrap();
+    let bad = batch(
+        with_metadata(
+            inexact.schema().field(0),
+            RELATE_VALUE_TYPE_KEY,
+            "vector-v1:FLOAT16",
+        ),
+        std::sync::Arc::<dyn arrow_array::Array>::clone(inexact.column(0)),
+    );
+    assert!(record_batch_to_rows(&bad).is_err());
 }
 
 #[test]
@@ -285,4 +436,75 @@ fn string_batch_still_decodes() {
     let batch = result_to_string_batch(&cols, &[r]).unwrap();
     let (_c, rows) = record_batch_to_rows(&batch).unwrap();
     assert_eq!(rows[0].get("age"), Some(&CypherValue::Str("30".into())));
+}
+
+/// The half-width writer classifies a coordinate by exactness: one the kind
+/// spells exactly (the float fixtures, and an Int-family number within the
+/// kind's precision) is written and decodes back to the same value, while
+/// one the kind cannot hold exactly is a typed error at write — so writer
+/// output always decodes. The model admits every case (the Int family is
+/// legal under a float kind at full range), so the classification under
+/// test is the writer's, not the constructor's.
+#[test]
+fn writer_classifies_half_float_kind_coordinates_by_exactness() {
+    for kind in [VectorCoordKind::Float16, VectorCoordKind::BFloat16] {
+        // (coordinates, whether the writer must accept them)
+        let cases = [
+            (exact_float_coords(kind), true),
+            (VectorCoords::from_int(vec![3, -4]), true),
+            (VectorCoords::from_int(vec![100_000]), false),
+            (VectorCoords::from_int(vec![16_777_217]), false),
+        ];
+        for (coords, writable) in cases {
+            // The model verdict is the precondition of every case; pin it
+            // so a model change fails loudly instead of silently dropping
+            // the case from the writer's coverage.
+            assert!(
+                coords.invariant_violation(kind).is_ok(),
+                "{kind:?} {coords:?} must be a legal value"
+            );
+            let v = CypherValue::vector(kind, coords);
+            let (cols, rows) = one_col("x", vec![v.clone()]);
+            let written = result_to_record_batch(&cols, &rows);
+            assert_eq!(written.is_ok(), writable, "{kind:?} {v:?}");
+            if let Ok(batch) = written {
+                let (_, out) = record_batch_to_rows(&batch).unwrap();
+                assert_eq!(out[0]["x"], v, "{kind:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn int_family_coordinates_past_2_pow_53_are_refused_not_narrowed() {
+    for kind in [
+        VectorCoordKind::Float16,
+        VectorCoordKind::BFloat16,
+        VectorCoordKind::Float32,
+        VectorCoordKind::Float64,
+    ] {
+        let coords = VectorCoords::from_int(vec![(1i64 << 53) + 1]);
+        // The model admits the Int family under every float kind; the
+        // writer's widening guard is what must refuse the value.
+        assert!(coords.invariant_violation(kind).is_ok(), "{kind:?}");
+        let (cols, rows) = one_col("x", vec![CypherValue::vector(kind, coords)]);
+        assert!(result_to_record_batch(&cols, &rows).is_err(), "{kind:?}");
+    }
+}
+
+#[test]
+fn inexact_int_family_coordinate_under_a_half_kind_is_refused_at_write() {
+    let big = CypherValue::vector(
+        VectorCoordKind::Float16,
+        VectorCoords::from_int(vec![100_000]),
+    );
+    let (cols, rows) = one_col("x", vec![big]);
+    assert!(result_to_record_batch(&cols, &rows).is_err());
+    let small = CypherValue::vector(
+        VectorCoordKind::Float16,
+        VectorCoords::from_int(vec![3, -4]),
+    );
+    let (cols, rows) = one_col("x", vec![small.clone()]);
+    let batch = result_to_record_batch(&cols, &rows).unwrap();
+    assert_eq!(record_batch_to_rows(&batch).unwrap().1[0]["x"], small);
 }

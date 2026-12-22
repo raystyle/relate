@@ -19,6 +19,7 @@ with GraphDatabase.driver("bolt://127.0.0.1:7687", auth=("neo4j", "unused")) as 
         driver.execute_query("LOAD CSV FROM 'too_large.csv' AS row RETURN row")
     except Neo4jError as error:
         assert "LOAD CSV file exceeds byte limit" in str(error), error
+        assert "the per-file cap is 8 MiB (8388608 bytes)" in str(error), error
         assert "too_large.csv" not in str(error), error
     else:
         raise AssertionError("expected LOAD CSV byte-limit rejection")

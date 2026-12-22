@@ -1,0 +1,62 @@
+name: perf-det variance table
+
+# ADR-0992 decision 5: the proof before any gate relies on the counts. Ten
+# measurements of one tree on each platform (store built once, every run on
+# the reopened store), then the zero-variance table in the job summary. A
+# manual lane, never a PR trigger; the table goes into the pull request that
+# enables a gate. Exit 1 when any count moved: that is a finding, not a retry.
+
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: "Measurements per platform"
+        default: "10"
+
+permissions:
+  contents: read
+
+env:
+  DO_NOT_TRACK: "1"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  variance:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust-ci
+
+      - name: Cache the data set
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: perf-det-data
+          key: perf-det-data-sf0.1-v1
+
+      - name: Measure
+        env:
+          RUNS: ${{ inputs.runs }}
+        run: |
+          case "$RUNS" in ''|*[!0-9]*) echo "runs must be a number" >&2; exit 1;; esac
+          for i in $(seq 1 "$RUNS"); do
+            scripts/perf_det_measure.sh . "out/run$i.json" "$PWD/perf-det-data"
+          done
+
+      - name: Zero-variance table
+        run: python3 scripts/perf_det_variance.py out/run*.json
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: perf-det-runs-${{ matrix.os }}
+          path: out/
+          if-no-files-found: warn

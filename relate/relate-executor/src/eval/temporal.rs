@@ -9,37 +9,21 @@ use std::cmp::Ordering;
 use relate_core::{temporal, Value};
 use relate_ir::ChronoOp;
 
-/// The temporal families a chronological comparison can order within: the
-/// two `Date` spellings are one family (chrono range vs civil
-/// out-of-range years), as are the two `LocalDateTime` spellings; zoned
-/// `Time`, zoned `DateTime`, and the rest are families of one. Unlike
-/// families never compare (the operator's mixed-kind policy), and
-/// `Duration` is its own family so two durations reduce to the ordinary
-/// relations (`=` defined, ordering null).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ChronoKind {
-    Date,
-    LocalTime,
-    Time,
-    LocalDateTime,
-    DateTime,
-    Duration,
-}
-
-/// [`ChronoKind`] of a value: `None` for every non-temporal value.
-fn chrono_kind(value: &Value) -> Option<ChronoKind> {
-    match value.as_temporal()? {
-        temporal::Temporal::Date(_) | temporal::Temporal::CivilDate { .. } => {
-            Some(ChronoKind::Date)
-        }
-        temporal::Temporal::LocalTime(_) => Some(ChronoKind::LocalTime),
-        temporal::Temporal::Time { .. } => Some(ChronoKind::Time),
-        temporal::Temporal::LocalDateTime(_) | temporal::Temporal::CivilDateTime { .. } => {
-            Some(ChronoKind::LocalDateTime)
-        }
-        temporal::Temporal::DateTime { .. } => Some(ChronoKind::DateTime),
-        temporal::Temporal::Duration { .. } => Some(ChronoKind::Duration),
-    }
+/// The value as a temporal instant — core's `Temporal` excluding `Duration`.
+/// Cypher 25 chronological comparisons apply only to temporal instant types
+/// (`DATE`, `LOCAL TIME`, `ZONED TIME`, `LOCAL DATETIME`, `ZONED DATETIME`);
+/// `Duration` is a temporal amount, not an instant, so all four operators —
+/// including `IS [NOT] SAME REPRESENTATION` — treat it like any other
+/// non-temporal operand (ordering returns null, `SAME INSTANT` and
+/// `SAME REPRESENTATION` return false, inverted by `NOT`). The two `Date`
+/// spellings share one [`temporal::TemporalKind`] (chrono range vs civil
+/// out-of-range years), as do the two `LocalDateTime` and two `DateTime`
+/// spellings; unlike families never compare (the operator's mixed-kind
+/// policy).
+fn chrono_operand(value: &Value) -> Option<&temporal::Temporal> {
+    value
+        .as_temporal()
+        .filter(|t| !matches!(t.kind(), temporal::TemporalKind::Duration))
 }
 
 /// Cypher 25 chronological comparison:
@@ -49,35 +33,26 @@ fn chrono_kind(value: &Value) -> Option<ChronoKind> {
 /// the core relations -- `SameInstant` to
 /// [`temporal::Temporal::same_instant`], `SameRepresentation` to `=`
 /// ([`temporal::Temporal::equals`]), the ordering forms to
-/// [`temporal::Temporal::instant_ordering`] (an unordered pair, e.g. two
-/// durations, stays null like `<` does). Unlike families, or a
-/// non-temporal operand, null the ordering forms and falsify the SAME
-/// forms -- so `1 IS NOT SAME REPRESENTATION 1` is true while
-/// `1 IS NOT BEFORE 2` is null. `negated` inverts a boolean and leaves
-/// null null.
+/// [`temporal::Temporal::instant_ordering`]. Unlike families, or a
+/// non-temporal operand (including `Duration`), null the ordering forms
+/// and falsify the SAME forms -- so `1 IS NOT SAME REPRESENTATION 1` is
+/// true while `1 IS NOT BEFORE 2` is null. `negated` inverts a boolean
+/// and leaves null null.
 pub(crate) fn chrono_compare(op: ChronoOp, l: &Value, r: &Value, negated: bool) -> Value {
     if l.is_null() || r.is_null() {
         return Value::Null;
     }
-    let same_family = matches!((chrono_kind(l), chrono_kind(r)), (Some(a), Some(b)) if a == b);
-    let result = if same_family {
-        let (a, b) = (
-            l.as_temporal()
-                .expect("chrono_kind verified a temporal value"),
-            r.as_temporal()
-                .expect("chrono_kind verified a temporal value"),
-        );
-        match op {
+    let result = match (chrono_operand(l), chrono_operand(r)) {
+        (Some(a), Some(b)) if a.kind() == b.kind() => match op {
             ChronoOp::SameInstant => Some(a.same_instant(b)),
             ChronoOp::SameRepresentation => Some(a.equals(b)),
             ChronoOp::Before => a.instant_ordering(b).map(|o| o == Ordering::Less),
             ChronoOp::After => a.instant_ordering(b).map(|o| o == Ordering::Greater),
-        }
-    } else {
-        match op {
+        },
+        _ => match op {
             ChronoOp::Before | ChronoOp::After => None,
             ChronoOp::SameInstant | ChronoOp::SameRepresentation => Some(false),
-        }
+        },
     };
     match result {
         Some(b) => Value::Bool(b ^ negated),
@@ -90,11 +65,11 @@ mod tests {
     use super::*;
 
     fn dt(s: &str) -> Value {
-        Value::Temporal(temporal::parse_iso("datetime", s).expect("parseable datetime"))
+        Value::temporal(temporal::parse_iso("datetime", s).expect("parseable datetime"))
     }
 
     fn d(s: &str) -> Value {
-        Value::Temporal(temporal::parse_iso("date", s).expect("parseable date"))
+        Value::temporal(temporal::parse_iso("date", s).expect("parseable date"))
     }
 
     #[test]

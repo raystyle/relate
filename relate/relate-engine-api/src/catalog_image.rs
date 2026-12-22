@@ -14,7 +14,7 @@ use crate::redo::IndexDetailSpec;
 /// serialized checkpoint image (`CheckpointTheater`'s flattened `data`) and
 /// the read-admission snapshot (`ShowSchema`'s `data`). The databases table
 /// is NOT here: it is the store-level databases table (ADR-0276).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct TheaterData {
     pub index_details: BTreeMap<String, IndexDetailSpec>,
     pub index_options: BTreeMap<String, BTreeMap<String, Value>>,
@@ -55,16 +55,17 @@ impl From<DatabaseEntry> for (u32, bool) {
 
 /// ADR-0116 §8: record a namespace's default language in `map`. The redo
 /// name is the serde/replay boundary: it matches the fixed namespaces
-/// case-insensitively and is stored under the typed key; entries for any
-/// other name (written by earlier `CREATE DATABASE` calls or an older
-/// binary) are dropped here.
+/// through [`Namespace::from_stored_name`] (hidden ones included,
+/// ADR-0830) and is stored under the typed key;
+/// entries for any other name (written by earlier `CREATE DATABASE` calls
+/// or an older binary) are dropped here.
 pub fn map_put_database(
     map: &mut BTreeMap<Namespace, DatabaseEntry>,
     name: &str,
     language: u32,
     composite: bool,
 ) {
-    if let Some(ns) = Namespace::parse(name) {
+    if let Some(ns) = Namespace::from_stored_name(name) {
         map.insert(
             ns,
             DatabaseEntry {
@@ -78,7 +79,7 @@ pub fn map_put_database(
 /// Typed committed SHOW metadata stored with a checkpoint's named catalog.
 /// Missing images in older snapshots use the historical empty theater.
 #[doc(hidden)]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CheckpointTheater {
     /// Store-level databases table at the checkpoint cut (ADR-0276; ADR-0116
     /// §8 invariants).
@@ -112,6 +113,7 @@ impl CheckpointTheater {
 /// Catalog facts captured alongside an entity pin at read admission. The
 /// caller serializes capture with commit publication; execution needs no
 /// publication lock and never consults newer named schema.
+#[derive(Debug)]
 pub struct SchemaSnapshot {
     pub indexes: Vec<IndexDef>,
     pub constraints: Vec<ConstraintDef>,

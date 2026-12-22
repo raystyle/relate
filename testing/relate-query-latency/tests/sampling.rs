@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use relate::Database;
 use relate_query_latency::profile::query_loop;
-use relate_query_latency::run::Watchdog;
+use relate_query_latency::watchdog::Watchdog;
 use relate_query_latency::workload::Query;
 use relate_test_support::profiler::sample;
 use relate_test_support::stacks::top_text;

@@ -8,15 +8,18 @@
 //! produce it and rejected otherwise ([`read`]), so no second table can
 //! admit a component a reader cannot produce.
 
-use chrono::{Datelike, NaiveDate, NaiveTime, Timelike};
+use chrono::{NaiveTime, Timelike};
 
 use crate::{Error, Result, Value};
 
-use super::clock::ClockKind;
-use super::zone::{add_offset, zone_kind, ZoneSpec};
+use super::arith::Ymd;
+use super::civil_epoch_days;
+use super::field::{quarter_of_month, quarter_start_month};
+use super::zone::{add_offset, zone_region};
 use super::{
-    format_zone_offset, lookup, Temporal, NANOS_PER_MICRO, NANOS_PER_MILLI, NANOS_PER_SECOND,
-    SECONDS_PER_HOUR, SECONDS_PER_MINUTE,
+    format_zone_offset, lookup, split_seconds, Temporal, DAYS_PER_WEEK, MINUTES_PER_HOUR,
+    MONTHS_PER_QUARTER, MONTHS_PER_YEAR, NANOS_PER_MICRO, NANOS_PER_MILLI, SECONDS_PER_HOUR,
+    SECONDS_PER_MINUTE,
 };
 
 /// One calendar/time component an accessor can read. The variants are the
@@ -141,19 +144,13 @@ impl DurationComponent {
     }
 }
 
-/// The clock kind a value reads as, or `None` for a duration and for the
-/// proleptic civil forms (which carry no accessor vocabulary).
-fn clock_kind(t: &Temporal) -> Option<ClockKind> {
-    match t {
-        Temporal::Date(_) => Some(ClockKind::Date),
-        Temporal::LocalTime(_) => Some(ClockKind::LocalTime),
-        Temporal::Time { .. } => Some(ClockKind::Time),
-        Temporal::LocalDateTime(_) => Some(ClockKind::LocalDateTime),
-        Temporal::DateTime { .. } => Some(ClockKind::DateTime),
-        Temporal::CivilDate { .. } | Temporal::CivilDateTime { .. } | Temporal::Duration { .. } => {
-            None
-        }
-    }
+/// Every duration accessor spelling, in table order — the enumeration the
+/// component tests walk, so a test's key set derives from this one table
+/// and never from a second copy of the vocabulary (`ClockKind::all` is
+/// the calendar-side sibling of the same shape).
+#[cfg(test)]
+pub(super) fn duration_accessor_names() -> impl Iterator<Item = &'static str> {
+    DurationComponent::TABLE.iter().map(|(name, _)| *name)
 }
 
 /// The component `key` of `t`, or the typed rejection the reference engine
@@ -173,9 +170,10 @@ pub(super) fn read(t: &Temporal, key: &str) -> Result<Value> {
             DurationComponent::from_name(&name).ok_or_else(|| no_component("duration", key))?;
         return duration_component(*months, *days, *nanos, component);
     }
-    let kind = clock_kind(t).ok_or_else(|| no_component("civil temporal", key))?;
-    let component = Component::from_name(&name).ok_or_else(|| no_component(kind.name(), key))?;
-    component_value(t, component)?.ok_or_else(|| no_component(kind.name(), key))
+    // A proleptic civil form reads as the kind it extends (`kind_name`).
+    let kind = t.kind_name();
+    let component = Component::from_name(&name).ok_or_else(|| no_component(kind, key))?;
+    component_value(t, component)?.ok_or_else(|| no_component(kind, key))
 }
 
 /// The one rejection spelling for an accessor a kind does not carry.
@@ -183,15 +181,95 @@ fn no_component(kind: &str, key: &str) -> Error {
     Error::ty(format!("no such component '{key}' on a {kind} value"))
 }
 
+/// An ISO-8601 week and the week-year that owns it.
+struct IsoWeek {
+    week_year: i64,
+    week: i64,
+}
+
+impl Ymd {
+    /// ISO weekday, Monday = 1 .. Sunday = 7 (1970-01-01 was a Thursday).
+    fn day_of_week(self) -> i64 {
+        // The remainder is 0..=6, so the narrowing is exact.
+        (self.epoch_days() + 3).rem_euclid(7) as i64 + 1
+    }
+
+    fn ordinal_day(self) -> i64 {
+        let jan_first = civil_epoch_days(self.year, 1, 1);
+        // Within 0..=365 by construction.
+        (self.epoch_days() - jan_first) as i64 + 1
+    }
+
+    fn quarter(self) -> u32 {
+        quarter_of_month(self.month)
+    }
+
+    fn day_of_quarter(self) -> i64 {
+        let quarter_start = civil_epoch_days(self.year, quarter_start_month(self.month), 1);
+        // Within a quarter, 0..=91 by construction.
+        (self.epoch_days() - quarter_start) as i64 + 1
+    }
+
+    /// The ISO-8601 week and week-year over the wide day arithmetic, so a
+    /// ±999999999 year reads exactly as an in-range one. The `year ± 1`
+    /// below cannot overflow: a civil year is range-checked to ±999999999
+    /// at construction (`construct.rs`).
+    fn iso_week(self) -> IsoWeek {
+        let week = (self.ordinal_day() - self.day_of_week() + 10) / 7;
+        if week < 1 {
+            IsoWeek {
+                week_year: self.year - 1,
+                week: iso_weeks_in_year(self.year - 1),
+            }
+        } else if week > iso_weeks_in_year(self.year) {
+            IsoWeek {
+                week_year: self.year + 1,
+                week: 1,
+            }
+        } else {
+            IsoWeek {
+                week_year: self.year,
+                week,
+            }
+        }
+    }
+}
+
+/// 53 for a year whose first or last day is a Thursday (a leap year's last
+/// day is one weekday past its first, so leapness needs no separate test);
+/// 52 otherwise.
+fn iso_weeks_in_year(year: i64) -> i64 {
+    const THURSDAY: i64 = 4;
+    let day_of_week = |month, day| Ymd { year, month, day }.day_of_week();
+    if day_of_week(1, 1) == THURSDAY || day_of_week(12, 31) == THURSDAY {
+        53
+    } else {
+        52
+    }
+}
+
 /// The date part of a clock value: its local calendar date. `None` for a
 /// kind without a date; an out-of-range `utc + offset` (reachable from a
 /// decoded parameter) is the typed range failure, never a silent UTC
 /// reading.
-fn date_part(t: &Temporal) -> Result<Option<NaiveDate>> {
+fn date_part(t: &Temporal) -> Result<Option<Ymd>> {
     Ok(match t {
-        Temporal::Date(d) => Some(*d),
-        Temporal::LocalDateTime(dt) => Some(dt.date()),
-        Temporal::DateTime { utc, offset, .. } => Some(add_offset(*utc, *offset)?.date()),
+        Temporal::Date(d) => Some((*d).into()),
+        Temporal::LocalDateTime(dt) => Some(dt.date().into()),
+        Temporal::DateTime { utc, offset, .. } => Some(add_offset(*utc, *offset)?.date().into()),
+        Temporal::CivilDate { year, month, day }
+        | Temporal::CivilDateTime {
+            year, month, day, ..
+        } => Some(Ymd {
+            year: *year,
+            month: *month,
+            day: *day,
+        }),
+        Temporal::CivilZoned(f) => Some(Ymd {
+            year: f.year,
+            month: f.month,
+            day: f.day,
+        }),
         _ => None,
     })
 }
@@ -203,6 +281,8 @@ fn time_part(t: &Temporal) -> Result<Option<NaiveTime>> {
         Temporal::LocalTime(tm) | Temporal::Time { time: tm, .. } => Some(*tm),
         Temporal::LocalDateTime(dt) => Some(dt.time()),
         Temporal::DateTime { utc, offset, .. } => Some(add_offset(*utc, *offset)?.time()),
+        Temporal::CivilDateTime { time, .. } => Some(*time),
+        Temporal::CivilZoned(f) => Some(f.time),
         _ => None,
     })
 }
@@ -212,6 +292,7 @@ fn time_part(t: &Temporal) -> Result<Option<NaiveTime>> {
 fn offset_part(t: &Temporal) -> Option<i32> {
     match t {
         Temporal::Time { offset, .. } | Temporal::DateTime { offset, .. } => Some(*offset),
+        Temporal::CivilZoned(f) => Some(f.offset),
         _ => None,
     }
 }
@@ -222,24 +303,18 @@ fn offset_part(t: &Temporal) -> Option<i32> {
 /// the ISO suffix uses.
 fn timezone_part(t: &Temporal) -> Option<String> {
     let offset = offset_part(t)?;
-    if let Temporal::DateTime {
-        zone: Some(zone), ..
-    } = t
-    {
-        return Some(match zone_kind(zone) {
-            ZoneSpec::Iana(name) => name.into(),
-            // A numeric offset spelling renders through the one zero-offset
-            // rule, so `.timezone` and `.offset` agree on `Z`; a
-            // `GMT`/`UTC` prefixed spelling keeps its own text
-            // (Neo4j-verified: `timezone: 'GMT'` answers `GMT` while
-            // `.offset` answers `Z`).
-            ZoneSpec::Fixed(_) => format_zone_offset(offset),
-            ZoneSpec::Prefixed(name) => name.into(),
-            ZoneSpec::Utc => "Z".into(),
-            ZoneSpec::Other(_) => format_zone_offset(offset),
-        });
-    }
-    Some(format_zone_offset(offset))
+    let named_zone = match t {
+        Temporal::DateTime { zone, .. } => zone.as_deref(),
+        Temporal::CivilZoned(f) => f.zone.as_deref(),
+        _ => None,
+    };
+    // A numeric offset spelling renders through the one zero-offset rule
+    // (`format_zone_offset` answers `Z` for 0, and a `Z`-zoned value is 0
+    // by construction), so `.timezone` and `.offset` agree on `Z`; a
+    // `GMT`/`UTC` prefixed spelling keeps its own text (Neo4j-verified:
+    // `timezone: 'GMT'` answers `GMT` while `.offset` answers `Z`); a
+    // value with no named zone renders its offset.
+    Some(zone_region(named_zone).map_or_else(|| format_zone_offset(offset), String::from))
 }
 
 /// The one reader: the component's value for `t`, or `None` when the value's
@@ -248,33 +323,22 @@ fn timezone_part(t: &Temporal) -> Option<String> {
 fn component_value(t: &Temporal, component: Component) -> Result<Option<Value>> {
     // The calendar and clock components read one half each; a kind without
     // that half answers `None`.
-    let date_int = |f: fn(NaiveDate) -> i64| -> Result<Option<Value>> {
+    let ymd_int = |f: fn(Ymd) -> i64| -> Result<Option<Value>> {
         Ok(date_part(t)?.map(|d| Value::Int(f(d))))
     };
     let time_int = |f: fn(NaiveTime) -> i64| -> Result<Option<Value>> {
         Ok(time_part(t)?.map(|tm| Value::Int(f(tm))))
     };
     match component {
-        Component::Year => date_int(|d| i64::from(d.year())),
-        Component::Month => date_int(|d| i64::from(d.month())),
-        Component::Day => date_int(|d| i64::from(d.day())),
-        Component::OrdinalDay => date_int(|d| i64::from(d.ordinal())),
-        Component::Quarter => date_int(|d| i64::from((d.month() - 1) / 3 + 1)),
-        Component::Week => date_int(|d| i64::from(d.iso_week().week())),
-        Component::WeekYear => date_int(|d| i64::from(d.iso_week().year())),
-        Component::DayOfWeek => date_int(|d| i64::from(d.weekday().number_from_monday())),
-        Component::DayOfQuarter => {
-            let Some(d) = date_part(t)? else {
-                return Ok(None);
-            };
-            let qstart = (d.month() - 1) / 3 * 3 + 1;
-            // A quarter's first month is always a valid date; the guard keeps
-            // the reader total instead of unwrapping the construction.
-            let Some(start) = NaiveDate::from_ymd_opt(d.year(), qstart, 1) else {
-                return Ok(None);
-            };
-            Ok(Some(Value::Int((d - start).num_days() + 1)))
-        }
+        Component::Year => ymd_int(|d| d.year),
+        Component::Month => ymd_int(|d| i64::from(d.month)),
+        Component::Day => ymd_int(|d| i64::from(d.day)),
+        Component::OrdinalDay => ymd_int(Ymd::ordinal_day),
+        Component::Quarter => ymd_int(|d| i64::from(d.quarter())),
+        Component::Week => ymd_int(|d| d.iso_week().week),
+        Component::WeekYear => ymd_int(|d| d.iso_week().week_year),
+        Component::DayOfWeek => ymd_int(Ymd::day_of_week),
+        Component::DayOfQuarter => ymd_int(Ymd::day_of_quarter),
         Component::Hour => time_int(|tm| i64::from(tm.hour())),
         Component::Minute => time_int(|tm| i64::from(tm.minute())),
         Component::Second => time_int(|tm| i64::from(tm.second())),
@@ -287,21 +351,26 @@ fn component_value(t: &Temporal, component: Component) -> Result<Option<Value>> 
         }
         Component::OffsetSeconds => Ok(offset_part(t).map(|o| Value::Int(i64::from(o)))),
         Component::OffsetMinutes => Ok(offset_part(t).map(|o| Value::Int(i64::from(o / 60)))),
-        Component::EpochSeconds => Ok(epoch_part(t).map(|(seconds, _)| Value::Int(seconds))),
-        Component::EpochMillis => Ok(epoch_part(t).map(|(_, millis)| Value::Int(millis))),
+        Component::EpochSeconds => Ok(epoch_millis(t)?.map(|ms| Value::Int(ms.div_euclid(1000)))),
+        Component::EpochMillis => Ok(epoch_millis(t)?.map(Value::Int)),
     }
 }
 
-/// `(epoch seconds, epoch milliseconds)` of a zoned value's stored UTC
-/// instant. The epoch components exist only on `DateTime`, whose instant is
-/// its stored UTC half; every other kind answers `None`.
-fn epoch_part(t: &Temporal) -> Option<(i64, i64)> {
-    let Temporal::DateTime { utc, .. } = t else {
-        return None;
+/// The zoned datetime's epoch milliseconds — the one epoch reading both
+/// units derive from, as the reference engine does: a count that does not fit
+/// i64 fails *both* `epochSeconds` and `epochMillis` (live: a year-500000000
+/// datetime overflows its long on either accessor, while one at year
+/// 285200616 reads exactly). The epoch components exist only on the zoned
+/// datetime kinds; every other kind answers `None`.
+fn epoch_millis(t: &Temporal) -> Result<Option<i64>> {
+    // The one zoned-instant derivation (`Temporal::zoned_parts`, both
+    // representations), never a per-consumer reassembly.
+    let Some(parts) = t.zoned_parts() else {
+        return Ok(None);
     };
-    let dt = utc.and_utc();
-    let millis = dt.timestamp() * 1000 + i64::from(dt.timestamp_subsec_millis());
-    Some((dt.timestamp(), millis))
+    i64::try_from(parts.instant.div_euclid(NANOS_PER_MILLI))
+        .map(Some)
+        .map_err(|_| super::range_err())
 }
 
 fn duration_component(
@@ -310,149 +379,60 @@ fn duration_component(
     nanos: i128,
     component: DurationComponent,
 ) -> Result<Value> {
-    // One decomposition, not two: the Euclidean split of the stored i128
-    // nanos into whole seconds (which floors, so a negative sub-second
-    // duration lands on seconds = -1 with a non-negative remainder — Neo4j's
-    // own stored model) and the sub-second remainder the `…OfSecond`
-    // accessors read. Every arm below is expressed over it, so the two
-    // rounding conventions cannot disagree again (the truncating fields
-    // divide the whole-second count, exactly Neo4j's accessors).
-    let total_seconds = nanos.div_euclid(NANOS_PER_SECOND);
-    let sub_nanos = nanos.rem_euclid(NANOS_PER_SECOND);
+    // Each nanos lane's rounding, spelled once: the floored split of the
+    // stored i128 nanos into whole seconds and the sub-second remainder
+    // feeds the whole-second aggregate arms (truncating quotients, exactly
+    // Neo4j's accessors) and the `…OfSecond` remainders, while the
+    // nanosecond totals (`Nanos`, `Millis`, `Micros`) floor `nanos`
+    // directly.
+    //
+    // The calendar arms truncate the stored months/days, and their `…Of…`
+    // remainders take the sign of the stored component — the one
+    // convention the clock accessors already carry and the reference
+    // engine spells for every duration field: a negative duration
+    // answers its own negative remainder (`P-10M` reads monthsOfYear =
+    // -10), never a positive modulo. Every unit scale is the one field
+    // table's (`field`, read through `super::`), never a literal restated
+    // here; the months-of-year remainder answers its own arm and the
+    // quarters-of-year count above it.
+    let (total_seconds, sub_nanos) = split_seconds(nanos);
     let total_minutes = total_seconds / SECONDS_PER_MINUTE;
     let hours = total_seconds / SECONDS_PER_HOUR;
-    // Totals derived from the i128 nanosecond count can exceed i64 for
-    // extreme durations; error honestly instead of truncating through `as`.
-    let total = |v: i128| i64::try_from(v).map_err(|_| super::range_err());
-    Ok(Value::Int(match component {
-        DurationComponent::Years => months / 12,
+    // One lane: every arm answers an i128 — the stored i64s widened here,
+    // the nanosecond totals already i128 — so the arms stay plain
+    // arithmetic and the single narrowing below owns the whole range
+    // contract: a component that does not fit i64 is the typed range
+    // failure, never a truncating `as`.
+    let months = i128::from(months);
+    let days = i128::from(days);
+    let months_of_year = months % MONTHS_PER_YEAR;
+    let value = match component {
+        DurationComponent::Years => months / MONTHS_PER_YEAR,
         DurationComponent::Months => months,
-        DurationComponent::MonthsOfYear => months.rem_euclid(12),
-        DurationComponent::Quarters => months / 3,
-        DurationComponent::QuartersOfYear => months.rem_euclid(12) / 3,
-        DurationComponent::MonthsOfQuarter => months.rem_euclid(3),
-        DurationComponent::Weeks => days / 7,
+        DurationComponent::MonthsOfYear => months_of_year,
+        DurationComponent::Quarters => months / MONTHS_PER_QUARTER,
+        DurationComponent::QuartersOfYear => months_of_year / MONTHS_PER_QUARTER,
+        DurationComponent::MonthsOfQuarter => months % MONTHS_PER_QUARTER,
+        DurationComponent::Weeks => days / DAYS_PER_WEEK,
         DurationComponent::Days => days,
-        DurationComponent::DaysOfWeek => days.rem_euclid(7),
-        DurationComponent::Hours => total(hours)?,
-        DurationComponent::Minutes => total(total_minutes)?,
-        DurationComponent::MinutesOfHour => total(total_minutes % 60)?,
-        DurationComponent::Seconds => total(total_seconds)?,
-        DurationComponent::SecondsOfMinute => total(total_seconds % 60)?,
-        DurationComponent::Nanos => total(nanos)?,
+        DurationComponent::DaysOfWeek => days % DAYS_PER_WEEK,
+        DurationComponent::Hours => hours,
+        DurationComponent::Minutes => total_minutes,
+        DurationComponent::MinutesOfHour => total_minutes % MINUTES_PER_HOUR,
+        DurationComponent::Seconds => total_seconds,
+        DurationComponent::SecondsOfMinute => total_seconds % SECONDS_PER_MINUTE,
+        DurationComponent::Nanos => nanos,
         // Neo4j's accessors floor a negative nanosecond count
         // (`DurationValue.milliseconds`), so the i64::MIN edge is reachable
         // only through `div_euclid`; truncating division lands one unit
         // short (-9223372036854775807 instead of i64::MIN).
-        DurationComponent::Millis => total(nanos.div_euclid(NANOS_PER_MILLI))?,
-        DurationComponent::Micros => total(nanos.div_euclid(NANOS_PER_MICRO))?,
-        DurationComponent::MillisOfSecond => total(sub_nanos / NANOS_PER_MILLI)?,
-        DurationComponent::MicrosOfSecond => total(sub_nanos / NANOS_PER_MICRO)?,
-        DurationComponent::NanosOfSecond => total(sub_nanos)?,
-    }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::temporal::{
-        construct_date, construct_datetime, construct_localdatetime, construct_localtime,
-        construct_time,
+        DurationComponent::Millis => nanos.div_euclid(NANOS_PER_MILLI),
+        DurationComponent::Micros => nanos.div_euclid(NANOS_PER_MICRO),
+        DurationComponent::MillisOfSecond => sub_nanos / NANOS_PER_MILLI,
+        DurationComponent::MicrosOfSecond => sub_nanos / NANOS_PER_MICRO,
+        DurationComponent::NanosOfSecond => sub_nanos,
     };
-
-    fn sample(kind: ClockKind) -> Temporal {
-        match kind {
-            ClockKind::Date => construct_date(None).unwrap(),
-            ClockKind::LocalTime => construct_localtime(None).unwrap(),
-            ClockKind::Time => construct_time(None).unwrap(),
-            ClockKind::LocalDateTime => construct_localdatetime(None).unwrap(),
-            ClockKind::DateTime => construct_datetime(None).unwrap(),
-        }
-    }
-
-    /// The readers are the one exposure table: each kind answers exactly the
-    /// components it carries and rejects the rest with the typed `no such
-    /// component` text — pinned by example, because the readers themselves
-    /// now are the policy.
-    #[test]
-    fn accessors_read_exactly_the_parts_the_kind_carries() {
-        let date = sample(ClockKind::Date);
-        assert!(read(&date, "year").is_ok());
-        assert!(read(&date, "dayOfQuarter").is_ok());
-        assert!(read(&date, "epochSeconds").is_err());
-        assert!(read(&date, "hour").is_err());
-        assert!(read(&date, "offset").is_err());
-
-        let localtime = sample(ClockKind::LocalTime);
-        assert!(read(&localtime, "hour").is_ok());
-        assert!(read(&localtime, "timezone").is_err());
-        assert!(read(&localtime, "year").is_err());
-
-        let time = sample(ClockKind::Time);
-        assert!(read(&time, "hour").is_ok());
-        assert!(read(&time, "offsetMinutes").is_ok());
-        assert!(read(&time, "timezone").is_ok());
-        assert!(read(&time, "year").is_err());
-        assert!(read(&time, "epochMillis").is_err());
-
-        let localdatetime = sample(ClockKind::LocalDateTime);
-        assert!(read(&localdatetime, "year").is_ok());
-        assert!(read(&localdatetime, "hour").is_ok());
-        assert!(read(&localdatetime, "timezone").is_err());
-        assert!(read(&localdatetime, "epochSeconds").is_err());
-
-        let datetime = sample(ClockKind::DateTime);
-        assert!(read(&datetime, "year").is_ok());
-        assert!(read(&datetime, "timezone").is_ok());
-        assert!(read(&datetime, "epochMillis").is_ok());
-
-        let err = read(&date, "hour").unwrap_err();
-        assert!(err.to_string().contains("no such component"), "{err}");
-    }
-
-    /// B8: one zero-offset rule — a stored zero offset renders `Z` through
-    /// both the `timezone` and the `offset` accessor, the same spelling the
-    /// ISO suffix uses, while a non-zero offset keeps its numeric form.
-    #[test]
-    fn a_zero_offset_renders_z_through_both_accessors() {
-        let utc = crate::temporal::parse_iso("time", "12:00Z").unwrap();
-        assert_eq!(read(&utc, "timezone").unwrap(), Value::String("Z".into()));
-        assert_eq!(read(&utc, "offset").unwrap(), Value::String("Z".into()));
-        let plus_one = crate::temporal::parse_iso("time", "12:00+01:00").unwrap();
-        assert_eq!(
-            read(&plus_one, "timezone").unwrap(),
-            Value::String("+01:00".into())
-        );
-        assert_eq!(
-            read(&plus_one, "offset").unwrap(),
-            Value::String("+01:00".into())
-        );
-    }
-
-    /// B7: a stored offset that pushes the wall clock past chrono's range is
-    /// the typed range failure of the part reader — not an internal "no
-    /// reader" error far from the cause.
-    #[test]
-    fn an_out_of_range_offset_is_a_typed_range_error() {
-        let t = Temporal::DateTime {
-            utc: NaiveDate::MAX.and_hms_opt(23, 59, 59).unwrap(),
-            offset: 3600,
-            zone: None,
-        };
-        let err = read(&t, "year").unwrap_err();
-        assert!(err.to_string().contains("out of range"), "{err}");
-    }
-
-    /// The duration vocabulary is its own table: the singular calendar names
-    /// are not duration components, the plural aggregate names are.
-    #[test]
-    fn duration_reads_only_its_own_spellings() {
-        let d =
-            crate::temporal::construct_duration(Some(&Value::String("P1Y2M3D".into()))).unwrap();
-        assert_eq!(read(&d, "years").unwrap(), Value::Int(1));
-        assert_eq!(read(&d, "months").unwrap(), Value::Int(14));
-        assert!(read(&d, "year").is_err());
-        assert!(read(&d, "weekOfMonth").is_err());
-        assert!(read(&d, "epochSeconds").is_err());
-    }
+    i64::try_from(value)
+        .map(Value::Int)
+        .map_err(|_| super::range_err())
 }

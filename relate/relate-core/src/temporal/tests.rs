@@ -1,15 +1,51 @@
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
-use std::panic::catch_unwind;
 
 use super::clock::now_dt;
 use super::construct::date_from_week;
-use super::test_support::{component_map, naive_utc};
+use super::test_support::{
+    assert_each_errs_without_unwinding, component_map, EPOCH_REF_MILLIS, EPOCH_REF_SECONDS,
+};
 use super::*;
 
 #[test]
 fn week_date() {
     let d = date_from_week(1816, 1, Weekday::Mon).unwrap();
     assert_eq!(d.format("%Y-%m-%d").to_string(), "1816-01-01");
+}
+
+/// The kind's UPPER wire spelling and its inverse are one table: the
+/// inventory walks every kind, every kind's `wire_name` round-trips
+/// through `from_wire_name`, and no other string parses — the
+/// `valueType()` wire vocabulary the catalogue's temporal rows declare
+/// and `value_type_name` renders has the one home the spellings table
+/// gives it (REL8-2761's drift-test reader included).
+#[test]
+fn the_wire_name_round_trips_every_kind() {
+    assert_eq!(EVERY_KIND.len(), 6);
+    for kind in EVERY_KIND {
+        assert_eq!(
+            TemporalKind::from_wire_name(kind.wire_name()),
+            Some(kind),
+            "{}'s wire name must round-trip",
+            kind.wire_name()
+        );
+    }
+    // Not wire spellings: the lowercase call name, the CamelCase
+    // sentence name, a padded or lowered wire name, the catalogue's
+    // non-temporal cells.
+    for other in [
+        "date",
+        "Date",
+        "date ",
+        "zoned datetime",
+        "ANY",
+        "LIST<ANY>",
+        "INTEGER | FLOAT | DURATION",
+        "",
+    ] {
+        assert_eq!(TemporalKind::from_wire_name(other), None, "{other:?}");
+    }
 }
 
 #[test]
@@ -19,21 +55,6 @@ fn week_year_and_weekday_accessors() {
     assert_eq!(d.component("week"), Ok(Value::Int(52)));
     assert_eq!(d.component("weekDay"), Ok(Value::Int(7)));
     assert_eq!(d.component("dayOfWeek"), Ok(Value::Int(7)));
-}
-
-/// The direct constructor rejects `null` like its siblings; the executor's
-/// `temporal_construct` short-circuits a null argument to `null` before any
-/// constructor runs, so `date(null)` stays null at the Cypher level.
-#[test]
-fn date_null_rejects_like_its_siblings() {
-    assert_eq!(
-        construct_date(Some(&Value::Null)),
-        Err(Error::syntax("Invalid call signature: date()"))
-    );
-    assert_eq!(
-        construct_datetime(Some(&Value::Null)),
-        Err(Error::syntax("Invalid call signature: datetime()"))
-    );
 }
 
 /// chrono represents a leap second as second 59 with a fraction >= 1e9; the
@@ -74,14 +95,104 @@ fn truncate_time_preserves_leap_second_encoding() {
         }
     );
     assert_eq!(
-        truncate(ClockKind::Time, "nanosecond", &leap, None).unwrap(),
-        leap
+        truncate(ClockKind::Time, "microsecond", &leap, None).unwrap(),
+        Temporal::Time {
+            time: NaiveTime::from_hms_nano_opt(23, 59, 59, 1_234_567_000).unwrap(),
+            offset: 0,
+        }
+    );
+}
+
+/// REL8-2573's truncation twin: a truncation unit keeps the sub-second
+/// groups at its own granularity — the extras' finer groups refine below
+/// them, and a group at or above the unit replaces the whole part. The
+/// reference engine merges the finer groups into the truncated value and
+/// drops them from the map before its one-step sub-second assignment runs
+/// (live Neo4j 2026.10.2 over `2020-01-01T12:30:30.123456789+01:00`:
+/// `{truncate: 'millisecond', microsecond: 5}` answers `.123005` — the
+/// truncated milliseconds kept — while `{truncate: 'microsecond',
+/// microsecond: 5}` answers `.000005` and `{truncate: 'microsecond',
+/// millisecond: 5}` answers `.005`, the group replacing the whole part).
+#[test]
+fn truncation_subsecond_extras_merge_below_the_unit() {
+    let dt = || parse_iso("datetime", "2020-01-01T12:30:30.123456789+01:00").unwrap();
+    let trunc = |unit: &str, entries: &[(&str, Value)]| {
+        truncate(
+            ClockKind::DateTime,
+            unit,
+            &dt(),
+            Some(&component_map(entries)),
+        )
+        .unwrap()
+        .iso_string()
+    };
+    // A finer group under `millisecond` merges below the kept milliseconds.
+    assert_eq!(
+        trunc("millisecond", &[("microsecond", Value::Int(5))]),
+        "2020-01-01T12:30:30.123005+01:00"
+    );
+    assert_eq!(
+        trunc("millisecond", &[("nanosecond", Value::Int(2))]),
+        "2020-01-01T12:30:30.123000002+01:00"
+    );
+    // `nanosecond` under `microsecond` merges below the kept
+    // microsecond-of-second.
+    assert_eq!(
+        trunc("microsecond", &[("nanosecond", Value::Int(2))]),
+        "2020-01-01T12:30:30.123456002+01:00"
+    );
+    // A group at or above the unit replaces the whole part — an extras
+    // `millisecond` under `millisecond`, an extras `microsecond` or
+    // `millisecond` under `microsecond`.
+    assert_eq!(
+        trunc("millisecond", &[("millisecond", Value::Int(7))]),
+        "2020-01-01T12:30:30.007+01:00"
+    );
+    assert_eq!(
+        trunc("microsecond", &[("microsecond", Value::Int(5))]),
+        "2020-01-01T12:30:30.000005+01:00"
+    );
+    assert_eq!(
+        trunc("microsecond", &[("millisecond", Value::Int(5))]),
+        "2020-01-01T12:30:30.005+01:00"
+    );
+    // A surviving at-or-above group replaces what the merge built, too:
+    // the millisecond the unit kept does not survive an extras one.
+    assert_eq!(
+        trunc(
+            "millisecond",
+            &[
+                ("millisecond", Value::Int(7)),
+                ("nanosecond", Value::Int(3))
+            ]
+        ),
+        "2020-01-01T12:30:30.007+01:00"
+    );
+    // The merge narrows the finer bounds exactly as a map `millisecond`
+    // would: a microsecond above 999 under `millisecond` is the typed
+    // 22N03 rejection, not a wrapped contribution.
+    let err = truncate(
+        ClockKind::DateTime,
+        "millisecond",
+        &dt(),
+        Some(&component_map(&[("microsecond", Value::Int(1_000))])),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("expected microsecond in the range 0 to 999"),
+        "{err}"
+    );
+    // No sub-second extras: the truncated part carries.
+    assert_eq!(
+        trunc("millisecond", &[("hour", Value::Int(11))]),
+        "2020-01-01T11:30:30.123+01:00"
     );
 }
 
 #[test]
 fn duration_component_table() {
-    let d = construct_duration(Some(&Value::Map(
+    let d = construct_duration(Some(&Value::map(
         [
             ("years".into(), Value::Int(1)),
             ("months".into(), Value::Int(4)),
@@ -92,8 +203,7 @@ fn duration_component_table() {
             ("nanoseconds".into(), Value::Int(111111111)),
         ]
         .into_iter()
-        .collect::<BTreeMap<_, _>>()
-        .into(),
+        .collect::<BTreeMap<_, _>>(),
     )))
     .unwrap();
     assert_eq!(d.component("years"), Ok(Value::Int(1)));
@@ -115,198 +225,32 @@ fn duration_component_table() {
 
 #[test]
 fn datetime_timezone_and_epoch_accessors() {
-    let d = construct_datetime(Some(&Value::Map(
-        [
-            ("year".into(), Value::Int(1984)),
-            ("month".into(), Value::Int(11)),
-            ("day".into(), Value::Int(11)),
-            ("hour".into(), Value::Int(12)),
-            ("minute".into(), Value::Int(31)),
-            ("second".into(), Value::Int(14)),
-            ("nanosecond".into(), Value::Int(645876123)),
-            ("timezone".into(), Value::String("Europe/Stockholm".into())),
-        ]
-        .into_iter()
-        .collect::<BTreeMap<_, _>>()
-        .into(),
-    )))
+    let d = construct_datetime(Some(&component_map(&[
+        ("year", Value::Int(1984)),
+        ("month", Value::Int(11)),
+        ("day", Value::Int(11)),
+        ("hour", Value::Int(12)),
+        ("minute", Value::Int(31)),
+        ("second", Value::Int(14)),
+        ("nanosecond", Value::Int(645876123)),
+        ("timezone", Value::String("Europe/Stockholm".into())),
+    ])))
     .unwrap();
     assert_eq!(
         d.component("timezone"),
         Ok(Value::String("Europe/Stockholm".into()))
     );
     assert_eq!(d.component("offset"), Ok(Value::String("+01:00".into())));
-    assert_eq!(d.component("epochSeconds"), Ok(Value::Int(469020674)));
-    assert_eq!(d.component("epochMillis"), Ok(Value::Int(469020674645)));
-}
-
-/// The exported resolver's three outcomes (ADR-0178). A unique wall time
-/// resolves; a DST gap and an unknown zone name are the two typed errors; a
-/// DST overlap takes the earliest (pre-transition) occurrence.
-#[test]
-fn zone_offset_at_resolves_unique_wall_time() {
-    let local = NaiveDate::from_ymd_opt(1970, 1, 1)
-        .unwrap()
-        .and_hms_opt(2, 15, 0)
-        .unwrap();
-    assert_eq!(zone_offset_at("Europe/Paris", local), Ok(3600));
-}
-
-#[test]
-fn zone_offset_at_unknown_zone_is_typed_error() {
-    let local = NaiveDate::from_ymd_opt(2021, 3, 28)
-        .unwrap()
-        .and_hms_opt(2, 30, 0)
-        .unwrap();
     assert_eq!(
-        zone_offset_at("Not/AZone", local),
-        Err(ZoneError::UnknownZone)
+        d.component("epochSeconds"),
+        Ok(Value::Int(EPOCH_REF_SECONDS))
     );
-}
-
-#[test]
-fn zone_offset_at_dst_gap_is_typed_error() {
-    let local = NaiveDate::from_ymd_opt(2021, 3, 28)
-        .unwrap()
-        .and_hms_opt(2, 30, 0)
-        .unwrap();
-    assert_eq!(
-        zone_offset_at("Europe/Stockholm", local),
-        Err(ZoneError::NonexistentWallTime)
-    );
-}
-
-#[test]
-fn zone_offset_at_dst_overlap_takes_earliest_offset() {
-    let local = NaiveDate::from_ymd_opt(2021, 10, 31)
-        .unwrap()
-        .and_hms_opt(2, 30, 0)
-        .unwrap();
-    assert_eq!(zone_offset_at("Europe/Stockholm", local), Ok(7200));
-}
-
-/// The construction path resolves a DST gap forward and keeps the unknown
-/// zone name a typed error (ADR-0178's gap rule refined by LABS-785).
-#[test]
-fn construct_datetime_iana_gap_shifts_and_unknown_zone_errors() {
-    let fields = |timezone: &str| {
-        Value::Map(
-            [
-                ("year".into(), Value::Int(2021)),
-                ("month".into(), Value::Int(3)),
-                ("day".into(), Value::Int(28)),
-                ("hour".into(), Value::Int(2)),
-                ("minute".into(), Value::Int(30)),
-                ("timezone".into(), Value::String(timezone.into())),
-            ]
-            .into_iter()
-            .collect::<BTreeMap<_, _>>()
-            .into(),
-        )
-    };
-    assert_eq!(
-        construct_datetime(Some(&fields("Europe/Stockholm")))
-            .unwrap()
-            .iso_string(),
-        "2021-03-28T03:30+02:00[Europe/Stockholm]"
-    );
-    assert_eq!(
-        construct_datetime(Some(&fields("Not/AZone"))),
-        Err(Error::ty("unknown timezone 'Not/AZone'"))
-    );
-}
-
-/// LABS-785: `datetime({datetime: x})` keeps `x`'s instant and offset even
-/// when its wall clock is the ambiguous half of a fall-back overlap; an
-/// explicit `timezone` converts that same instant, and changing a date field
-/// re-resolves the new wall clock in the zone.
-#[test]
-fn datetime_from_a_datetime_source_keeps_its_offset() {
-    let x = parse_iso("datetime", "2025-10-26T02:30:00+01:00[Europe/Stockholm]").unwrap();
-    let source = || Value::Temporal(x.clone());
-    assert_eq!(
-        construct_datetime(Some(&component_map(&[("datetime", source())])))
-            .unwrap()
-            .iso_string(),
-        "2025-10-26T02:30+01:00[Europe/Stockholm]"
-    );
-    assert_eq!(
-        construct_datetime(Some(&component_map(&[
-            ("datetime", source()),
-            ("timezone", Value::String("UTC".into())),
-        ])))
-        .unwrap()
-        .iso_string(),
-        "2025-10-26T01:30Z"
-    );
-    // An override that moves the wall clock off the overlap resolves the
-    // zone's own offset for that date.
-    assert_eq!(
-        construct_datetime(Some(&component_map(&[
-            ("datetime", source()),
-            ("year", Value::Int(2024)),
-        ])))
-        .unwrap()
-        .iso_string(),
-        "2024-10-26T02:30+02:00[Europe/Stockholm]"
-    );
-}
-
-/// F-1-27: a `timezone` map field that is not a string is a typed error, not
-/// a silent UTC default; the field's absence stays the documented UTC
-/// default.
-#[test]
-fn datetime_map_timezone_must_be_a_string() {
-    let fields = |timezone: Option<Value>| {
-        let mut m: BTreeMap<String, Value> = [
-            ("year".into(), Value::Int(1984)),
-            ("month".into(), Value::Int(11)),
-            ("day".into(), Value::Int(11)),
-            ("hour".into(), Value::Int(12)),
-        ]
-        .into_iter()
-        .collect();
-        if let Some(timezone) = timezone {
-            m.insert("timezone".into(), timezone);
-        }
-        Value::Map(m.into())
-    };
-    assert_eq!(
-        construct_datetime(Some(&fields(Some(Value::Int(42))))),
-        Err(Error::argument_error("timezone must be STRING"))
-    );
-    let d = construct_datetime(Some(&fields(None))).unwrap();
-    // One zero-offset rule: both accessors spell a zero offset `Z`, like the
-    // ISO suffix (verified against Neo4j 2026.09).
-    assert_eq!(d.component("timezone"), Ok(Value::String("Z".into())));
-    assert_eq!(d.component("offset"), Ok(Value::String("Z".into())));
-}
-
-/// F-1-32: a `time` truncate's `timezone` is resolved at the statement's
-/// pinned UTC instant, read as a UTC instant (`IanaAt::Utc`), not as a UTC
-/// wall clock re-read in the zone. 2021-10-31T01:30Z is transition-adjacent
-/// for Stockholm: the UTC reading is +01:00, while reading the same wall
-/// clock locally would land before the fall-back and take +02:00.
-#[test]
-fn time_truncate_resolves_timezone_at_the_pinned_utc_instant() {
-    let _clock = QueryClockGuard::pinned_at(naive_utc(2021, 10, 31, 1, 30, 0), 0);
-    let extra = Value::Map(
-        [("timezone".into(), Value::String("Europe/Stockholm".into()))]
-            .into_iter()
-            .collect::<BTreeMap<_, _>>()
-            .into(),
-    );
-    let value = Temporal::Time {
-        time: NaiveTime::from_hms_opt(12, 31, 14).unwrap(),
-        offset: 0,
-    };
-    let out = truncate(ClockKind::Time, "hour", &value, Some(&extra)).unwrap();
-    assert_eq!(out.iso_string(), "12:00+01:00");
+    assert_eq!(d.component("epochMillis"), Ok(Value::Int(EPOCH_REF_MILLIS)));
 }
 
 #[test]
 fn datetime_tostring_roundtrip_equals() {
-    let d = construct_datetime(Some(&Value::Map(
+    let d = construct_datetime(Some(&Value::map(
         [
             ("year".into(), Value::Int(1984)),
             ("month".into(), Value::Int(10)),
@@ -318,8 +262,7 @@ fn datetime_tostring_roundtrip_equals() {
             ("timezone".into(), Value::String("+01:00".into())),
         ]
         .into_iter()
-        .collect::<BTreeMap<_, _>>()
-        .into(),
+        .collect::<BTreeMap<_, _>>(),
     )))
     .unwrap();
     assert_eq!(d.iso_string(), "1984-10-11T12:31:14.645876123+01:00");
@@ -328,27 +271,6 @@ fn datetime_tostring_roundtrip_equals() {
     assert_eq!(
         format_pattern(&d, "yyyy-MM-dd'T'HH:mm:ss.SSSZ").unwrap(),
         "1984-10-11T12:31:14.645+0100"
-    );
-}
-
-#[test]
-fn parse_iso_year_month_and_compact_time_offset() {
-    assert_eq!(
-        parse_iso("date", "2015-07").unwrap().iso_string(),
-        "2015-07-01"
-    );
-    assert_eq!(
-        parse_iso("time", "2140-00:00").unwrap().iso_string(),
-        "21:40Z"
-    );
-    // A year outside 0000..=9999 needs its sign, and a zoned datetime must
-    // keep it through the local-part parse (a five-digit year is still
-    // inside chrono's range).
-    assert_eq!(
-        parse_iso("datetime", "+10000-01-01T00:00Z")
-            .unwrap()
-            .iso_string(),
-        "+10000-01-01T00:00Z"
     );
 }
 
@@ -395,22 +317,20 @@ fn full_seconds_string_always_emits_the_seconds_field() {
 
 #[test]
 fn truncate_week_day_of_week() {
-    let d = construct_date(Some(&Value::Map(
+    let d = construct_date(Some(&Value::map(
         [
             ("year".into(), Value::Int(1984)),
             ("month".into(), Value::Int(10)),
             ("day".into(), Value::Int(11)),
         ]
         .into_iter()
-        .collect::<BTreeMap<_, _>>()
-        .into(),
+        .collect::<BTreeMap<_, _>>(),
     )))
     .unwrap();
-    let extra = Value::Map(
+    let extra = Value::map(
         [("dayOfWeek".into(), Value::Int(2))]
             .into_iter()
-            .collect::<BTreeMap<_, _>>()
-            .into(),
+            .collect::<BTreeMap<_, _>>(),
     );
     let out = truncate(ClockKind::Date, "week", &d, Some(&extra)).unwrap();
     assert_eq!(out.iso_string(), "1984-10-09");
@@ -458,14 +378,12 @@ fn parse_pattern_never_panics_on_malformed_input() {
         ("date", "2015W5\u{e5}5", "yyyy"),
         ("date", "not-a-date", "yyyy"),
     ];
-    for &(kind, value, pattern) in cases {
-        let outcome = catch_unwind(|| parse_pattern(kind, value, pattern))
-            .unwrap_or_else(|_| panic!("parse_pattern({kind:?}, {value:?}, {pattern:?}) panicked"));
-        assert!(
-            outcome.is_err(),
-            "parse_pattern({kind:?}, {value:?}, {pattern:?}) must fail, got {outcome:?}"
-        );
-    }
+    assert_each_errs_without_unwinding(cases.iter().map(|&(kind, value, pattern)| {
+        (
+            format!("parse_pattern({kind:?}, {value:?}, {pattern:?})"),
+            move || parse_pattern(kind, value, pattern),
+        )
+    }));
 }
 
 /// `timestamp()` must read the pinned statement instant, not the wall clock:
@@ -486,153 +404,8 @@ fn now_epoch_millis_matches_pinned_datetime_and_stays_fixed() {
     assert_eq!(now_epoch_millis(), expected);
 }
 
-/// LABS-261: `epochMillis`/`epochSeconds` map fields construct the temporal
-/// value from the instant they name. Reference instant: 469020674645 ms =
-/// 1984-11-11T11:31:14.645Z (the same one the accessor test pins, so
-/// constructor and accessor round-trip each other).
-#[test]
-fn datetime_from_epoch_millis_and_epoch_seconds_map_fields() {
-    let by_millis = construct_datetime(Some(&Value::Map(
-        [("epochMillis".into(), Value::Int(469020674645))]
-            .into_iter()
-            .collect::<BTreeMap<_, _>>()
-            .into(),
-    )))
-    .unwrap();
-    // Compare on the ISO rendering: the constructor records the UTC zone
-    // spelling explicitly, `parse_iso` leaves it unset, but both render "Z".
-    assert_eq!(by_millis.iso_string(), "1984-11-11T11:31:14.645Z");
-    assert_eq!(
-        by_millis.component("epochMillis").unwrap(),
-        Value::Int(469020674645)
-    );
-
-    let by_seconds = construct_datetime(Some(&Value::Map(
-        [("epochSeconds".into(), Value::Int(469020674))]
-            .into_iter()
-            .collect::<BTreeMap<_, _>>()
-            .into(),
-    )))
-    .unwrap();
-    assert_eq!(by_seconds.iso_string(), "1984-11-11T11:31:14Z");
-}
-
-/// An explicit `timezone` converts the named instant into that zone.
-#[test]
-fn datetime_from_epoch_millis_with_timezone() {
-    let dt = construct_datetime(Some(&Value::Map(
-        [
-            ("epochMillis".into(), Value::Int(469020674645)),
-            ("timezone".into(), Value::String("Europe/Stockholm".into())),
-        ]
-        .into_iter()
-        .collect::<BTreeMap<_, _>>()
-        .into(),
-    )))
-    .unwrap();
-    assert_eq!(dt.component("offset"), Ok(Value::String("+01:00".into())));
-    assert_eq!(dt.component("epochMillis"), Ok(Value::Int(469020674645)));
-}
-
-/// Only `datetime` has the epoch-map form: every other constructor rejects
-/// an epoch field the way the reference engine does (`Not supported:
-/// epochMillis`), instead of reading the same instant at a coarser kind.
-#[test]
-fn non_datetime_kinds_reject_epoch_millis() {
-    let ms = Value::Map(
-        [("epochMillis".into(), Value::Int(469020674645))]
-            .into_iter()
-            .collect::<BTreeMap<_, _>>()
-            .into(),
-    );
-    for rejected in [
-        construct_date(Some(&ms)),
-        construct_localdatetime(Some(&ms)),
-        construct_time(Some(&ms)),
-        construct_localtime(Some(&ms)),
-    ] {
-        assert!(rejected.is_err(), "an epoch map is datetime-only");
-    }
-}
-
-/// Epoch values outside chrono's timestamp range fail, not panic.
-#[test]
-fn epoch_fields_out_of_range_error() {
-    let ms = Value::Map(
-        [("epochMillis".into(), Value::Int(i64::MAX))]
-            .into_iter()
-            .collect::<BTreeMap<_, _>>()
-            .into(),
-    );
-    assert!(construct_datetime(Some(&ms)).is_err());
-    assert!(construct_date(Some(&ms)).is_err());
-}
-
-/// Non-integer epoch values are a typed error, not a silent default.
-#[test]
-fn epoch_fields_must_be_integers() {
-    let ms = Value::Map(
-        [("epochMillis".into(), Value::Float(469020674.645))]
-            .into_iter()
-            .collect::<BTreeMap<_, _>>()
-            .into(),
-    );
-    assert!(construct_datetime(Some(&ms)).is_err());
-}
-
 // ADR-0325/0329: the typed helpers the Bolt structures rest on. The
 // UTC-instant resolver's own cases live in `zone.rs` (ADR-0340).
-#[test]
-fn zone_region_classifies_iana_names_only() {
-    assert_eq!(
-        zone_region(Some("Europe/Stockholm")),
-        Some("Europe/Stockholm")
-    );
-    for offset_only in [None, Some("Z"), Some("+01:00"), Some("UTC")] {
-        assert_eq!(zone_region(offset_only), None, "{offset_only:?}");
-    }
-}
-
-/// An explicit offset beside a bracketed zone disambiguates a DST fall-back
-/// overlap, so the two halves of the repeated wall clock are both
-/// representable — equal under `Temporal::equals`, ordered by
-/// `Temporal::compare` (TCK TemporalCompare).
-#[test]
-fn zoned_literal_offset_disambiguates_a_dst_overlap() {
-    let first = parse_iso("datetime", "2020-10-25T02:30+02:00[Europe/Stockholm]").unwrap();
-    let second = parse_iso("datetime", "2020-10-25T02:30+01:00[Europe/Stockholm]").unwrap();
-    // The offset beside the zone is preserved exactly as the literal
-    // supplied it; the whole-minute wall clock keeps the ISO truncation,
-    // while the `toString` rendering carries the seconds (ADR-0448).
-    assert_eq!(
-        first.iso_string(),
-        "2020-10-25T02:30+02:00[Europe/Stockholm]"
-    );
-    assert_eq!(
-        second.iso_string(),
-        "2020-10-25T02:30+01:00[Europe/Stockholm]"
-    );
-    assert_eq!(
-        first.full_seconds_string(),
-        "2020-10-25T02:30:00+02:00[Europe/Stockholm]"
-    );
-    assert!(first.equals(&second));
-    assert_eq!(first.compare(&second), Some(Ordering::Less));
-    // A still-ambiguous wall clock (no offset) stays an error, while a DST
-    // gap shifts the clock forward (Neo4j's `ZonedDateTime` rule).
-    assert_eq!(
-        parse_iso("datetime", "2020-10-25T02:30[Europe/Stockholm]"),
-        Err(Error::ty("ambiguous datetime"))
-    );
-    let gap = parse_iso("datetime", "2021-03-28T02:30[Europe/Stockholm]").unwrap();
-    assert_eq!(gap.iso_string(), "2021-03-28T03:30+02:00[Europe/Stockholm]");
-    // An explicit offset cannot name a wall clock the zone never produces.
-    assert_eq!(
-        parse_iso("datetime", "2021-03-28T02:30+01:00[Europe/Stockholm]"),
-        Err(Error::ty("ambiguous datetime"))
-    );
-}
-
 #[test]
 fn zoned_equality_degrades_not_panics_on_out_of_range_offset() {
     // The Bolt parameter decoders accept any i32 offset, so utc + offset can
@@ -715,6 +488,71 @@ fn temporal_equality_is_offset_and_zone_sensitive() {
     assert_eq!(ZoneId::of(Some("Z"), 0), ZoneId::Offset(0));
 }
 
+/// REL8-2574: `ORDER BY`/`min`/`max` rank durations by the Cypher manual's
+/// fixed approximate-length conversion (year = 365.2425 days, month =
+/// 30.436875 days, day = 24h) — never the stored `(months, days, nanos)`
+/// triple lexicographically, which `PT12H < PT36H < P1D < P1M` (months
+/// first) gets backwards against live Neo4j's by-length
+/// `PT12H < P1D < PT36H < P1M`. `<`/`>`/`<=`/`>=` stay undefined
+/// ([`temporal_equality_is_offset_and_zone_sensitive`]'s `d.compare(&d) ==
+/// None`), and `=` stays component-wise (checked below): only the
+/// `total_cmp` ranking changes.
+#[test]
+fn duration_total_cmp_ranks_by_approximate_length() {
+    let dur = |months, days, hours: i64| Temporal::Duration {
+        months,
+        days,
+        nanos: i128::from(hours) * NANOS_PER_HOUR,
+    };
+    let p1d = dur(0, 1, 0);
+    let pt36h = dur(0, 0, 36);
+    let pt12h = dur(0, 0, 12);
+    let p1m = dur(1, 0, 0);
+
+    // The reported repro: live Neo4j 2026.11.0 orders
+    // `PT12H < P1D < PT36H < P1M`; the stored triple's lexicographic
+    // (months, days, nanos) order would put `P1D` and `PT36H` the other
+    // way around because it never reads their actual lengths.
+    assert_eq!(pt12h.total_cmp(&p1d), Ordering::Less);
+    assert_eq!(p1d.total_cmp(&pt36h), Ordering::Less);
+    assert_eq!(pt36h.total_cmp(&p1m), Ordering::Less);
+
+    // Control: two durations already in length order under the old
+    // lexicographic triple rank must stay in that order (the regression
+    // this fix must not flip).
+    assert_eq!(pt12h.total_cmp(&pt36h), Ordering::Less);
+
+    // Equal-length near-ties resolve by the documented conversion, not by
+    // a float rounding error: `P1M` (30.436875 days) is shorter than
+    // `P31D` (31 days); `P1Y` (12 months = 365.2425 days) is longer than
+    // `P365D`; `PT8765H` (8765 h = 365.2083(3) days) is shorter than
+    // `P1Y` (365.2425 days).
+    assert_eq!(dur(1, 0, 0).total_cmp(&dur(0, 31, 0)), Ordering::Less);
+    assert_eq!(dur(12, 0, 0).total_cmp(&dur(0, 365, 0)), Ordering::Greater);
+    assert_eq!(dur(0, 0, 8765).total_cmp(&dur(12, 0, 0)), Ordering::Less);
+
+    // Two distinct triples landing on the exact same approximate length
+    // (`P1D` and `PT24H`, unequal under `=`) must not collapse to `Equal`:
+    // a proper `Ord` ranks `Equal` only when nothing else distinguishes a
+    // pair, and an `Equal` here would make `min`/`max`'s fold
+    // (`fold::extreme_offer`) answer whichever of the two the executor
+    // visited first — order-dependent, not value-dependent. The stored
+    // triple is the deterministic tiebreak: `(0, 0, 24h)` < `(0, 1, 0)`.
+    let pt24h = dur(0, 0, 24);
+    assert_ne!(p1d.total_cmp(&pt24h), Ordering::Equal);
+    assert_eq!(pt24h.total_cmp(&p1d), Ordering::Less);
+    assert_eq!(p1d.total_cmp(&pt24h), Ordering::Greater);
+
+    // A duration still ties with itself.
+    assert_eq!(p1d.total_cmp(&p1d), Ordering::Equal);
+
+    // The ranking change never touches `<`/`>`/`<=`/`>=` (still null) or
+    // `=` (still component-wise): `P1D` and `PT24H` are the same length
+    // but stay unequal.
+    assert_eq!(p1d.compare(&pt36h), None);
+    assert!(!p1d.equals(&pt24h));
+}
+
 #[test]
 fn chronological_same_instant_and_same_representation() {
     // The TemporalChronologicalCompare matrix rows that pin the two
@@ -781,70 +619,6 @@ fn chronological_instant_ordering_for_zoned_kinds() {
     );
 }
 
-/// The padded-ISO fast value is the general construction's value, and
-/// only ever answers for the exact padded form of a real calendar date:
-/// for every case — real calendar dates, impossible padded dates (the
-/// general policy's typed error), the other accepted forms (compact,
-/// month-only, week and ordinal dates), signed and trimmed variants, and
-/// garbage — a `Some` answer must equal what `construct_named` builds,
-/// and anything else must be `None`. The scan fast path's correctness is
-/// this mirror.
-#[test]
-fn padded_iso_date_value_mirrors_the_general_construction() {
-    let cases = [
-        "1990-01-01",
-        "1985-06-15",
-        "0000-01-01",
-        "9999-12-31",
-        "2000-02-29",
-        // A padded form that is not a calendar date: neither the fast path
-        // nor the general policy builds a value (the year is inside chrono's
-        // range, so the calendar is checked).
-        "1990-02-30",
-        "2000-13-01",
-        "1990-00-10",
-        // Other accepted forms — never the padded fast path.
-        "19900101",
-        "1990-01",
-        "1990",
-        "1816-W01-1",
-        "2016-366",
-        "+1990-01-01",
-        " 1990-01-01",
-        "1990-01-01 ",
-        "990-01-01",
-        "19900-01-01",
-        "1990-1-01",
-        "1990-01-1",
-        "not a date",
-        "",
-    ];
-    for case in cases {
-        let fast = padded_iso_date_value(case);
-        let general = construct_named("date", &[Value::String(case.into())]);
-        let general_ok = general.is_ok();
-        match (&fast, general) {
-            // The fast path answered: the general policy must agree on
-            // the value, and must not have errored.
-            (Some(value), Ok(general_value)) => assert_eq!(value, &general_value, "{case:?}"),
-            (Some(_), Err(err)) => panic!("fast value for {case:?} but general errors: {err}"),
-            // The fast path declined: nothing to check — the general
-            // policy keeps whatever behavior it has for the shape.
-            (None, _) => {}
-        }
-        // The exact-form check itself: a `Some` answer only for the
-        // ten-byte padded shape that the general policy also builds — the
-        // calendar validity comes from that policy, never a hand-listed
-        // set of impossible dates.
-        let is_form = case.len() == 10 && case.as_bytes()[4] == b'-' && case.as_bytes()[7] == b'-';
-        assert_eq!(
-            fast.is_some(),
-            is_form && general_ok,
-            "form classification {case:?}"
-        );
-    }
-}
-
 /// The CIP-228 pattern-form predicate and the construction policy read the
 /// same vocabulary — the six base constructors and their six GQL alias
 /// spellings, case-insensitively — and agree on all of it: every name the
@@ -890,233 +664,63 @@ fn accepts_pattern_covers_the_constructors_and_their_aliases() {
     }
 }
 
-/// A constructor call with more than the two grammar arguments is a typed
-/// arity error instead of a construction over the first argument; the
-/// zero-, one- and two-argument forms keep constructing.
+/// REL8-2289: the ISO quarter date form — `±YYYYQn` names the first day of
+/// that quarter, in a `date` literal and as the date part of a datetime
+/// body (live 2026.10.1: sign optional, four year digits, uppercase `Q`,
+/// quarter 1-4; lowercase and short years are rejections).
 #[test]
-fn construct_named_rejects_more_than_two_arguments() {
-    let value = Value::String("2024-06-27".into());
-    let pattern = Value::String("yyyy-MM-dd".into());
-    let extra = Value::String("extra".into());
-    for name in ["date", "LOCAL_TIME", "zoned_datetime", "duration"] {
-        let err = construct_named(name, &[value.clone(), pattern.clone(), extra.clone()])
-            .expect_err("three arguments must be rejected");
+fn the_quarter_date_form_names_the_quarters_first_day() {
+    assert_eq!(
+        parse_iso("date", "2022Q2").unwrap().iso_string(),
+        "2022-04-01"
+    );
+    assert_eq!(
+        parse_iso("date", "+2022Q4").unwrap().iso_string(),
+        "2022-10-01"
+    );
+    assert_eq!(
+        parse_iso("localdatetime", "2022Q2T12:00")
+            .unwrap()
+            .iso_string(),
+        "2022-04-01T12:00"
+    );
+    for rejected in ["2022q2", "22Q2", "2022Q5", "2022Q"] {
         assert!(
-            err.to_string().contains("InvalidNumberOfArguments"),
-            "{name}: {err}"
+            parse_iso("date", rejected).is_err(),
+            "date('{rejected}') parsed"
         );
     }
-    assert!(construct_named("date", &[]).is_ok(), "the clock form");
-    assert!(construct_named("date", &[value.clone()]).is_ok());
-    assert!(construct_named("date", &[value, pattern]).is_ok());
 }
 
-/// LABS-711: a temporal component map's fields are integer-typed. A present
-/// non-integer (string/bool/list/integral float) is Neo4j's non-assignable
-/// component error, never a silently absent field (`date({year: 2000,
-/// month: 'x'})` used to answer 2000-01-01).
+/// REL8-2289: a `,` is the ISO decimal separator wherever a `.` fraction
+/// goes — time-of-day texts (bare and inside datetime bodies) and duration
+/// components (live 2026.10.1).
 #[test]
-fn temporal_map_non_integer_components_are_typed_errors() {
-    let string = || Value::String("x".into());
-    let list = || Value::List(vec![Value::Int(1), Value::Int(2)].into());
-    assert!(construct_date(Some(&component_map(&[
-        ("year", Value::Int(2000)),
-        ("month", string()),
-    ])))
-    .is_err());
-    assert!(construct_date(Some(&component_map(&[
-        ("year", Value::Int(2000)),
-        ("week", string()),
-    ])))
-    .is_err());
-    assert!(construct_date(Some(&component_map(&[("year", Value::Float(2000.0))]))).is_err());
-    assert!(construct_localtime(Some(&component_map(&[
-        ("hour", Value::Int(12)),
-        ("minute", list()),
-    ])))
-    .is_err());
-    assert!(construct_datetime(Some(&component_map(&[
-        ("year", Value::Int(2000)),
-        ("month", Value::Int(1)),
-        ("day", Value::Int(1)),
-        ("hour", Value::Bool(true)),
-    ])))
-    .is_err());
-    assert!(construct_localdatetime(Some(&component_map(&[
-        ("year", Value::Int(2000)),
-        ("month", Value::Int(1)),
-        ("day", Value::Int(1)),
-        ("nanosecond", Value::Bool(true)),
-    ])))
-    .is_err());
-}
-
-/// LABS-711: sub-second fields are range-checked per field, and the finer
-/// fields' bounds narrow when a coarser sibling is present (`validNano`):
-/// millisecond 0..999; microsecond 0..999 beside milliseconds else
-/// 0..999_999; nanosecond 0..999 beside microseconds, 0..999_999 beside
-/// milliseconds, else 0..999_999_999.
-#[test]
-fn temporal_map_subsecond_fields_are_range_checked() {
-    let time = |entries: &[(&str, Value)]| {
-        let mut all = vec![
-            ("hour", Value::Int(1)),
-            ("minute", Value::Int(1)),
-            ("second", Value::Int(1)),
-        ];
-        all.extend_from_slice(entries);
-        construct_time(Some(&component_map(&all)))
-    };
-    for entries in [
-        vec![("millisecond", Value::Int(-1))],
-        vec![("millisecond", Value::Int(1000))],
-        vec![
-            ("millisecond", Value::Int(0)),
-            ("microsecond", Value::Int(1000)),
-        ],
-        vec![
-            ("millisecond", Value::Int(0)),
-            ("nanosecond", Value::Int(1_000_000)),
-        ],
-        vec![
-            ("microsecond", Value::Int(0)),
-            ("nanosecond", Value::Int(1000)),
-        ],
-        vec![("microsecond", Value::Int(1_000_000))],
-        vec![("nanosecond", Value::Int(1_000_000_000))],
-    ] {
-        assert!(time(&entries).is_err(), "{entries:?}");
-    }
-    assert!(time(&[
-        ("millisecond", Value::Int(999)),
-        ("microsecond", Value::Int(999)),
-        ("nanosecond", Value::Int(999)),
-    ])
-    .is_ok());
-}
-
-/// LABS-711 review: a quarter outside 1..=4 (including `quarter: 0`) reaches
-/// the typed `invalid date` error instead of being clamped to January, and a
-/// negative `dayOfQuarter` is rejected before the `u64` conversion can lose
-/// its sign.
-#[test]
-fn temporal_map_quarter_components_are_validated() {
-    assert!(construct_date(Some(&component_map(&[
-        ("year", Value::Int(2020)),
-        ("quarter", Value::Int(0)),
-    ])))
-    .is_err());
-    assert!(construct_date(Some(&component_map(&[
-        ("year", Value::Int(2020)),
-        ("quarter", Value::Int(1)),
-        ("dayOfQuarter", Value::Int(-1)),
-    ])))
-    .is_err());
-}
-
-/// LABS-711 review: the quarter probe and the day-of-quarter read are the
-/// same validated fact, so a null-valued `dayOfQuarter` behaves exactly like
-/// an absent one (the old `contains_key` probe forced the quarter's first
-/// month while the read contributed nothing).
-#[test]
-fn temporal_map_null_day_of_quarter_does_not_shift_the_quarter() {
-    let date = Value::Temporal(parse_iso("date", "2020-09-15").unwrap());
-    let with_null = construct_date(Some(&component_map(&[
-        ("date", date.clone()),
-        ("quarter", Value::Int(3)),
-        ("dayOfQuarter", Value::Null),
-    ])))
-    .unwrap();
-    let absent = construct_date(Some(&component_map(&[
-        ("date", date),
-        ("quarter", Value::Int(3)),
-    ])))
-    .unwrap();
-    assert_eq!(with_null, absent);
-    assert_eq!(with_null.iso_string(), "2020-09-15");
-}
-
-/// LABS-711 review: the fraction-of-second width policy is shared — a run of
-/// more than nine digits is a pattern error for a date/time `S` arm as well as
-/// for a duration's `n`/`S` spellings, never a silent truncation.
-#[test]
-fn temporal_format_fraction_width_above_nine_is_an_error() {
-    let date = parse_iso("datetime", "2020-09-15T12:34:56.123456789Z").unwrap();
-    assert!(format_pattern(&date, "SSSSSSSSSS").is_err());
-    assert!(format_pattern(&date, "SSSSSSSSS").is_ok());
-    let duration = Temporal::Duration {
-        months: 0,
-        days: 0,
-        nanos: 123_456_789,
-    };
-    assert!(format_pattern(&duration, "nnnnnnnnnn").is_err());
-    assert!(format_pattern(&duration, "nnnnnnnnn").is_ok());
-}
-
-/// A bracketed named zone must agree with a supplied offset: the zone's own
-/// offset is authoritative, so a contradicting offset is rejected instead of
-/// being silently replaced.
-#[test]
-fn named_zone_offset_must_match_the_zone() {
-    for invalid in [
-        "1984-07-07T12:34+03:00[Europe/Stockholm]",
-        "2012-11-04T00:59:59-06:00[America/Chicago]",
-        "2021-03-28T00:59:59+01:00[Europe/London]",
-        "2019-10-30T07:54:02.129790999+01:00[UTC]",
-    ] {
-        assert!(parse_iso("datetime", invalid).is_err(), "{invalid}");
-    }
-    assert!(parse_iso("datetime", "1984-07-07T12:34+02:00[Europe/Stockholm]").is_ok());
-    assert!(parse_iso("datetime", "2019-10-30T07:54:02+00:00[UTC]").is_ok());
-}
-
-/// A zone offset is bounded at ±18:00, and a `time` literal can never carry a
-/// bracketed zone name (it has no date to resolve it against).
-#[test]
-fn offsets_are_bounded_and_time_literals_reject_named_zones() {
-    assert!(parse_iso("datetime", "2018-04-01T12:45:45+45").is_err());
-    assert!(parse_iso("datetime", "2018-04-01T12:45:45+18:00").is_ok());
-    assert!(parse_iso("datetime", "2018-04-01T12:45:45+18:01").is_err());
-    assert!(parse_iso("time", "07:54:02.129790999+00:00[UTC]").is_err());
-    assert!(parse_iso("time", "12:34:56[Europe/Stockholm]").is_err());
-}
-
-/// A `GMT`/`UTC` prefixed offset keeps its spelling as the value's time zone
-/// while the arithmetic uses the numeric tail.
-#[test]
-fn gmt_prefixed_offsets_keep_their_spelling() {
-    let dt = construct_datetime(Some(&component_map(&[
-        ("year", Value::Int(2025)),
-        ("timezone", Value::String("GMT+03:00".into())),
-    ])))
-    .unwrap();
+fn a_comma_is_the_decimal_separator_in_time_and_duration_texts() {
     assert_eq!(
-        dt.component("timezone").unwrap(),
-        Value::String("GMT+03:00".into())
+        parse_iso("time", "12:01:01,12345643").unwrap().iso_string(),
+        "12:01:01.12345643Z"
     );
     assert_eq!(
-        dt.component("offset").unwrap(),
-        Value::String("+03:00".into())
+        parse_iso("localdatetime", "2022-04-01T12:01:01,5")
+            .unwrap()
+            .iso_string(),
+        "2022-04-01T12:01:01.5"
     );
-    assert_eq!(dt.component("offsetMinutes").unwrap(), Value::Int(180));
-    assert_eq!(dt.iso_string(), "2025-01-01T00:00+03:00");
-}
-
-/// A `datetime`/`localdatetime` needs a time-bearing source; a date (or a
-/// bare time) cannot be widened into one.
-#[test]
-fn datetime_kinds_need_a_time_bearing_source() {
-    let date = Value::Temporal(Temporal::Date(
-        NaiveDate::from_ymd_opt(1984, 2, 11).unwrap(),
-    ));
-    let time = Value::Temporal(Temporal::LocalTime(
-        NaiveTime::from_hms_opt(12, 0, 0).unwrap(),
-    ));
-    assert!(construct_datetime(Some(&date)).is_err());
-    assert!(construct_localdatetime(Some(&date)).is_err());
-    assert!(construct_datetime(Some(&time)).is_err());
-    assert!(construct_localdatetime(Some(&time)).is_err());
-    assert!(construct_date(Some(&time)).is_err());
-    let local = Value::Temporal(parse_iso("localdatetime", "1984-02-11T12:00").unwrap());
-    assert!(construct_datetime(Some(&local)).is_ok());
+    // The compact spelling with a comma fraction keeps its negative
+    // offset — the offset split sees the comma exactly like the dot
+    // spelling (a silent fraction/offset fold is the regression this
+    // pins).
+    assert_eq!(
+        parse_iso("time", "120101,5-05:00").unwrap().iso_string(),
+        "12:01:01.5-05:00"
+    );
+    // The `seconds` component is the whole-second field (Neo4j's own
+    // decomposition); the fraction lands in `nanosecondsOfSecond`.
+    let dur = parse_iso("duration", "PT1,5S").unwrap();
+    assert_eq!(dur.component("seconds").unwrap(), Value::Int(1));
+    assert_eq!(
+        dur.component("nanosecondsOfSecond").unwrap(),
+        Value::Int(500_000_000)
+    );
 }

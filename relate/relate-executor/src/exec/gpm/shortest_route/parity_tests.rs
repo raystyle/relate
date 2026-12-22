@@ -13,9 +13,13 @@ use rand::{Rng, SeedableRng};
 use relate_core::{NodeId, Path, Value};
 use relate_ir::Direction;
 
-use crate::exec::test_support::{build, Built};
+use crate::exec::test_support::{build, exec_autocommit, Built};
+use crate::graph::Graph;
 
-use super::fixtures::{run, Counts, DirectionExt, Selector, DIRS, SELECTORS};
+use super::fixtures::{
+    gpm, parity, rich_mixed_graph, run, sorted, Counts, DirectionExt, EndpointCase, Selector, DIRS,
+    SELECTORS,
+};
 use super::with_forced_gpm;
 
 /// Corpus seed; a failure names it with the graph index.
@@ -195,7 +199,9 @@ impl Combo {
     /// Whether some search ADR-0186 prescribes for this query starts where
     /// a relationship can be followed, so the route must expand one.
     /// Searches whose answer is fixed without looking (a pair whose end
-    /// cannot be entered, a zero-length partition) do not count.
+    /// cannot be entered, a zero-length partition, a fan whose listed far
+    /// side is its origin alone: the origin's own level settles it) do not
+    /// count.
     fn expansion_required(self, spec: &Spec) -> bool {
         let (d, back) = (self.dir, self.dir.flip());
         let (xs, ys) = (spec.with("X"), spec.with("Y"));
@@ -203,10 +209,12 @@ impl Combo {
             |s: usize| self.bound.min == 1 && self.adj(spec, s, d) && self.adj(spec, s, back);
         match self.ends {
             Ends::Unbound | Ends::StartBound => {
-                !ys.is_empty() && xs.iter().any(|&s| self.adj(spec, s, d))
+                !ys.is_empty() && xs.iter().any(|&s| self.adj(spec, s, d) && ys != [s])
             }
             Ends::Plain => (0..spec.labels.len()).any(|s| self.adj(spec, s, d)),
-            Ends::EndBound => !xs.is_empty() && ys.iter().any(|&e| self.adj(spec, e, back)),
+            Ends::EndBound => {
+                !xs.is_empty() && ys.iter().any(|&e| self.adj(spec, e, back) && xs != [e])
+            }
             Ends::BothBound => xs.iter().any(|&s| {
                 ys.iter().any(|&e| {
                     if s == e {
@@ -538,5 +546,125 @@ fn route_matches_gpm_on_fixed_and_random_graphs() {
         if !(c.ends.same() && c.bound.min == 0) {
             assert!(expanded.contains(c), "{c:?} never expanded on the route");
         }
+    }
+}
+
+/// Selector case for the unified var-length sweep: `exact_nodes` marks
+/// selectors with deterministic ADR-0203 or all-path parity against GPM.
+struct SelectorCase {
+    keyword: &'static str,
+    exact_nodes: bool,
+}
+
+#[test]
+fn unified_var_length_selectors_match_gpm() {
+    let g = rich_mixed_graph();
+
+    let selectors = [
+        SelectorCase {
+            keyword: "ANY",
+            exact_nodes: true,
+        },
+        SelectorCase {
+            keyword: "ANY 1",
+            exact_nodes: false,
+        },
+        SelectorCase {
+            keyword: "ANY 2",
+            exact_nodes: true,
+        },
+        SelectorCase {
+            keyword: "SHORTEST 1",
+            exact_nodes: false,
+        },
+        SelectorCase {
+            keyword: "SHORTEST GROUP",
+            exact_nodes: true,
+        },
+        SelectorCase {
+            keyword: "SHORTEST 2",
+            exact_nodes: true,
+        },
+        SelectorCase {
+            keyword: "SHORTEST 2 GROUPS",
+            exact_nodes: true,
+        },
+    ];
+    let endpoints = [
+        EndpointCase {
+            lhs: "(a {id: 0})",
+            rhs: "(b {id: 5})",
+            closed: false,
+        },
+        EndpointCase {
+            lhs: "(a {id: 0})",
+            rhs: "(b {id: 0})",
+            closed: false,
+        },
+        EndpointCase {
+            lhs: "(a {id: 0})",
+            rhs: "(b)",
+            closed: false,
+        },
+        EndpointCase {
+            lhs: "(a)",
+            rhs: "(b {id: 5})",
+            closed: false,
+        },
+        EndpointCase {
+            lhs: "(a:X)",
+            rhs: "(b:Y)",
+            closed: false,
+        },
+        EndpointCase {
+            lhs: "(a)",
+            rhs: "(b)",
+            closed: false,
+        },
+        EndpointCase {
+            lhs: "(a)",
+            rhs: "(a)",
+            closed: true,
+        },
+        EndpointCase {
+            lhs: "(a:X)",
+            rhs: "(a:X)",
+            closed: true,
+        },
+    ];
+    let rels = [
+        "-[:A|B*0..3]->",
+        "-[:A|B*1..3]->",
+        "<-[:A|B*0..3]-",
+        "<-[:A|B*1..3]-",
+        "-[:A|B*0..3]-",
+        "-[:A|B*1..3]-",
+        "(()-[r:A|B WHERE r.w > 4]->()){1,3}",
+    ];
+    for sel in &selectors {
+        for ep in &endpoints {
+            let ret = ep.projection(sel.exact_nodes);
+            for rel in rels {
+                let q = format!(
+                    "MATCH p = {} {}{rel}{} RETURN {ret}",
+                    sel.keyword, ep.lhs, ep.rhs
+                );
+                parity(&g, &q);
+            }
+        }
+    }
+}
+
+#[test]
+fn any_walk_declines_to_gpm() {
+    let g = Graph::default();
+    exec_autocommit(&g, "CREATE (a:N {id: 0})-[:R]->(b:N {id: 1})").unwrap();
+    for q in [
+        "MATCH p = ANY WALK (a:N)-[:R*1..3]-(a) RETURN a.id, length(p)",
+        "MATCH p = ANY WALK (a:N {id: 0})-[:R*1..3]-(b:N {id: 0}) RETURN length(p)",
+    ] {
+        let (rows, counts) = run(&g, q);
+        assert_eq!(counts.route_runs, 0, "ANY WALK stays on GPM: {q}");
+        assert_eq!(sorted(rows), gpm(&g, q), "{q}");
     }
 }

@@ -4,8 +4,13 @@
 
 use std::path::PathBuf;
 
-use crate::parse_error::ParseError;
-use relate::{CloneOptions, Database, MarkdownBodyProperties, SnapshotCodecKind};
+use crate::parse_error::{ParseError, DEST_FORMAT_FLAG};
+use relate::{CloneOptions, Database, MarkdownBodyProperties};
+
+/// `clone`'s value flags, each spelled once for its match arm, its
+/// missing-value message and its invalid-value message.
+const WAL_DIR_FLAG: &str = "--wal-dir";
+const MARKDOWN_BODY_FLAG: &str = "--markdown-body-properties";
 
 /// Parsed `clone` command: the two positionals plus the engine's own
 /// [`CloneOptions`] — no field-for-field mirror of it here.
@@ -27,31 +32,31 @@ pub fn parse_clone_args(rest: &[String]) -> Result<CloneCmd, ParseError> {
     let mut args = rest.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--wal-dir" => {
-                let path = crate::parse_error::flag_value(&mut args, "--wal-dir", "a path")?;
+            WAL_DIR_FLAG => {
+                let path = crate::parse_error::flag_value(&mut args, WAL_DIR_FLAG, "a path")?;
                 wal_dir = Some(PathBuf::from(path));
             }
-            "--to-snapshot-format" => {
+            DEST_FORMAT_FLAG => {
                 let value = crate::parse_error::flag_value(
                     &mut args,
-                    "--to-snapshot-format",
-                    &format!("a value ({})", crate::help::compiled_codecs(" or ")),
+                    DEST_FORMAT_FLAG,
+                    &format!("a value ({})", crate::snapshot_codecs::codec_names(" or ")),
                 )?;
-                // The same value parser the query command's
-                // `--snapshot-format` uses (flags.rs): an uncompiled codec
-                // parses here and fails closed in the engine, before the
-                // destination is created (ADR-0163 §3). A repeated flag is
-                // last-wins, like every other CLI value flag.
+                // The one built-in codec-name parser the query command
+                // and `serve` use (snapshot_codecs.rs): an
+                // uncompiled codec parses here and fails closed in the
+                // engine, before the destination is created (ADR-0163 §3).
+                // A repeated flag is last-wins, like every other CLI value
+                // flag.
                 to_snapshot_format = Some(
-                    value
-                        .parse::<SnapshotCodecKind>()
-                        .map_err(|e| format!("invalid --to-snapshot-format: {e}"))?,
+                    crate::snapshot_codecs::parse(value)
+                        .map_err(|e| format!("invalid {DEST_FORMAT_FLAG}: {e}"))?,
                 );
             }
-            "--markdown-body-properties" => {
+            MARKDOWN_BODY_FLAG => {
                 let value = crate::parse_error::flag_value(
                     &mut args,
-                    "--markdown-body-properties",
+                    MARKDOWN_BODY_FLAG,
                     "a value (property list, or Label=property list; entries separated by ';')",
                 )?;
                 // The same value parser the query command's flag uses
@@ -59,7 +64,7 @@ pub fn parse_clone_args(rest: &[String]) -> Result<CloneCmd, ParseError> {
                 // destination is created.
                 markdown_body_properties = Some(
                     MarkdownBodyProperties::parse(value)
-                        .map_err(|e| format!("invalid --markdown-body-properties: {e}"))?,
+                        .map_err(|e| format!("invalid {MARKDOWN_BODY_FLAG}: {e}"))?,
                 );
             }
             other if other.starts_with('-') => {
@@ -101,6 +106,7 @@ pub fn run(cmd: CloneCmd) -> i32 {
 mod tests {
     use super::*;
     use crate::args;
+    use relate::SnapshotCodecKind;
 
     #[test]
     fn parse_to_snapshot_format_accepts_each_known_codec() {
@@ -130,7 +136,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.starts_with("invalid --to-snapshot-format:"), "{err}");
-        assert!(err.contains("unknown snapshot codec 'xml'"), "{err}");
+        assert!(err.contains("unknown snapshot format 'xml'"), "{err}");
     }
 
     #[test]

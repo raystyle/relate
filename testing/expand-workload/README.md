@@ -24,10 +24,34 @@ diffing round-over-round for regressions.
   `workload_to_adoc.py` from the validated report — regenerate it, never
   hand-edit; it is consumed whole by `load_workload`, so it stays one file.
 
-Not a crate; no CI wiring — the scripts run on demand. Validated against
+Not a crate. The scripts run on demand, except the metamorphic lane below, which the nightly workflow runs. Validated against
 the openCypher TCK corpus (1614 patterns mined; the corpus now lives in
 the spec-harness checkout's `features/tck/`), against a `relate`
 in-memory store (classification incl. a caught write leak as a
 protocol violation, perf report), and end-to-end on a 417-node Stack
 Overflow store: 3 seed queries from the graph-examples guide, mutated
 to 18 more, all 21 validated clean.
+
+## Metamorphic nightly lane (ADR-0962)
+
+`skill/scripts/metamorphic_relations.py` pairs the `mutate_queries.py`
+operators `dir-flip`, `opt-wrap`, `distinct`, `limit-page` and `param-lift`
+with the relation each mutant must keep against its base (bag-equal, set,
+page slice, parameter-equal), each with stated preconditions; `agg-swap` has no
+sound relation and is excluded. `metamorphic_oracle.py` runs base and mutant
+against the `relate` CLI over the fixture in `metamorphic/` and writes JSONL
+divergences. `.github/workflows/metamorphic-nightly.yml` runs it nightly.
+
+| Command | Purpose |
+| --- | --- |
+| `metamorphic_oracle.py run --relate BIN --seed S [S...] [--count N] [--out F]` | check `N` (default 60) seed queries per seed; one JSON line per divergence |
+| `metamorphic_oracle.py run --relate BIN --seed S --id t04.3 --op limit-page` | reproduce one divergence from (seed, query id, operator) |
+| `metamorphic_oracle.py canary --relate BIN` | a sabotaged relation must be caught, else exit 1 |
+| `metamorphic_oracle.py triage F --known K` | exit 1 on divergences whose `template\|operator\|kind` is not in `K` |
+
+`--relate` defaults to `relate` on `PATH`; the run honors `DO_NOT_TRACK`
+(set by the oracle for every spawn). Pinned seeds live in
+`metamorphic/pinned-seeds.txt`, accepted findings in
+`metamorphic/known-divergences.txt`; the daily seed is the UTC date as
+`YYYYMMDD`. Unit tests: `python3 -m unittest test_metamorphic` in
+`skill/scripts/`.

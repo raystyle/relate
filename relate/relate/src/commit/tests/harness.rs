@@ -107,7 +107,7 @@ impl Vfs for FaultVfs {
 /// A `Connection` built by hand for tests that probe internals
 /// (`shared` must stay alive while the connection is used).
 pub(super) fn raw_connection(shared: &Arc<Shared>) -> crate::Connection {
-    crate::connection::fresh(Arc::clone(shared), relate_core::Namespace::Neo4j)
+    crate::connection::fresh(Arc::clone(shared), relate_core::ListedNamespace::Neo4j)
 }
 
 /// The number of racing sides the ADR-0439 race helpers drive.
@@ -204,7 +204,100 @@ pub(super) fn slot(
     snapshot_ts: u64,
     waiter: &Arc<CommitWaiter>,
 ) -> CommitSlot {
-    CommitSlot::for_test(snapshot_ts, txn_id, vec![node_op(id)], Arc::clone(waiter))
+    slot_with_ops(vec![node_op(id)], txn_id, snapshot_ts, waiter)
+}
+
+/// A slot carrying exactly `ops` — the one spelling of the slot's
+/// construction policy (`slot` is its single-node-op case).
+pub(super) fn slot_with_ops(
+    ops: Vec<RedoOp>,
+    txn_id: u64,
+    snapshot_ts: u64,
+    waiter: &Arc<CommitWaiter>,
+) -> CommitSlot {
+    CommitSlot::for_test(ops, txn_id, snapshot_ts, Arc::clone(waiter))
+}
+
+/// A batch position as a slot's node id: batches are a handful of slots, so
+/// the conversion cannot fail, and a failure is a broken test, not a wrap.
+pub(super) fn node_id(index: usize) -> i64 {
+    i64::try_from(index).expect("a test batch index fits a node id")
+}
+
+/// A batch position as a commit timestamp / snapshot offset (see [`node_id`]).
+pub(super) fn ordinal(index: usize) -> u64 {
+    u64::try_from(index).expect("a test batch index fits a timestamp")
+}
+
+/// The probe-positioned bounded store of the once-per-group rung tests
+/// (REL8-1785): commit `base_ops` on an unlimited probe, measure the one
+/// true cost of `crossing` (a single-slot group), drop the probe, and
+/// reopen a store bounded at the base plus the crossing plus half the
+/// crossing's cost of slack — headroom for exactly one charge of the
+/// crossed rung, never two. The returned store has `base_ops` committed.
+pub(super) fn bounded_crossing_store(
+    base_ops: Vec<RedoOp>,
+    crossing: RedoOp,
+) -> (Database, Arc<Shared>) {
+    let probe = Database::open(":memory:").unwrap();
+    let probe_shared = probe.shared();
+    try_wal_commit(
+        &probe_shared,
+        0,
+        1,
+        AdmittedRedo::unchecked(base_ops.clone()),
+        CommitTiming::default(),
+        None,
+    )
+    .unwrap();
+    let base = probe.memory_usage().unwrap().0;
+    let waiter = CommitWaiter::new();
+    flush_group(
+        &probe_shared,
+        vec![slot_with_ops(vec![crossing], 2, 1, &waiter)],
+    )
+    .unwrap();
+    waiter.wait().unwrap();
+    let cost = probe.memory_usage().unwrap().0 - base;
+    drop(probe_shared);
+    drop(probe);
+    let limit = base + cost + cost / 2;
+    let db = Database::open_with(
+        ":memory:",
+        OpenOptions {
+            logical_graph_size_limit: Some(limit),
+            ..OpenOptions::default()
+        },
+    )
+    .unwrap();
+    let shared = db.shared();
+    try_wal_commit(
+        &shared,
+        0,
+        1,
+        AdmittedRedo::unchecked(base_ops),
+        CommitTiming::default(),
+        None,
+    )
+    .unwrap();
+    (db, shared)
+}
+
+/// The two-slot batch of `Uncertain`-labelled creates the uncertain-WAL
+/// fault tests flush, one waiter per slot.
+pub(super) fn uncertain_batch(waiters: &[Arc<CommitWaiter>]) -> Vec<CommitSlot> {
+    waiters
+        .iter()
+        .enumerate()
+        .map(|(i, waiter)| {
+            let op = RedoOp::CreateNode {
+                id: node_id(i) + 1,
+                labels: Arc::new(vec!["Uncertain".into()]),
+                properties: relate_core::PropertyMap::share(BTreeMap::new()),
+            };
+            slot_with_ops(vec![op], ordinal(i) + 2, 1, waiter)
+        })
+        .collect()
 }
 
 pub(super) fn untimed_file_db(path: &str) -> Database {

@@ -1,0 +1,118 @@
+name: Release dry-run (T2)
+
+# Tier 2 of the release dry-run (ADR-0971): the legs that compile or need
+# another OS, run on the merge queue and nightly rather than per PR. Tier 1
+# (release-dryrun.yml) is the cheap per-PR leg. Nothing here publishes.
+#
+# Budget: 45 minutes per job (the job's timeout is the budget; a run that
+# hits it is a finding, not a cost to wait out). The first run of each job is
+# timed in the pull request that introduced it.
+#
+# merge_group fires only when a merge queue is enabled for the branch; until
+# then the nightly run and a manual dispatch are the triggers, and a pull
+# request that edits this lane runs it once as its own proof.
+on:
+  schedule:
+    - cron: "30 4 * * *"
+  merge_group:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/release-dryrun-t2.yml'
+      - 'scripts/release_dryrun_sdist_install.sh'
+      - 'scripts/release_dryrun_installer.py'
+      - 'scripts/tests/test_release_dryrun_installer.py'
+      - 'scripts/check-package.sh'
+      - 'scripts/tests/test_check_package_verify.sh'
+      - 'scripts/tests/test_release_dryrun_sdist_install.py'
+      - 'scripts/tests/fixtures/check-package/**'
+      - 'scripts/witness_scan.sh'
+      - '.github/actions/witness-scan/**'
+      - 'distribution/install.ps1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-dryrun-t2-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DO_NOT_TRACK: "1"
+
+jobs:
+  # install.ps1 against a locally served, signed release on Windows, under
+  # Windows PowerShell 5.1 and PowerShell 7: the same five scenarios as the
+  # shell installer's T1 leg. Covers the installer-stage bugs of the
+  # PowerShell script (B050, B071 download without the GitHub API; B117,
+  # B200 digest handling) that the offline harness stubs out.
+  installer-windows:
+    name: Dry-run install.ps1 (${{ matrix.shell }}, T2)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Git for Windows ships the openssl the throwaway CA needs.
+      - name: Put Git's openssl on PATH
+        shell: pwsh
+        run: Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\Git\usr\bin'
+      - name: Canaries for the pinned-key guard
+        run: python scripts/tests/test_release_dryrun_installer.py Ps1Flavor OneLineDiff DerivePatched
+      - name: install.ps1 against a locally served, signed release
+        run: python scripts/release_dryrun_installer.py --installer ps1 --shell ${{ matrix.shell }}
+
+  # B064, B577, B014: a crate that packages but does not build from its
+  # .crate. `cargo xtask check-package` (the facade's extracted build with
+  # examples) is not wired yet: it packages the facade alone, so it fails to
+  # resolve workspace members ahead of the registry; it joins this job once
+  # it packages the closure together (REL8 ticket named in ADR-0971).
+  crates-closure:
+    name: Dry-run crates closure, build from archives (T2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust-ci
+      - name: Seeded failures for the archive-build gate
+        run: sh scripts/tests/test_check_package_verify.sh
+        env:
+          RELATE_REQUIRE_TOOLS: "1"
+      - name: Package every published crate and build it from its archive
+        run: scripts/check-package.sh --verify
+
+  # The PyPI source distribution installed the way a user without a wheel
+  # installs it: pip compiles the engine from the sdist.
+  sdist-install:
+    name: Dry-run sdist install (T2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust-ci
+      - run: python3 -m pip install --quiet maturin
+      - name: Seeded failures for the sdist install leg
+        run: python3 scripts/tests/test_release_dryrun_sdist_install.py
+        env:
+          RELATE_REQUIRE_TOOLS: "1"
+      - name: Build the sdist, install it into a clean venv, answer a query
+        env:
+          DRYRUN_SDIST_WORK: ${{ runner.temp }}/sdist-install
+        run: scripts/release_dryrun_sdist_install.sh
+      # The same step the release's artifact-witness job runs (ADR-0983),
+      # over the extension the sdist install just built; the group check
+      # fails the leg if no extension was built.
+      - uses: ./.github/actions/witness-scan
+        with:
+          dir: ${{ runner.temp }}/sdist-install/venv
+          required-groups: "lib/python*/site-packages/relate/_native*"

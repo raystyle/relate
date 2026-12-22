@@ -23,13 +23,17 @@ fn is_entity(m: &Map<String, Value>, kind: &str, legacy_len: usize) -> bool {
 }
 
 /// A wire envelope (`{columns, rows, stats, elapsed_ms, error}`), checked once.
-pub(super) struct Envelope<'a> {
+#[derive(Debug)]
+pub(super) enum Envelope<'a> {
+    Result(ResultEnvelope<'a>),
+    Error(&'a str),
+}
+
+#[derive(Debug)]
+pub(super) struct ResultEnvelope<'a> {
     pub(super) columns: Vec<&'a str>,
     pub(super) rows: &'a [Value],
-    /// The counters, decoded once; `None` exactly for an error envelope,
-    /// which carries none.
-    pub(super) stats: Option<WireStatsSnapshot>,
-    pub(super) error: Option<&'a str>,
+    pub(super) stats: WireStatsSnapshot,
 }
 
 impl<'a> Envelope<'a> {
@@ -50,33 +54,39 @@ impl<'a> Envelope<'a> {
             .get("stats")
             .and_then(Value::as_object)
             .ok_or("no `stats` object")?;
-        let error = match m.get("error") {
-            Some(Value::Null) => None,
-            Some(Value::String(s)) => Some(s.as_str()),
-            _ => return Err("`error` is neither null nor a string".into()),
-        };
-        // The stats shape is an envelope-level invariant, decoded here, once
-        // per envelope, into the typed snapshot the summing reads. A result
-        // envelope's `stats` object carries every canonical counter as an
-        // unsigned integer — the wire's `stats_to_wire_json` writes zeros —
-        // while an error envelope's is empty (the wire's `error_envelope`
-        // shape) and carries none. Anything else is a malformed recording.
-        let stats = if error.is_some() {
-            if !stats.is_empty() {
-                return Err("an error envelope carries stats".into());
+        match m.get("error") {
+            Some(Value::Null) => Ok(Envelope::Result(ResultEnvelope {
+                columns,
+                rows,
+                stats: stats_from_wire_json(stats)?,
+            })),
+            Some(Value::String(s)) => {
+                reject_error_payload(&columns, rows, stats)?;
+                Ok(Envelope::Error(s.as_str()))
             }
-            None
-        } else {
-            Some(stats_from_wire_json(stats)?)
-        };
-        Ok(Envelope {
-            columns,
-            rows,
-            stats,
-            error,
-        })
+            _ => Err("`error` is neither null nor a string".into()),
+        }
     }
+}
 
+fn reject_error_payload(
+    columns: &[&str],
+    rows: &[Value],
+    stats: &Map<String, Value>,
+) -> Result<(), String> {
+    for (field, empty) in [
+        ("stats", stats.is_empty()),
+        ("columns", columns.is_empty()),
+        ("rows", rows.is_empty()),
+    ] {
+        if !empty {
+            return Err(format!("an error envelope carries {field}"));
+        }
+    }
+    Ok(())
+}
+
+impl<'a> ResultEnvelope<'a> {
     /// A row's values in column order.
     pub(super) fn cells(&self, row: &'a Value) -> Result<Vec<Wire<'a>>, String> {
         let row = row.as_object().ok_or("not a JSON object")?;
@@ -135,10 +145,18 @@ pub(super) struct Path<'a> {
     pub(super) steps: Vec<(Rel<'a>, Node<'a>, bool)>,
 }
 
+/// The map's entries for rendering, **sorted by key** — the recording's
+/// canonical text form (ADR-0634): the wire now serializes object keys in
+/// construction order, and the recorded corpus stays stable by sorting
+/// here, at the one decode boundary every rendered map crosses (map
+/// values, entity properties, point axes).
 pub(super) fn entries(m: &Map<String, Value>) -> Vec<(&str, Wire<'_>)> {
-    m.iter()
+    let mut entries: Vec<(&str, Wire<'_>)> = m
+        .iter()
         .map(|(k, v)| (k.as_str(), Wire::decode(v)))
-        .collect()
+        .collect();
+    entries.sort_by_key(|(k, _)| *k);
+    entries
 }
 
 impl<'a> Node<'a> {
@@ -190,7 +208,7 @@ impl<'a> Path<'a> {
     /// A wire array is a path when it alternates node, relationship, node, …
     /// (odd length ≥ 3) and each relationship joins its neighbours.
     fn decode(items: &'a [Value]) -> Option<Path<'a>> {
-        if items.len() < 3 || items.len() % 2 == 0 {
+        if items.len() < 3 || items.len().is_multiple_of(2) {
             return None;
         }
         let first = Node::decode(&items[0])?;

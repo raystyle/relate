@@ -21,6 +21,14 @@ on:
       ref:
         description: Branch or tag to certify (blank = this workflow's ref)
         default: ""
+      workload:
+        description: >-
+          Run ONLY this workload through run.sh (WORKLOAD: set, counter,
+          bank, write-skew, compare; run.sh rejects anything else) and
+          skip the HTTP and write-skew steps. Blank = the default
+          certification: the set lane, the HTTP lane and the write-skew
+          probe.
+        default: ""
 
 concurrency:
   group: jepsen-${{ github.ref }}
@@ -35,6 +43,11 @@ jobs:
   jepsen:
     name: Jepsen (set + kill -9 crash durability)
     runs-on: ubuntu-latest
+    # Checkout of the certified ref plus `make docker`'s pinned
+    # sccache-release fetch through the API with the job token (the
+    # workflow-level GITHUB_TOKEN env).
+    permissions:
+      contents: read
     # Cold image build (~18 min) + first-run Clojure/Maven deps into the
     # m2 volume + the 90 s run: bounded so a wedged `docker compose run`
     # cannot hold a runner for the default 6 h.
@@ -51,13 +64,20 @@ jobs:
           # replaying validly-signed metadata could otherwise make the
           # upgrade a silent no-op behind a green check. A fixed runner
           # image satisfies this too, so it never false-fails the lane.
-          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
             echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
             exit 1
           fi
           dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           ref: ${{ github.event.inputs.ref || github.ref }}
 
       # Seconds, paid before the ~18-minute image build: a topology YAML
@@ -67,12 +87,12 @@ jobs:
         run: docker compose config --quiet
 
       # Same rate-limit relief as the docker-smoke lane (LABS-248): the
-      # product image build pulls rust:1.88-alpine, the control image
+      # product image build pulls rust:1.99-alpine, the control image
       # pulls clojure:temurin-21-bookworm, and the first harness run
       # downloads the Clojure/Maven deps.
       - name: Log in to Docker Hub
         if: env.DOCKERHUB_USERNAME != ''
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
         with:
@@ -93,7 +113,7 @@ jobs:
 
       # The docker-container driver is required for `make docker`'s build,
       # and --load lands the image in the daemon store for compose.
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
         id: buildx
 
       - name: Build the stock product image
@@ -112,6 +132,10 @@ jobs:
         working-directory: testing/jepsen
         env:
           TIME_LIMIT: ${{ github.event.inputs.time_limit || '90' }}
+          # Blank (nightly, plain dispatch) = run.sh's default, the set
+          # lane; a value runs that one workload on any ref, e.g.
+          # `gh workflow run jepsen.yml --ref <branch> -f workload=counter`.
+          WORKLOAD: ${{ github.event.inputs.workload }}
         run: |
           set -uo pipefail
           rc=0
@@ -119,6 +143,115 @@ jobs:
           if [[ "$rc" -ne 0 ]]; then
             echo "::error::Jepsen harness exit $rc (0 = all checks passed, 1 = a check failed, 2 = unknown, 254 = bad arguments); the report is in the run summary; the run log is the jepsen-run-log artifact and the store the jepsen-run artifact"
             exit "$rc"
+          fi
+
+      # The relaxed durability modes over Bolt (ADR-0470, ADR-0077): the same
+      # set + kill -9 harness against the image built above (RELATE_IMAGE is
+      # run.sh's default, the stock tag `make docker` just loaded), once per
+      # mode. Each lane is checked against its OWN contract by the harness
+      # (src/jepsen/relate.clj): everysecond may lose acks from the last ~1 s
+      # before a kill and nothing older; snapshot may lose acks since the last
+      # completed checkpoint (the 2 s interval below) and nothing older. A
+      # lane that loses an older ack, or whose container does not really run
+      # the mode, exits nonzero and is red like the full lane. A private
+      # JEPSEN_SUFFIX keeps each lane's container and volume its own. Not run
+      # when a single workload was dispatched.
+      - name: Run the harness (everysecond mode, kill -9 nemesis)
+        id: jepsen-everysecond
+        if: always() && github.event.inputs.workload == ''
+        working-directory: testing/jepsen
+        env:
+          TIME_LIMIT: ${{ github.event.inputs.time_limit || '90' }}
+          LANE: everysecond
+          CHECKPOINT_INTERVAL_SECS: "300"
+          JEPSEN_SUFFIX: everysecond
+        run: |
+          set -uo pipefail
+          rc=0
+          ./run.sh || rc=$?
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          if [[ "$rc" -ne 0 ]]; then
+            echo "::error::Jepsen everysecond lane exit $rc (0 = acked writes older than the 1 s loss window all survived, 1 = a check failed, 2 = unknown, 254 = bad arguments); the run log is the jepsen-run-log artifact"
+          fi
+
+      - name: Run the harness (snapshot mode, 2 s checkpoint interval, kill -9 nemesis)
+        id: jepsen-snapshot
+        if: always() && github.event.inputs.workload == ''
+        working-directory: testing/jepsen
+        env:
+          TIME_LIMIT: ${{ github.event.inputs.time_limit || '90' }}
+          LANE: snapshot
+          CHECKPOINT_INTERVAL_SECS: "2"
+          JEPSEN_SUFFIX: snapshot
+        run: |
+          set -uo pipefail
+          rc=0
+          ./run.sh || rc=$?
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          if [[ "$rc" -ne 0 ]]; then
+            echo "::error::Jepsen snapshot lane exit $rc (0 = acked writes older than the checkpoint interval all survived, 1 = a check failed, 2 = unknown, 254 = bad arguments); the run log is the jepsen-run-log artifact"
+          fi
+
+      # The HTTP Query API v2 surface lane (REL8-655): the same invariants
+      # over the HTTP wire (auto-commit per request; the ack boundary is
+      # the consumed 200 envelope). The step runs even when the Bolt lane
+      # failed so one lane's verdict never hides the other's; the job
+      # fails when either does (the combined annotation at the end).
+      - name: Run the harness (HTTP surface, kill -9 nemesis)
+        id: jepsen-http
+        if: always() && github.event.inputs.workload == ''
+        working-directory: testing/jepsen
+        env:
+          TIME_LIMIT: ${{ github.event.inputs.time_limit || '90' }}
+        run: |
+          set -uo pipefail
+          rc=0
+          ./run-http.sh || rc=$?
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          if [[ "$rc" -ne 0 ]]; then
+            echo "::error::Jepsen HTTP harness exit $rc (0 = all checks passed, 1 = a check failed, 2 = unknown, 254 = bad arguments); the report is in the run summary; the run log is the jepsen-http-run-log artifact and the store the jepsen-run artifact"
+          fi
+
+      # The write-skew probe: the engine's snapshot isolation must ADMIT
+      # write skew (SI models valid, [:serializable] invalid with
+      # :G2-item, at least one round really skewed). Its own run.sh
+      # invocation and step, so its verdict never hides the others'.
+      - name: Run the write-skew probe (snapshot isolation admits G2)
+        id: jepsen-write-skew
+        if: always() && github.event.inputs.workload == ''
+        working-directory: testing/jepsen
+        run: |
+          set -uo pipefail
+          rc=0
+          WORKLOAD=write-skew ./run.sh || rc=$?
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          if [[ "$rc" -ne 0 ]]; then
+            echo "::error::Jepsen write-skew probe exit $rc (0 = write skew admitted as expected, 1 = a check failed, 2 = unknown, 254 = bad arguments); the run log is the jepsen-run-log artifact and the store the jepsen-run artifact"
+          fi
+
+      - name: Fail when any lane failed
+        if: always()
+        env:
+          HTTP_RC: ${{ steps.jepsen-http.outputs.rc }}
+          WRITE_SKEW_RC: ${{ steps.jepsen-write-skew.outputs.rc }}
+          EVERYSECOND_RC: ${{ steps.jepsen-everysecond.outputs.rc }}
+          SNAPSHOT_RC: ${{ steps.jepsen-snapshot.outputs.rc }}
+        run: |
+          if [[ "${EVERYSECOND_RC:-0}" != "0" ]]; then
+            echo "::error::Jepsen everysecond lane failed (rc=$EVERYSECOND_RC)"
+            exit 1
+          fi
+          if [[ "${SNAPSHOT_RC:-0}" != "0" ]]; then
+            echo "::error::Jepsen snapshot lane failed (rc=$SNAPSHOT_RC)"
+            exit 1
+          fi
+          if [[ "${HTTP_RC:-0}" != "0" ]]; then
+            echo "::error::Jepsen HTTP lane failed (rc=$HTTP_RC)"
+            exit 1
+          fi
+          if [[ "${WRITE_SKEW_RC:-0}" != "0" ]]; then
+            echo "::error::Jepsen write-skew probe failed (rc=$WRITE_SKEW_RC)"
+            exit 1
           fi
 
       # The report: verdict, headline counts and the harness's results map,
@@ -134,10 +267,12 @@ jobs:
       # nightly's evidence is downloadable too.
       - name: Upload run log
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: jepsen-run-log
-          path: testing/jepsen/runs/[0-9]*T[0-9]*Z-*.log
+          path: |
+            testing/jepsen/runs/[0-9]*T[0-9]*Z-*.log
+            testing/jepsen/runs/http-*.log
           if-no-files-found: ignore
 
       # Forensics on failure only: the jepsen store dir (history,
@@ -145,7 +280,7 @@ jobs:
       # the only forensic output a scratch image has).
       - name: Upload jepsen store (failure forensics)
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: jepsen-run
           path: |

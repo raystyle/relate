@@ -5,6 +5,7 @@ use crate::testutil::upgrade_request;
 use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 use tungstenite::client::IntoClientRequest;
+use tungstenite::protocol::frame::coding::CloseCode;
 
 const RFC6455_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
 const RFC6455_ACCEPT: &str = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
@@ -784,4 +785,18 @@ fn bolt_over_websocket_end_to_end() {
     let mut client = BoltWsStream::new(ws);
 
     crate::testutil::return_one_exchange(&mut client);
+}
+
+#[test]
+fn write_and_read_after_shutdown_are_rejected_and_eof() {
+    let (mut ws, mut adapter) = ws_pair(WsConfig::default());
+    adapter.shutdown().unwrap();
+    let err = adapter.write(b"after-close").unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    let mut buf = [0u8; 8];
+    assert_eq!(adapter.read(&mut buf).unwrap(), 0);
+    // A second shutdown does not send a second Close frame.
+    adapter.shutdown().unwrap();
+    let close = read_until_close(&mut ws, "expected single close frame");
+    assert_eq!(close.map(|f| f.code), Some(CloseCode::Normal));
 }

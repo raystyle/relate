@@ -18,6 +18,9 @@ license.workspace = true
 # committed manifest beside the executable's source, the one manifest the
 # e2e installs and the pipeline tarballs.
 
+[lints]
+workspace = true
+
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -54,8 +54,8 @@
 //!
 //! The real set, grepped:
 //! the binding vocabulary
-//! ([`Binding`]/[`classify`]/[`binding`]/[`rel_binding`]/[`rel_list_binding`]
-//! with the var-length list spelling [`RelListBinding`]/[`bound_id`]),
+//! ([`Binding`]/[`classify`]/[`binding`]/[`rel_binding`]/[`rel_list_binding`]/[`rel_pattern_binding`]
+//! with the var-length list spelling [`RelListBinding`]/[`RelPatternBinding`]/[`bound_id`]),
 //! the stub binders ([`bind_node_stub`]/[`bind_rel_stub`]), the hop-bound
 //! pair
 //! ([`hop_bounds`]/[`hop_bounds_with`]), its containment predicate
@@ -70,7 +70,7 @@
 //! ([`bind_path_names`]/[`binds::path_name_rung`]/[`memoized_path_rung`]),
 //! the path-value reconstruction's chunk walk
 //! ([`binds::walk_rel_chunks`]), the counted node-candidate funnel
-//! ([`node_candidates`] and its [`label_index_seekable`] criterion,
+//! ([`node_candidates`] and its label seek/exactness predicate split,
 //! [`leaf_seek`] recognizers, and the [`ServedIds`] exactness
 //! compositions every served fold reads), and
 //! the one binding-schema ladder ([`WalkLadder`], parameterized on the
@@ -114,19 +114,21 @@ mod probe;
 
 pub(crate) use admit::{
     admit_hop, bound_node, pattern_match_props, pattern_node_ok, pattern_props, rel_edge_ok,
-    rel_props_ok, static_rel_type_ok, walk_exact_trail, walk_var_length, PatternMapRole, RelFilter,
-    RelHop,
+    rel_inline_where_ok, rel_predicate_row, rel_props_ok, static_rel_type_ok, walk_exact_trail,
+    walk_var_length, PatternMapRole, RelFilter, RelHop,
 };
 pub(crate) use binds::{
-    bind_node_stub, bind_path_names, bind_pattern_node, bind_reconstructed_path, bind_rel_stub,
-    bind_rel_stub_list, bind_rung_name, bind_trail, commit_trail, memoized_path_rung,
-    node_bind_name,
+    bind_node_stub, bind_path_length, bind_path_names, bind_pattern_node, bind_reconstructed_path,
+    bind_rel_stub, bind_rel_stub_list, bind_rung_name, bind_trail, commit_trail,
+    memoized_path_rung, node_bind_name, SeatPrefixes,
 };
 pub(crate) use candidates::{
-    id_fn_conversion, label_index_seekable, leaf_seek, node_candidates, node_candidates_capped,
-    scan_answers_exactly, Capped, IdConversion, Seek, ServedIds,
+    admitted, extract_id_bounds, id_fn_conversion, leaf_seek, node_candidate_stream,
+    node_candidate_stream_streaming, node_candidates, node_candidates_capped,
+    node_candidates_for_want, point_candidates_capped, Admitted, CandidateStream, Capped, IdBounds,
+    IdConversion, Seek, ServedIds,
 };
-pub(crate) use ladder::{Selection, WalkLadder};
+pub(crate) use ladder::{LadderArm, Selection, WalkLadder};
 pub(crate) use probe::resolved_endpoints_exist;
 
 /// The unbounded var-length hop cap: the default `max_hops` when a
@@ -134,6 +136,38 @@ pub(crate) use probe::resolved_endpoints_exist;
 /// (exec/expand, eval_walk/pattern, eval_walk/shortest) — a cap change
 /// must not desynchronize them.
 pub(crate) const DEFAULT_MAX_HOPS: u32 = 32;
+
+/// Maximum edge visits allowed per pattern walk (frontier BFS and DFS trail
+/// walkers `gpm::WalkMachine` / `pattern_walk::walk_var_length`) before
+/// refusing with `ErrorKind::WalkBudgetExceeded`.
+pub(crate) const WALK_BUDGET: u64 = 10_000_000;
+
+/// Per-walk edge-visit counter enforcing [`WALK_BUDGET`] across DFS trail
+/// walkers (`gpm::WalkMachine` and `pattern_walk::walk_var_length`).
+#[derive(Default)]
+pub(crate) struct TrailWalkBudget {
+    visits: u64,
+}
+
+impl TrailWalkBudget {
+    /// Reset the counter at the start of a new start-state walk.
+    pub(crate) fn reset(&mut self) {
+        self.visits = 0;
+    }
+
+    /// Charge one candidate edge visit and refuse with `WalkBudgetExceeded`
+    /// once the walk crosses [`WALK_BUDGET`].
+    pub(crate) fn charge(&mut self) -> relate_core::Result<()> {
+        self.visits += 1;
+        if self.visits > WALK_BUDGET {
+            return Err(relate_core::Error::execution(format!(
+                "WalkBudgetExceeded: trail walk exceeds {WALK_BUDGET} edge visits per run; \
+                 bound the hop window or use RETURN DISTINCT for pair-bounded reachability."
+            )));
+        }
+        Ok(())
+    }
+}
 
 /// What a pattern variable is bound to in a row: the one canonical
 /// vocabulary of the four states every binding-aware site distinguishes —
@@ -228,7 +262,7 @@ pub(crate) fn classify<'a, Id>(
     }
 }
 
-fn node_id(value: &Value) -> Option<NodeId> {
+pub(crate) fn node_id(value: &Value) -> Option<NodeId> {
     match value {
         Value::Node(node) => Some(node.id),
         _ => None,
@@ -252,6 +286,17 @@ pub(crate) fn binding<'a>(np: &'a NodePattern, row: &Row) -> NodeBinding<'a> {
 /// spelling of [`binding`]).
 pub(crate) fn rel_binding<'a>(rp: &'a RelPattern, row: &Row) -> RelBinding<'a> {
     classify(rp.variable.as_ref(), row, rel_id)
+}
+
+/// Whether `rp`'s variable is named by `row` — the gate every fast path
+/// that walks a hop without [`binds::bind_trail`]'s per-hop
+/// reconciliation must decline on. `Bound` carries the relationship,
+/// `Mismatch` the null or wrong-typed binding that matches nothing;
+/// `Unbound`/`Anonymous` are free. The anchored existence probe
+/// (`probe::probe_plan`) and the aggregate path fold
+/// (`exec::agg_fold`) read this one predicate.
+pub(crate) fn rel_variable_row_bound(rp: &RelPattern, row: &Row) -> bool {
+    matches!(rel_binding(rp, row), Binding::Bound(_) | Binding::Mismatch)
 }
 
 /// The trail a var-length binding carries: the id sequence of a list
@@ -278,6 +323,24 @@ pub(crate) fn rel_list_binding<'a>(rp: &'a RelPattern, row: &Row) -> RelListBind
     classify(rp.variable.as_ref(), row, rel_list_ids)
 }
 
+/// The row binding of a relationship pattern element, discriminated once by
+/// `rp.quantification.is_var_length()`: a fixed-length rel classifies as [`RelBinding`], a
+/// var-length rel as [`RelListBinding`].
+pub(crate) enum RelPatternBinding<'a> {
+    One(RelBinding<'a>),
+    Trail(RelListBinding<'a>),
+}
+
+/// Classifies `rp`'s variable binding in `row` under its own cardinality
+/// (single rel vs var-length trail).
+pub(crate) fn rel_pattern_binding<'a>(rp: &'a RelPattern, row: &Row) -> RelPatternBinding<'a> {
+    if rp.quantification.is_var_length() {
+        RelPatternBinding::Trail(rel_list_binding(rp, row))
+    } else {
+        RelPatternBinding::One(rel_binding(rp, row))
+    }
+}
+
 /// The effective hop bounds of a quantified rel — the one bound-pair
 /// spelling every walk engine reads, parameterized over the unbounded
 /// ceiling: the `var_length` clamp with the caller's default when the
@@ -298,10 +361,9 @@ pub(crate) fn hop_bounds_with(
     rp: &relate_ir::RelPattern,
     unbounded: impl FnOnce() -> u32,
 ) -> (u32, u32) {
-    if rp.var_length {
-        (rp.min_hops, rp.max_hops.unwrap_or_else(unbounded))
-    } else {
-        (1, 1)
+    match rp.quantification.bounds() {
+        Some((min, max)) => (min, max.unwrap_or_else(unbounded)),
+        None => (1, 1),
     }
 }
 
@@ -373,6 +435,11 @@ impl UsedRels {
     /// form's `len` answered.
     pub(crate) fn len(&self) -> usize {
         self.ids.len()
+    }
+
+    /// Whether none of the rels in this walk are present in `other`.
+    pub(crate) fn is_disjoint(&self, other: &UsedSet) -> bool {
+        !self.ids.iter().any(|r| other.contains(r))
     }
 }
 

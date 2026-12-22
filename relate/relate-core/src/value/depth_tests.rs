@@ -7,6 +7,7 @@
 //! `std::mem::forget`: their derived recursive `Drop` is only depth-safe
 //! behind the construction cap, and these fixtures are deliberately past it.
 
+use super::depth::{claim_holds_within as claim_holds, DepthWalk};
 use super::*;
 use std::sync::Arc;
 
@@ -31,7 +32,7 @@ fn depth_within_counts_container_levels() {
     // The map arm nests too.
     let mut m = BTreeMap::new();
     m.insert("a".to_string(), nested(MAX_VALUE_DEPTH));
-    let map = Value::Map(m.into());
+    let map = Value::map(m);
     assert!(!map.depth_within(MAX_VALUE_DEPTH));
     assert!(map.depth_within(MAX_VALUE_DEPTH + 1));
 }
@@ -84,11 +85,11 @@ fn path_walkers_agree_on_the_depth_boundary() {
         let prop = nested(n);
         let mut props = BTreeMap::new();
         props.insert("p".to_string(), prop);
-        let node = Node {
-            id: 1,
-            labels: Arc::new(vec!["N".to_string()]),
-            properties: PropertyMap::share(props),
-        };
+        let node = Node::new(
+            1,
+            Arc::new(vec!["N".to_string()]),
+            PropertyMap::share(props),
+        );
         Value::from_path(Path {
             nodes: vec![node],
             rels: Vec::new(),
@@ -182,4 +183,131 @@ fn shared_fan_out_depth_is_linear_in_distinct_payloads() {
     let leaf = nested(3);
     let shared = Value::List(vec![leaf.clone(), leaf.clone()].into());
     assert_eq!(shared.depth(), 4);
+}
+
+/// REL8-2745: inside a `SharedDepthScope` a large list met below the walk's
+/// root is measured once and remembered (the answer unchanged), the scope
+/// holds clones only while it lives, and a walk's root is never retained.
+#[test]
+fn a_shared_depth_scope_remembers_large_inner_lists_and_releases_them() {
+    let big = Arc::new(vec![Value::Int(1); 1000]);
+    {
+        let _scope = SharedDepthScope::enter();
+        let outer = Value::List(vec![Value::List(Arc::clone(&big)), Value::Int(0)].into());
+        assert_eq!(outer.depth(), 2);
+        assert_eq!(Arc::strong_count(&big), 3, "the scope holds one clone");
+        // Second walk over a fresh outer list: the remembered depth is used.
+        let again = Value::List(vec![Value::List(Arc::clone(&big)), Value::Int(1)].into());
+        assert_eq!(again.depth(), 2);
+        assert_eq!(Arc::strong_count(&big), 4, "no second clone is taken");
+        // A big list as the walk's own root is not retained.
+        let root = Value::List(Arc::new(vec![Value::Int(1); 1000]));
+        let Value::List(root_arc) = &root else {
+            unreachable!()
+        };
+        assert_eq!(root.depth(), 1);
+        assert_eq!(Arc::strong_count(root_arc), 1);
+    }
+    assert_eq!(Arc::strong_count(&big), 1, "the scope released its clones");
+}
+
+/// A remembered depth never hides a cap breach: a large list that is itself
+/// deep keeps its true depth when carried under a fresh outer list.
+#[test]
+fn a_remembered_depth_still_enforces_the_cap() {
+    let _scope = SharedDepthScope::enter();
+    let mut inner = vec![Value::Int(1); 300];
+    inner.push(nested(MAX_VALUE_DEPTH - 1));
+    let inner = Value::List(inner.into());
+    for _ in 0..2 {
+        let carried = Value::List(vec![inner.clone(), Value::Int(0)].into());
+        assert!(Value::checked_list(vec![carried]).is_err());
+    }
+}
+
+/// A container of scalars answers its depth without the walk (a flat list,
+/// a flat map, an entity with scalar properties is depth 1; a scalar is 0),
+/// and the answer is the walk's: wrapping the same value once more reaches
+/// the walk — the wrapper's child is a container — and must read one level
+/// deeper, whichever shape sits inside.
+#[test]
+fn a_flat_container_is_depth_one_and_agrees_with_the_walk() {
+    let mut props = BTreeMap::new();
+    props.insert("p".to_string(), Value::Int(1));
+    props.insert("q".to_string(), Value::String("s".into()));
+    let node = Node::new(
+        1,
+        Arc::new(vec!["N".to_string()]),
+        PropertyMap::share(props.clone()),
+    );
+    let flat: Vec<(&str, Value)> = vec![
+        ("empty list", Value::List(Vec::new().into())),
+        (
+            "scalar list",
+            Value::List(vec![Value::Null, Value::Int(1), Value::Bool(true)].into()),
+        ),
+        ("flat map", Value::map(props)),
+        ("empty map", Value::map(BTreeMap::new())),
+        ("node", Value::from_node(node.clone())),
+        (
+            "path of one node",
+            Value::from_path(Path {
+                nodes: vec![node],
+                rels: Vec::new(),
+            }),
+        ),
+    ];
+    assert_eq!(Value::Int(7).depth(), 0);
+    for (what, value) in flat {
+        // A path's children are its entities' property values, so every
+        // shape here holds scalars only.
+        assert_eq!(value.depth(), 1, "{what}");
+        let wrapped = Value::List(vec![value].into());
+        assert_eq!(wrapped.depth(), 2, "{what}, wrapped");
+    }
+    // One nested child anywhere in the list takes the walk: [1, [2], 3].
+    let mixed = Value::List(
+        vec![
+            Value::Int(1),
+            Value::List(vec![Value::Int(2)].into()),
+            Value::Int(3),
+        ]
+        .into(),
+    );
+    assert_eq!(mixed.depth(), 2);
+    // The checked constructors read the same answer.
+    assert!(Value::checked_list(vec![Value::Int(1)]).is_ok());
+    assert!(Value::checked_map(BTreeMap::from([("a".to_string(), Value::Int(1))])).is_ok());
+}
+
+/// REL8-3975: the debug claim check skips an element whose depth walk
+/// saturates its step budget, and still fails a completed walk deeper than
+/// the claim. A tiny budget stands in for the production 10M-step one.
+#[test]
+fn claim_holds_skips_a_saturated_walk_and_fails_a_completed_deeper_one() {
+    // Walk steps: one Enter and one Exit per container, one per scalar.
+    let acc = Value::List(
+        (0..5)
+            .map(Value::Int)
+            .chain([Value::List(Vec::new().into())])
+            .collect::<Vec<_>>()
+            .into(),
+    );
+    let budget = 9;
+    assert!(
+        matches!(acc.walk_with_budget(budget), DepthWalk::Complete(2)),
+        "acc fits"
+    );
+    let wrapped = Value::List(vec![acc.clone()].into());
+    assert!(
+        matches!(wrapped.walk_with_budget(budget), DepthWalk::Saturated),
+        "[acc] saturates"
+    );
+
+    // The reduce `[acc]` claim: child depth = acc's depth. Unmeasured: holds.
+    assert!(claim_holds(std::slice::from_ref(&acc), 2, budget));
+    assert!(claim_holds(std::slice::from_ref(&wrapped), 2, budget));
+    // A completed walk deeper than the claim still fails.
+    assert!(!claim_holds(std::slice::from_ref(&acc), 1, budget));
+    assert!(!claim_holds(&[nested(3)], 2, budget));
 }

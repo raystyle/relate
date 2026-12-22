@@ -11,7 +11,7 @@
 //! Everything here is a pure function of the *whole* body (the merged
 //! body, for `ALTER CURRENT GRAPH TYPE`: `apply_add`/`apply_alter` merge
 //! before validating), so an `ADD` that turns an existing implied label
-//! into an identifying one (CIP-266 PAGTE6) and a child declared in one
+//! into an identifying one and a child declared in one
 //! statement with its parent in another are the same graph.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -79,41 +79,43 @@ impl Inheritance {
     /// three-color DFS over the parent edges -- no recursion, so a deep
     /// chain cannot grow the stack.
     pub fn find_cycle(&self) -> Option<(String, String)> {
-        let mut state: BTreeMap<&str, u8> = BTreeMap::new(); // 0 white, 1 gray, 2 black
+        #[derive(Clone, Copy)]
+        enum VisitState {
+            Visiting,
+            Done,
+        }
+        let mut state: BTreeMap<&str, VisitState> = BTreeMap::new();
         for start in self.parents.keys() {
-            if state.get(start.as_str()).is_some_and(|&s| s != 0) {
+            if state.contains_key(start.as_str()) {
                 continue;
             }
-            // Stack of (label, next-parent-index): the DFS frames.
             let mut stack: Vec<(&str, usize)> = vec![(start.as_str(), 0)];
-            state.insert(start.as_str(), 1);
+            state.insert(start.as_str(), VisitState::Visiting);
             while let Some(&mut (label, ref mut index)) = stack.last_mut() {
                 let parents = match self.parents.get(label) {
                     Some(parents) => parents,
                     None => {
                         stack.pop();
-                        state.insert(label, 2);
+                        state.insert(label, VisitState::Done);
                         continue;
                     }
                 };
                 if *index >= parents.len() {
                     stack.pop();
-                    state.insert(label, 2);
+                    state.insert(label, VisitState::Done);
                     continue;
                 }
                 let parent = parents[*index].as_str();
                 *index += 1;
                 match state.get(parent) {
-                    None | Some(0) => {
-                        state.insert(parent, 1);
+                    None => {
+                        state.insert(parent, VisitState::Visiting);
                         stack.push((parent, 0));
                     }
-                    Some(1) => {
-                        // A gray parent closes a cycle: the edge on the
-                        // stack from the parent back to this child.
+                    Some(VisitState::Visiting) => {
                         return Some((label.to_string(), parent.to_string()));
                     }
-                    Some(_) => {}
+                    Some(VisitState::Done) => {}
                 }
             }
         }
@@ -337,7 +339,7 @@ fn inheritance_cycle_error(x: &str, y: &str) -> EngineError {
 /// One resolved default value with the node element types that declare
 /// it: one declaring type is the healthy case (an inherited default
 /// carries its declaring ancestor); more than one, or two disagreeing
-/// values, is the multiple-default conflict (CIP-262 FE8).
+/// values, is the multiple-default conflict.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EffectiveDefault {
     /// The resolved default value.
@@ -351,7 +353,7 @@ pub struct EffectiveDefault {
 /// type's own declared one, or -- for a property the type declares no
 /// default for -- the one inherited from its parents. Two *declaring*
 /// node element types in the child's ancestry (identical values
-/// included, CIP-262 FE8) or two ancestors' disagreeing values are the
+/// included) or two ancestors' disagreeing values are the
 /// multiple-default conflict: the child must declare its own default.
 pub fn effective_default_map(
     body: &GraphTypeBody,
@@ -380,7 +382,7 @@ pub fn effective_default_map(
 /// the shared fold: a property's default is the type's own declared one,
 /// or -- for a property the type declares no default for -- the one
 /// inherited from its parents. Two *declaring* node element types in the
-/// child's ancestry (identical values included, CIP-262 FE8) or two
+/// child's ancestry (identical values included) or two
 /// ancestors' disagreeing values are the multiple-default conflict: the
 /// child must declare its own default.
 fn effective_defaults_of(
@@ -417,7 +419,7 @@ fn effective_defaults_of(
             // Two inherited contributions must be the same declaring
             // element type's same value -- the same ancestor reached
             // through two parents -- or they are two declaring element
-            // types, the CIP-262 FE8 conflict (identical values
+            // types, the multiple-default conflict (identical values
             // included); the child's own declaration never reaches the
             // merge (the fold's own-wins rule handles it).
             if existing.value != parent.value || existing.declared_by != parent.declared_by {
@@ -437,7 +439,7 @@ fn inheritance_depth_exceeded() -> EngineError {
     ))
 }
 
-/// The CIP-262 FE8 conflict error: the property inherits default values
+/// The multiple-default conflict error: the property inherits default values
 /// from more than one implied node element type; the child element type
 /// must specify the default value itself.
 fn multiple_defaults(label: &str, property: &str) -> EngineError {
@@ -451,20 +453,7 @@ fn multiple_defaults(label: &str, property: &str) -> EngineError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use relate_parser::parse;
-
-    fn body_of(query: &str) -> GraphTypeBody {
-        let stmt = parse(query).expect("should parse");
-        match stmt.clauses.into_iter().next().unwrap() {
-            relate_parser::Clause::AlterCurrentGraphType(c) => match c.target {
-                relate_parser::AlterCurrentGraphTypeTarget::Body(body) => body,
-                relate_parser::AlterCurrentGraphTypeTarget::Named(name) => {
-                    panic!("expected an inline body, got named type {name}")
-                }
-            },
-            other => panic!("expected a graph-type clause, got {other:?}"),
-        }
-    }
+    use crate::graph_type::tests::body_of;
 
     #[test]
     fn inheritance_edges_follow_identifying_implied_labels() {

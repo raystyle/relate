@@ -1,0 +1,84 @@
+# cargo-deny policy — one file, three gates:
+#
+# - The scheduled RustSec advisory scan
+#   (.github/workflows/cargo-deny.yml). Only `cargo deny check advisories`
+#   runs there, on a weekly cadence against the repo-root Cargo.lock and
+#   the RustSec advisory database cargo-deny fetches at run time — the
+#   [advisories] section below, not a pull-request gate.
+# - The dependency source allowlist ([sources] below), checked on every
+#   pull request that touches a manifest, the lock or this file.
+# - The license policy for everything that ships in a Relate binary
+#   release (scripts/third-party-licenses.py; the release workflow's
+#   `licenses` job). The [licenses] allow-list is the Apache-2.0-compatible
+#   set that the shipped dependency closure uses today, and it is the ONE
+#   spelling of that vocabulary: the script derives cargo-about's copy from
+#   it at run time, so a new license is a deliberate edit here alone, never
+#   an accident and never a second list to keep in step.
+
+[advisories]
+# Every advisory the scan reports is either fixed in Cargo.lock or listed
+# below with a reason and an expiry. An entry past its expiry is a
+# re-triage prompt, not a standing accept: delete it and either upgrade
+# the dependency or write a fresh reason with a new expiry. cargo-deny
+# 0.20.x ignore entries accept only `id` and `reason` — any other key
+# fails config parsing — so the expiry rides as a `# expiry: YYYY-MM-DD`
+# comment on the entry's `id` line, as re-triage documentation for the
+# entry.
+ignore = [
+    { id = "RUSTSEC-2024-0436", reason = "paste is a compile-time proc-macro reached only through the optional vortex feature (vortex-array); upstream is unmaintained and no fixed release exists, so this entry is re-triaged at expiry or dropped when vortex moves off paste" }, # expiry: 2027-05-14
+    { id = "RUSTSEC-2026-0194", reason = "quick-xml 0.26 is reached only through pprof and inferno in testing/relate-test-support, parsing locally produced profiler output — never untrusted XML; the fix (0.41) needs an inferno release built on it" }, # expiry: 2027-05-14
+    { id = "RUSTSEC-2026-0195", reason = "same pprof and inferno tooling chain as RUSTSEC-2026-0194, reading local profile data only; no untrusted XML reaches the parser" }, # expiry: 2027-05-14
+    { id = "RUSTSEC-2025-0134", reason = "relate-bolt loads PEM key material through rustls-pemfile 2; the crate is unmaintained and its replacement (rustls-pki-types' PEM API) is a relate-bolt change beyond this scan — re-triage at expiry" }, # expiry: 2027-05-14
+    { id = "RUSTSEC-2026-0543", reason = "informational: unmaintained, no vulnerability or unsoundness; relate-core's temporal engine depends on chrono (ADR-0021) and arrow/parquet pull chrono transitively; replacing it is the migration tracked in REL8-3933, re-check at expiry" }, # expiry: 2027-03-21
+    { id = "RUSTSEC-2026-0555", reason = "informational: unmaintained, no vulnerability or unsoundness; relate-core's temporal engine depends on chrono and chrono-tz (ADR-0021) and arrow/parquet pull chrono transitively; replacing it is the migration tracked in REL8-3933, re-check at expiry" }, # expiry: 2027-03-21
+]
+
+[bans]
+# The workspace boundary rules (R1-R5, R7, R9) are deliberately NOT restated
+# here. ADR-0103 (as amended by ADR-0434) considered and rejected
+# cargo-deny bans as their enforcer — bans express per-crate allow/deny,
+# not the group-and-dependency-kind rules — and `cargo xtask
+# check-boundaries` owns them, running in CI next to fmt and clippy.
+# This section exists only for crate-level supply-chain bans, of which
+# there are none today.
+#
+# No [graph] exclude-dev here: a config-file exclusion applies to every
+# cargo-deny invocation — including the weekly advisories scan, which
+# must see the full lock (CI toolchain dev-dependencies are exactly the
+# build-pipeline supply-chain surface the scan exists to cover). The
+# licenses gate scopes the exclusion to itself with the root-level
+# --exclude-dev flag at its invocation in scripts/third-party-licenses.py.
+
+[sources]
+# Every dependency comes from crates.io. A git dependency, a path to
+# another checkout's registry or an alternative registry is a new place
+# code enters the build; it needs a deliberate entry here (and an ADR), never
+# an accident in a manifest. `cargo deny check sources` is the PR gate
+# (.github/workflows/cargo-deny.yml, job `sources`), run against every
+# tracked Cargo.lock (the workflow lists them at run time).
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
+[licenses]
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.8
+# One manifest sees only part of the closure, so an entry unused by this
+# crate is normal; the union is what the allow-list describes.
+unused-allowed-license = "allow"

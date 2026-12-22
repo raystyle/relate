@@ -334,14 +334,14 @@ execution is the floor, so the duplicated-compile objection no longer
 applies. The Test lane is now 3 matrix shards on the same runner class,
 grouped by the measured exec numbers in the matrix above: `engine`
 (`relate`, ~118 s exec, alone), `storage` (`relate-storage` ~45 s
-+ `relate-cli`/`relate-ffi`/`relate-load`), `planner`
++ `relate-cli`/`relate-ffi`/`relate-load`), `light`
 (`relate-executor` ~38 s + the ≤ 3 s light suites — joined 2026-11-02
 by the three first-party extension children
 `relate-wire`/`relate-fs-to-graph`/`relate-git-to-graph`,
 0.06 s / 0.18 s / 0.53 s exec measured on the Apple-silicon laptop, so
 they ride the lighter mixed shard under the same balancing rule — the
 same day's review round completed the partition:
-`relate-ontology` (79 tests across unit/acceptance/depth, ~0.1 s
+`relate-ontology` (94 tests across unit/acceptance/depth, ~0.1 s
 exec) and `relate-markdown` (79 tests, <0.1 s) were members with
 no shard and no lane, and the test kit `relate-test-support`
 (20 tests, ~1.5 s) had its own suite running nowhere; all three
@@ -350,6 +350,16 @@ joined, and the partition is now guarded repo-side by
 slips out of every shard fails CI instead of silently losing
 coverage). All three shards share the dev key with cold-miss-only
 `save-if`; the examples step runs on the `engine` shard only.
+
+**Update (2026-12-21).** The Test lane has four shards. The relate examples (a
+dev-profile build plus their runs, about 3.5 minutes) moved from `engine` to
+their own `examples` shard, and the crash-VFS pair of `relate-test-support`
+moved from `light` to `storage`. The lane now stamps each phase (compile, run,
+doc-tests) and prints nextest's slowest binaries and tests (`Test stage
+timing` step). The first measurement, one run per shard: compile 370-466 s,
+nextest run 145-309 s; the Round-3 premise above (compile off the critical
+path) no longer holds, because a fresh checkout's source mtimes make cargo
+rebuild every workspace crate even with the dev-v2 cache restored.
 
 ### npm-smoke lane shave (LABS-312 hygiene)
 

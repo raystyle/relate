@@ -27,16 +27,18 @@ use crate::extensions::host::RunSummary;
 impl<O: Write> Session<O> {
     /// `report_output`: the child's summary text and starters, printed by
     /// the host after the session ends — the mount's own lifecycle call.
-    pub(super) fn report_output(&mut self, arguments: &Value) -> Result<Value, ToolFailure> {
-        let Some(text) = arguments.get("text").and_then(Value::as_str) else {
-            return Err(ToolError::InvalidParams {
-                detail: "missing string \"text\"".to_string(),
-            }
-            .into());
-        };
+    pub(super) fn report_output(
+        &mut self,
+        arguments: &serde_json::Map<String, Value>,
+    ) -> Result<Value, ToolFailure> {
+        let text = relate_mcp::tools::required_string_arg(arguments, relate_wire::mcp::ARG_TEXT)?;
+        let starters = relate_mcp::tools::optional_string_array_arg(
+            arguments,
+            relate_wire::mcp::ARG_STARTERS,
+        )?;
         self.summary = Some(RunSummary {
             text: text.to_string(),
-            starters: string_array_arg(arguments.get("starters"), "starters")?,
+            starters,
         });
         Ok(json!({}))
     }
@@ -67,9 +69,7 @@ impl<O: Write> Session<O> {
                 let ToolOutcome::Query(outcome) = outcome else {
                     return Err(unexpected(name));
                 };
-                let rows = relate::query_result_to_cypher_rows(&outcome.result);
-                let rows =
-                    relate_model::wire::rows_for_result(&outcome.result.header.columns, &rows);
+                let rows = relate::query_result_wire_rows(&outcome.result);
                 Ok(json!({
                     "columns": outcome.result.header.columns,
                     "rows": rows,
@@ -120,22 +120,6 @@ fn unexpected(tool: &str) -> ToolFailure {
     ToolFailure::Fatal(McpError::UnexpectedOutcome {
         tool: tool.to_string(),
     })
-}
-
-/// An optional string-array argument: absent or null is empty, an array of
-/// strings is itself, anything else the pinned refusal naming the key.
-fn string_array_arg(value: Option<&Value>, key: &str) -> Result<Vec<String>, ToolError> {
-    let detail = || ToolError::InvalidParams {
-        detail: format!("\"{key}\" must be an array of strings"),
-    };
-    match value {
-        None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::Array(items)) => items
-            .iter()
-            .map(|item| item.as_str().map(str::to_string).ok_or_else(detail))
-            .collect(),
-        Some(_) => Err(detail()),
-    }
 }
 
 /// One statement's mutation counters, in the wire's canonical vocabulary —

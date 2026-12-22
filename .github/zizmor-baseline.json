@@ -1,0 +1,246 @@
+{
+ "version": 1,
+ "note": "Accepted zizmor findings (offline audits). Shrink with `scripts/zizmor_ratchet.py update`; never grow it to pass a check without a reason in the PR.",
+ "findings": [
+  {
+   "id": "adhoc-packages|.github/actions/npm-publish/action.yml|runs/steps/[1]",
+   "count": 1
+  },
+  {
+   "id": "artipacked|.github/workflows/background-cadences.yml|jobs/open-peak-rss/steps/[0]",
+   "count": 1
+  },
+  {
+   "id": "artipacked|.github/workflows/ci.yml|jobs/lint-features/steps/[0]",
+   "count": 1
+  },
+  {
+   "id": "artipacked|.github/workflows/ci.yml|jobs/merge-compiles/steps/[0]",
+   "count": 1
+  },
+  {
+   "id": "artipacked|.github/workflows/create-loadtest-baselines.yml|jobs/freeze/steps/[0]",
+   "count": 1
+  },
+  {
+   "id": "artipacked|.github/workflows/publish-extensions-json.yml|jobs/publish/steps/[1]",
+   "count": 1
+  },
+  {
+   "id": "artipacked|.github/workflows/publish-registries.yml|jobs/crates-io-order/steps/[1]",
+   "count": 1
+  },
+  {
+   "id": "artipacked|.github/workflows/publish-registries.yml|jobs/maven-central/steps/[1]",
+   "count": 1
+  },
+  {
+   "id": "artipacked|.github/workflows/publish-registries.yml|jobs/maven-central/steps/[2]",
+   "count": 1
+  },
+  {
+   "id": "artipacked|.github/workflows/publish-registries.yml|jobs/npm-main/steps/[1]",
+   "count": 1
+  },
+  {
+   "id": "artipacked|.github/workflows/publish-registries.yml|jobs/npm-platform-wasm/steps/[1]",
+   "count": 1
+  },
+  {
+   "id": "artipacked|.github/workflows/publish-registries.yml|jobs/registry-owner/steps/[2]",
+   "count": 1
+  },
+  {
+   "id": "artipacked|.github/workflows/publish-releases-json.yml|jobs/publish/steps/[1]",
+   "count": 1
+  },
+  {
+   "id": "artipacked|.github/workflows/release-extensions.yml|jobs/resolve/steps/[1]",
+   "count": 1
+  },
+  {
+   "id": "artipacked|.github/workflows/release-extensions.yml|jobs/tag/steps/[1]",
+   "count": 1
+  },
+  {
+   "id": "artipacked|.github/workflows/release.yml|jobs/advance/steps/[1]",
+   "count": 1
+  },
+  {
+   "id": "artipacked|.github/workflows/release.yml|jobs/create-release/steps/[0]",
+   "count": 1
+  },
+  {
+   "id": "artipacked|.github/workflows/release.yml|jobs/publish-releases-json/steps/[1]",
+   "count": 1
+  },
+  {
+   "id": "artipacked|.github/workflows/release.yml|jobs/swift-stamp/steps/[0]",
+   "count": 1
+  },
+  {
+   "id": "artipacked|.github/workflows/release.yml|jobs/tag/steps/[1]",
+   "count": 1
+  },
+  {
+   "id": "artipacked|.github/workflows/release.yml|jobs/version/steps/[1]",
+   "count": 1
+  },
+  {
+   "id": "artipacked|.github/workflows/release.yml|jobs/winget/steps/[0]",
+   "count": 1
+  },
+  {
+   "id": "artipacked|.github/workflows/scoop-bucket.yml|jobs/scoop/steps/[0]",
+   "count": 1
+  },
+  {
+   "id": "artipacked|.github/workflows/stellar-nightshift.yml|jobs/plan/steps/[1]",
+   "count": 1
+  },
+  {
+   "id": "artipacked|.github/workflows/stellar-nightshift.yml|jobs/recurrence/steps/[1]",
+   "count": 1
+  },
+  {
+   "id": "dependabot-cooldown|.github/dependabot.yml|updates/[0]/package-ecosystem",
+   "count": 1
+  },
+  {
+   "id": "dependabot-cooldown|.github/dependabot.yml|updates/[1]/package-ecosystem",
+   "count": 1
+  },
+  {
+   "id": "dependabot-cooldown|.github/dependabot.yml|updates/[2]/package-ecosystem",
+   "count": 1
+  },
+  {
+   "id": "dependabot-cooldown|.github/dependabot.yml|updates/[3]/package-ecosystem",
+   "count": 1
+  },
+  {
+   "id": "dependabot-cooldown|.github/dependabot.yml|updates/[4]/package-ecosystem",
+   "count": 1
+  },
+  {
+   "id": "dependabot-cooldown|.github/dependabot.yml|updates/[5]/package-ecosystem",
+   "count": 1
+  },
+  {
+   "id": "github-env|.github/actions/macos-notarize/action.yml|runs/steps/[0]/run",
+   "count": 1
+  },
+  {
+   "id": "github-env|.github/actions/macos-notarize/action.yml|runs/steps/[3]/run",
+   "count": 1
+  },
+  {
+   "id": "github-env|.github/actions/setup-rust-ci/action.yml|runs/steps/[1]/run",
+   "count": 1
+  },
+  {
+   "id": "self-repository|.github/workflows/opencode-review-rust.yml|jobs/rust-review",
+   "count": 1
+  },
+  {
+   "id": "self-repository|.github/workflows/opencode-review-security.yml|jobs/security-review",
+   "count": 1
+  },
+  {
+   "id": "self-repository|.github/workflows/opencode-review-stellar.yml|jobs/stellar-review",
+   "count": 1
+  },
+  {
+   "id": "self-repository|.github/workflows/release-extensions.yml|jobs/publish-extensions-json/name",
+   "count": 1
+  },
+  {
+   "id": "self-repository|.github/workflows/release.yml|jobs/licenses/name",
+   "count": 1
+  },
+  {
+   "id": "self-repository|.github/workflows/release.yml|jobs/publish-maven-central/name",
+   "count": 1
+  },
+  {
+   "id": "self-repository|.github/workflows/release.yml|jobs/publish-registries/name",
+   "count": 1
+  },
+  {
+   "id": "self-repository|.github/workflows/release.yml|jobs/release-notes/name",
+   "count": 1
+  },
+  {
+   "id": "superfluous-actions|.github/workflows/release-extensions.yml|jobs/create-release/steps/[1]",
+   "count": 1
+  },
+  {
+   "id": "superfluous-actions|.github/workflows/release.yml|jobs/create-release/steps/[9]",
+   "count": 1
+  },
+  {
+   "id": "template-injection|.github/actions/gosonic/action.yml|runs/steps/[3]",
+   "count": 1
+  },
+  {
+   "id": "template-injection|.github/actions/gosonic/action.yml|runs/steps/[6]",
+   "count": 4
+  },
+  {
+   "id": "template-injection|.github/actions/gosonic/action.yml|runs/steps/[7]",
+   "count": 1
+  },
+  {
+   "id": "template-injection|.github/workflows/android.yml|jobs/natives/steps/[4]",
+   "count": 1
+  },
+  {
+   "id": "template-injection|.github/workflows/opencode-review-reusable.yml|jobs/review/steps/[6]",
+   "count": 2
+  },
+  {
+   "id": "template-injection|.github/workflows/publish-extensions-json.yml|jobs/publish/steps/[4]",
+   "count": 1
+  },
+  {
+   "id": "template-injection|.github/workflows/release-extensions.yml|jobs/build/steps/[4]",
+   "count": 1
+  },
+  {
+   "id": "template-injection|.github/workflows/release.yml|jobs/android/steps/[4]",
+   "count": 1
+  },
+  {
+   "id": "template-injection|.github/workflows/release.yml|jobs/apt-repo/steps/[3]",
+   "count": 3
+  },
+  {
+   "id": "template-injection|.github/workflows/release.yml|jobs/dotnet-nupkg/steps/[7]",
+   "count": 1
+  },
+  {
+   "id": "template-injection|.github/workflows/release.yml|jobs/publish-releases-json/steps/[3]",
+   "count": 1
+  },
+  {
+   "id": "template-injection|.github/workflows/release.yml|jobs/rpm-repo/steps/[4]",
+   "count": 2
+  },
+  {
+   "id": "template-injection|.github/workflows/release.yml|jobs/tag/steps/[2]",
+   "count": 6
+  },
+  {
+   "id": "template-injection|.github/workflows/release.yml|jobs/version/steps/[5]",
+   "count": 1
+  },
+  {
+   "id": "template-injection|.github/workflows/release.yml|jobs/xcframework/steps/[4]",
+   "count": 1
+  },
+  {
+   "id": "unpinned-images|.github/workflows/install-smoke.yml|jobs/rpm/container",
+   "count": 1
+  }
+ ]
+}

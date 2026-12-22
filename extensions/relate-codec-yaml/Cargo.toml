@@ -1,0 +1,21 @@
+[package]
+name = "relate-codec-yaml"
+version.workspace = true
+edition.workspace = true
+publish = false
+license.workspace = true
+
+# A span kit for folder codec children that read YAML or JSON (ADR-0834,
+# ADR-0837): a document as a tree of byte ranges, scalar typing and
+# rendering, and byte-range edits that leave untouched text as it was.
+# Linked only by extension children (R7), never by a product binary.
+
+[lints]
+workspace = true
+
+[dependencies]
+# The engine leaf crate (R7) holding the YAML core-schema scalar toolkit
+# the markdown vault's frontmatter shares.
+relate-markdown = { workspace = true }
+relate-model = { workspace = true }
+saphyr-parser = { workspace = true }

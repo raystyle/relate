@@ -81,13 +81,14 @@ mod tests {
             panic!("expected virtual node, got non-node")
         };
         assert!(matches!(
-            node.properties.get("created"),
-            Some(Value::Temporal(relate_core::temporal::Temporal::Date(d))) if *d == date
+            node.properties().get("created"),
+            Some(Value::Temporal(t))
+                if matches!(&**t, relate_core::temporal::Temporal::Date(d) if *d == date)
         ));
         assert!(
-            matches!(node.properties.get("attrs"), Some(Value::Map(m)) if m.get("nested") == Some(&Value::Int(7)))
+            matches!(node.properties().get("attrs"), Some(Value::Map(m)) if m.get("nested") == Some(&Value::Int(7)))
         );
-        match node.properties.get("tags") {
+        match node.properties().get("tags") {
             Some(Value::List(items)) => {
                 assert_eq!(items[0], Value::String("a".into()));
                 assert_eq!(items[1], Value::Int(2));

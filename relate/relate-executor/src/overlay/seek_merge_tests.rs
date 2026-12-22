@@ -225,3 +225,137 @@ fn the_scratch_half_matches_the_base_half_s_equality_mode() {
     crate::exec::test_support::exec_autocommit(&g, "CREATE INDEX FOR (e:E) ON (e.t)").unwrap();
     assert_eq!(view.lookup_nodes(&label, &needle), Some(vec![first]));
 }
+
+/// ADR-0614: a keyed lookup no declared index covers serves from the
+/// base's lazy equality postings, and the scratch half answers from its
+/// identity index — one relation in both halves over a populated base,
+/// the shape a within-transaction bulk load runs (base bucket + scratch
+/// keyed arm, never a scratch scan). The decline keeps `=` in both
+/// halves: the base's committed DST-overlap twin and the statement's
+/// scratch twin are found together by one lookup.
+#[test]
+fn postings_served_lookup_merges_base_and_scratch_halves() {
+    use relate_test_support::temporal::dst_overlap_half;
+
+    let g = Graph::default();
+    // Committed side: one node per lookup's pair.
+    let base_hit = g
+        .create_node(
+            vec!["A".into()],
+            BTreeMap::from([("x".into(), Value::Int(1))]),
+        )
+        .unwrap();
+    let base_twin = g
+        .create_node(
+            vec!["E".into()],
+            BTreeMap::from([("t".into(), dst_overlap_half(false))]),
+        )
+        .unwrap();
+    let scratch = write_scratch(&g);
+    let view = ExecGraph::write(&g, &scratch);
+    let added = view
+        .create_node(
+            vec!["A".into()],
+            BTreeMap::from([("x".into(), Value::Int(1))]),
+        )
+        .unwrap();
+    let _other_value = view
+        .create_node(
+            vec!["A".into()],
+            BTreeMap::from([("x".into(), Value::Int(2))]),
+        )
+        .unwrap();
+    let scratch_twin = view
+        .create_node(
+            vec!["E".into()],
+            BTreeMap::from([("t".into(), dst_overlap_half(true))]),
+        )
+        .unwrap();
+
+    // Served (no declared index on (A, x)): the base's postings bucket
+    // and the scratch's identity index answer one lookup — the
+    // different-value node stays out of both halves.
+    let a = ["A".to_string()];
+    let x1 = BTreeMap::from([("x".to_string(), Value::Int(1))]);
+    let mut served = vec![base_hit, added];
+    served.sort_unstable();
+    assert_eq!(view.lookup_nodes(&a, &x1), Some(served));
+
+    // Declined (a zoned-datetime value): both halves scan with `=` —
+    // the committed twin and the scratch twin found together, the
+    // answer an identity seek in either half would narrow.
+    let e = ["E".to_string()];
+    let needle = BTreeMap::from([("t".to_string(), dst_overlap_half(false))]);
+    let mut twins = vec![base_twin, scratch_twin];
+    twins.sort_unstable();
+    assert_eq!(view.lookup_nodes(&e, &needle), Some(twins));
+}
+
+#[test]
+fn overlay_lookup_single_prop_upto_read_and_rel_and_node_mutating_views() {
+    let g = Graph::default();
+    let a = g
+        .create_node(
+            vec!["Node".into()],
+            BTreeMap::from([("key".into(), Value::Int(1))]),
+        )
+        .unwrap();
+    let b = g
+        .create_node(
+            vec!["Node".into()],
+            BTreeMap::from([("key".into(), Value::Int(2))]),
+        )
+        .unwrap();
+
+    // 1. Read-only view
+    let read_view = ExecGraph::read(&g);
+    assert!(!read_view.overlay_changes_node_membership());
+    assert_eq!(
+        read_view.lookup_single_prop_upto("Node", "key", &Value::Int(1), None),
+        vec![a]
+    );
+
+    // 2. Relationship-only write view
+    let scratch_rel = write_scratch(&g);
+    let rel_view = ExecGraph::write(&g, &scratch_rel);
+    rel_view
+        .create_rel(a, b, "CONNECTS".to_string(), BTreeMap::new())
+        .unwrap();
+    assert!(
+        !rel_view.overlay_changes_node_membership(),
+        "creating relationships does not change node membership"
+    );
+    assert_eq!(
+        rel_view.lookup_single_prop_upto("Node", "key", &Value::Int(1), None),
+        vec![a]
+    );
+
+    // 3. Node-mutating write view:
+    // 3a. Created node
+    let scratch_node = write_scratch(&g);
+    let mut_view = ExecGraph::write(&g, &scratch_node);
+    let c = mut_view
+        .create_node(
+            vec!["Node".into()],
+            BTreeMap::from([("key".into(), Value::Int(3))]),
+        )
+        .unwrap();
+    assert!(mut_view.overlay_changes_node_membership());
+    assert_eq!(
+        mut_view.lookup_single_prop_upto("Node", "key", &Value::Int(3), None),
+        vec![c]
+    );
+
+    // 3b. Updated property
+    mut_view.set_property_node(a, "key", Value::Int(99));
+    assert_eq!(
+        mut_view.lookup_single_prop_upto("Node", "key", &Value::Int(99), None),
+        vec![a]
+    );
+
+    // 3c. Deleted node
+    mut_view.delete_node(b, false);
+    assert!(mut_view
+        .lookup_single_prop_upto("Node", "key", &Value::Int(2), None)
+        .is_empty());
+}

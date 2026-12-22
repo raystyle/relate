@@ -14,7 +14,9 @@ use relate_test_support::temporal::dst_overlap_half;
 
 use crate::distinct_set::DistinctSet;
 use crate::group_key::{row_key, GroupKey};
-use crate::test_support::{value_map, PeakPoolDouble};
+use crate::test_support::{
+    assert_never_imports_exec_tree, refusing_ledger, roomy_ledger, value_map, PeakPoolDouble,
+};
 
 fn int(i: i64) -> Value {
     Value::Int(i)
@@ -25,37 +27,25 @@ fn nan() -> Value {
 }
 
 fn node(id: i64) -> Value {
-    Value::from_node(Node {
+    Value::from_node(Node::new(
         id,
-        labels: Arc::new(vec!["N".to_string()]),
-        properties: PropertyMap::share(BTreeMap::new()),
-    })
+        Arc::new(vec!["N".to_string()]),
+        PropertyMap::share(BTreeMap::new()),
+    ))
 }
 
 fn rel(id: i64) -> Value {
-    Value::from_relationship(Relationship {
+    Value::from_relationship(Relationship::new(
         id,
-        start: 0,
-        end: 0,
-        rel_type: "R".to_string(),
-        properties: PropertyMap::share(BTreeMap::new()),
-    })
+        0,
+        0,
+        "R".to_string(),
+        PropertyMap::share(BTreeMap::new()),
+    ))
 }
 
 fn list(items: Vec<Value>) -> Value {
     Value::List(items.into())
-}
-
-/// A ledger with room for everything: accounting on, nothing refused.
-fn roomy_ledger() -> TokenLedger {
-    let pool = Arc::new(PeakPoolDouble::new(u64::MAX / 2));
-    TokenLedger::new(u64::MAX / 2, 0, pool)
-}
-
-/// A ledger whose pool refuses any growth: the next positive delta fails.
-fn refusing_ledger() -> TokenLedger {
-    let pool = Arc::new(PeakPoolDouble::new(0));
-    TokenLedger::new(0, 0, pool)
 }
 
 fn insert(set: &mut DistinctSet, v: &Value) -> bool {
@@ -220,17 +210,17 @@ fn summed_deltas_equal_the_bytes_oracle_across_promotions() {
         .collect();
     for (step, row) in offers.iter().enumerate() {
         set.insert_row(row).unwrap();
-        assert_eq!(set.charged(), set.bytes(), "after offer {step}");
+        assert_eq!(set.retained_bytes(), set.bytes(), "after offer {step}");
         // Every NaN is its own key, so a NaN row's re-offer is *new* (and
         // may pay a delta); any other re-offer is a duplicate that adds
         // nothing.
-        let before = set.charged();
+        let before = set.retained_bytes();
         let nan_row = row
             .iter()
             .any(|v| matches!(v, Value::Float(f) if f.is_nan()));
         assert_eq!(set.insert_row(row).unwrap(), nan_row);
         if !nan_row {
-            assert_eq!(set.charged(), before);
+            assert_eq!(set.retained_bytes(), before);
         }
     }
     assert!(set.words_promoted());
@@ -244,11 +234,11 @@ fn promotion_costs_no_delta() {
     for i in 0..16 {
         insert(&mut set, &int(i));
     }
-    let inline = set.charged();
+    let inline = set.retained_bytes();
     assert_eq!(inline, crate::workspace::word_set_bytes(16));
     insert(&mut set, &int(16));
     assert_eq!(
-        set.charged() - inline,
+        set.retained_bytes() - inline,
         crate::workspace::word_insert_delta(16),
         "the 17th word pays buffer_growth(16, 17, 8) only"
     );
@@ -329,7 +319,7 @@ fn clone_charge_semantics() {
     let guard = LedgerGuard::install(&mut ledger);
     let empty = DistinctSet::default();
     assert_eq!(
-        empty.try_clone().unwrap().charged(),
+        empty.try_clone().unwrap().retained_bytes(),
         0,
         "an empty clone reserves nothing"
     );
@@ -341,7 +331,7 @@ fn clone_charge_semantics() {
     set.insert_row(&[int(1), int(2)]).unwrap();
     let copy = set.try_clone().unwrap();
     assert_eq!(
-        copy.charged(),
+        copy.retained_bytes(),
         set.bytes(),
         "a filled clone retains bytes()"
     );
@@ -353,19 +343,13 @@ fn clone_charge_semantics() {
     let _guard = LedgerGuard::install(&mut refusing);
     assert!(set.try_clone().is_err());
     let fallback = set.clone_contents();
-    assert_eq!(fallback.charged(), 0);
+    assert_eq!(fallback.retained_bytes(), 0);
     assert_eq!(fallback.len(), set.len());
 }
 
 #[test]
 fn the_module_never_imports_the_exec_tree_or_the_walker() {
-    let source = include_str!("distinct_set.rs");
-    for forbidden in ["crate::exec", "crate::pattern_walk"] {
-        assert!(
-            !source.contains(forbidden),
-            "distinct_set.rs must not reference `{forbidden}` (ADR §1)"
-        );
-    }
+    assert_never_imports_exec_tree("distinct_set.rs", include_str!("distinct_set.rs"));
 }
 
 /// A temporal or point value drawn from `i`: dates, local date-times,
@@ -376,32 +360,32 @@ fn random_temporal_or_point(rng: &mut Rng, i: i64) -> Value {
         + chrono::Duration::days(i % 9);
     let time = chrono::NaiveTime::from_hms_opt((i % 5) as u32, 0, 0).expect("a valid time");
     match rng.below(9) {
-        0 => Value::Temporal(Temporal::Date(date)),
-        1 => Value::Temporal(Temporal::LocalDateTime(date.and_time(time))),
-        2 => Value::Temporal(Temporal::LocalTime(time)),
-        3 => Value::Temporal(Temporal::Time {
+        0 => Value::temporal(Temporal::Date(date)),
+        1 => Value::temporal(Temporal::LocalDateTime(date.and_time(time))),
+        2 => Value::temporal(Temporal::LocalTime(time)),
+        3 => Value::temporal(Temporal::Time {
             time,
             offset: 3600 * (i % 2) as i32,
         }),
-        4 => Value::Temporal(Temporal::Duration {
+        4 => Value::temporal(Temporal::Duration {
             months: i % 2,
             days: i % 3,
             nanos: i128::from(i % 4) * 1_000_000_000,
         }),
         5 => dst_overlap_half(i % 2 == 1),
-        6 => Value::Point(PointValue {
+        6 => Value::point(PointValue {
             srid: 7203,
             x: (i % 6) as f64,
             y: if i % 2 == 0 { 0.0 } else { -0.0 },
             z: None,
         }),
-        7 => Value::Point(PointValue {
+        7 => Value::point(PointValue {
             srid: 9157,
             x: (i % 4) as f64 + 0.5,
             y: 1.0,
             z: Some((i % 3) as f64),
         }),
-        _ => Value::Point(PointValue {
+        _ => Value::point(PointValue {
             srid: 7203,
             x: f64::NAN,
             y: 1.0,
@@ -460,7 +444,7 @@ fn differential_against_the_reference_sets() {
                 let got = set.insert_value(&v).unwrap();
                 assert_eq!(got, expected, "k={k} int_only={int_only} step={step} {v:?}");
                 assert_eq!(set.len(), reference.len());
-                assert_eq!(set.charged(), set.bytes());
+                assert_eq!(set.retained_bytes(), set.bytes());
                 offers.push((format!("{v:?}"), got, expected));
             }
             let emitted: Vec<&str> = offers
@@ -490,7 +474,7 @@ fn differential_against_the_reference_sets() {
                     "k={k} int_only={int_only} step={step} {row:?}"
                 );
                 assert_eq!(set.len(), reference.len());
-                assert_eq!(set.charged(), set.bytes());
+                assert_eq!(set.retained_bytes(), set.bytes());
             }
         }
     }

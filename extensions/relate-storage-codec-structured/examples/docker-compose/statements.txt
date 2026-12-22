@@ -1,0 +1,11 @@
+MATCH (s:Service) OPTIONAL MATCH (s)-[:EXPOSES]->(p:Port)
+WITH s, p ORDER BY p.mapping
+RETURN s.name, s.image, collect(p.mapping) AS ports ORDER BY s.name
+
+MATCH path = (:Service {name: 'web'})-[:DEPENDS_ON*]->(s:Service)
+RETURN [n IN nodes(path) | n.name] AS chain ORDER BY length(path)
+
+MATCH (api:Service {name: 'api'})
+SET api.image = 'ghcr.io/acme/api:1.5.0'
+CREATE (api)-[:EXPOSES]->(:Port {mapping: '9090:9090'})
+CREATE (api)-[:DEPENDS_ON]->(:Service {name: 'cache', image: 'redis:7'})

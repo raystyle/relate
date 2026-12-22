@@ -10,6 +10,8 @@ use crate::dialect::Dialect;
 use crate::param_structs::{struct_to_value, ParamPath};
 use crate::value_codec::{MdbPackError, ValueCodec};
 use relate::Value;
+use relate_core::temporal::CivilZonedFields;
+use relate_test_support::values::wrapped_in_lists;
 
 /// Evaluate `expr` in the engine and return the single value.
 fn eval(expr: &str) -> Value {
@@ -76,6 +78,20 @@ fn temporal_results_are_the_neo4j_structures() {
                     Pack::Int(1704164645),
                     Pack::Int(0),
                     Pack::String("Europe/Stockholm".into()),
+                ],
+            },
+        ),
+        // A `UTC`-zoned value is a named zone over the wire exactly as an
+        // IANA region is (REL8-2615): the DateTimeZoneId `tz_id` carries
+        // the zone id, never the offset alone.
+        (
+            "datetime('2024-01-02T03:04:05[UTC]')",
+            Pack::Struct {
+                tag: DATE_TIME_ZONE_ID,
+                fields: vec![
+                    Pack::Int(1704164645),
+                    Pack::Int(0),
+                    Pack::String("UTC".into()),
                 ],
             },
         ),
@@ -158,7 +174,7 @@ fn signs_and_civil_dates_follow_the_bolt_layout() {
             ],
         }
     );
-    let civil = Value::Temporal(Temporal::CivilDate {
+    let civil = Value::temporal(Temporal::CivilDate {
         year: 999_999_999,
         month: 12,
         day: 31,
@@ -173,7 +189,7 @@ fn signs_and_civil_dates_follow_the_bolt_layout() {
             )],
         }
     );
-    let civil_dt = Value::Temporal(Temporal::CivilDateTime {
+    let civil_dt = Value::temporal(Temporal::CivilDateTime {
         year: -999_999_999,
         month: 1,
         day: 1,
@@ -192,10 +208,53 @@ fn signs_and_civil_dates_follow_the_bolt_layout() {
     );
 }
 
+/// ADR-0683's far-year zoned form packs through the same structure as an
+/// offset-only chrono datetime, from the engine's one zoned view: the
+/// wall clock's seconds-of-day are counted once, not twice, on every
+/// dialect axis (the legacy tag carries the wall clock read as UTC, the
+/// UTC tags the instant).
+#[test]
+fn a_far_year_zoned_datetime_packs_its_wall_clock_once() {
+    let time = NaiveTime::from_hms_nano_opt(3, 4, 5, 123_000_000).unwrap();
+    let value = Value::temporal(Temporal::CivilZoned(Box::new(CivilZonedFields {
+        year: -999_999_999,
+        month: 1,
+        day: 1,
+        time,
+        offset: 7200,
+        zone: None,
+    })));
+    // The wall clock's seconds read from the same engine derivation the
+    // packer's arm reads (never hand-rolled day/hour arithmetic).
+    let wall = i64::try_from(civil_epoch_seconds(-999_999_999, 1, 1, time))
+        .expect("the wall clock fits i64");
+    assert_eq!(
+        encode(&value, Dialect::plain_44()),
+        Pack::Struct {
+            tag: DATE_TIME,
+            fields: vec![Pack::Int(wall), Pack::Int(123_000_000), Pack::Int(7200)],
+        }
+    );
+    for dialect in [Dialect::utc_44(), Dialect::at_5_4()] {
+        assert_eq!(
+            encode(&value, dialect),
+            Pack::Struct {
+                tag: DATE_TIME_UTC,
+                fields: vec![
+                    Pack::Int(wall - 7200),
+                    Pack::Int(123_000_000),
+                    Pack::Int(7200)
+                ],
+            },
+            "{dialect:?}"
+        );
+    }
+}
+
 /// A component beyond i64 fails the encode instead of falling back.
 #[test]
 fn an_out_of_range_component_fails_the_encode() {
-    let huge = Value::Temporal(Temporal::Duration {
+    let huge = Value::temporal(Temporal::Duration {
         months: 0,
         days: 0,
         nanos: i128::from(i64::MAX) * 1_000_000_000 * 4,
@@ -342,10 +401,7 @@ fn structures_apply_at_any_depth_and_vectors_stay_strings() {
 /// shared nesting limit, like a 129th list.
 #[test]
 fn a_structure_counts_against_the_nesting_limit() {
-    let mut value = eval("date('1970-01-01')");
-    for _ in 0..127 {
-        value = Value::List(vec![value].into());
-    }
+    let value = wrapped_in_lists(eval("date('1970-01-01')"), 127);
     assert!(Pack::from_mdb(&value, ValueCodec::plain_44()).is_ok());
     let over = Value::List(vec![value].into());
     assert_eq!(

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::str::FromStr;
@@ -14,35 +16,14 @@ pub struct IndexDef {
 }
 
 /// The `:Label(property)` schema text of one index pair — the one
-/// spelling every render of an index target reads ([`IndexDef::
-/// index_text`]'s own text, the plan tree's `AllNodesScan` suggestion,
-/// the `LabelDisjunctionScan` warning's per-label pairs), never a
-/// per-site `format!`.
+/// spelling every render of an index target reads (the store-info
+/// table's index lines, the `LabelDisjunctionScan` warning's per-label
+/// pairs), never a per-site `format!`. The property renders bare: a
+/// caller hands in the head of the one legacy-encoding decode
+/// (`IndexKindSpec::from_legacy_property`), never the encoded
+/// `IndexDef.property` string itself.
 pub fn index_schema_text(label: &str, property: &str) -> String {
     format!(":{label}({property})")
-}
-
-impl IndexDef {
-    /// The index's `:Label(property)` schema text — the one spelling the
-    /// schema-naming reads render (the plan tree's `AllNodesScan`
-    /// suggestion, the warnings that name an existing index, the store
-    /// manifest's index lines), never a per-site `format!`. The property renders its bare name:
-    /// `IndexDef.property` is dual-encoded in the catalog (bare for
-    /// `CREATE INDEX` rows, legacy `{property}#{KIND}#{name}` for
-    /// constraint-backed index rows), and this text names the schema,
-    /// not the encoding — the head of the encoding, which is the whole
-    /// property when it is bare. The executor's `redo` module owns the
-    /// full typed decoder (`split_legacy_property_encoding`); this is
-    /// its head half, the one fact the catalog's own render reads: the
-    /// schema text never shows the legacy storage encoding.
-    pub fn index_text(&self) -> String {
-        let property = self
-            .property
-            .split('#')
-            .next()
-            .expect("a split yields a head");
-        index_schema_text(&self.label, property)
-    }
 }
 
 /// Named uniqueness / existence constraint.
@@ -87,6 +68,13 @@ impl ConstraintDef {
         constraint_kind_is_index_backed(&self.kind)
     }
 
+    /// Whether this constraint enforces key uniqueness (`unique` or `key`),
+    /// parsed through [`relate_model::ConstraintType::enforces_uniqueness`].
+    pub fn enforces_uniqueness(&self) -> bool {
+        relate_model::ConstraintType::from_str(&self.kind)
+            .is_ok_and(|kind| kind.enforces_uniqueness())
+    }
+
     /// The catalog definition a derived model constraint describes — the
     /// one model→def crossing (its inverse is [`to_model`](Self::to_model)).
     /// The caller passes the typed entity fact, so the relationship bit is
@@ -128,19 +116,6 @@ impl ConstraintDef {
         }
     }
 
-    /// Whether the two definitions name the same subject — entity side,
-    /// label, property set. The rule-identity probes
-    /// ([`conflicts_with`](Self::conflicts_with),
-    /// [`schema_equivalent`](Self::schema_equivalent)) ask it of the
-    /// name-free [`ConstraintSchema`] view; the cross-kind
-    /// [`claims_backing_subject_of`](Self::claims_backing_subject_of)
-    /// consults this definition-side form directly.
-    fn same_subject(&self, other: &ConstraintDef) -> bool {
-        self.relationship == other.relationship
-            && self.label == other.label
-            && self.properties == other.properties
-    }
-
     /// Whether `other` names the same subject and kind with different
     /// options: the same entity side, label, property set and kind, but a
     /// different property type (for the kinds that carry one). Distinct from
@@ -153,20 +128,23 @@ impl ConstraintDef {
     }
 
     /// Whether this definition and `existing` are both index-backed
-    /// rules on the same subject (entity side, label, property set) —
-    /// the *cross-kind* backing-index claim, deliberately not
+    /// rules on the same subject (entity side, label, property set,
+    /// [`ConstraintSchemaView::same_subject`]) — the *cross-kind*
+    /// backing-index claim, deliberately not
     /// [`conflicts_with`](Self::conflicts_with), which also requires the
     /// same kind and the same enforced label: any index-backed
     /// constraint, whatever its kind, claims the one backing index, so a
     /// second one — even of another kind — is still a conflict, and
     /// `IF NOT EXISTS` does not suppress it.
     pub fn claims_backing_subject_of(&self, existing: &ConstraintDef) -> bool {
-        self.is_index_backed() && existing.is_index_backed() && self.same_subject(existing)
+        self.is_index_backed()
+            && existing.is_index_backed()
+            && self.schema_view().same_subject(existing.schema_view())
     }
 
     /// The constraint's schema text — `kind node|relationship :Label(props)
     /// [:: TYPE] [=> :EnforcedLabel]` — the one spelling the store
-    /// manifest's constraint line renders (the [`IndexDef::index_text`]
+    /// manifest's constraint line renders (the [`index_schema_text`]
     /// twin). Presentation sanitization stays with the caller.
     pub fn schema_text(&self) -> String {
         let target = if self.relationship {
@@ -279,21 +257,57 @@ impl ConstraintSchema {
     /// property type — [`ConstraintDef::conflicts_with`]'s rule, asked of a
     /// declaration that carries no name.
     pub fn conflicts_with(&self, other: ConstraintSchemaView<'_>) -> bool {
-        let own = self.view();
-        own.relationship == other.relationship
-            && own.label == other.label
-            && own.properties == other.properties
-            && own.kind == other.kind
-            && own.enforced_label == other.enforced_label
-            && own.property_type != other.property_type
+        self.view().conflicts_with(other)
+    }
+}
+
+impl ConstraintSchemaView<'_> {
+    /// Whether `other` names the same subject and kind with a different
+    /// property type — the one conflict rule, read by every owner of a
+    /// schema ([`ConstraintSchema`], [`ConstraintDef`]) through its view.
+    pub fn conflicts_with(self, other: ConstraintSchemaView<'_>) -> bool {
+        self.relationship == other.relationship
+            && self.label == other.label
+            && self.properties == other.properties
+            && self.kind == other.kind
+            && self.enforced_label == other.enforced_label
+            && self.property_type != other.property_type
+    }
+}
+
+impl<'a> From<&'a ConstraintSchema> for ConstraintSchemaView<'a> {
+    fn from(schema: &'a ConstraintSchema) -> Self {
+        schema.view()
+    }
+}
+
+impl<'a> From<&'a ConstraintDef> for ConstraintSchemaView<'a> {
+    fn from(def: &'a ConstraintDef) -> Self {
+        def.schema_view()
+    }
+}
+
+impl ConstraintSchemaView<'_> {
+    /// Whether the two schemas name the same subject — entity side,
+    /// label, property set — the subject half of the six-field identity,
+    /// asked of views so neither side allocates. The one home of the
+    /// subject predicate: the catalog's cross-kind backing-index claim
+    /// and the executor's graph-type replacement gate both consult it
+    /// here, never a per-crate copy.
+    pub fn same_subject(self, other: Self) -> bool {
+        self.relationship == other.relationship
+            && self.label == other.label
+            && self.properties == other.properties
     }
 }
 
 /// How an existing constraint set receives a new declaration. One
 /// computation of the equivalence-then-conflict disposition, so the
-/// `CREATE CONSTRAINT` gate (`catalog_schema::constraint_create_gate`), the
-/// graph-type derived-constraint sync, and the durable catalog's own insert
-/// gate cannot drift.
+/// `CREATE CONSTRAINT` gate (`schema_conflict::constraint_create_gate`),
+/// the graph-type derived-constraint paths (the statement sync and the
+/// replay plan, both through
+/// [`derived_install_disposition`]), and the durable catalog's own
+/// insert gate cannot drift.
 pub enum RuleDisposition<'a> {
     /// A schema-equivalent rule already exists; the rule itself rides out so
     /// the notification note names it instead of re-probing the catalog.
@@ -304,26 +318,69 @@ pub enum RuleDisposition<'a> {
     New,
 }
 
+/// The disposition of a *derived* constraint against the rules a catalog
+/// already holds — the question a graph type's derived set (and a
+/// committed schema's install) asks: does an equivalent rule already own
+/// the schema, does a conflicting rule or a cross-kind backing-index
+/// claim refuse it, or does it install fresh. [`rule_disposition`]'s own
+/// ranking (equivalence above conflict, order-independent) plus the
+/// cross-kind backing claim [`rule_disposition`] cannot see (its kinds
+/// differ) — the claim probed only when [`rule_disposition`] reports
+/// `New`, so equivalence keeps its precedence and equivalently-held
+/// rules skip the second scan. One decision, consulted by both the
+/// statement-time sync and the replay-path plan, so the skip/refuse rule
+/// cannot exist in one path and not the other. `live` is the caller's
+/// view of the rows still held.
+pub fn derived_install_disposition<'a>(
+    live: impl IntoIterator<Item = &'a ConstraintDef>,
+    declaration: &ConstraintDef,
+) -> RuleDisposition<'a> {
+    // The cross-kind backing-index claim: a KEY and a UNIQUE on the same
+    // subject cannot coexist, whether the second arrives through the same
+    // graph type or an independent `CREATE CONSTRAINT`. The kinds differ,
+    // so `conflicts_with` misses it; `claims_backing_subject_of` is the one
+    // predicate for the rule, folded into the same single pass.
+    disposition(live, declaration.schema_view(), |rule| {
+        declaration.schema_view().conflicts_with(rule.schema_view())
+            || declaration.claims_backing_subject_of(rule)
+    })
+}
+
 /// The disposition of `declaration` against `existing`: the
 /// schema-equivalence probe first, then the conflict probe, in one place.
-/// The declaration is its name-free [`ConstraintSchema`], so an unnamed
-/// `CREATE CONSTRAINT` asks the same question without a sentinel name.
+/// The declaration is its name-free schema — a [`ConstraintSchemaView`],
+/// built borrowed from a [`ConstraintSchema`] or a [`ConstraintDef`] — so an
+/// unnamed `CREATE CONSTRAINT` asks the same question without a sentinel
+/// name and no caller allocates to ask it.
 /// `existing` is an iterator (a slice, a catalog map's values) so every
 /// caller hands over the constraints it already holds.
-pub fn rule_disposition<'a>(
-    existing: impl Clone + IntoIterator<Item = &'a ConstraintDef>,
-    declaration: &ConstraintSchema,
+pub fn rule_disposition<'a, 'd>(
+    existing: impl IntoIterator<Item = &'a ConstraintDef>,
+    declaration: impl Into<ConstraintSchemaView<'d>>,
 ) -> RuleDisposition<'a> {
-    if let Some(rule) = existing
-        .clone()
-        .into_iter()
-        .find(|rule| declaration.matches(rule.schema_view()))
-    {
-        RuleDisposition::Equivalent(rule)
-    } else if existing
-        .into_iter()
-        .any(|rule| declaration.conflicts_with(rule.schema_view()))
-    {
+    let declaration = declaration.into();
+    disposition(existing, declaration, |rule| {
+        declaration.conflicts_with(rule.schema_view())
+    })
+}
+
+/// The single pass behind both dispositions: equivalence outranks conflict
+/// and is order-independent, so an equivalent rule returns at once and a
+/// conflict (as `conflict` decides it) is only reported once the scan ends
+/// without one.
+fn disposition<'a>(
+    existing: impl IntoIterator<Item = &'a ConstraintDef>,
+    declaration: ConstraintSchemaView<'_>,
+    conflict: impl Fn(&'a ConstraintDef) -> bool,
+) -> RuleDisposition<'a> {
+    let mut conflicts = false;
+    for rule in existing {
+        if declaration == rule.schema_view() {
+            return RuleDisposition::Equivalent(rule);
+        }
+        conflicts |= conflict(rule);
+    }
+    if conflicts {
         RuleDisposition::Conflicts
     } else {
         RuleDisposition::New
@@ -441,7 +498,7 @@ impl Catalog {
         let legacy_identity = kind.is_enforced_label_kind() && def.enforced_label.is_none();
         // The one equivalence-then-conflict disposition the executor's
         // `CREATE CONSTRAINT` gate and graph-type sync read too.
-        match rule_disposition(self.constraints.values(), &def.schema()) {
+        match rule_disposition(self.constraints.values(), &def) {
             // The legacy row's identity is unknown, so the pre-field policy
             // applies: never declared equivalent.
             RuleDisposition::Equivalent(_) if legacy_identity => {}
@@ -812,5 +869,52 @@ mod tests {
             ..legacy("probe")
         })
         .unwrap();
+    }
+
+    /// The declaration is asked borrowed: an owned schema, a def and a
+    /// view all reach the one disposition with the same answer, and the
+    /// derived-install variant takes the caller's iterator directly.
+    #[test]
+    fn disposition_reads_a_declaration_borrowed_from_any_owner() {
+        let held = [def_of("UNIQUENESS")];
+        let same = ConstraintDef {
+            name: "other".into(),
+            ..def_of("UNIQUENESS")
+        };
+        let typed = |t: &str| ConstraintDef {
+            kind: "PROPERTY_TYPE".into(),
+            property_type: Some(t.into()),
+            ..def_of("")
+        };
+        let owned = same.schema();
+        assert!(matches!(
+            rule_disposition(&held, &owned),
+            RuleDisposition::Equivalent(_)
+        ));
+        assert!(matches!(
+            rule_disposition(&held, &same),
+            RuleDisposition::Equivalent(_)
+        ));
+        assert!(matches!(
+            rule_disposition(&held, same.schema_view()),
+            RuleDisposition::Equivalent(_)
+        ));
+        let typed_held = [typed("STRING")];
+        assert!(matches!(
+            rule_disposition(&typed_held, &typed("INTEGER")),
+            RuleDisposition::Conflicts
+        ));
+        assert!(matches!(
+            derived_install_disposition(held.iter(), &same),
+            RuleDisposition::Equivalent(_)
+        ));
+        assert!(matches!(
+            derived_install_disposition(held.iter().chain(&typed_held), &typed("INTEGER")),
+            RuleDisposition::Conflicts
+        ));
+        assert!(matches!(
+            derived_install_disposition(std::iter::empty(), &same),
+            RuleDisposition::New
+        ));
     }
 }

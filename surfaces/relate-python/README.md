@@ -7,8 +7,7 @@ embeds it as a native extension (`import relate`): queries run in your
 process, on a graph that is pure in-memory, a directory, or a single `.rl`
 file, made durable by a fsync'd write-ahead log and Parquet checkpoints.
 
-> An experimental Neo4j Labs project, not part of Neo4j's supported product
-> lineup. The PyPI name `relate` belongs to another project; this package is
+> The PyPI name `relate` belongs to another project; this package is
 > `relate-db`, and the import is `relate`.
 
 ## Install
@@ -90,7 +89,10 @@ Rows are `relate.Record`s — a `dict` with driver-style conveniences:
 ```python
 row = conn.execute("MATCH (p:Person) RETURN p.name AS name, p.age AS age ORDER BY name").fetchone()
 row["name"] == row.name == "Alice"
-row.data()      # {"name": "Alice", "age": 30}
+row.data()      # {"name": "Alice", "age": 30} — nodes, relationships and
+                # paths inside the row become plain dicts/lists, like the Neo4j driver
+row.to_dict()   # like data(), but nodes/relationships/paths keep ids, labels,
+                # endpoints and a "properties" dict — JSON-ready
 row.keys()      # ["name", "age"]
 ```
 
@@ -111,8 +113,9 @@ graph.nodes, graph.relationships          # de-duplicated, id-ordered
 
 Temporal results come back as stdlib types when that is lossless and as
 `relate.Temporal` (nanoseconds, IANA zone) when it is not; durations are
-always `relate.Duration`. Node and relationship `element_id` equals Cypher's
-`elementId()`, so `WHERE elementId(n) = $id` finds the entity again. For a
+always `relate.Duration`. A date or datetime with a year outside 1..=9999
+arrives as its canonical ISO string (`"+10000-01-01"`). Node and relationship
+`element_id` equals Cypher's `elementId()`, so `WHERE elementId(n) = $id` finds the entity again. For a
 quick picture, `relate.viz.to_visualization_graph(...)` builds a
 [neo4j-viz](https://pypi.org/project/neo4j-viz/) graph.
 

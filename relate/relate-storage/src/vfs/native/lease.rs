@@ -24,11 +24,17 @@ use relate_core::{Error, Result};
 use super::NativeVfs;
 use super::{native_entry_kind, regular_handle, NativeEntryKind};
 
+/// The marker read window: every marker read — this module's locked
+/// admission reader and the marker adoption's lock-free torn probe —
+/// reads at most this many bytes, so a corrupt marker can never make an
+/// open read it whole; a role plus a tail is foreign, not a match.
+pub(crate) const MARKER_READ_WINDOW: u64 = 128;
+
 /// Keep both identities alive for every cloned Native VFS and WAL handle.
 ///
-/// Writable opens also hold the exclusive `.cypherlite.writer` lease
-/// (ADR-0136), the same [`crate::WriterLease`] a later `promote` takes.
-/// Read-only opens leave `writer` empty. `Database::open` moves it onto
+/// Writable opens also hold the exclusive `.relate.writer` lease
+/// (ADR-0136, ADR-0738), the same [`crate::WriterLease`] a later `promote`
+/// takes. Read-only opens leave `writer` empty. `Database::open` moves it onto
 /// the engine handle so `demote` can drop it without closing the store.
 pub(crate) struct NativeLease {
     writer: Mutex<Option<crate::WriterLease>>,
@@ -134,6 +140,55 @@ pub(crate) enum LockMode {
     Shared,
 }
 
+/// The canonical directory a lock targets: refuse a non-directory with
+/// the one refusal both directory lockers share.
+fn ensure_directory(path: PathBuf) -> Result<PathBuf> {
+    if !fs::metadata(&path)?.is_dir() {
+        return Err(Error::storage(format!(
+            "{} is not a directory",
+            path.display()
+        )));
+    }
+    Ok(path)
+}
+
+/// The refusal for a directory whose identity marker is gone: a root
+/// that holds no store data yet is simply not a store (the typed
+/// store-not-found), while a populated root is damaged — refused with
+/// the repair the writable adopt-or-create open performs, never
+/// reported as missing.
+fn marker_missing_refusal(root: &Path, marker: &str) -> Result<Error> {
+    Ok(
+        match crate::native_ownership::root_holds_no_store_data(root)? {
+            true => crate::store_not_found(root),
+            false => Error::storage(format!(
+                "store at {} holds store data but is missing its {marker} identity marker; \
+             open it writable with create mode 'if_missing' to recreate the marker, \
+             or restore it from a backup",
+                root.display()
+            )),
+        },
+    )
+}
+
+/// A failed open of an existing entry, arbitrated by one metadata
+/// re-stat (the exclusive create's arbitration pattern, ADR-0161): an
+/// entry that vanished between the resolution and the open is the typed
+/// [`Error::StoreNotFound`] refusal — never a create — while a real I/O
+/// failure (permissions, a non-regular entry) propagates unchanged. One
+/// home for the directory lease and the bundle host.
+pub(crate) fn existing_entry_or_not_found(
+    error: Error,
+    entry: &Path,
+    reported: &Path,
+    refusal: impl FnOnce(&Path) -> Result<Error>,
+) -> Result<Error> {
+    match fs::symlink_metadata(entry) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => refusal(reported),
+        _ => Ok(error),
+    }
+}
+
 impl NativeVfs {
     /// Take the exclusive identity lock on `path`'s `marker` (the
     /// admission half: reset and offline adoption). The marker filename
@@ -151,15 +206,43 @@ impl NativeVfs {
         Self::lock_directory_mode(path, LockMode::Shared, marker)
     }
 
+    /// Shared identity lock on an existing directory's existing marker
+    /// (ADR-0890): no directory and no marker is created — a missing
+    /// root or marker is the typed store-not-found refusal, the same
+    /// metadata arbitration the bundle host uses to separate a
+    /// raced-away entry from a real I/O failure. The live opener's
+    /// `LOCK_SH` identity shape of [`Self::lock_directory_shared`],
+    /// minus the adopt-a-missing-directory half.
+    pub(crate) fn lock_directory_existing(path: &Path, marker: &str) -> Result<(PathBuf, File)> {
+        let path = match fs::canonicalize(path) {
+            Ok(path) => path,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(crate::store_not_found(path))
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let path = ensure_directory(path)?;
+        // The marker is joined onto the canonical directory, so the locked
+        // inode is exactly the one `check_identity` re-verifies against the
+        // canonical path the caller receives.
+        let marker_path = path.join(marker);
+        let file = match Self::lock_file(&marker_path, OpenAdmit::Existing, LockMode::Shared) {
+            Ok(file) => file,
+            Err(err) => {
+                return Err(existing_entry_or_not_found(
+                    err,
+                    &marker_path,
+                    &path,
+                    |dir| marker_missing_refusal(dir, marker),
+                )?)
+            }
+        };
+        Ok((path, file))
+    }
+
     fn lock_directory_mode(path: &Path, mode: LockMode, marker: &str) -> Result<(PathBuf, File)> {
         Self::create_private_dir_all(path)?;
-        let path = fs::canonicalize(path)?;
-        if !fs::metadata(&path)?.is_dir() {
-            return Err(Error::storage(format!(
-                "{} is not a directory",
-                path.display()
-            )));
-        }
+        let path = ensure_directory(fs::canonicalize(path)?)?;
         // The marker is joined onto the canonical directory, so the locked
         // inode is exactly the one `check_identity` re-verifies against the
         // canonical path the caller receives.
@@ -174,7 +257,7 @@ impl NativeVfs {
         opts.read(true);
         nofollow(&mut opts);
         let file = Self::open_checked_existing(path, &opts)?;
-        map_lock_result(FileExt::try_lock_shared(&file), path)?;
+        lock_in_place(&file, LockMode::Shared, path)?;
         Ok(file)
     }
 
@@ -227,17 +310,25 @@ impl NativeVfs {
         )
     }
 
+    /// Exclusive lock on an existing lease file, never creating it
+    /// (ADR-0738): the marker adoption's guard locks the legacy writer
+    /// lease exactly when a pre-rename writer still holds it — a missing
+    /// file needs no guard, and creating the legacy spelling is what
+    /// the adoption exists to remove. Contention is
+    /// [`Error::Locked`](relate_core::Error::Locked), the same typed
+    /// refusal a second writable open reports. The held lock is the
+    /// module's own unlock-on-drop guard — the same temporary-lease
+    /// shape `lock_existing_regular_file` returns.
+    pub(crate) fn lock_existing_writer_lease(dir: &Path, lease: &str) -> Result<PreflightLease> {
+        Ok(PreflightLease(Self::lock_file(
+            &dir.join(lease),
+            OpenAdmit::Existing,
+            LockMode::Exclusive,
+        )?))
+    }
+
     fn lock_file(path: &Path, admit: OpenAdmit, mode: LockMode) -> Result<File> {
-        let file = Self::open_regular_file(path, admit)?;
-        let locked = match mode {
-            LockMode::Exclusive => FileExt::try_lock_exclusive(&file),
-            LockMode::Shared => FileExt::try_lock_shared(&file),
-        };
-        if let Err(e) = map_lock_result(locked, path) {
-            let _ = FileExt::unlock(&file);
-            return Err(e);
-        }
-        Ok(file)
+        take_lock(Self::open_regular_file(path, admit)?, mode, path)
     }
 
     /// Write `bytes` while `file` holds `LOCK_SH` (ADR-0136).
@@ -245,30 +336,53 @@ impl NativeVfs {
     /// A Windows shared `LockFileEx` rejects `WriteFile` on every handle,
     /// including the owner. The write takes a brief exclusive lock and then
     /// restores the shared one. Unix `flock` lets the owner write under
-    /// `LOCK_SH`.
+    /// `LOCK_SH`. The write result surfaces only after the shared lock is
+    /// back: an early return would hand the lease owner's handle back still
+    /// holding the exclusive upgrade.
     pub(crate) fn write_under_shared_lock(file: &File, path: &Path, bytes: &[u8]) -> Result<()> {
-        #[cfg(windows)]
-        {
-            FileExt::unlock(file)?;
-            if let Err(e) = map_lock_result(FileExt::try_lock_exclusive(file), path) {
-                let _ = FileExt::try_lock_shared(file);
-                return Err(e);
-            }
-            let wrote = (&*file).write_all(bytes).and_then(|_| file.sync_all());
-            let _ = FileExt::unlock(file);
-            map_lock_result(FileExt::try_lock_shared(file), path)?;
-            // The exclusive upgrade unlocked the marker. A reset can rename
-            // the directory in that window; refuse the lease if the handle
-            // no longer names `path`.
-            Self::check_identity(file, path)?;
-            wrote?;
-            return Ok(());
-        }
+        // `path` names the lease only for the Windows lock transition.
         #[cfg(not(windows))]
         {
             let _ = path;
-            (&*file).write_all(bytes)?;
-            file.sync_all()?;
+            (&*file).write_all(bytes).and_then(|_| file.sync_all())?;
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            with_exclusive_upgrade(file, path, |file| {
+                // `(&*file)` — a fresh `&File` temporary, mutable for the
+                // std `impl Write for &File` — the same spelling the Unix
+                // arm's write uses; the borrowed `file` itself is not.
+                (&*file).write_all(bytes).and_then(|_| file.sync_all())
+            })
+        }
+    }
+
+    /// Replace a non-empty marker's bytes while `file` holds `LOCK_SH`
+    /// (ADR-0738): the retype writes a shorter byte string over a longer
+    /// one, so the file is truncated to the new length *inside* the same
+    /// Windows lock transition [`Self::write_under_shared_lock`] uses —
+    /// a shared-locked handle rejects `SetEndOfFile` on Windows just as
+    /// it rejects `WriteFile`, so the truncate cannot run beside the
+    /// helper, before it. The open path's role writes only ever target
+    /// empty markers, so no existing primitive rewrites a non-empty one.
+    pub(crate) fn retype_under_shared_lock(file: &File, path: &Path, bytes: &[u8]) -> Result<()> {
+        #[cfg(not(windows))]
+        {
+            let _ = path;
+            file.set_len(0)?;
+            Self::write_under_shared_lock(file, path, bytes)
+        }
+        #[cfg(windows)]
+        {
+            swap_lock(file, LockMode::Shared, LockMode::Exclusive, path)?;
+            let retype = file
+                .set_len(0)
+                .and_then(|_| (&*file).write_all(bytes))
+                .and_then(|_| file.sync_all());
+            swap_lock(file, LockMode::Exclusive, LockMode::Shared, path)?;
+            Self::check_identity(file, path)?;
+            retype?;
             Ok(())
         }
     }
@@ -278,7 +392,7 @@ impl NativeVfs {
         let mut handle = file;
         handle.seek(SeekFrom::Start(0))?;
         let mut bytes = Vec::new();
-        handle.take(128).read_to_end(&mut bytes)?;
+        handle.take(MARKER_READ_WINDOW).read_to_end(&mut bytes)?;
         Ok(bytes)
     }
 
@@ -375,16 +489,91 @@ impl NativeVfs {
     }
 }
 
-/// Map a `try_lock_*`/`unlock` outcome to a typed result: success passes
-/// through and lock contention becomes [`Error::Locked`]; every other I/O
-/// failure is returned unchanged. Shared by the Native and `.rl` bundle hosts,
-/// both of which take an OS exclusive lock on the same marker file.
-pub(crate) fn map_lock_result(result: std::io::Result<()>, path: &Path) -> Result<()> {
+/// Map a `try_lock`/`try_lock_shared` outcome to a typed result: success
+/// passes through and lock contention becomes [`Error::Locked`]; every other
+/// I/O failure is returned unchanged. fs4 1.x reports contention through the
+/// `WouldBlock` variant instead of a platform os-error code. Private to this
+/// module: the lock-taking policy is exported as the two operations the
+/// backends call — [`take_lock`] and [`probe_lock`] — never as the mapping
+/// step or the internal helpers for a backend to hand-roll.
+fn map_lock_result(result: std::result::Result<(), fs4::TryLockError>, path: &Path) -> Result<()> {
     match result {
         Ok(()) => Ok(()),
-        Err(e) if e.raw_os_error() == fs4::lock_contended_error().raw_os_error() => {
-            Err(Error::Locked(path.display().to_string()))
-        }
-        Err(e) => Err(e.into()),
+        Err(fs4::TryLockError::WouldBlock) => Err(Error::Locked(path.display().to_string())),
+        Err(fs4::TryLockError::Error(e)) => Err(e.into()),
     }
+}
+
+/// Take the `mode` try-lock on a borrowed handle, mapping contention to
+/// [`Error::Locked`] — the one home of the lock-taking policy every lock
+/// site in the crate consults.
+fn lock_in_place(file: &File, mode: LockMode, path: &Path) -> Result<()> {
+    let locked = match mode {
+        LockMode::Exclusive => FileExt::try_lock(file),
+        LockMode::Shared => FileExt::try_lock_shared(file),
+    };
+    map_lock_result(locked, path)
+}
+
+/// [`lock_in_place`] on an owned handle — shared by the Native lease opens
+/// and the `.rl` bundle host lock so the two cannot drift. A failed take
+/// acquires nothing, so the handle simply drops on the `?`.
+pub(crate) fn take_lock(file: File, mode: LockMode, path: &Path) -> Result<File> {
+    lock_in_place(&file, mode, path)?;
+    Ok(file)
+}
+
+/// Probe the `mode` lock on a borrowed handle and release immediately — the
+/// Windows bundle peek's contention probe. The release is load-bearing:
+/// the handle lives on after the probe, so a failed unlock fails the probe
+/// rather than being silently dropped.
+#[cfg(windows)]
+pub(crate) fn probe_lock(file: &File, mode: LockMode, path: &Path) -> Result<()> {
+    lock_in_place(file, mode, path)?;
+    FileExt::unlock(file)?;
+    Ok(())
+}
+
+/// The Windows exclusive upgrade (ADR-0136): swap the shared lock to
+/// exclusive, run the IO step, restore the shared lock, re-verify the
+/// handle still names `path`, then surface the step's result — the one
+/// choreography every shared-lock write form (the plain write and the
+/// truncate-and-write retype) runs. The result surfaces only after the
+/// shared lock is back: an early return would hand the lease owner's
+/// handle back still holding the exclusive upgrade.
+#[cfg(windows)]
+fn with_exclusive_upgrade(
+    file: &File,
+    path: &Path,
+    step: impl FnOnce(&File) -> std::io::Result<()>,
+) -> Result<()> {
+    swap_lock(file, LockMode::Shared, LockMode::Exclusive, path)?;
+    let result = step(file);
+    swap_lock(file, LockMode::Exclusive, LockMode::Shared, path)?;
+    // The exclusive upgrade unlocked the marker. A reset can rename the
+    // directory in that window; refuse the lease if the handle no longer
+    // names `path`.
+    NativeVfs::check_identity(file, path)?;
+    result?;
+    Ok(())
+}
+
+/// Swap the handle's lock from `from` to `to`: unlock, take `to`, and on a
+/// failed take restore `from`. A failed restore gets its own error — the
+/// take's error would hide that the old lock is gone and the handle is
+/// lockless. The Windows shared-lock write uses this for its exclusive
+/// upgrade and shared restore (ADR-0136).
+#[cfg(windows)]
+fn swap_lock(file: &File, from: LockMode, to: LockMode, path: &Path) -> Result<()> {
+    FileExt::unlock(file)?;
+    if let Err(e) = lock_in_place(file, to, path) {
+        if let Err(restore) = lock_in_place(file, from, path) {
+            return Err(Error::storage(format!(
+                "restoring the {from:?} lock on {} failed after a failed {to:?} take: {restore}",
+                path.display()
+            )));
+        }
+        return Err(e);
+    }
+    Ok(())
 }

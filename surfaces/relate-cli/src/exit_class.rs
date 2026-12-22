@@ -3,7 +3,7 @@
 //! ran — a refused value shape, a conflicting flag pair — and exits 2.
 //! A **runtime failure** is work that was invited and failed — a fetch,
 //! a clone, an open — and exits 1. Each typed error carrier
-//! ([`crate::load::LoadError`], the extensions tree's `InstallError`)
+//! ([`ClassedError`], the extensions tree's `InstallError`)
 //! projects onto this class and adds only its own message prefix and
 //! renderer, so the code mapping can never drift between flows. Ungated:
 //! `--load` resolves in every build, so the class it carries must too.
@@ -27,6 +27,46 @@ impl ExitClass {
             Self::Usage => 2,
             Self::Runtime => 1,
         }
+    }
+}
+
+/// A classed refusal: its exit class and its message — the one error
+/// carrier of the open plan (`load::resolve`): a `--load` resolution's
+/// usage error (a refused value shape, safe mode, a target that already
+/// exists, an unknown snapshot format) or runtime failure (the fetch, the
+/// clone, a codec's failed launch), the codec resolution's among them.
+#[derive(Debug)]
+pub(crate) struct ClassedError {
+    pub(crate) class: ExitClass,
+    message: String,
+}
+
+impl ClassedError {
+    /// A usage error (exit 2).
+    pub(crate) fn usage(message: impl Into<String>) -> Self {
+        Self {
+            class: ExitClass::Usage,
+            message: message.into(),
+        }
+    }
+
+    /// A runtime failure (exit 1).
+    pub(crate) fn runtime(message: impl Into<String>) -> Self {
+        Self {
+            class: ExitClass::Runtime,
+            message: message.into(),
+        }
+    }
+
+    /// The exit code the error class carries.
+    pub(crate) fn code(&self) -> i32 {
+        self.class.code()
+    }
+}
+
+impl std::fmt::Display for ClassedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
     }
 }
 

@@ -96,6 +96,12 @@ impl ValueCodec {
         Self { dialect, namespace }
     }
 
+    /// Whether the connection's ending SUCCESS carries the `statuses` list
+    /// (ADR-0941), read from the one dialect fact.
+    pub(crate) fn carries_gql_statuses(self) -> bool {
+        self.dialect.carries_gql_statuses()
+    }
+
     /// The element id of node `id` when the structures carry one: the
     /// engine helper's string against the codec's namespace — the one
     /// source `elementId()` reads (ADR-0116 §7) — or the typed failure
@@ -149,8 +155,7 @@ impl ValueCodec {
             // `enc` charges it.
             Value::Temporal(t) => {
                 child_depth_mdb(depth)?;
-                temporal_pack(t, self.dialect.utc_datetime_structures())
-                    .map_err(MdbPackError::NotRepresentable)
+                temporal_pack(t, self.dialect).map_err(MdbPackError::NotRepresentable)
             }
             Value::Point(p) => {
                 child_depth_mdb(depth)?;
@@ -182,8 +187,8 @@ impl ValueCodec {
         let next = child_depth_mdb(depth)?;
         let mut fields = vec![
             Pack::Int(n.id),
-            Pack::List(n.labels.iter().cloned().map(Pack::String).collect()),
-            self.map(n.properties.iter(), next)?,
+            Pack::List(n.labels().iter().cloned().map(Pack::String).collect()),
+            self.map(n.properties().iter(), next)?,
         ];
         if self.dialect.element_ids() {
             fields.push(Pack::String(self.node_element_id(n.id)?));
@@ -198,8 +203,8 @@ impl ValueCodec {
         let next = child_depth_mdb(depth)?;
         let mut fields = vec![
             Pack::Int(r.id),
-            Pack::String(r.rel_type.clone()),
-            self.map(r.properties.iter(), next)?,
+            Pack::String(r.rel_type().to_string()),
+            self.map(r.properties().iter(), next)?,
         ];
         if self.dialect.element_ids() {
             fields.push(Pack::String(self.rel_element_id(r.id)?));
@@ -216,8 +221,8 @@ impl ValueCodec {
             Pack::Int(r.id),
             Pack::Int(r.start),
             Pack::Int(r.end),
-            Pack::String(r.rel_type.clone()),
-            self.map(r.properties.iter(), next)?,
+            Pack::String(r.rel_type().to_string()),
+            self.map(r.properties().iter(), next)?,
         ];
         if self.dialect.element_ids() {
             fields.push(Pack::String(self.rel_element_id(r.id)?));

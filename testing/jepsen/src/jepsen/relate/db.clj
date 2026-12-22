@@ -190,7 +190,7 @@
 (defn- wipe!
   "Empties the data volume with a throwaway busybox container, so every
   run starts from an empty store — /data/* plus the dotfiles serve
-  writes beside the store directory (.auth-token, .cypherlite.writer).
+  writes beside the store directory (.auth-token, .relate.writer).
   The DB container must be down.
 
   The wipe is TRUSTED, not exit-code-trusted: `docker run -v NAME:...`
@@ -231,18 +231,18 @@
   [surface]
   (case surface
     :bolt {:takes-handlers? true
-           :client  (fn [uri user password handlers]
+           :client  (fn [uri user password handlers & _tx]
                       (c/->BoltClient nil uri user password handlers))
            :probe   c/probe!
            :wait-up c/wait-up!}
     :http {:takes-handlers? false
-           :client        (fn [uri user password handlers]
+           :client        (fn [uri user password handlers & [tx?]]
                             (when (some? handlers)
                               (throw (ex-info (str "the http surface carries its "
                                                    "own op handlers; got a Bolt "
                                                    "handler map")
                                               {:handlers (keys handlers)})))
-                            (hc/->QueryApiClient nil uri user password))
+                            (hc/->QueryApiClient nil uri user password (boolean tx?)))
            :probe         hc/probe!
            :wait-up       hc/wait-up!
            :init-register! hc/init-register!}
@@ -264,6 +264,8 @@
       (verify-mode-wiring! opts)
       (verify-container-config! opts)
       (stop! opts)
+      (when-let [{:keys [stop! n]} (:followers opts)]
+        (dotimes [k n] (stop! k)))
       (wipe! opts)
       (docker/run "start" (:db-container opts))
       ;; Gate on liveness + pinned identity before any client connects —
@@ -293,10 +295,23 @@
         ;; freshly wiped store, which is what makes the setup's
         ;; uniqueness guarantees sound.
         (workload-setup! opts)
-        (info "workload setup done")))
+        (info "workload setup done")
+        ;; The follower lane's read-only followers (ADR-1008): started
+        ;; only now, after the writer created the store, each gated on
+        ;; its own wire with the pinned identity.
+        (when-let [{:keys [start! uris n]} (:followers opts)]
+          (dotimes [k n]
+            (start! k)
+            (info "follower" k "up, identity:"
+                  (wait-up (nth uris k) (:auth-user opts) (:auth-password opts)
+                           setup-timeout-secs))))))
 
     (teardown! [_this test _node]
       (stop! opts)
+      (when-let [{:keys [stop! log n]} (:followers opts)]
+        (dotimes [k n]
+          (stop! k)
+          (spit (store/path! test (str "follower-" k ".log")) (str (log k) "\n"))))
       ;; docker logs is the only forensic channel a scratch image has;
       ;; keep it with the run's history (stderr merged — serve prints
       ;; its forensics there).

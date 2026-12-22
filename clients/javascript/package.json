@@ -1,6 +1,6 @@
 {
   "name": "@relate/relate",
-  "version": "1.0.0",
+  "version": "1.7.1",
   "description": "Relate Node.js client (C ABI via koffi)",
   "main": "index.js",
   "license": "Apache-2.0",
@@ -11,9 +11,13 @@
   },
   "files": [
     "index.js",
+    "loader.js",
+    "abi.js",
     "values.js",
     "graph.js",
+    "entity.js",
     "errors.js",
+    "metadata.js",
     "index.d.ts",
     ".agents/skills/relate/SKILL.md"
   ],
@@ -22,19 +26,19 @@
     "node": ">=18"
   },
   "dependencies": {
-    "koffi": "^2.9.0"
+    "koffi": "^3.3.8"
   },
   "optionalDependencies": {
-    "@relate/relate-darwin-arm64": "1.0.0",
-    "@relate/relate-darwin-x64": "1.0.0",
-    "@relate/relate-linux-arm64": "1.0.0",
-    "@relate/relate-linux-x64": "1.0.0",
-    "@relate/relate-win32-x64": "1.0.0"
+    "@relate/relate-darwin-arm64": "file:platforms/darwin-arm64",
+    "@relate/relate-darwin-x64": "file:platforms/darwin-x64",
+    "@relate/relate-linux-arm64": "file:platforms/linux-arm64",
+    "@relate/relate-linux-x64": "file:platforms/linux-x64",
+    "@relate/relate-win32-x64": "file:platforms/win32-x64"
   },
   "scripts": {
-    "test": "node test.js && node loadtest/test.js"
+    "test": "node test.js && node folder_codec_test.js && node loadtest/test.js"
   },
   "allowScripts": {
-    "koffi@2.16.3": true
+    "koffi@3.5.0": true
   }
 }

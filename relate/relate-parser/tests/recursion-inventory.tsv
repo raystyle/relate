@@ -1,0 +1,163 @@
+# The recursion inventory of the parser (ADR-0982). Tab separated.
+# construct NAME PRE OPEN CORE CLOSE POST CAP WHAT: a construct that nests inside itself, as the statement
+#   PRE + OPEN*N + CORE + CLOSE*N + POST. The native test proves its N/N+1 under the wasm budget; the wasm
+#   host-stack test finds its cap and proves it clean on a small host stack.
+# rule FN CONSTRUCT-or-exempt:REASON: every parser function that re-enters expression, pattern, label,
+#   type or clause parsing. A new such function without a row fails the native coverage test.
+# limit NAME VALUE: the parser's depth cap (checked against MAX_NESTING_DEPTH). reason KEY TEXT: an exemption reason a rule row names as exempt:KEY.
+limit	max_nesting_depth	500
+reason	reader-through-general-expression	a clause or item reader that reaches nesting only through the guarded general expression parser (parse_expression), so it adds no nesting level of its own
+reason	pattern-reader	a pattern reader; its nesting is the subpath and label constructs, charged where they recurse
+reason	clause-guard	the clause guard (a FOREACH, CALL or WHEN body levels are charged by BODY_WEIGHT through block_depth)
+reason	linear-query	reads one linear query; nesting enters through the body constructs
+reason	statement-guard	the statement guard, charged with its body construct
+construct	paren	RETURN 	(	1	)		188	parenthesized expression
+construct	fn_call	RETURN 	abs(	1	)		188	function call argument
+construct	fn_call_distinct	RETURN 	collect(DISTINCT 	1	)		188	DISTINCT aggregate argument
+construct	case_searched	RETURN 	CASE WHEN true THEN 	1	 END		188	searched CASE branch
+construct	case_simple	RETURN 	CASE 1 WHEN 1 THEN 	1	 END		188	simple CASE branch
+construct	map_literal	RETURN 	{a:	1	}		188	map literal value
+construct	map_projection	WITH {a: 1} AS m RETURN 	m{.a, b: 	1	}		188	map projection value
+construct	list_literal	WITH 1 AS x RETURN 	[	x	]		188	list literal element
+construct	in_list	RETURN 	1 IN [	1	]		157	right operand of IN
+construct	list_comprehension	RETURN 	[x IN [1] | 	1	]		187	list comprehension projection
+construct	list_comprehension_where	RETURN 	[x IN [1] WHERE size(	[1]	) > 0]		93	list comprehension predicate
+construct	pattern_comprehension	RETURN 	[(a)-->(b) | 	1	]		117	pattern comprehension projection
+construct	pattern_comprehension_where	RETURN 	[(a)-->(b) WHERE size(	[1]	) > 0 | 1]		72	pattern comprehension predicate
+construct	reduce	RETURN 	reduce(a = 0, x IN [1] | 	1	)		187	reduce accumulator body
+construct	quantifier	RETURN 	all(x IN [1] WHERE 	true	)		187	quantifier predicate
+construct	not_chain	RETURN 	NOT 	true			188	NOT chain
+construct	unary_minus	RETURN 	-	1			188	unary minus chain
+construct	binary_paren	RETURN 	1+(	1	)		188	binary operand
+construct	comparison_paren	RETURN 	1=(	1	)		188	comparison operand
+construct	is_null_paren	RETURN 	(	1	) IS NULL		188	IS NULL operand
+construct	string_match	RETURN 	'a' STARTS WITH (	'a'	)		157	right operand of a string predicate
+construct	exists_subquery	RETURN 	EXISTS { RETURN 	1	 }		52	EXISTS body
+construct	count_subquery	RETURN 	COUNT { RETURN 	1	 }		52	COUNT body
+construct	collect_subquery	RETURN 	COLLECT { RETURN 	1	 }		52	COLLECT body
+construct	call_subquery		CALL { 	RETURN 1 AS x	 }	 RETURN x	72	CALL body
+construct	foreach_body		FOREACH (x IN [1] | 	CREATE (:A)	)		72	FOREACH body
+construct	when_body		WHEN true THEN { 	RETURN 1 AS x	 }		72	WHEN body
+construct	braced_query		{ 	RETURN 1 AS x	 }		72	braced single query
+construct	label_not	MATCH (a:	!	A		) RETURN a	189	label ! chain
+construct	label_paren	MATCH (a:	(	A	)	) RETURN a	189	label parentheses
+construct	subpath_paren	MATCH 	(	(a)-->(b)	)	 RETURN a	189	subpath parentheses
+construct	list_type	RETURN 1 IS :: 	LIST<	INTEGER	>		187	LIST<> value type
+construct	subscript_index	RETURN [[1]]	[[0][	0	]]		94	subscript index
+construct	combine_source	MATCH (node) SEARCH node IN ( 	COMBINE ( VECTOR INDEX v FOR [1.0] LIMIT 10, 	FULLTEXT INDEX f FOR 'text' LIMIT 10	 ) USING WRRF	 ) RETURN node	186	COMBINE source
+construct	define_procedure_body		DEFINE PROCEDURE p() :: (x :: INTEGER) { 	RETURN 1 AS x	 }	 CALL p() YIELD x RETURN x	72	DEFINE PROCEDURE body
+construct	exponent	RETURN 	2^(	1	)		188	exponent operand
+construct	pattern_predicate	MATCH (a) RETURN 	((a)-->(a)) = (	true	)		188	pattern predicate operand
+construct	trim_call	RETURN 	trim(BOTH ' ' FROM 	'a'	)		188	trim call argument
+construct	normalize_call	RETURN 	normalize(	'a'	)		188	normalize call argument
+construct	namespaced_fn	RETURN 	a.b.c(	1	)		188	namespaced function argument
+construct	count_arg	MATCH (a) RETURN 	count(	1	)		188	count() argument
+rule	parse_annotation	exempt:reader-through-general-expression
+rule	parse_delete	exempt:reader-through-general-expression
+rule	parse_with	exempt:reader-through-general-expression
+rule	parse_group_by	exempt:reader-through-general-expression
+rule	parse_unwind	exempt:reader-through-general-expression
+rule	parse_for_clause	exempt:reader-through-general-expression
+rule	parse_load_csv	exempt:reader-through-general-expression
+rule	parse_call	exempt:reader-through-general-expression
+rule	parse_in_transactions	exempt:reader-through-general-expression
+rule	parse_on_error_retry	exempt:reader-through-general-expression
+rule	parse_match	exempt:reader-through-general-expression
+rule	parse_property_target_accessors	exempt:reader-through-general-expression
+rule	parse_set_item	exempt:reader-through-general-expression
+rule	parse_remove_item	exempt:reader-through-general-expression
+rule	parse_use	exempt:reader-through-general-expression
+rule	parse_let	exempt:reader-through-general-expression
+rule	parse_filter	exempt:reader-through-general-expression
+rule	parse_optional_keyword_expr	exempt:reader-through-general-expression
+rule	parse_page_stages	exempt:reader-through-general-expression
+rule	parse_return_items	exempt:reader-through-general-expression
+rule	parse_order_by	exempt:reader-through-general-expression
+rule	separator_reading_parses	exempt:reader-through-general-expression
+rule	parse_local_definition	exempt:reader-through-general-expression
+rule	parse_local_input_signature	exempt:reader-through-general-expression
+rule	parse_optional_field_type	exempt:reader-through-general-expression
+rule	parse_local_output	exempt:reader-through-general-expression
+rule	parse_comma_separated_exprs	exempt:reader-through-general-expression
+rule	parse_quantifier_or_function	exempt:reader-through-general-expression
+rule	parse_pattern_predicate	exempt:reader-through-general-expression
+rule	pattern_comprehension_follows_equals	exempt:reader-through-general-expression
+rule	parse_comprehension_where_expr	exempt:reader-through-general-expression
+rule	map_comprehension_tail	exempt:reader-through-general-expression
+rule	parse_reduce_head	exempt:reader-through-general-expression
+rule	parse_allreduce_expr	exempt:reader-through-general-expression
+rule	parse_path_constructor_rest	exempt:reader-through-general-expression
+rule	parse_postfix	exempt:reader-through-general-expression
+rule	parse_normalize_call	exempt:reader-through-general-expression
+rule	parse_plain_trim_call	exempt:reader-through-general-expression
+rule	parse_trim_from_forms	exempt:reader-through-general-expression
+rule	parse_property_exists_call	exempt:reader-through-general-expression
+rule	parse_vector_operand	exempt:reader-through-general-expression
+rule	parse_bare_pattern_subquery_statement	exempt:reader-through-general-expression
+rule	parse_is_suffix	exempt:reader-through-general-expression
+rule	parse_advanced_comparison_suffix	exempt:reader-through-general-expression
+rule	parse_label_expr_body	exempt:reader-through-general-expression
+rule	parse_label_and	exempt:reader-through-general-expression
+rule	parse_label_atom	exempt:reader-through-general-expression
+rule	parse_expression_text	exempt:reader-through-general-expression
+rule	parse_pattern	exempt:reader-through-general-expression
+rule	parse_element_property_and_where	exempt:reader-through-general-expression
+rule	parse_create_constraint	exempt:reader-through-general-expression
+rule	parse_graph_type_property_types	exempt:reader-through-general-expression
+rule	parse_graph_type_property_default	exempt:reader-through-general-expression
+rule	parse_graph_type_constraint_verb	exempt:reader-through-general-expression
+rule	parse_search_clause	exempt:reader-through-general-expression
+rule	parse_search_index_spec	exempt:reader-through-general-expression
+rule	parse_search_weighted_source	exempt:reader-through-general-expression
+rule	parse_show_where_tail	exempt:reader-through-general-expression
+rule	parse	exempt:reader-through-general-expression
+rule	parse_statement_block_inner	exempt:reader-through-general-expression
+rule	parse_single_query	exempt:reader-through-general-expression
+rule	parse_value_clause	exempt:reader-through-general-expression
+rule	parse_when_operand_element	exempt:reader-through-general-expression
+rule	parse_when_operand_predicate	exempt:reader-through-general-expression
+rule	parse_case_expr	case_searched
+rule	parse_foreach	foreach_body
+rule	parse_call_subquery_statement	call_subquery
+rule	parse_arg_list	fn_call
+rule	parse_primary	paren
+rule	parse_identifier_primary	paren
+rule	parse_list_literal	list_literal
+rule	parse_pattern_comprehension_body	pattern_comprehension
+rule	parse_map_literal	map_literal
+rule	parse_map_projection_items	map_projection
+rule	parse_exponentiation	exponent
+rule	parse_unary	unary_minus
+rule	parse_exists_subquery_body	exists_subquery
+rule	parse_count_subquery_body	count_subquery
+rule	parse_collect_subquery_body	collect_subquery
+rule	parse_label_unary	label_not
+rule	parse_label_primary	label_paren
+rule	parse_parenthesized_subpath	subpath_paren
+rule	parse_search_combine_spec	combine_source
+rule	parse_braced_single_query	braced_query
+rule	parse_when_query	when_body
+rule	parse_statement_at_current_depth	define_procedure_body
+rule	parse_expression	paren
+rule	parse_label_or	label_paren
+rule	parse_pattern_path	exempt:pattern-reader
+rule	parse_clause	exempt:clause-guard
+rule	parse_regular_query	exempt:linear-query
+rule	parse_search_spec	combine_source
+rule	parse_statement	exempt:statement-guard
+rule	parse_statement_block	braced_query
+rule	parse_value_type	list_type
+rule	parse_in_or_string_match_suffix	in_list
+rule	parse_not	not_chain
+rule	parse_node_pattern	exempt:reader-through-general-expression
+rule	parse_rel_bracket_body	exempt:reader-through-general-expression
+rule	parse_colon_chain_segment	exempt:pattern-reader
+rule	parse_legacy_colon_chain	exempt:pattern-reader
+rule	parse_label_spec	exempt:pattern-reader
+rule	parse_pattern_path_body	subpath_paren
+rule	parse_pattern_path_named	exempt:pattern-reader
+rule	parse_rel_pattern	exempt:pattern-reader
+rule	try_parse_shortest_path_function	exempt:pattern-reader
+rule	parse_when_branch_body	when_body
+rule	parse_constraint_for_target_ext	exempt:reader-through-general-expression
+rule	parse_schema_for_target	exempt:reader-through-general-expression

@@ -92,8 +92,13 @@ refusal conventions is
 
 - **Version / free** — `relate_abi_version`, `relate_free_string`
 - **Database / connection** — `relate_database_open`,
-  `relate_database_open_read_only`, `relate_database_close`,
+  `relate_database_open_read_only`, `relate_database_open_bytes`
+  (ADR-0835), `relate_database_clone_from_bytes` (ADR-0835),
+  `relate_database_close`,
   `relate_connect_namespace`, `relate_conn_set_namespace`,
+  `relate_conn_set_statement_timeout`, `relate_conn_set_access_mode`,
+  `relate_conn_access_mode`, `relate_conn_cancel_handle` (ADR-0906),
+  `relate_cancel_handle_cancel`, `relate_cancel_handle_free`,
   `relate_disconnect`, `relate_checkpoint`
 - **Statement / transaction** — `relate_query_params`,
   `relate_conn_begin`, `relate_conn_commit` (the bookmark rides its
@@ -103,7 +108,7 @@ refusal conventions is
   `relate_row_count`, `relate_column_name`,
   `relate_result_is_error`, `relate_result_error_json`,
   `relate_result_bookmark`, `relate_result_query_type`,
-  `relate_result_namespace`, `relate_result_stats`,
+  `relate_result_is_write_routed`, `relate_result_namespace`, `relate_result_stats`,
   `relate_result_notifications`, `relate_result_plan_json`,
   `relate_result_elapsed_ms` / `_parse_ms` / `_plan_ms` / `_execute_ms`
 - **Value walker** — `relate_value_at`, `relate_value_kind`

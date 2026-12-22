@@ -9,12 +9,10 @@ use std::ptr;
 use crate::abi::relate_status;
 use crate::params::*;
 use crate::result::*;
+use crate::support::{cell, component, int_of, run_query, str_of, take_error_json, text, Session};
 use crate::tabular::*;
-use crate::tabular_tests::{open_memory, run_query};
-use crate::tests::take_error_json;
 use crate::value::relate_value_kind::*;
 use crate::value::*;
-use crate::value_walker_tests::{cell, component, int_of, str_of, text};
 
 /// A Rust string as an owned C string for one call.
 fn c(s: &str) -> CString {
@@ -31,11 +29,13 @@ fn ok(status: relate_status) {
 /// back), a 2D point and a FLOAT32 vector — each nested inside a list
 /// parameter — bind through the builder and read back through the walker.
 #[test]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
 fn ffi_params_typed_values_round_trip_inside_a_list() {
     // SAFETY: test drives the FFI with handles, strings and out-params it
     // owns.
     unsafe {
-        let (db, conn) = open_memory();
+        let session = Session::open();
+        let (_, conn) = session.handles();
         let params = relate_params_new();
         let mut xs: *mut relate_params = ptr::null_mut();
         ok(relate_params_put_list(
@@ -170,8 +170,58 @@ fn ffi_params_typed_values_round_trip_inside_a_list() {
 
         relate_destroy_result(result);
         relate_params_free(params);
-        relate_disconnect(conn);
-        relate_database_close(db);
+    }
+}
+
+/// REL8-2615: the builder's zone argument takes the whole named-zone set —
+/// an IANA region or a `UTC`/`GMT`-prefixed zone — and a bound `[UTC]`
+/// datetime keeps its zone id through the walker, equals the engine's own
+/// `[UTC]` literal and never the `Z` literal it prints beside.
+#[test]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
+fn ffi_params_utc_zoned_datetime_keeps_its_zone_id() {
+    // SAFETY: test drives the FFI with handles, strings and out-params it
+    // owns.
+    unsafe {
+        let session = Session::open();
+        let (_, conn) = session.handles();
+        let params = relate_params_new();
+        let utc = c("UTC");
+        ok(relate_params_put_datetime(
+            params,
+            c("at").as_ptr(),
+            2024,
+            2,
+            29,
+            10,
+            15,
+            0,
+            0,
+            0,
+            utc.as_ptr(),
+            ptr::null_mut(),
+        ));
+        let result = run_query(
+            conn,
+            "RETURN $at AS at, $at = datetime('2024-02-29T10:15[UTC]') AS same_zone, \
+             $at = datetime('2024-02-29T10:15Z') AS same_offset",
+            params,
+        );
+        let dt = cell(result, 0, 0);
+        assert_eq!(relate_value_kind(dt), RELATE_V_DATETIME as i32);
+        assert_eq!(component(relate_value_offset_seconds, dt), 0);
+        assert_eq!(text(relate_value_zone(dt)), "UTC");
+        let mut same = 0;
+        ok(relate_value_bool(cell(result, 0, 1), &mut same));
+        assert_eq!(same, 1, "the bound value equals the [UTC] literal");
+        ok(relate_value_bool(cell(result, 0, 2), &mut same));
+        assert_eq!(
+            same, 0,
+            "the named zone never equals the Z it prints beside"
+        );
+
+        relate_destroy_result(result);
+        relate_params_free(params);
     }
 }
 
@@ -179,11 +229,13 @@ fn ffi_params_typed_values_round_trip_inside_a_list() {
 /// on the root; a string with an interior NUL crosses whole; the builder
 /// is reusable across statements.
 #[test]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
 fn ffi_params_scalars_maps_and_reuse() {
     // SAFETY: test drives the FFI with handles, strings and out-params it
     // owns.
     unsafe {
-        let (db, conn) = open_memory();
+        let session = Session::open();
+        let (_, conn) = session.handles();
         let p = relate_params_new();
         let e = ptr::null_mut();
         ok(relate_params_put_null(p, c("n").as_ptr(), e));
@@ -326,8 +378,6 @@ fn ffi_params_scalars_maps_and_reuse() {
 
         relate_params_free(p);
         relate_params_free(ptr::null_mut());
-        relate_disconnect(conn);
-        relate_database_close(db);
     }
 }
 
@@ -355,15 +405,17 @@ unsafe fn refused(reason: &str, put: impl FnOnce(*mut *mut c_char) -> relate_sta
 
 /// The empty STRING binds (LABS-1198): a NULL buffer with no bytes is the
 /// canonical C spelling of `""` — a marshalling layer may hand a
-/// a zero-length buffer over as NULL — and it round-trips as a zero-length
+/// zero-length buffer over as NULL — and it round-trips as a zero-length
 /// STRING, distinct from null and from absent. A NULL buffer that claims
 /// bytes stays the "null string value" refusal.
 #[test]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
 fn ffi_params_empty_string_binds_as_zero_length_string() {
     // SAFETY: test drives the FFI with handles, strings and out-params it
     // owns.
     unsafe {
-        let (db, conn) = open_memory();
+        let session = Session::open();
+        let (_, conn) = session.handles();
         let params = relate_params_new();
         // The koffi spelling: a zero-length buffer marshals as NULL.
         ok(relate_params_put_string(
@@ -406,36 +458,148 @@ fn ffi_params_empty_string_binds_as_zero_length_string() {
 
         relate_destroy_result(result);
         relate_params_free(params);
-        relate_disconnect(conn);
-        relate_database_close(db);
     }
 }
 
-/// Every malformed put is a defined refusal on the error channel — never
-/// UB — and leaves the builder unchanged and usable.
+/// The empty VECTOR binds, the twin of the empty STRING rule: dimension 0
+/// binds an empty VECTOR whether the buffer is NULL (the koffi spelling) or
+/// a non-NULL zero-length one, for both putters; NULL values that claim
+/// coordinates stay the "null vector coordinates" refusal.
 #[test]
-fn ffi_params_malformed_puts_are_defined_refusals() {
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
+fn ffi_params_empty_vector_binds_under_both_buffer_spellings() {
     // SAFETY: test drives the FFI with handles, strings and out-params it
     // owns.
     unsafe {
-        let (db, conn) = open_memory();
-        let p = relate_params_new();
-        let mut list: *mut relate_params = ptr::null_mut();
-        ok(relate_params_put_list(
-            p,
-            c("xs").as_ptr(),
-            &mut list,
-            ptr::null_mut(),
-        ));
-        let name = c("x");
-        let n = name.as_ptr();
-        let zone = |z: &str| c(z);
-        let stockholm = zone("Europe/Stockholm");
-        let nowhere = zone("Mars/Olympus");
-        let offset_only = zone("+01:00");
+        let session = Session::open();
+        let (_, conn) = session.handles();
+        let params = relate_params_new();
         let float32 = c("FLOAT32");
         let int8 = c("INTEGER8");
-        let bogus = c("FLOAT128");
+        let none_f: [f64; 0] = [];
+        let none_i: [i64; 0] = [];
+        ok(relate_params_put_vector_float(
+            params,
+            c("fnull").as_ptr(),
+            float32.as_ptr(),
+            ptr::null(),
+            0,
+            ptr::null_mut(),
+        ));
+        ok(relate_params_put_vector_float(
+            params,
+            c("fempty").as_ptr(),
+            float32.as_ptr(),
+            none_f.as_ptr(),
+            0,
+            ptr::null_mut(),
+        ));
+        ok(relate_params_put_vector_int(
+            params,
+            c("inull").as_ptr(),
+            int8.as_ptr(),
+            ptr::null(),
+            0,
+            ptr::null_mut(),
+        ));
+        ok(relate_params_put_vector_int(
+            params,
+            c("iempty").as_ptr(),
+            int8.as_ptr(),
+            none_i.as_ptr(),
+            0,
+            ptr::null_mut(),
+        ));
+        refused("null vector coordinates", |e| {
+            relate_params_put_vector_float(
+                params,
+                c("bad").as_ptr(),
+                float32.as_ptr(),
+                ptr::null(),
+                2,
+                e,
+            )
+        });
+
+        let result = run_query(
+            conn,
+            "RETURN $fnull AS fnull, $fempty AS fempty, $inull AS inull, $iempty AS iempty",
+            params,
+        );
+        for (col, dtype) in [
+            (0, "FLOAT32"),
+            (1, "FLOAT32"),
+            (2, "INTEGER8"),
+            (3, "INTEGER8"),
+        ] {
+            let cell = cell(result, 0, col);
+            // VECTOR kind, not NULL: the zero-dimension vector is a value.
+            assert_eq!(relate_value_kind(cell), RELATE_V_VECTOR as i32);
+            assert_eq!(text(relate_value_vector_dtype(cell)), dtype);
+            assert_eq!(relate_value_vector_dim(cell), 0);
+        }
+
+        relate_destroy_result(result);
+        relate_params_free(params);
+    }
+}
+
+/// The malformed-put tests' shared setup: an in-memory connection, a
+/// parameter builder `p` and a list child `xs` under it.
+struct Fixture {
+    _session: Session,
+    conn: *mut relate_connection,
+    p: *mut relate_params,
+    list: *mut relate_params,
+}
+
+impl Fixture {
+    /// # Safety
+    /// The fixture owns its handles; dropping it frees every handle.
+    unsafe fn new() -> Self {
+        // SAFETY: opens and drives the FFI with out-params this fn owns.
+        unsafe {
+            let session = Session::open();
+            let (_, conn) = session.handles();
+            let p = relate_params_new();
+            let mut list: *mut relate_params = ptr::null_mut();
+            ok(relate_params_put_list(
+                p,
+                c("xs").as_ptr(),
+                &mut list,
+                ptr::null_mut(),
+            ));
+            Fixture {
+                _session: session,
+                conn,
+                p,
+                list,
+            }
+        }
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        // SAFETY: the fixture uniquely owns each handle, freed once.
+        unsafe {
+            relate_params_free(self.p);
+        }
+    }
+}
+
+/// Malformed names, string payloads and builder-kind puts are defined
+/// refusals on the error channel — never UB.
+#[test]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
+fn ffi_params_malformed_names_and_strings_are_defined_refusals() {
+    // SAFETY: test drives the FFI with handles, strings and out-params it
+    // owns.
+    unsafe {
+        let f = Fixture::new();
+        let (p, list) = (f.p, f.list);
+        let name = c("x");
+        let n = name.as_ptr();
 
         refused("null params builder", |e| {
             relate_params_put_int(ptr::null_mut(), n, 1, e)
@@ -456,6 +620,23 @@ fn ffi_params_malformed_puts_are_defined_refusals() {
         refused("invalid utf-8", |e| {
             relate_params_put_string(p, c("s").as_ptr(), b"\xff".as_ptr().cast(), 1, e)
         });
+    }
+}
+
+/// Out-of-range and unresolvable temporal puts are defined refusals on
+/// the error channel — never UB.
+#[test]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
+fn ffi_params_malformed_temporal_puts_are_defined_refusals() {
+    // SAFETY: test drives the FFI with handles, strings and out-params it
+    // owns.
+    unsafe {
+        let f = Fixture::new();
+        let p = f.p;
+        let stockholm = c("Europe/Stockholm");
+        let nowhere = c("Mars/Olympus");
+        let offset_only = c("+01:00");
+
         refused("date components out of range", |e| {
             relate_params_put_date(p, c("d").as_ptr(), 2023, 2, 29, e)
         });
@@ -494,7 +675,7 @@ fn ffi_params_malformed_puts_are_defined_refusals() {
                 e,
             )
         });
-        refused("not an IANA region id", |e| {
+        refused("not a named zone id", |e| {
             relate_params_put_datetime(
                 p,
                 c("dt").as_ptr(),
@@ -507,6 +688,26 @@ fn ffi_params_malformed_puts_are_defined_refusals() {
                 0,
                 0,
                 offset_only.as_ptr(),
+                e,
+            )
+        });
+        // A `GMT`/`UTC`-prefixed spelling with a malformed tail is
+        // offset-only everywhere (`zone_region` and `canonical_zone_id`
+        // agree), so it is no zone id here.
+        let malformed_prefixed = c("GMT+x");
+        refused("not a named zone id", |e| {
+            relate_params_put_datetime(
+                p,
+                c("dt").as_ptr(),
+                2024,
+                1,
+                1,
+                0,
+                0,
+                0,
+                0,
+                0,
+                malformed_prefixed.as_ptr(),
                 e,
             )
         });
@@ -527,6 +728,23 @@ fn ffi_params_malformed_puts_are_defined_refusals() {
                 e,
             )
         });
+    }
+}
+
+/// Invalid point systems, vector dtypes, coordinates and child out
+/// pointers are defined refusals on the error channel — never UB.
+#[test]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
+fn ffi_params_malformed_point_and_vector_puts_are_defined_refusals() {
+    // SAFETY: test drives the FFI with handles, strings and out-params it
+    // owns.
+    unsafe {
+        let f = Fixture::new();
+        let p = f.p;
+        let float32 = c("FLOAT32");
+        let int8 = c("INTEGER8");
+        let bogus = c("FLOAT128");
+
         refused("is not a point() coordinate system", |e| {
             relate_params_put_point(p, c("pt").as_ptr(), 7203, 1.0, 2.0, &3.0, e)
         });
@@ -570,6 +788,22 @@ fn ffi_params_malformed_puts_are_defined_refusals() {
         refused("null child out pointer", |e| {
             relate_params_put_map(p, c("m").as_ptr(), ptr::null_mut(), e)
         });
+    }
+}
+
+/// Nesting stops at the depth cap, a NULL `error_json` opts out of the
+/// detail, and every refusal leaves the builder unchanged and usable.
+#[test]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
+fn ffi_params_refusals_leave_the_builder_unchanged_and_usable() {
+    // SAFETY: test drives the FFI with handles, strings and out-params it
+    // owns.
+    unsafe {
+        let f = Fixture::new();
+        let (p, list, conn) = (f.p, f.list, f.conn);
+        let name = c("x");
+        let n = name.as_ptr();
+        ok(relate_params_put_int(p, n, 1, ptr::null_mut()));
 
         // Nesting stops at the engine's value-depth cap (ADR-0462).
         let mut at = list;
@@ -610,21 +844,10 @@ fn ffi_params_malformed_puts_are_defined_refusals() {
         // scalars-maps-and-reuse test.)
         let q = c("RETURN 1");
         let mut result: *mut relate_query_result = ptr::null_mut();
-        let mut error_json: *mut c_char = ptr::null_mut();
-        assert!(matches!(
-            relate_query_params(conn, q.as_ptr(), list, &mut result, &mut error_json),
-            relate_status::RELATE_ERROR
-        ));
+        refused("params must be a map builder", |e| {
+            relate_query_params(conn, q.as_ptr(), list, &mut result, e)
+        });
         assert!(result.is_null());
-        let shape = take_error_json(error_json);
-        assert!(shape["message"]
-            .as_str()
-            .unwrap()
-            .contains("params must be a map builder"));
-
-        relate_params_free(p);
-        relate_disconnect(conn);
-        relate_database_close(db);
     }
 }
 
@@ -635,6 +858,7 @@ fn ffi_params_malformed_puts_are_defined_refusals() {
 /// caps are independent bounds, and the total budget in the last section
 /// shows why.
 #[test]
+#[expect(clippy::multiple_unsafe_ops_per_block, reason = "one pointer contract")]
 fn ffi_params_builder_caps_accept_the_limit_and_refuse_one_past() {
     // SAFETY: test drives the FFI with handles, strings and out-params it
     // owns.

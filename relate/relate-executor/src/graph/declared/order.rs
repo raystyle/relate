@@ -9,10 +9,10 @@ use relate_core::{NodeId, Temporal, Value};
 use relate_ir::BinaryOp;
 use relate_model::canonical_key::f64_exact_i64;
 
-use crate::eval;
 use crate::group_key::GroupKey;
 
 use super::DrainState;
+use crate::graph::unposted::UnpostedMark;
 
 /// Node ids posted under one key. A unique value stays a single id; a
 /// second distinct id promotes the arm to a set.
@@ -58,7 +58,6 @@ impl Postings {
         false
     }
 
-    #[cfg(test)]
     pub(super) fn contains(&self, id: NodeId) -> bool {
         match self {
             Postings::One(existing) => *existing == id,
@@ -73,29 +72,61 @@ impl Postings {
         }
     }
 
+    /// The bucket's ids copied out in ascending id order — the one way a
+    /// walker takes the postings without the pair's guard: the copy is
+    /// made under the guard and the walk runs outside it, so no
+    /// `Postings` clone and no guard across node reads. The order is the
+    /// walk's contract (ascending ids within a key), not an artifact of
+    /// the set's hash layout.
+    pub(super) fn copy_ids(&self) -> Vec<NodeId> {
+        match self {
+            Postings::One(id) => vec![*id],
+            Postings::Many(set) => {
+                let mut ids: Vec<NodeId> = set.iter().copied().collect();
+                ids.sort_unstable();
+                ids
+            }
+        }
+    }
+
+    /// The lowest id of the bucket, `None` for an empty one — the member an
+    /// id-ordered scan meets first, found without copying the rest. The facet
+    /// read offers it so that a key shared by an `Int` and an integral `Float`
+    /// (one order key) shows the value the scan shows.
+    pub(super) fn lowest(&self) -> Option<NodeId> {
+        match self {
+            Postings::One(id) => Some(*id),
+            Postings::Many(set) => set.iter().min().copied(),
+        }
+    }
+
     /// The one posting walk: each id in turn until `visit` breaks. A
     /// consumer that needs only some of the postings stops pulling and the
-    /// rest are never read.
-    fn each(&self, mut visit: impl FnMut(NodeId) -> ControlFlow<()>) {
+    /// rest are never read. A walker that must carry an answer out without
+    /// holding the pair's guard copies the ids ([`Self::copy_ids`]) and
+    /// walks the copy itself.
+    pub(super) fn each<B>(
+        &self,
+        mut visit: impl FnMut(NodeId) -> ControlFlow<B>,
+    ) -> ControlFlow<B> {
         match self {
-            Postings::One(id) => {
-                let _ = visit(*id);
-            }
+            Postings::One(id) => visit(*id),
             Postings::Many(set) => {
                 for id in set {
-                    if visit(*id).is_break() {
-                        break;
-                    }
+                    visit(*id)?;
                 }
+                ControlFlow::Continue(())
             }
         }
     }
 
     fn extend_into(&self, out: &mut HashSet<NodeId>) {
-        self.each(|id| {
-            out.insert(id);
-            ControlFlow::Continue(())
-        });
+        match self {
+            Postings::One(id) => {
+                out.insert(*id);
+            }
+            Postings::Many(set) => out.extend(set.iter().copied()),
+        }
     }
 }
 
@@ -131,8 +162,20 @@ impl<T: PartialEq + Clone> RevKeys<T> {
     }
 }
 
+/// Which end of an ordered index a read walks toward — the one
+/// vocabulary for the extremum direction, from the aggregate's
+/// `min`/`max` ask to the step's end choice; the bool it used to be is
+/// gone, not derived.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Extremum {
+    Min,
+    Max,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct RangeIndex {
+    /// Lookups this index served (ADR-0957).
+    reads: super::super::index_reads::IndexReads,
     pub(super) order: BTreeMap<OrderKey, Postings>,
     /// Order keys this node was posted under, so a drain removes it without
     /// scanning every key in the index.
@@ -146,13 +189,85 @@ pub(crate) struct RangeIndex {
     /// seek must scan while this is non-empty: serving the index would miss
     /// them.
     pub(super) unbounded: HashSet<NodeId>,
+    /// Nodes whose value reaches neither `order` nor `eq_only` (a NaN, alone
+    /// or inside a list or map): they are posted nowhere, so a walk of the
+    /// postings does not see them. Comparison seeks are unaffected (a NaN
+    /// satisfies no comparison); only the aggregate reads consult it.
+    pub(super) unposted: UnpostedMark,
     pub(super) dirty: HashSet<NodeId>,
 }
 
-impl DrainState for RangeIndex {
-    fn dirty(&self) -> &HashSet<NodeId> {
-        &self.dirty
+impl RangeIndex {
+    /// Every posting sits in the order map: no equality-only side map, no
+    /// unbounded temporals and no unposted NaN values, so each posted value's
+    /// order key is its own `=` identity and a walk of the map sees every
+    /// node holding a value.
+    pub(super) fn order_is_complete(&self) -> bool {
+        self.serves_comparison() && self.eq_only.is_empty() && self.unposted.is_empty()
     }
+
+    /// Whether a comparison seek (`<`, `<=`, `>`, `>=`) can be served from the
+    /// order map: requires no unbounded temporal postings that sit outside the
+    /// order-key window.
+    pub(super) fn serves_comparison(&self) -> bool {
+        self.unbounded.is_empty()
+    }
+
+    /// Whether the first and last keys can answer a min/max read: every
+    /// posted value sorts by an order key that is its own `=` identity (no
+    /// side-map or unbounded postings), and both ends are the same Int or
+    /// String variant, so no other type's keys sit between them. An empty
+    /// index qualifies (its answer is no value).
+    pub(super) fn answers_extremum(&self) -> bool {
+        let one_variant = match (self.order.first_key_value(), self.order.last_key_value()) {
+            (Some((lo, _)), Some((hi, _))) => lo.same_extremum_family(hi),
+            // Both ends come from the one map, so an index has either
+            // both or neither; the mixed arms are unreachable but named,
+            // not silently permissive.
+            (None, None) => true,
+            (None, Some(_)) | (Some(_), None) => {
+                debug_assert!(false, "one end of a one-map index cannot exist alone");
+                false
+            }
+        };
+        self.order_is_complete() && one_variant
+    }
+
+    /// Whether `key` belongs to the same single-variant family (`Int` or
+    /// `String`) that this index's order map holds (or the map is empty).
+    pub(super) fn cursor_matches_variant(&self, key: &OrderKey) -> bool {
+        match self.order.first_key_value() {
+            None => true,
+            Some((first, _)) => first.same_extremum_family(key),
+        }
+    }
+
+    /// The posting at or past `from` toward `extremum` (`inclusive` includes
+    /// an exact match on `from`; `None` starts at the index's `extremum` end).
+    pub(super) fn step_from_bound(
+        &self,
+        from: Option<&OrderKey>,
+        inclusive: bool,
+        extremum: Extremum,
+    ) -> Option<(&OrderKey, &Postings)> {
+        match (from, inclusive, extremum) {
+            (None, _, Extremum::Max) => self.order.last_key_value(),
+            (None, _, Extremum::Min) => self.order.first_key_value(),
+            (Some(k), false, Extremum::Max) => self.order.range(..k.clone()).next_back(),
+            (Some(k), false, Extremum::Min) => self
+                .order
+                .range((Bound::Excluded(k.clone()), Bound::Unbounded))
+                .next(),
+            (Some(k), true, Extremum::Max) => self.order.range(..=k.clone()).next_back(),
+            (Some(k), true, Extremum::Min) => self
+                .order
+                .range((Bound::Included(k.clone()), Bound::Unbounded))
+                .next(),
+        }
+    }
+}
+
+impl DrainState for RangeIndex {
     fn dirty_mut(&mut self) -> &mut HashSet<NodeId> {
         &mut self.dirty
     }
@@ -162,22 +277,47 @@ impl DrainState for RangeIndex {
     fn remove_node(&mut self, id: NodeId) {
         order_remove_node(self, id);
     }
+    fn reconcile_live(&mut self, id: NodeId, live: Option<&Value>) {
+        // `unposted` is the aggregate reads' trust mark, and those run
+        // in the exactness window — the latest committed state — so it
+        // reflects the LIVE value alone: a superseded NaN must not
+        // over-decline, a superseded posting must not under-decline, and
+        // a node whose live version carries no value for the pair is
+        // marked by nothing. `unbounded` is NOT reconciled: it is the
+        // comparison seeks' any-snapshot gate (a seek whose statement
+        // snapshot still sees a superseded out-of-window temporal must
+        // scan, or it would miss a node the order map never holds), so
+        // it keeps the per-version superset `insert_order` posts — and
+        // the aggregate decline that stale mark costs is the safe
+        // direction.
+        let unpostable = live.is_some_and(|v| !Destinations::of(v).reaches_a_map());
+        self.unposted.restate(id, unpostable);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum OrderKey {
+pub(in crate::graph) enum OrderKey {
     Bool(bool),
     Int(i64),
     Float(u64),
     String(Arc<str>),
     Date(i32),
-    CivilDate(i64, u32, u32),
     LocalTime(i64),
     Time(i64),
     LocalDateTime(i64),
     DateTime(i64),
     Duration(i64, i64, i128),
-    End,
+}
+
+impl OrderKey {
+    /// Whether `self` and `other` belong to the same single-variant
+    /// extremum-capable key family (`Int` or `String`).
+    pub(super) fn same_extremum_family(&self, other: &Self) -> bool {
+        matches!(
+            (self, other),
+            (OrderKey::Int(_), OrderKey::Int(_)) | (OrderKey::String(_), OrderKey::String(_))
+        )
+    }
 }
 
 #[cfg(test)]
@@ -190,12 +330,23 @@ impl RevKeys<OrderKey> {
     }
 }
 
-/// Ordered comparison, equality, or `IN` against one property.
-#[derive(Clone, Debug)]
-pub(crate) enum RangeSeek {
-    Cmp { op: BinaryOp, bound: Value },
-    Eq(Value),
-    In(Arc<Vec<Value>>),
+#[derive(Clone)]
+pub(crate) enum StringSeek {
+    Contains(String),
+    /// `ENDS WITH`: served by the same TEXT-index trigram intersection as
+    /// [`Contains`](Self::Contains) (every suffix is contained), kept apart
+    /// so the one recognizer's answer names the predicate.
+    EndsWith(String),
+    Prefix(String),
+}
+
+/// The index kind that serves a priced string start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StringIndex {
+    /// The RANGE index's ordered postings.
+    Range,
+    /// The TEXT index's trigram postings.
+    Text,
 }
 
 /// Distance or bbox probe against one point property.
@@ -229,7 +380,16 @@ pub(super) fn dt_nanos(dt: NaiveDateTime) -> Option<i64> {
     dt.and_utc().timestamp_nanos_opt()
 }
 
-pub(super) fn order_key(v: &Value) -> Option<OrderKey> {
+/// A value's order key, or `None` when it has none — a NaN, an entity, and
+/// a temporal outside the order window ([`Temporal::CivilDate`] /
+/// [`Temporal::CivilDateTime`], whose calendar lies outside chrono's range).
+/// A civil date could be keyed by its calendar parts, but that widens every
+/// DATE key in the index for a value class no store can hold: the storage
+/// codecs refuse to persist a civil date, so only an in-memory store has
+/// one. Declining the key instead makes its presence mark the node
+/// `unbounded`, and a comparison seek scans rather than answering the Date
+/// variant alone.
+pub(in crate::graph) fn order_key(v: &Value) -> Option<OrderKey> {
     match v {
         Value::Bool(b) => Some(OrderKey::Bool(*b)),
         Value::Int(i) => Some(OrderKey::Int(*i)),
@@ -241,21 +401,26 @@ pub(super) fn order_key(v: &Value) -> Option<OrderKey> {
             None => OrderKey::Float(ord_f64(*f)),
         }),
         Value::String(s) => Some(OrderKey::String(Arc::clone(s))),
-        Value::Temporal(Temporal::Date(d)) => Some(OrderKey::Date(d.num_days_from_ce())),
-        Value::Temporal(Temporal::CivilDate { year, month, day }) => {
-            Some(OrderKey::CivilDate(*year, *month, *day))
-        }
-        Value::Temporal(Temporal::LocalTime(t)) => Some(OrderKey::LocalTime(time_nanos(*t))),
-        Value::Temporal(Temporal::Time { time, offset }) => Some(OrderKey::Time(
-            time_nanos(*time) - i64::from(*offset) * 1_000_000_000,
-        )),
-        Value::Temporal(Temporal::LocalDateTime(dt)) => dt_nanos(*dt).map(OrderKey::LocalDateTime),
-        Value::Temporal(Temporal::DateTime { utc, .. }) => dt_nanos(*utc).map(OrderKey::DateTime),
-        Value::Temporal(Temporal::Duration {
-            months,
-            days,
-            nanos,
-        }) => Some(OrderKey::Duration(*months, *days, *nanos)),
+        Value::Temporal(t) => match &**t {
+            Temporal::Date(d) => Some(OrderKey::Date(d.num_days_from_ce())),
+            Temporal::LocalTime(t) => Some(OrderKey::LocalTime(time_nanos(*t))),
+            Temporal::Time { time, offset } => Some(OrderKey::Time(
+                time_nanos(*time) - i64::from(*offset) * 1_000_000_000,
+            )),
+            Temporal::LocalDateTime(dt) => dt_nanos(*dt).map(OrderKey::LocalDateTime),
+            Temporal::DateTime { utc, .. } => dt_nanos(*utc).map(OrderKey::DateTime),
+            Temporal::Duration {
+                months,
+                days,
+                nanos,
+            } => Some(OrderKey::Duration(*months, *days, *nanos)),
+            // The civil out-of-range forms carry no order key (the wide
+            // day arithmetic is out of the key window); named so a new
+            // `Temporal` variant is a compile error here.
+            Temporal::CivilDate { .. }
+            | Temporal::CivilDateTime { .. }
+            | Temporal::CivilZoned(_) => None,
+        },
         _ => None,
     }
 }
@@ -284,10 +449,6 @@ fn date_lower() -> OrderKey {
     OrderKey::Date(i32::MIN)
 }
 
-fn civil_date_lower() -> OrderKey {
-    OrderKey::CivilDate(i64::MIN, 0, 0)
-}
-
 fn local_time_lower() -> OrderKey {
     OrderKey::LocalTime(i64::MIN)
 }
@@ -308,6 +469,7 @@ fn duration_lower() -> OrderKey {
     OrderKey::Duration(i64::MIN, i64::MIN, i128::MIN)
 }
 
+/// `k`'s variant lower bound: the payload-free sentinel of its own variant.
 pub(super) fn variant_lower(k: &OrderKey) -> OrderKey {
     match k {
         OrderKey::Bool(_) => bool_lower(),
@@ -315,31 +477,40 @@ pub(super) fn variant_lower(k: &OrderKey) -> OrderKey {
         OrderKey::Float(_) => float_lower(),
         OrderKey::String(_) => string_lower(),
         OrderKey::Date(_) => date_lower(),
-        OrderKey::CivilDate(_, _, _) => civil_date_lower(),
         OrderKey::LocalTime(_) => local_time_lower(),
         OrderKey::Time(_) => time_lower(),
         OrderKey::LocalDateTime(_) => local_date_time_lower(),
         OrderKey::DateTime(_) => date_time_lower(),
         OrderKey::Duration(_, _, _) => duration_lower(),
-        OrderKey::End => OrderKey::End,
     }
 }
 
-/// First key past `k`'s variant: the next variant's lower bound.
-pub(super) fn variant_upper(k: &OrderKey) -> OrderKey {
-    match k {
+/// The variant ladder, stated once: each variant's successor in the
+/// cross-type order, or `None` past the last one (a duration). Every arm
+/// returns the successor variant's **lower-bound sentinel** — the first key
+/// past `k`'s variant. The `OrderKey` declaration order is the same
+/// sequence (the `Ord` derive is the contract), and [`variant_upper`] reads
+/// this ladder, so a variant inserted or reordered needs its arm here and
+/// its sentinel in [`variant_lower`], never a hand-shifted second copy.
+fn successor(k: &OrderKey) -> Option<OrderKey> {
+    Some(match k {
         OrderKey::Bool(_) => int_lower(),
         OrderKey::Int(_) => float_lower(),
         OrderKey::Float(_) => string_lower(),
         OrderKey::String(_) => date_lower(),
-        OrderKey::Date(_) => civil_date_lower(),
-        OrderKey::CivilDate(_, _, _) => local_time_lower(),
+        OrderKey::Date(_) => local_time_lower(),
         OrderKey::LocalTime(_) => time_lower(),
         OrderKey::Time(_) => local_date_time_lower(),
         OrderKey::LocalDateTime(_) => date_time_lower(),
         OrderKey::DateTime(_) => duration_lower(),
-        OrderKey::Duration(_, _, _) | OrderKey::End => OrderKey::End,
-    }
+        OrderKey::Duration(_, _, _) => return None,
+    })
+}
+
+/// The exclusive upper bound of `k`'s variant: the successor's lower bound,
+/// or unbounded past the last variant.
+pub(super) fn variant_upper(k: &OrderKey) -> Bound<OrderKey> {
+    successor(k).map_or(Bound::Unbounded, Bound::Excluded)
 }
 
 pub(super) fn prefix_successor(prefix: &str) -> Option<String> {
@@ -351,10 +522,6 @@ pub(super) fn prefix_successor(prefix: &str) -> Option<String> {
         }
     }
     None
-}
-
-pub(super) fn unorderable_temporal(value: &Value) -> bool {
-    matches!(value, Value::Temporal(_)) && order_key(value).is_none()
 }
 
 fn remember<T: PartialEq + Clone>(map: &mut HashMap<NodeId, RevKeys<T>>, id: NodeId, key: T) {
@@ -369,6 +536,9 @@ fn remember<T: PartialEq + Clone>(map: &mut HashMap<NodeId, RevKeys<T>>, id: Nod
 trait ForwardPostings {
     type Key;
     fn unpost(&mut self, key: &Self::Key, id: NodeId);
+    /// Post `id` under `key` — the forward half of the shared [`post`],
+    /// the fresh bucket seeded with the posting itself (no sentinel).
+    fn post(&mut self, key: Self::Key, id: NodeId);
 }
 
 impl<K: Ord> ForwardPostings for BTreeMap<K, Postings> {
@@ -381,6 +551,9 @@ impl<K: Ord> ForwardPostings for BTreeMap<K, Postings> {
             self.remove(key);
         }
     }
+    fn post(&mut self, key: K, id: NodeId) {
+        self.entry(key).or_insert(Postings::One(id)).insert(id);
+    }
 }
 
 impl<K: Eq + std::hash::Hash> ForwardPostings for HashMap<K, Postings> {
@@ -392,6 +565,9 @@ impl<K: Eq + std::hash::Hash> ForwardPostings for HashMap<K, Postings> {
         if empty {
             self.remove(key);
         }
+    }
+    fn post(&mut self, key: K, id: NodeId) {
+        self.entry(key).or_insert(Postings::One(id)).insert(id);
     }
 }
 
@@ -407,29 +583,103 @@ where
     }
 }
 
+/// [`forget`]'s posting counterpart — the one forward-and-reverse pair
+/// write every [`insert_order`] arm takes: remember the key on the node's
+/// reverse side, then post the id under it forward.
+fn post<K, M>(reverse: &mut HashMap<NodeId, RevKeys<K>>, forward: &mut M, id: NodeId, key: K)
+where
+    K: PartialEq + Clone,
+    M: ForwardPostings<Key = K>,
+{
+    remember(reverse, id, key.clone());
+    forward.post(key, id);
+}
+
 pub(super) fn insert_order(st: &mut RangeIndex, value: &Value, id: NodeId) {
-    let ordered = order_key(value);
-    if let Some(k) = &ordered {
-        remember(&mut st.by_node, id, k.clone());
-        st.order
-            .entry(k.clone())
-            .or_insert(Postings::One(id))
-            .insert(id);
-    } else if unorderable_temporal(value) {
-        st.unbounded.insert(id);
-    }
-    // A value with an order key only needs the `eq_only` copy when its order
-    // key is not a coarsening of `=` (see [`order_key_finer_than_equality`]).
-    if ordered.is_none() || order_key_finer_than_equality(value) {
-        if let Some(gk) = GroupKey::for_property_index(value) {
-            remember(&mut st.eq_by_node, id, gk.clone());
-            st.eq_only.entry(gk).or_insert(Postings::One(id)).insert(id);
+    let d = Destinations::of(value);
+    match d.range {
+        RangeTarget::Ordered(k) => post(&mut st.by_node, &mut st.order, id, k),
+        RangeTarget::Unbounded => {
+            st.unbounded.insert(id);
         }
+        RangeTarget::None => {}
+    }
+    if let Some(gk) = d.eq_side {
+        post(&mut st.eq_by_node, &mut st.eq_only, id, gk);
+    }
+}
+
+/// How a value participates in the ordered range map.
+enum RangeTarget {
+    /// A temporal outside the order-key window: posts nothing in `order`, marks
+    /// `unbounded` so comparison seeks decline, and still uses `eq_only` for `=`.
+    Unbounded,
+    /// A sortable value keyed in `order`; answers `=` directly unless its order
+    /// key is finer than the index identity (zoned `DateTime`).
+    Ordered(OrderKey),
+    /// Carries no order key and is not an out-of-window temporal.
+    None,
+}
+
+/// Which map answers `=` for a value — shared by posting (`Destinations::of`)
+/// and lookup (`equality_postings`).
+enum EqualityTarget {
+    /// Served directly from `RangeIndex::order` under the value's `OrderKey`.
+    Order(OrderKey),
+    /// Served from `RangeIndex::eq_only` under the value's `GroupKey`.
+    SideMap(GroupKey),
+    /// Unpostable (e.g. NaN alone or nested).
+    None,
+}
+
+/// Where one value lands across `RangeIndex`'s maps: computed once per value
+/// for both `insert_order` and `RangeIndex::reconcile_live`. A zoned `DateTime`
+/// posts to both `order` and `eq_only`; an out-of-window temporal marks
+/// `unbounded` and posts to `eq_only`; a NaN reaches no map.
+struct Destinations {
+    range: RangeTarget,
+    eq_side: Option<GroupKey>,
+}
+
+impl Destinations {
+    fn classify_equality(value: &Value, order: Option<OrderKey>) -> EqualityTarget {
+        if !order_key_finer_than_equality(value) {
+            if let Some(key) = order {
+                return EqualityTarget::Order(key);
+            }
+        }
+        match GroupKey::for_property_index(value) {
+            Some(gk) => EqualityTarget::SideMap(gk),
+            None => EqualityTarget::None,
+        }
+    }
+
+    fn equality_target(value: &Value) -> EqualityTarget {
+        Self::classify_equality(value, order_key(value))
+    }
+
+    fn of(value: &Value) -> Self {
+        let order = order_key(value);
+        let range = match order.clone() {
+            Some(key) => RangeTarget::Ordered(key),
+            None if matches!(value, Value::Temporal(_)) => RangeTarget::Unbounded,
+            None => RangeTarget::None,
+        };
+        let eq_side = match Self::classify_equality(value, order) {
+            EqualityTarget::SideMap(gk) => Some(gk),
+            EqualityTarget::Order(_) | EqualityTarget::None => None,
+        };
+        Destinations { range, eq_side }
+    }
+
+    fn reaches_a_map(&self) -> bool {
+        !matches!(self.range, RangeTarget::None) || self.eq_side.is_some()
     }
 }
 
 pub(super) fn order_remove_node(st: &mut RangeIndex, id: NodeId) {
     st.unbounded.remove(&id);
+    st.unposted.clear(id);
     forget(&mut st.by_node, &mut st.order, id);
     forget(&mut st.eq_by_node, &mut st.eq_only, id);
 }
@@ -456,7 +706,7 @@ pub(super) fn equality_each(
     visit: impl FnMut(NodeId) -> ControlFlow<()>,
 ) {
     if let Some(postings) = equality_postings(st, value) {
-        postings.each(visit);
+        let _ = postings.each(visit);
     }
 }
 
@@ -473,16 +723,16 @@ pub(super) fn equality_count(st: &RangeIndex, value: &Value) -> usize {
 /// it cannot answer an indexed seek or a uniqueness probe, and the value
 /// gets an `eq_only` entry keyed by the identity instead.
 fn order_key_finer_than_equality(value: &Value) -> bool {
-    matches!(value, Value::Temporal(Temporal::DateTime { .. }))
+    matches!(value, Value::Temporal(t) if matches!(&**t, Temporal::DateTime { .. }))
 }
 
-fn equality_postings<'a>(st: &'a RangeIndex, value: &Value) -> Option<&'a Postings> {
-    if !order_key_finer_than_equality(value) {
-        if let Some(k) = order_key(value) {
-            return st.order.get(&k);
-        }
+/// The postings one equality value keys, or `None` when it keys none.
+pub(super) fn equality_postings<'a>(st: &'a RangeIndex, value: &Value) -> Option<&'a Postings> {
+    match Destinations::equality_target(value) {
+        EqualityTarget::Order(key) => st.order.get(&key),
+        EqualityTarget::SideMap(gk) => st.eq_only.get(&gk),
+        EqualityTarget::None => None,
     }
-    st.eq_only.get(&GroupKey::for_property_index(value)?)
 }
 
 pub(super) fn collect_range(
@@ -491,18 +741,7 @@ pub(super) fn collect_range(
     end: Bound<OrderKey>,
     out: &mut HashSet<NodeId>,
 ) {
-    for (_, ids) in order.range((start, end)) {
-        ids.extend_into(out);
-    }
-}
-
-pub(super) fn numeric_cross_start(bound: f64, greater: bool) -> OrderKey {
-    let edge = if greater {
-        bound.next_down()
-    } else {
-        bound.next_up()
-    };
-    OrderKey::Float(ord_f64(if edge.is_finite() { edge } else { bound }))
+    scan::visit_range(order, start, end, |ids| ids.extend_into(out));
 }
 
 /// Superset of values on the far side of a bound, covering both ints and
@@ -514,8 +753,31 @@ pub(super) fn range_ids(
     bound: &Value,
 ) -> HashSet<NodeId> {
     let mut out = HashSet::new();
-    visit_range_postings(order, op, bound, |ids| ids.extend_into(&mut out));
+    scan::visit_range_postings(order, op, bound, |ids| ids.extend_into(&mut out));
     out
+}
+
+/// Visit candidate ids in the range superset without allocating an intermediate
+/// collection; stops on the first `Err` from `visit`.
+///
+/// Precondition: the caller has already verified `order_key(bound).is_some()`
+/// (via `ComparisonSeek`), so `seek_ranges` never declines silently.
+pub(super) fn try_each_range_id(
+    order: &BTreeMap<OrderKey, Postings>,
+    op: BinaryOp,
+    bound: &Value,
+    mut visit: impl FnMut(NodeId) -> relate_core::Result<()>,
+) -> relate_core::Result<()> {
+    debug_assert!(order_key(bound).is_some());
+    match scan::try_visit_range_postings(order, op, bound, |ids| {
+        ids.each(|id| match visit(id) {
+            Ok(()) => ControlFlow::Continue(()),
+            Err(e) => ControlFlow::Break(e),
+        })
+    }) {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(e) => Err(e),
+    }
 }
 
 /// Upper bound on [`range_ids`], summed from posting lengths. A node posted
@@ -526,350 +788,95 @@ pub(super) fn range_count(
     bound: &Value,
 ) -> usize {
     let mut count = 0usize;
-    visit_range_postings(order, op, bound, |ids| {
+    scan::visit_range_postings(order, op, bound, |ids| {
         count = count.saturating_add(ids.len());
     });
     count
 }
 
-fn visit_range_postings(
-    order: &BTreeMap<OrderKey, Postings>,
-    op: BinaryOp,
-    bound: &Value,
-    mut visit: impl FnMut(&Postings),
-) {
-    let Some(key) = order_key(bound) else {
-        return;
-    };
-    // A zoned `Time`/`DateTime` bound's key order is coarser than the
-    // predicate's ordering: the key carries the instant (or UTC nanos) alone,
-    // while `Temporal::compare` breaks the tie on the Time offset and the
-    // DateTime zone region (ADR-0446). A key-tie group can therefore still
-    // hold values the strict predicate accepts, so for those two kinds the
-    // boundary is scanned inclusively and `cmp_holds` rejects the rest. Every
-    // other kind's key order is its predicate's order, and keeps the exact
-    // exclusive boundary.
-    let coarse_key = matches!(
-        bound,
-        Value::Temporal(Temporal::Time { .. } | Temporal::DateTime { .. })
-    );
-    let (greater, start, end) = match (op, coarse_key) {
-        (BinaryOp::Gt, false) => (
-            true,
-            Bound::Excluded(key.clone()),
-            Bound::Excluded(variant_upper(&key)),
-        ),
-        (BinaryOp::Gt, true) => (
-            true,
-            Bound::Included(key.clone()),
-            Bound::Excluded(variant_upper(&key)),
-        ),
-        (BinaryOp::Gte, _) => (
-            true,
-            Bound::Included(key.clone()),
-            Bound::Excluded(variant_upper(&key)),
-        ),
-        (BinaryOp::Lt, false) => (
-            false,
-            Bound::Included(variant_lower(&key)),
-            Bound::Excluded(key.clone()),
-        ),
-        (BinaryOp::Lt, true) => (
-            false,
-            Bound::Included(variant_lower(&key)),
-            Bound::Included(key.clone()),
-        ),
-        (BinaryOp::Lte, _) => (
-            false,
-            Bound::Included(variant_lower(&key)),
-            Bound::Included(key.clone()),
-        ),
-        _ => return,
-    };
-    let mut scan = |start, end| {
-        for (_, ids) in order.range((start, end)) {
-            visit(ids);
-        }
-    };
-    scan(start, end);
-
-    let as_f = match bound {
-        Value::Int(i) => Some(*i as f64),
-        Value::Float(f) if f.is_finite() => Some(*f),
-        _ => None,
-    };
-    if let Some(f) = as_f {
-        if greater {
-            let cross_start = numeric_cross_start(f, true);
-            let float_end = Bound::Excluded(variant_upper(&cross_start));
-            scan(Bound::Included(cross_start), float_end);
-        } else {
-            let cross_end = numeric_cross_start(f, false);
-            let float_min = Bound::Included(variant_lower(&cross_end));
-            scan(float_min, Bound::Included(cross_end));
-        }
-        if matches!(bound, Value::Float(_)) {
-            if greater {
-                let start_i = (f.floor() as i64).saturating_sub(1);
-                let int_start = OrderKey::Int(start_i);
-                let int_end = Bound::Excluded(variant_upper(&int_start));
-                scan(Bound::Included(int_start), int_end);
-            } else {
-                let end_i = (f.ceil() as i64).saturating_add(1);
-                let int_end = OrderKey::Int(end_i);
-                let int_min = Bound::Included(variant_lower(&int_end));
-                scan(int_min, Bound::Included(int_end));
-            }
-        }
-    }
-}
-
-pub(super) fn prefix_ids(order: &BTreeMap<OrderKey, Postings>, prefix: &str) -> HashSet<NodeId> {
-    let mut out = HashSet::new();
+/// The key window `prefix` spans in the ordered postings: from the prefix
+/// itself to its successor, or to the end of the String variant when no
+/// successor exists.
+fn prefix_window(prefix: &str) -> (Bound<OrderKey>, Bound<OrderKey>) {
     let start = OrderKey::String(Arc::from(prefix));
     let end = match prefix_successor(prefix) {
         Some(s) => Bound::Excluded(OrderKey::String(Arc::from(s))),
         // No successor prefix: scan to the end of the String variant.
-        None => Bound::Excluded(variant_upper(&start)),
+        None => variant_upper(&start),
     };
-    collect_range(order, Bound::Included(start), end, &mut out);
+    (Bound::Included(start), end)
+}
+
+pub(super) fn prefix_ids(order: &BTreeMap<OrderKey, Postings>, prefix: &str) -> HashSet<NodeId> {
+    let mut out = HashSet::new();
+    let (start, end) = prefix_window(prefix);
+    collect_range(order, start, end, &mut out);
     out
 }
 
-pub(super) fn cmp_holds(v: &Value, op: BinaryOp, bound: &Value) -> bool {
-    // The predicate side comes from the ordering-operator table the expression
-    // evaluator uses, and the value side from its `cmp_bool`, so an indexed
-    // range predicate can never answer differently from a residual one
-    // (`duration(...) <= duration(...)` holds without being orderable).
-    let Some((equality_allowed, pred)) = eval::ordering_operator(op) else {
-        return false;
-    };
-    matches!(
-        eval::cmp_bool(v, bound, equality_allowed, pred),
-        Value::Bool(true)
-    )
+/// The size of [`prefix_ids`]'s answer, summed from posting lengths — no
+/// id set is built (a node posted under more than one visited key counts
+/// once per key, the [`range_count`] upper bound).
+pub(super) fn prefix_count(order: &BTreeMap<OrderKey, Postings>, prefix: &str) -> usize {
+    let (start, end) = prefix_window(prefix);
+    let mut count = 0usize;
+    scan::visit_range(order, start, end, |ids| {
+        count = count.saturating_add(ids.len());
+    });
+    count
+}
+
+impl crate::graph::index_reads::CountedIndex for RangeIndex {
+    fn reads(&self) -> &crate::graph::index_reads::IndexReads {
+        &self.reads
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod tests;
 
-    #[test]
-    fn prefix_without_successor_scans_to_string_variant_end() {
-        let mut st = RangeIndex::default();
-        insert_order(&mut st, &Value::String("\u{10FFFF}".into()), 10);
-        insert_order(&mut st, &Value::String("\u{10FFFF}z".into()), 11);
-        insert_order(&mut st, &Value::String("abc".into()), 12);
-        let date = Value::Temporal(Temporal::Date(
-            chrono::NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
-        ));
-        insert_order(&mut st, &date, 13);
-        // Every char is at the max code point, so no successor prefix
-        // exists: the scan runs to the end of the String variant.
-        assert!(prefix_successor("\u{10FFFF}").is_none());
-        let ids = prefix_ids(&st.order, "\u{10FFFF}");
-        assert_eq!(ids, HashSet::from([10, 11]));
-    }
+mod scan;
 
-    #[test]
-    fn numeric_cross_type_scan_stays_within_numeric_variants() {
-        let mut st = RangeIndex::default();
-        insert_order(&mut st, &Value::Int(1), 1);
-        insert_order(&mut st, &Value::Int(3), 2);
-        insert_order(&mut st, &Value::Float(0.5), 3);
-        insert_order(&mut st, &Value::Float(2.5), 4);
-        insert_order(&mut st, &Value::Float(3.5), 5);
-        insert_order(&mut st, &Value::String("s".into()), 6);
-        insert_order(&mut st, &Value::Int(-100), 7);
-
-        // Float bound: the int side of the cross scan runs up to the Float
-        // variant lower bound and never reaches the String variant.
-        let gt = range_ids(&st.order, BinaryOp::Gt, &Value::Float(2.5));
-        assert!(gt.is_superset(&HashSet::from([2, 5])));
-        assert!(!gt.contains(&6));
-        assert!(!gt.contains(&7));
-
-        // Int bound, other direction: the float side runs from the Float
-        // variant lower bound and never reaches the String variant.
-        let lt = range_ids(&st.order, BinaryOp::Lt, &Value::Int(3));
-        assert_eq!(lt, HashSet::from([1, 3, 4, 7]));
-    }
-
-    #[test]
-    fn strict_temporal_seek_includes_the_key_tie_group() {
-        // `12:00+01:00` and `11:00Z` share the order key (the same instant)
-        // but not the predicate's ordering: `Temporal::compare` breaks the
-        // tie on the offset, so the wall clock 12:00 is strictly greater
-        // than 11:00. A strict `>` seek must still collect it — the
-        // boundary is inclusive and `cmp_holds` rejects what it should.
-        let mut st = RangeIndex::default();
-        let plus_one = Value::Temporal(Temporal::Time {
-            time: chrono::NaiveTime::from_hms_opt(12, 0, 0).unwrap(),
-            offset: 3600,
-        });
-        let zulu = Value::Temporal(Temporal::Time {
-            time: chrono::NaiveTime::from_hms_opt(11, 0, 0).unwrap(),
-            offset: 0,
-        });
-        insert_order(&mut st, &plus_one, 10);
-        insert_order(&mut st, &zulu, 11);
-        assert_eq!(
-            order_key(&plus_one),
-            order_key(&zulu),
-            "one key, two orders"
-        );
-        // The key scan is a superset (it carries the tie group, bound
-        // included); the production pipeline filters it through the
-        // evaluator predicate, and that is what must answer exactly.
-        let scanned = range_ids(&st.order, BinaryOp::Gt, &zulu);
-        assert!(
-            scanned.contains(&10),
-            "the tie-broken greater value is scanned"
-        );
-        assert!(
-            scanned.contains(&11),
-            "the bound's own key group is scanned too"
-        );
-        let kept: HashSet<NodeId> = [(10, plus_one.clone()), (11, zulu.clone())]
-            .into_iter()
-            .filter(|(_, v)| cmp_holds(v, BinaryOp::Gt, &zulu))
-            .map(|(id, _)| id)
-            .collect();
-        assert_eq!(kept, HashSet::from([10]));
-    }
-
-    #[test]
-    fn unique_key_stays_one_posting_until_a_second_node() {
-        let mut st = RangeIndex::default();
-        insert_order(&mut st, &Value::Int(1), 10);
-        assert!(matches!(
-            st.order.get(&OrderKey::Int(1)),
-            Some(Postings::One(10))
-        ));
-        assert!(matches!(st.by_node.get(&10), Some(RevKeys::One(_))));
-        insert_order(&mut st, &Value::Int(1), 11);
-        assert!(matches!(
-            st.order.get(&OrderKey::Int(1)),
-            Some(Postings::Many(_))
-        ));
-        assert!(st.order.get(&OrderKey::Int(1)).unwrap().contains(10));
-        assert!(st.order.get(&OrderKey::Int(1)).unwrap().contains(11));
-    }
-
-    #[test]
-    fn second_value_on_one_node_promotes_the_reverse_key() {
-        let mut st = RangeIndex::default();
-        insert_order(&mut st, &Value::Int(1), 10);
-        insert_order(&mut st, &Value::Int(2), 10);
-        assert!(matches!(st.by_node.get(&10), Some(RevKeys::Many(keys)) if keys.len() == 2));
-        order_remove_node(&mut st, 10);
-        assert!(st.order.is_empty());
-        assert!(st.by_node.is_empty());
-    }
-
-    #[test]
-    fn exact_integral_float_shares_the_int_bucket() {
-        let mut st = RangeIndex::default();
-        insert_order(&mut st, &Value::Int(1), 10);
-        insert_order(&mut st, &Value::Float(1.0), 11);
-        insert_order(&mut st, &Value::Float(-0.0), 12);
-        assert_eq!(
-            equality_ids(&st, &Value::Float(1.0)),
-            HashSet::from([10, 11])
-        );
-        assert_eq!(equality_ids(&st, &Value::Int(0)), HashSet::from([12]));
-        insert_order(&mut st, &Value::Float(1.5), 13);
-        assert!(matches!(
-            order_key(&Value::Float(1.5)),
-            Some(OrderKey::Float(_))
-        ));
-        assert_eq!(equality_ids(&st, &Value::Float(1.5)), HashSet::from([13]));
-    }
-
-    #[test]
-    fn unordered_value_is_found_by_equality() {
-        let list = Value::List(vec![Value::Int(1)].into());
-        let mut st = RangeIndex::default();
-        insert_order(&mut st, &list, 20);
-        assert!(st.order.is_empty());
-        assert_eq!(equality_ids(&st, &list), HashSet::from([20]));
-        order_remove_node(&mut st, 20);
-        assert!(equality_ids(&st, &list).is_empty());
-    }
-
-    #[test]
-    fn range_count_sums_posting_lengths() {
-        let mut st = RangeIndex::default();
-        insert_order(&mut st, &Value::Int(50), 1);
-        for id in [2, 3, 4] {
-            insert_order(&mut st, &Value::Int(150), id);
+impl crate::graph::Graph {
+    /// `id`'s value of `kid` at `ts`, when its visible version carries label
+    /// `lid` and `still_keyed` holds for it (the value still hashes to the
+    /// key it is posted under — postings are a superset of the truth): the
+    /// one liveness check every range-posting read makes per posted id.
+    pub(super) fn labeled_prop_at(
+        &self,
+        id: NodeId,
+        (lid, kid): (relate_names::LabelId, relate_names::PropKeyId),
+        ts: u64,
+        still_keyed: impl FnOnce(&Value) -> bool,
+    ) -> Option<Value> {
+        if !self.node_carries_label_at(id, lid, ts) {
+            return None;
         }
-        for id in [5, 6] {
-            insert_order(&mut st, &Value::Int(250), id);
-        }
-        let bound = Value::Int(100);
-        let count = range_count(&st.order, BinaryOp::Gt, &bound);
-        let summed: usize = st
-            .order
-            .range((
-                Bound::Excluded(OrderKey::Int(100)),
-                Bound::Excluded(variant_upper(&OrderKey::Int(100))),
-            ))
-            .map(|(_, postings)| postings.len())
-            .sum();
-        assert_eq!(count, 5);
-        assert_eq!(count, summed);
-        assert_eq!(range_ids(&st.order, BinaryOp::Gt, &bound).len(), count);
-        assert_eq!(equality_count(&st, &Value::Int(150)), 3);
+        self.node_prop_id_at(id, ts, kid).filter(still_keyed)
     }
 
-    #[test]
-    fn out_of_window_datetime_is_not_an_order_key() {
-        let far = chrono::NaiveDate::from_ymd_opt(9999, 1, 1)
-            .unwrap()
-            .and_hms_opt(0, 0, 0)
-            .unwrap();
-        let value = Value::Temporal(Temporal::LocalDateTime(far));
-        let mut st = RangeIndex::default();
-        insert_order(&mut st, &value, 7);
-        assert!(st.order.is_empty());
-        assert!(st.unbounded.contains(&7));
-        order_remove_node(&mut st, 7);
-        assert!(st.unbounded.is_empty());
+    /// Whether `id` still holds `key` for `pair` at `ts` — the boolean form
+    /// of [`Self::labeled_prop_at`] the ordered walks ask of a posted id.
+    pub(super) fn holds_key_at(
+        &self,
+        id: NodeId,
+        pair: (relate_names::LabelId, relate_names::PropKeyId),
+        ts: u64,
+        key: &OrderKey,
+    ) -> bool {
+        self.labeled_prop_at(id, pair, ts, |v| order_key(v).as_ref() == Some(key))
+            .is_some()
     }
 
-    /// The range index posts a zoned datetime under its *order* key (instant)
-    /// and under its *identity* key (instant + zone); the equality probe
-    /// reads the latter, so the DST fall-back overlap's other half is a miss
-    /// — Neo4j's index behaviour (LABS-785).
-    #[test]
-    fn zoned_datetime_equality_bucket_keeps_the_instant() {
-        let local = chrono::NaiveDate::from_ymd_opt(2025, 10, 26)
-            .unwrap()
-            .and_hms_opt(2, 30, 0)
-            .unwrap();
-        // hours is the offset east of UTC; the UTC instant and the stored
-        // offset both derive from it, so no incoherent half is expressible.
-        let half = |hours: i64| {
-            Value::Temporal(Temporal::DateTime {
-                utc: local - chrono::Duration::hours(hours),
-                offset: (hours * 3600) as i32,
-                zone: Some("Europe/Stockholm".into()),
-            })
-        };
-        let first = half(2);
-        let second = half(1);
-        let mut st = RangeIndex::default();
-        insert_order(&mut st, &first, 1);
-        assert_eq!(equality_ids(&st, &first), HashSet::from([1]));
-        // The `=`-equal other half is a different instant, hence a miss.
-        assert!(equality_ids(&st, &second).is_empty());
-        // A different zone identity never joins the bucket.
-        let other_zone = Value::Temporal(Temporal::DateTime {
-            utc: local - chrono::Duration::hours(1),
-            offset: 3600,
-            zone: Some("Europe/Berlin".into()),
-        });
-        assert!(equality_ids(&st, &other_zone).is_empty());
+    /// Whether `(lid, kid)` has a declared range index; when it does its
+    /// dirty postings are drained, so the caller reads current postings.
+    /// The answer is [`Graph::drain_pair`]'s own presence check — no
+    /// second `contains_key` beside it.
+    pub(super) fn drain_range_pair(
+        &self,
+        lid: relate_names::LabelId,
+        kid: relate_names::PropKeyId,
+    ) -> bool {
+        self.drain_pair(&self.indexes.range_pairs, lid, kid)
     }
 }

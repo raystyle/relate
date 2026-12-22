@@ -23,7 +23,7 @@ use super::ExecGraph;
 /// never write.
 #[derive(Default)]
 pub(crate) struct MaterializeCache {
-    seen: HashMap<*const (), (Value, Option<Value>)>,
+    seen: HashMap<usize, (Value, Option<Value>)>,
     #[cfg(test)]
     walked: usize,
 }
@@ -38,9 +38,8 @@ impl MaterializeCache {
         v: &Value,
         walk: impl FnOnce(&mut Self) -> Option<Value>,
     ) -> Option<Value> {
-        let key = Arc::as_ptr(payload).cast::<()>();
-        let shared = Arc::strong_count(payload) > 1;
-        if shared {
+        let key = relate_core::shared_payload_key(payload);
+        if let Some(key) = key {
             if let Some((_, out)) = self.seen.get(&key) {
                 return out.clone();
             }
@@ -50,7 +49,7 @@ impl MaterializeCache {
             self.walked += 1;
         }
         let out = walk(self);
-        if shared {
+        if let Some(key) = key {
             self.seen.insert(key, (v.clone(), out.clone()));
         }
         out

@@ -46,20 +46,26 @@ run_ceremony() { # the rest = further ceremony flags
     "$@" -- >/dev/null 2>"$sandbox/stderr"
 }
 
-# One refused ceremony invocation: a non-zero exit, the authored text, and
-# no docker call at all (the stub would have logged one).
+# A refused invocation: a non-zero exit, the authored text, and no docker
+# call at all (the stub would have logged one). $3 is the command's exit
+# status, so the ceremony and baseline-env.sh share one assertion.
+assert_refused() { # $1 = case description, $2 = the refusal text, $3 = exit status
+  if [ "$3" -eq 0 ]; then
+    tap_not_ok "$1"
+  elif grep -q -- "$2" "$sandbox/stderr" && [ ! -s "$docker_log" ]; then
+    tap_ok "$1"
+  else
+    tap_not_ok "$1"
+  fi
+}
 expect_refusal() { # $1 = case description, $2 = the refusal text, the rest = flags
   desc="$1"
   want="$2"
   shift 2
   : >"$docker_log"
-  if run_ceremony "$@"; then
-    tap_not_ok "$desc"
-  elif grep -q -- "$want" "$sandbox/stderr" && [ ! -s "$docker_log" ]; then
-    tap_ok "$desc"
-  else
-    tap_not_ok "$desc"
-  fi
+  rc=0
+  run_ceremony "$@" || rc=$?
+  assert_refused "$desc" "$want" "$rc"
 }
 
 # An unknown ceremony flag, a malformed --path and an empty required flag
@@ -72,6 +78,38 @@ expect_refusal "a --path flag with no value is the authored refusal, no docker" 
   "--path --uri has no value" --path "--uri="
 expect_refusal "an empty required flag is the usage refusal, no docker" \
   "usage: baseline-container.sh" --entrypoint ""
+
+# The CPU-comparability probe: a getconf that fails, or answers with
+# something that is not a positive integer, refuses by name before any docker
+# call, for the ceremony and for baseline-env.sh's `run` mode alike. A stub
+# getconf shadows the real one ahead of the docker stub on PATH.
+use_getconf() { # $1 = the stub's body
+  printf '#!/bin/sh\n%s\n' "$1" >"$stubbin/getconf"
+  chmod +x "$stubbin/getconf"
+}
+expect_cpu_probe_refusal() { # $1 = case description, $2 = refusal text, $3 = stub body
+  use_getconf "$3"
+  expect_refusal "$1" "$2"
+}
+expect_cpu_probe_refusal "a failing getconf refuses by name, no docker" \
+  "cannot read the host CPU count" 'exit 1'
+expect_cpu_probe_refusal "an empty getconf answer refuses by name, no docker" \
+  "is not a positive integer" 'exit 0'
+expect_cpu_probe_refusal "a non-numeric getconf answer refuses by name, no docker" \
+  "is not a positive integer" 'echo undefined'
+expect_cpu_probe_refusal "a zero getconf answer refuses by name, no docker" \
+  "is not a positive integer" 'echo 0'
+expect_cpu_probe_refusal "a host with fewer CPUs than BASELINE_CPUS still refuses" \
+  "fewer than BASELINE_CPUS" 'echo 1'
+
+use_getconf 'exit 1'
+: >"$docker_log"
+rc=0
+PATH="$stubbin:$PATH" DOCKER_LOG="$docker_log" \
+  bash "$ROOT/scripts/baseline-env.sh" run some-bin >/dev/null 2>"$sandbox/stderr" || rc=$?
+assert_refused "baseline-env.sh run refuses on a failing CPU probe, no docker" \
+  "cannot read the host CPU count" "$rc"
+rm -f "$stubbin/getconf"
 
 # The memory-shape lane script's own contract: its store path knob arrives as
 # env (MEMORY_SHAPE_URI — the lane declares it as the ceremony's --path

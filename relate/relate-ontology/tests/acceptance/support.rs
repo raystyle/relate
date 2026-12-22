@@ -1,7 +1,7 @@
 //! Shared fixtures and helpers for the acceptance-test modules.
 
 use relate_ontology::{
-    parse_ontology_document, to_graph_type_body, OntologyError, Value, PINNED_SCHEMA_URI,
+    parse_ontology_document, to_graph_type_body, OntologyError, PINNED_SCHEMA_URI,
 };
 
 /// The Relate-authored, 1.1.0-shape, validation-only example
@@ -10,7 +10,9 @@ use relate_ontology::{
 /// §4).
 pub const EXAMPLE_JSON: &str = include_str!("../../schema/example.json");
 
-/// The vendored published schema itself.
+/// The vendored published schema itself — the fixture copy and
+/// human-readable source; the runtime copy the engine validates against
+/// is the one the published crate embeds (ADR-0744 §4).
 pub const VENDORED_SCHEMA: &str = include_str!("../../schema/ontology-graph-spec.schema.json");
 
 /// The vendored schema, parsed: the one read of the fixture every
@@ -21,8 +23,7 @@ pub fn vendored_schema() -> serde_json::Value {
 
 /// The `$defs.Neo4jType.enum` token vocabulary from the vendored schema.
 /// The schema is the canonical source this compilation unit can read: the
-/// crate's `NEO4J_TYPES` table is `pub(crate)`, out of reach from an
-/// integration test.
+/// published enum has no public listing.
 pub fn neo4j_type_tokens() -> Vec<String> {
     let schema = vendored_schema();
     let tokens = schema["$defs"]["Neo4jType"]["enum"]
@@ -65,27 +66,23 @@ pub fn mapping_error(rest: &str) -> OntologyError {
     err
 }
 
-/// Wrap a JSON body in a valid spec-shape document header.
-pub fn json_doc(rest: &str) -> String {
-    format!("{{\"schema\":\"{PINNED_SCHEMA_URI}\",\"id\":\"test\",\"version\":\"1\"{rest}}}")
+/// The parse refusal's rendered text — the one read the refusal tables
+/// share, panicking when the document is accepted.
+pub fn refused(document: &str) -> String {
+    parse_ontology_document(document.as_bytes())
+        .err()
+        .map(|err| err.to_string())
+        .unwrap_or_else(|| panic!("the document is refused:\n{document}"))
 }
 
-/// Walk `keys` down a value tree, panicking on the first non-object or
-/// missing member. Extension payloads have no typed view; assertions read
-/// the retained root value tree (ADR-0364 §5.1).
-pub fn at<'a>(value: &'a Value, keys: &[&str]) -> &'a Value {
-    let mut current = value;
-    for (depth, key) in keys.iter().enumerate() {
-        current = current
-            .as_object()
-            .and_then(|obj| obj.get(*key))
-            .unwrap_or_else(|| {
-                panic!(
-                    "no value at '/{}' (not an object at '/{}')",
-                    keys[..=depth].join("/"),
-                    keys[..depth].join("/")
-                )
-            });
-    }
-    current
+/// Wrap a JSON body in a valid spec-shape document header, at the
+/// canonical latest URI.
+pub fn json_doc(rest: &str) -> String {
+    json_doc_at(PINNED_SCHEMA_URI, rest)
+}
+
+/// Wrap a JSON body in a document header naming `uri` — the gate tests'
+/// form for exercising an older released version's URI.
+pub fn json_doc_at(uri: &str, rest: &str) -> String {
+    format!("{{\"schema\":\"{uri}\",\"id\":\"test\",\"version\":\"1\"{rest}}}")
 }

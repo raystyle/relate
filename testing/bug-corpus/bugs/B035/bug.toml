@@ -1,0 +1,12 @@
+id = "B035"
+prs = [140]
+fix_sha = "6a2a0fcefc35a3218d63c4773bc3e48d4ab95743"
+class = "WRONG-RESULT"
+components = ["relate-executor"]
+kind = "switch"
+base_sha = "ddaa520f288d26e4fe572915eb19dcd09c34c678"
+port_tier = 1
+witness = ["relate::range_takes_two_or_three_arguments"]
+fix_tests = ["range_takes_two_or_three_arguments"]
+predicate_kind = "guard"
+status = "verified"

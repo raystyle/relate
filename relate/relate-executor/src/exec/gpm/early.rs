@@ -79,7 +79,6 @@ impl<'c> EarlyPredicates<'c> {
         row: &Row,
         event: Option<&SmallName>,
         params: &BTreeMap<String, Value>,
-        cypher_version: Option<u32>,
     ) -> Result<bool> {
         #[cfg(test)]
         if early_predicates_disabled() {
@@ -109,7 +108,7 @@ impl<'c> EarlyPredicates<'c> {
             }
             #[cfg(test)]
             count_early_eval();
-            match predicate_holds(graph, row, spec.expr, params, cypher_version) {
+            match predicate_holds(graph, row, spec.expr, params) {
                 // A raised conjunct defers (the allReduce poison rule,
                 // walk-wide): the post-filter reproduces the error on
                 // whatever rows survive, so which errors surface never
@@ -141,7 +140,7 @@ pub(super) fn early_predicates<'c>(
     // path patterns, scenario 8) — so no conjunct may prune the walk: an
     // early evaluation that removed a candidate would change which path
     // the selector picks. Every conjunct stays a post-filter.
-    if path.selector.is_some() {
+    if path.has_selective_selector() {
         return EarlyPredicates {
             specs: Vec::new(),
             deferred: RefCell::new(HashSet::new()),
@@ -161,7 +160,7 @@ pub(super) fn early_predicates<'c>(
                     // A var-length or quantified rel's variable is a group
                     // list (rebound per iteration, completed at the end);
                     // only a plain rel's variable binds once.
-                    if !rel.var_length && !rel.quantified {
+                    if rel.quantification.is_plain_single() {
                         bind_once.insert(name.to_string());
                     } else {
                         rebinding.insert(name.to_string());

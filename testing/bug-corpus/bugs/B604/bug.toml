@@ -1,0 +1,12 @@
+id = "B604"
+prs = [2151]
+fix_sha = "ec2e8da6096bf48423d63cab75b23dca36dfef50"
+class = "WRONG-RESULT"
+components = ["relate-executor"]
+kind = "switch"
+base_sha = "ddaa520f288d26e4fe572915eb19dcd09c34c678"
+port_tier = 1
+witness = ["relate-executor::id_set_matches_numeric_in_without_rounding"]
+fix_tests = ["id_set_matches_numeric_in_without_rounding", "a_pre_bound_node_composes_with_an_inner_float_id_list", "every_position_answers_like_the_ordinary_where"]
+predicate_kind = "guard"
+status = "verified"

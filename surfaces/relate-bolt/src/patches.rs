@@ -14,7 +14,7 @@
 
 /// One protocol patch the server applies, named on the wire by
 /// [`BoltPatch::name`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum BoltPatch {
     /// DateTimeUTC `0x49` / DateTimeZoneIdUTC `0x69` replace the legacy
     /// `0x46` / `0x66` structures.
@@ -42,12 +42,15 @@ impl BoltPatch {
 /// plain Bolt 4.4 encodings. One patch exists, so the applied set is at
 /// most one patch — stored as the patch itself; a second patch turns this
 /// into a real set.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub(crate) struct BoltPatches {
     applied: Option<BoltPatch>,
 }
 
 impl BoltPatches {
+    /// No protocol patches negotiated.
+    pub(crate) const NONE: Self = Self { applied: None };
+
     /// The `utc` patch on: the shape a HELLO with `patch_bolt: ["utc"]`
     /// negotiates (tests build it directly).
     #[cfg(test)]

@@ -242,6 +242,53 @@ fn checkpointable_sequence_with_cut() -> impl Strategy<Value = (Vec<RedoOp>, usi
     with_cut(checkpointable_sequence())
 }
 
+/// Regression for a shrunk [`checkpoint_reload_equivalence`] case: a create
+/// carrying a `Null` property installed it in memory, while the checkpoint
+/// reloaded it absent. A null property is an absent one, so every install
+/// drops it — node and relationship alike — and the reloaded graph matches.
+#[test]
+fn checkpoint_reload_drops_null_create_properties() {
+    use relate_core::Value;
+    let nan_map: std::collections::BTreeMap<String, Value> =
+        [("w8t".to_string(), Value::Float(f64::NAN))].into();
+    let seq = vec![
+        RedoOp::create_node(
+            1,
+            vec![],
+            std::collections::BTreeMap::from([
+                ("d".to_string(), Value::String("_Va3eCl".into())),
+                ("jc".to_string(), Value::map(nan_map)),
+            ]),
+        ),
+        RedoOp::create_node(
+            4,
+            vec!["A".to_string()],
+            std::collections::BTreeMap::from([("d".to_string(), Value::Null)]),
+        ),
+        RedoOp::RemoveLabels {
+            id: 1,
+            labels: vec![],
+        },
+        RedoOp::create_rel(
+            0,
+            1,
+            4,
+            "R".to_string(),
+            std::collections::BTreeMap::from([
+                ("d".to_string(), Value::Null),
+                ("e".to_string(), Value::Int(1)),
+            ]),
+        ),
+    ];
+    let seq = proptest_support::checkpoint_persistable_ops(seq);
+    for_each_vfs(|store| check_checkpoint_reload(store, &seq));
+    let graph = apply_prefix(&seq, seq.len());
+    assert!(graph.node(4).expect("node 4").properties().is_empty());
+    let rel_props = Arc::clone(graph.rel(0).expect("rel 0").properties_arc());
+    assert_eq!(rel_props.len(), 1);
+    assert!(rel_props.get("d").is_none());
+}
+
 // All three properties below were IGNORED while a genuine engine bug tracked
 // as LABS-134 was open: the WAL and snapshot codecs decode property / redo
 // JSON with `serde_json`, whose *default* float parser is not correctly
@@ -284,4 +331,111 @@ proptest! {
     fn wal_checkpoint_joint_replay((seq, cut) in checkpointable_sequence_with_cut()) {
         for_each_vfs(|store| check_joint_replay(store, &seq, cut));
     }
+}
+
+#[test]
+#[cfg(feature = "parquet")]
+fn parquet_first_checkpoint_crash_before_manifest_rename_recovers_wal() {
+    use relate_executor::{Graph, RedoOp};
+    use relate_storage::{checkpoint_with_lsn, open_store, SnapshotCodecKind, StoreTarget};
+    use relate_test_support::crash_vfs::{
+        crash_image, persistence_choices, CrashPolicy, CrashVfs, DirOrderBound, EntryDurability,
+        Persistence, PersistenceBound, VfsEvent,
+    };
+
+    let mem = Arc::new(relate_storage::MemoryVfs::new());
+    let crash_vfs = CrashVfs::over(mem, true);
+    let target = StoreTarget::from_vfs_with_codec(
+        Arc::<CrashVfs>::clone(&crash_vfs),
+        SnapshotCodecKind::Parquet,
+    )
+    .unwrap();
+
+    let (_graph, mut wal) = open_store::<Graph>(&target).unwrap();
+    let op1 = RedoOp::CreateNode {
+        id: 0,
+        labels: vec!["Person".to_owned()].into(),
+        properties: Default::default(),
+    };
+    let op2 = RedoOp::CreateNode {
+        id: 1,
+        labels: vec!["Person".to_owned()].into(),
+        properties: Default::default(),
+    };
+    wal.append_commit(1, std::slice::from_ref(&op1)).unwrap();
+    wal.append_commit(2, std::slice::from_ref(&op2)).unwrap();
+    crash_vfs.sync_dir("wal").unwrap();
+
+    let reference_graph = Graph::default();
+    reference_graph.apply_redo(vec![op1], 1).unwrap();
+    reference_graph.apply_redo(vec![op2], 2).unwrap();
+
+    checkpoint_with_lsn(&target, &reference_graph, wal.lsn, None).unwrap();
+
+    let trace = crash_vfs.trace();
+
+    // Find the first point where a shard part is durable:
+    let first_part_durable = trace
+        .iter()
+        .position(
+            |e| matches!(e, VfsEvent::DirSync { dir } if dir == "nodes" || dir == "relationships"),
+        )
+        .expect("must have synced a shard directory");
+
+    // Find the generation-1 manifest rename (the last rename to manifest.json):
+    let manifest_rename = trace
+        .iter()
+        .rposition(|e| matches!(e, VfsEvent::Rename { to, .. } if to == "manifest.json"))
+        .expect("must have renamed manifest.json");
+
+    assert!(
+        first_part_durable < manifest_rename,
+        "first part must become durable before manifest.json rename"
+    );
+
+    let bound = PersistenceBound {
+        torn: false,
+        dir_order: DirOrderBound::Subsets {
+            max: std::num::NonZeroUsize::new(2).unwrap(),
+        },
+        zero_fill: false,
+    };
+
+    let policies = [
+        CrashPolicy::pessimistic(EntryDurability::DirSyncOnly),
+        CrashPolicy::pessimistic(EntryDurability::FileSyncPersists),
+    ];
+
+    let mut tested_images = 0;
+
+    for at in first_part_durable..manifest_rename {
+        for policy in &policies {
+            let choices = persistence_choices(&trace, at, &bound, policy).unwrap();
+            for choice in choices {
+                if !matches!(
+                    choice,
+                    Persistence::Kill | Persistence::PowerLoss | Persistence::DirOrder { .. }
+                ) {
+                    continue;
+                }
+                let image = crash_image(&trace, at, &choice, policy).unwrap();
+                let reopened_vfs =
+                    relate_test_support::crash_vfs::materialize_memory(&image).unwrap();
+                let reopened_target =
+                    StoreTarget::from_vfs_with_codec(reopened_vfs, SnapshotCodecKind::Parquet)
+                        .unwrap();
+
+                let (reopened, reopened_wal) = open_store::<Graph>(&reopened_target).unwrap();
+                assert_eq!(
+                    proptest_support::state_json(&reopened),
+                    proptest_support::state_json(&reference_graph),
+                    "recovery diverged at event {at}, choice {choice:?}, policy {policy:?}"
+                );
+                assert_eq!(reopened_wal.lsn, wal.lsn);
+                tested_images += 1;
+            }
+        }
+    }
+
+    assert!(tested_images > 0, "must test crash images in the window");
 }

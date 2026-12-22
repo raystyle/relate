@@ -13,8 +13,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use relate_core::Value;
 
-use super::super::{EntityId, KeyTuple};
+use super::super::KeyTuple;
 use super::generate::{ConstraintDesc, TestOp, VALUE_ALPHABET};
+use crate::graph::EntityId;
 use crate::graph::Graph;
 
 /// One model-level value. `Null` and `Nan` are representable (a tuple
@@ -416,20 +417,28 @@ impl Model {
                 (Some(expected), Some(engine)) => {
                     // The engine retains only interned ids; resolve the
                     // model's names through the same interner.
+                    let label_matches = match engine.side {
+                        super::super::SpecSide::Node { label_id } => {
+                            graph.interner.label_id(expected.label) == Some(label_id)
+                        }
+                        super::super::SpecSide::Rel { type_id } => {
+                            graph.interner.rel_type_id(expected.label) == Some(type_id)
+                        }
+                    };
                     let same_schema = expected.relationship == engine.is_relationship()
-                        && graph.interner.get_id(expected.label) == Some(engine.label_id())
+                        && label_matches
                         && expected.properties.len() == engine.property_ids.len()
                         && expected
                             .properties
                             .iter()
                             .zip(engine.property_ids.iter())
-                            .all(|(model, engine)| graph.interner.get_id(model) == Some(*engine));
+                            .all(|(model, engine)| graph.interner.key_id(model) == Some(*engine));
                     if !same_schema {
                         return Err(format!(
                             "constraint {name}: schema drift; model {expected:?}, engine \
-                             relationship={} label_id={} property_ids={:?}",
+                             relationship={} side={:?} property_ids={:?}",
                             engine.is_relationship(),
-                            engine.label_id(),
+                            engine.side,
                             engine.property_ids
                         ));
                     }

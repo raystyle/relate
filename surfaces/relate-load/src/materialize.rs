@@ -330,12 +330,11 @@ fn neo4j_element_id(id: Option<String>) -> String {
 
 /// A Cypher map value from key/value pairs.
 fn map_value<const N: usize>(pairs: [(&str, Value); N]) -> Value {
-    Value::Map(
+    Value::map(
         pairs
             .into_iter()
             .map(|(k, v)| (k.to_string(), v))
-            .collect::<BTreeMap<_, _>>()
-            .into(),
+            .collect::<relate::ValueMap>(),
     )
 }
 
@@ -354,7 +353,7 @@ fn string_list(items: &[String]) -> Value {
 /// (ADR-0181 item 7): the values were decoded when the element was
 /// extracted, so the loader no longer reads JSON.
 fn props_value(properties: &BTreeMap<String, Value>) -> Value {
-    Value::Map(properties.clone().into())
+    Value::map(properties.clone())
 }
 
 pub fn load_into_database(
@@ -374,7 +373,7 @@ pub fn load_into_database(
 mod tests {
     use super::*;
     use crate::extract::{SubgraphNode, SubgraphRel};
-    use crate::typed_value::decode_value;
+    use relate::typed_response_value;
     use serde_json::{json, Value as Json};
 
     /// A property map from a typed JSON object, decoded through the same
@@ -388,7 +387,7 @@ mod tests {
             .map(|(key, value)| {
                 (
                     key.clone(),
-                    decode_value(value).unwrap_or_else(|e| panic!("property {key:?}: {e}")),
+                    typed_response_value(value).unwrap_or_else(|e| panic!("property {key:?}: {e}")),
                 )
             })
             .collect()

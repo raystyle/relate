@@ -97,6 +97,35 @@ pub struct Manifest {
     pub write_engine: String,
 }
 
+impl Manifest {
+    /// An empty manifest at checkpoint LSN 0 with no shard parts, catalog
+    /// entries, theater, or ontology document.
+    #[cfg_attr(not(parquet_codec), allow(dead_code))]
+    pub(crate) fn empty(codec: SnapshotCodecKind) -> Self {
+        Self {
+            format_version: crate::version::manifest::version_for_write(
+                false,
+                codec.writes_wide_parts(),
+            ),
+            next_node_id: 0,
+            next_rel_id: 0,
+            checkpoint_lsn: 0,
+            commit_ts: 0,
+            node_parts: Vec::new(),
+            rel_parts: Vec::new(),
+            bytes_per_node: 0.0,
+            bytes_per_rel: 0.0,
+            codec,
+            indexes: Vec::new(),
+            constraints: Vec::new(),
+            theater: None,
+            ontology_path: None,
+            query_engine: relate_engine_api::MEMORY_QUERY_ENGINE.to_owned(),
+            write_engine: relate_engine_api::LOCAL_WRITE_ENGINE.to_owned(),
+        }
+    }
+}
+
 /// Refuse a manifest whose engine ids are not the engines this process
 /// opens. A missing id has already defaulted to the historical pair.
 pub(crate) fn reject_foreign_engine(query: &str, write: &str) -> relate_core::Result<()> {

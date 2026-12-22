@@ -4,11 +4,19 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 description = "Query-latency suite on the graph-benchmark-ldbc workload (ADR-0243)"
+# Seven binaries live here; the suite is the one a bare `cargo run -p` means
+# (the Background cadences workflow and the Makefile targets spell it that way).
+default-run = "query-latency"
 publish = false
 license.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 relate = { workspace = true, features = ["parquet"] }
+# The one parse of RELATE_QUERY_THREADS (the exact counts need one worker).
+relate-core = { workspace = true }
 # The in-house fraud graph generator (R4: testing/* may depend on any
 # workspace package) — the fraud-qpp corpus workload's data source and
 # oracle (ADR-0479).
@@ -74,6 +82,13 @@ path = "src/bin/pokec_profile.rs"
 name = "phase_bench"
 path = "src/bin/phase_bench.rs"
 
+# The QPP memo's shape matrix (REL8-2242 step 3): one variable-length
+# query timed over many graph and query shapes, median + spread + heap
+# peak per cell. Dev tool, not CI-gated.
+[[bin]]
+name = "shape_matrix"
+path = "src/bin/shape_matrix.rs"
+
 # Research-only gap-measurement harness (ADR-0476): compiled only under
 # `--features research`.
 [[example]]
@@ -87,3 +102,18 @@ required-features = ["research"]
 [[example]]
 name = "heap_census"
 required-features = ["research"]
+
+# The update-shape measurement harness behind the delta-tier decisions
+# (ADR-0655, ADR-0658): the delta tier and the record store under
+# big-tx/concurrent/mixed writes, before and after a fold. Research-gated
+# like `heap_census` — it reads the census through the engine's research
+# feature.
+[[example]]
+name = "update_bench"
+required-features = ["research"]
+
+# The exact work counts of the suite (ADR-0992): installs the counting
+# allocator, which the timed `query-latency` binary must not carry.
+[[bin]]
+name = "perf-det"
+path = "src/bin/perf-det.rs"

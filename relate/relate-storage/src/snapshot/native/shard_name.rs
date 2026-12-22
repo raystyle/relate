@@ -1,7 +1,7 @@
 //! Canonical v3 shard object names (ADR-0086, ADR-0089).
 
 use crate::snapshot::Kind;
-use crate::vfs::{hex_16, is_lower_hex_32, random_bytes_16};
+use crate::vfs::{decode_hex_16, hex_16, random_bytes_16};
 use relate_core::Result;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,11 +25,17 @@ impl ShardName {
         }
     }
 
-    pub(super) fn random(kind: Kind, lo: i64, hi: i64) -> Result<Self> {
+    pub(crate) fn random(kind: Kind, lo: i64, hi: i64) -> Result<Self> {
         Ok(Self {
             generation: Some(random_bytes_16()?),
             ..Self::fixed(kind, lo, hi)
         })
+    }
+
+    /// The number of IDs the window covers; `parse` and `fixed` both
+    /// guarantee `hi > lo >= 0`, so the span is never empty or negative.
+    pub(super) fn width(&self) -> u64 {
+        self.hi.abs_diff(self.lo)
     }
 
     pub(crate) fn parse(path: &str) -> Option<Self> {
@@ -46,17 +52,13 @@ impl ShardName {
         if hi <= lo {
             return None;
         }
+        // `decode_hex_16` validates and decodes in one pass: a generation
+        // part is 32 lowercase hex chars or the whole name does not parse
+        // (`?` — a malformed generation is never "no generation"; the
+        // match is the minimal spelling of that, `and_then`/`flatten`
+        // would collapse the malformed case into a legacy fixed shard).
         let generation = match parts.next() {
-            Some(hex) => {
-                if !is_lower_hex_32(hex) {
-                    return None;
-                }
-                let mut bytes = [0u8; 16];
-                for (byte, pair) in bytes.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
-                    *byte = (lower_hex(pair[0])? << 4) | lower_hex(pair[1])?;
-                }
-                Some(bytes)
-            }
+            Some(hex) => Some(decode_hex_16(hex)?),
             None => None,
         };
         if parts.next().is_some() {
@@ -70,7 +72,7 @@ impl ShardName {
         })
     }
 
-    pub(super) fn path(self) -> String {
+    pub(crate) fn path(self) -> String {
         let mut path = format!("{}/{}-{}", self.kind.dir(), self.lo, self.hi);
         if let Some(generation) = self.generation {
             path.push('-');
@@ -89,14 +91,6 @@ fn canonical_id(text: &str) -> Option<i64> {
         return None;
     }
     text.parse().ok()
-}
-
-fn lower_hex(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -150,6 +144,7 @@ mod tests {
             "nodes\\0-1.parquet",
             "nodes/0-1\\.parquet",
             "wal/.cypherlite.lock",
+            "wal/.relate.lock",
             "relationships/0-1.parquet.tmp",
             "nodes/0-1-ABCDEF0123456789abcdef0123456789.parquet",
             "nodes/0-1-0123456789abcdef0123456789abcde.parquet",

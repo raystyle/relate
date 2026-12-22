@@ -1,0 +1,24 @@
+# Workspace crates in `relate`'s normal+build publish closure that are
+# bootstrapped on crates.io with Trusted Publishing configured (ADR-0560).
+#
+# When adding a crate to `relate`'s dependency closure, bootstrap it on
+# crates.io and configure Trusted Publishing per docs/PUBLISHING.md, then add
+# its name here in alphabetical order. Remove a crate when it leaves the closure.
+relate
+relate-catalog
+relate-codec-markdown
+relate-core
+relate-engine-api
+relate-error
+relate-executor
+relate-front
+relate-ir
+relate-markdown
+relate-model
+relate-names
+relate-ontology
+relate-parser
+relate-planner
+relate-splitter
+relate-storage
+relate-write-local

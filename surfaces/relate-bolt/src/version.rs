@@ -14,7 +14,7 @@
 /// negotiated version rides the session's dialect and gates the request
 /// vocabulary — the 5.x additions (LOGON, LOGOFF, TELEMETRY) decode only
 /// at 5.4.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum BoltVersion {
     /// Bolt 4.4 (ADR-0057, ADR-0303).
     V4_4,

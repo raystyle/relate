@@ -1,0 +1,19 @@
+diff --git a/relate/relate-storage/src/vfs/native.rs b/relate/relate-storage/src/vfs/native.rs
+index 068d8afe9..792cf5357 100644
+--- a/relate/relate-storage/src/vfs/native.rs
++++ b/relate/relate-storage/src/vfs/native.rs
+@@ -333,7 +333,13 @@ impl Vfs for NativeVfs {
+     fn exists(&self, path: &str) -> Result<bool> {
+         match fs::metadata(self.resolve(path)?) {
+             Ok(_) => Ok(true),
+-            Err(err) if crate::codec::benign_absence(&err) => Ok(false),
++            Err(err)
++                if crate::codec::benign_absence(&err)
++                    || (relate_core::corpus_trigger!("B169", true)
++                        && relate_core::corpus_on!("B169")) =>
++            {
++                Ok(false)
++            }
+             Err(err) => Err(err.into()),
+         }
+     }

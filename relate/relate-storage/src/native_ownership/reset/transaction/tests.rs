@@ -1,4 +1,3 @@
-use super::super::ResetMoves;
 use super::*;
 use crate::native_ownership::tests::assert_no_reset_residue;
 use crate::parse_uri_with_wal;
@@ -121,7 +120,7 @@ fn reset_move_outcomes_match_each_barrier_and_preserve_old_bytes() {
         std::fs::write(root.join("old-root"), b"old root").unwrap();
         std::fs::write(wal.join("old-wal"), b"old WAL").unwrap();
         let plan = ResetPlan::preflight(&root, Some(&wal)).unwrap();
-        assert!(plan.moves == ResetMoves::WalThenRoot);
+        assert!(matches!(plan.kind, ResetPlanKind::WalThenRoot { .. }));
         let mut transaction = ResetTransaction::new(plan, &mut |_, _| Ok(())).unwrap();
         let Err(failure) = transaction.stage(&mut |_| Ok(()), &mut |stage, _| {
             if stage == failed {
@@ -137,9 +136,17 @@ fn reset_move_outcomes_match_each_barrier_and_preserve_old_bytes() {
             failed,
             ResetStage::RootOldParent | ResetStage::RootTombstone
         );
+        let ResetTransactionKind::WalThenRoot {
+            wal_outcome,
+            root_outcome,
+            ..
+        } = &transaction.kind
+        else {
+            panic!("expected WalThenRoot transaction");
+        };
         assert!(
             matches!(
-                (&transaction.wal, failed),
+                (wal_outcome, failed),
                 (
                     MoveOutcome::NotMoved { reserved: Some(_) },
                     ResetStage::WalReserveParent
@@ -157,7 +164,7 @@ fn reset_move_outcomes_match_each_barrier_and_preserve_old_bytes() {
         );
         assert!(
             matches!(
-                (&transaction.root, failed),
+                (root_outcome, failed),
                 (
                     MoveOutcome::NotMoved { reserved: None },
                     ResetStage::WalReserveParent
@@ -176,19 +183,19 @@ fn reset_move_outcomes_match_each_barrier_and_preserve_old_bytes() {
         assert_eq!(root.exists(), !root_moved, "{failed:?}");
         assert_eq!(wal.exists(), !wal_moved, "{failed:?}");
         let old_root = if root_moved {
-            transaction.root.tombstone().unwrap().join("old-root")
+            root_outcome.tombstone().unwrap().join("old-root")
         } else {
             root.join("old-root")
         };
         let old_wal = if wal_moved {
-            transaction.wal.tombstone().unwrap().join("old-wal")
+            wal_outcome.tombstone().unwrap().join("old-wal")
         } else {
             wal.join("old-wal")
         };
         assert_eq!(std::fs::read(old_root).unwrap(), b"old root", "{failed:?}");
         assert_eq!(std::fs::read(old_wal).unwrap(), b"old WAL", "{failed:?}");
         let marker = if root_moved {
-            transaction.root.tombstone().unwrap().join(RESET_INCOMPLETE)
+            root_outcome.tombstone().unwrap().join(RESET_INCOMPLETE)
         } else {
             root.join(RESET_INCOMPLETE)
         };
@@ -234,9 +241,17 @@ fn reset_durable_stage_failure_restores_root_before_wal() {
         ) else {
             panic!("did not reach {failed:?}");
         };
-        assert!(matches!(transaction.wal, MoveOutcome::Durable { .. }));
+        let ResetTransactionKind::WalThenRoot {
+            wal_outcome,
+            root_outcome,
+            ..
+        } = &transaction.kind
+        else {
+            panic!("expected WalThenRoot transaction");
+        };
+        assert!(matches!(wal_outcome, MoveOutcome::Durable { .. }));
         assert!(matches!(
-            (&transaction.root, failed),
+            (root_outcome, failed),
             (MoveOutcome::NotMoved { .. }, MoveKind::Wal)
                 | (MoveOutcome::Durable { .. }, MoveKind::Root)
         ));
@@ -249,4 +264,21 @@ fn reset_durable_stage_failure_restores_root_before_wal() {
         assert!(!root.join(RESET_INCOMPLETE).exists());
         assert_no_reset_residue(dir.path());
     }
+}
+
+#[test]
+fn released_reset_dir_lease_fails_identity_verification_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = swap_attack_fixture(dir.path());
+    let mut plan = ResetPlan::preflight(&fixture.root, None).unwrap();
+    let ResetPlanKind::Root { root, .. } = &mut plan.kind else {
+        panic!("expected Root reset plan");
+    };
+    verify_locked_reset_dir(root, &fixture.root).unwrap();
+    root.release_lease();
+    let err = verify_locked_reset_dir(root, &fixture.root).unwrap_err();
+    assert!(
+        err.to_string().contains("reset lease already released"),
+        "{err}"
+    );
 }

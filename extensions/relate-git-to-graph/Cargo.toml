@@ -19,6 +19,9 @@ license.workspace = true
 # instead of hand-rolling calendar arithmetic — an engine crate with no
 # `Database`, the one engine reach a first-party child makes.
 
+[lints]
+workspace = true
+
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }

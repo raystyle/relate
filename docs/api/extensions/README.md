@@ -12,6 +12,7 @@ One page per question:
 | Get running in fifteen minutes | [quickstart.md](quickstart.md) — `init → edit → check → install --from → run` on a scaffold |
 | Author a package | [authoring.md](authoring.md) — the scaffold's files, the four first-class languages, the `check` wiring probe |
 | Read the exact contract | [spec.md](spec.md) — manifest schema, discovery, the mount's MCP stdio wire, caps, commit policies, error classes |
+| Map CSV, line, JSON or YAML files through an ontology | [structured-mapping.md](structured-mapping.md) — the `structured` folder codec's tables, mappings, joins and write-back |
 | Install or distribute one | [install.md](install.md) — the trust tiers (first-party / GitHub pin / unsigned URL / local directory) |
 | See real packages | [examples/](examples/) — `so-to-graph.sh`/`.py`/`.ts`, the same live Stack Exchange walk in three toolchains, plus [run.md](examples/run.md) and [mcp-mount.md](examples/mcp-mount.md) |
 

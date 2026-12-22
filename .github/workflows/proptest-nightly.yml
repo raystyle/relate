@@ -45,8 +45,15 @@ jobs:
   in-memory:
     name: proptest in-memory (PROPTEST_CASES=10000)
     runs-on: ubuntu-latest
+    # Checkout is the only token use; the regression-file artifacts
+    # upload on the runtime token.
+    permissions:
+      contents: read
     env:
       PROPTEST_CASES: "10000"
+      # Pull requests draw a pinned seed; the scheduled lane rotates it, and
+      # the run id in the log reproduces a failure.
+      PROPTEST_RNG_SEED: ${{ github.run_id }}
     steps:
       - name: Patch CVE-2026-111943 (eMudhra CA compromise)
         if: runner.os == 'Linux'
@@ -59,20 +66,30 @@ jobs:
           # replaying validly-signed metadata could otherwise make the
           # upgrade a silent no-op behind a green check. A fixed runner
           # image satisfies this too, so it never false-fails the lane.
-          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
             echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
             exit 1
           fi
           dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      # Keep @rev in sync with rust-toolchain.toml (channel = "1.88.0"):
+      # Keep @rev in sync with rust-toolchain.toml (channel = "1.99.1"):
       # the action installs the toolchain named by @rev, including any
       # components/targets; @stable would put them on a toolchain nothing
       # uses because cargo resolves rust-toolchain.toml instead.
-      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
 
       - name: wal_proptest (PROPTEST_CASES=10000)
         run: cargo test -p relate-storage --test wal_proptest -- --nocapture
@@ -83,7 +100,7 @@ jobs:
       # ADR-0268 §3: fresh counterexamples must be visible for triage.
       - name: Upload proptest regression files
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: proptest-regressions-in-memory
           path: relate/relate-storage/tests/**/*.proptest-regressions
@@ -92,8 +109,13 @@ jobs:
   recovery:
     name: proptest recovery, fsync-bound (PROPTEST_CASES=1024)
     runs-on: ubuntu-latest
+    # Checkout is the only token use; the regression-file artifacts
+    # upload on the runtime token.
+    permissions:
+      contents: read
     env:
       PROPTEST_CASES: "1024"
+      PROPTEST_RNG_SEED: ${{ github.run_id }}
     steps:
       - name: Patch CVE-2026-111943 (eMudhra CA compromise)
         if: runner.os == 'Linux'
@@ -106,17 +128,27 @@ jobs:
           # replaying validly-signed metadata could otherwise make the
           # upgrade a silent no-op behind a green check. A fixed runner
           # image satisfies this too, so it never false-fails the lane.
-          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+          # Match the certificate SUBJECT (the roots are emSign, O=eMudhra), never a
+          # file name; it counts every match instead of stopping at the first.
+          # A store with no certificate to scan is a failure, never a pass.
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
             echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
             exit 1
           fi
           dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      # Keep @rev in sync with rust-toolchain.toml (channel = "1.88.0").
-      - uses: dtolnay/rust-toolchain@1.88.0
+      # Keep @rev in sync with rust-toolchain.toml (channel = "1.99.1").
+      - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
 
       # Live: all three properties in `recovery_proptest` run for real, so
       # this step is a genuine crash-recovery gate at the fsync-bound
@@ -130,10 +162,64 @@ jobs:
       - name: recovery_proptest (PROPTEST_CASES=1024)
         run: cargo test -p relate-storage --test recovery_proptest -- --nocapture
 
+      # The bounded-exhaustive crash model (ADR-0966): every sequence of at
+      # most RELATE_CRASH_DEPTH steps, every crash point, every crash image in
+      # the stated bound. A depth, not a case count, so PROPTEST_CASES does not
+      # apply to the exhaustive tiers; the pull-request lane runs the default
+      # depth. The binary's sampled tier (kills and power cuts over sequences of
+      # up to 10 transitions) does read the job's PROPTEST_CASES (1024) and
+      # PROPTEST_RNG_SEED.
+      - name: recovery_crash_exhaustive (RELATE_CRASH_DEPTH=5)
+        timeout-minutes: 60
+        env:
+          RELATE_CRASH_DEPTH: "5"
+          # The sampled tier's seed: a fixed one unless set, so the nightly
+          # draws new sequences each run (the run id names the seed).
+          PROPTEST_RNG_SEED: ${{ github.run_id }}
+        run: cargo test -p relate-storage --test recovery_crash_exhaustive -- --nocapture
+
       - name: Upload proptest regression files
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: proptest-regressions-recovery
           path: relate/relate-storage/tests/**/*.proptest-regressions
           if-no-files-found: ignore
+
+  perturbation:
+    name: perturbation gates (rotating seed)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Patch CVE-2026-111943 (eMudhra CA compromise)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --only-upgrade -y ca-certificates
+          sudo update-ca-certificates --fresh
+          ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || { echo "::error::no CA certificates to check (CVE-2026-111943)"; exit 1; }
+          subjects="$(for c in /etc/ssl/certs/*.pem; do openssl x509 -in "$c" -noout -subject 2>/dev/null; done)" || :
+          [ -n "$subjects" ] || { echo "::error::no CA certificate subject could be read; is openssl installed? (CVE-2026-111943)"; exit 1; }
+          if [ "$(printf '%s\n' "$subjects" | grep -ic emudhra)" != 0 ]; then
+            echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
+            exit 1
+          fi
+          dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Keep @rev in sync with rust-toolchain.toml (channel = "1.99.1").
+      - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+
+      # One seed for both gates: a failure prints it, and the replay is
+      # RELATE_PERTURB_SEED=<seed> with the failing test's name. A seed that
+      # fails schema_perturbation is added to schema_perturbation_seeds.txt
+      # (never removed) once understood.
+      - name: perturbation gates (rotating seed)
+        run: RELATE_PERTURB_SEED=$(date +%Y%m%d%H%M%S) cargo test -p relate --test integration -- property_roundtrip_perturbation schema_perturbation

@@ -51,7 +51,7 @@ const INIT: ExtensionAction = ExtensionAction {
 const INSTALL: ExtensionAction = ExtensionAction {
     line: Some(
         "relate extension install <name> [--github REPO@TAG|@SHA] [--url URL] \
-         [--from DIR] [--version V] [--force] [--re-approve | --approve SHA]",
+         [--from DIR|URL] [--version V] [--force] [--re-approve | --approve SHA]",
     ),
     flags: &[
         "--github",
@@ -64,8 +64,13 @@ const INSTALL: ExtensionAction = ExtensionAction {
     ],
     rows: "  install <name>  Install a package: from the signed first-party channel
                   by default; --github REPO@TAG|@SHA is a GitHub release pinned to a commit;
-                  --url URL is the explicit third-party trust act; --from DIR the
-                  local-directory one (no network, no signature). The tarball is
+                  --url URL is the explicit third-party trust act (the tarball at the URL);
+                  --from DIR the local-directory one (no network, no signature), --from URL
+                  the remote-manifest one (https only: the manifest the URL names — or the
+                  path extension.json is appended to — plus the executable beside it, in
+                  its folder or a relative subfolder; a pasted github.com blob URL works,
+                  a github.com page naming no content refuses with the form that works).
+                  The tarball is
                   verified (channel: signature + SHA256; GitHub: the resolved asset SHA256),
                   unpacked under the closed contract, and load-checked before it lands —
                   never a silent fetch
@@ -75,9 +80,11 @@ const INSTALL: ExtensionAction = ExtensionAction {
                   before any fetch unless re-approved
   --url URL      Install the tarball at URL, https only (third-party: you named the
                   source; a non-https URL refuses before any fetch)
-  --from DIR     Install the unpacked package directory (local: the directory is the
+  --from DIR|URL Install the unpacked package directory (local: the directory is the
                   trust act, like pull --from; the executable must resolve
-                  inside it)
+                  inside it) — or the package at a URL (https only: the manifest
+                  the URL names, or the path extension.json is appended to; the
+                  executable lives beside the manifest or in a relative subfolder)
   --version V    Install channel version V (default: the newest listed)
   --force        Clobber a target directory without the install marker (never a
                   name collision or a tier's own reinstall path)
@@ -134,7 +141,8 @@ const REMOVE: ExtensionAction = ExtensionAction {
 };
 
 /// The check action — dependency-free like `list` and `remove`: it opens no
-/// store, fetches nothing and runs no tool.
+/// store, fetches nothing and runs no tool — but it does start the package's
+/// executable, so it is no sandbox.
 const CHECK: ExtensionAction = ExtensionAction {
     line: Some("relate extension check <dir>"),
     flags: &[],
@@ -142,10 +150,11 @@ const CHECK: ExtensionAction = ExtensionAction {
                   executable, spawn, initialize, notifications/initialized, tools/list —
                   printing one line per stage, then one on the recorded GitHub pin
                   (approved / drifted / not from a GitHub source; the pin line never
-                  changes the exit code). It opens no store, fetches nothing and runs no
-                  tool, so it is safe before installing: exit 2 for a manifest or
-                  packaging problem, 1 for what the package does when run, 0 when it
-                  would mount",
+                  changes the exit code). It starts the package's own executable (stages
+                  3-6) as your user, with no sandbox — check only a package you would
+                  run. It opens no store, fetches nothing and runs no tool: exit 2 for a
+                  manifest or packaging problem, 1 for what the package does when run,
+                  0 when it would mount",
     example: Some((
         "Check a package directory against the mount's contract before installing it",
         "relate extension check ./my-extension",
@@ -226,7 +235,8 @@ pub(super) fn extension_help() -> String {
     page.push_str(
         "\n\
          \n\
-         extension manages the command-kind extensions that mount as `relate run <name>`.\n\
+         extension manages installed extension packages — command-kind extensions\n\
+         (`relate run <name>`) and folder codecs.\n\
          Packages live under $XDG_CONFIG_HOME/relate/extensions/<name>/.\n\
          \n\
          Actions:\n",
@@ -241,8 +251,9 @@ pub(super) fn extension_help() -> String {
          signing key upgrade verifies), github-pin (--github: the release's tag, commit\n\
          and asset SHA256 are recorded on first install — the invocation is the approval;\n\
          a moved tag or changed asset refuses without --re-approve/--approve), third-party\n\
-         (--url: the invocation is the trust act, the install line names what landed),\n\
-         local (--from: whoever provisions the directory owns what is in it).\n",
+         (--url, and --from with a URL: the invocation is the trust act, the install\n\
+         line names what landed), local (--from with a directory: whoever provisions\n\
+         the directory owns what is in it).\n",
     );
     page
 }
@@ -296,6 +307,26 @@ mod tests {
         assert!(
             !help.contains("--durability-mode"),
             "the page must not repeat the query-run options:\n{help}"
+        );
+    }
+
+    /// `check` starts the package's own executable (stages 3-6), so its row
+    /// says so and never calls the verb safe or a sandbox — the claim the
+    /// drift between `--help` and the spec used to hide.
+    #[test]
+    fn the_check_row_says_it_starts_the_package_executable() {
+        let help = command_help(HelpTopic::Extension);
+        assert!(
+            help.contains("starts the package's own executable"),
+            "the check row must say the executable runs:\n{help}"
+        );
+        assert!(
+            help.contains("no sandbox"),
+            "the check row must say there is no sandbox:\n{help}"
+        );
+        assert!(
+            !help.contains("safe before installing"),
+            "the check row must not call the verb safe:\n{help}"
         );
     }
 }

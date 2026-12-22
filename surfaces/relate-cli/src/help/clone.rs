@@ -20,7 +20,7 @@ WAL is <DEST>/wal for a directory destination.
                          (LIST or Label=LIST; entries separated by ';'); default:
                          the source's recorded configuration, else body
 ",
-        super::compiled_codecs("|")
+        crate::snapshot_codecs::codec_names("|")
     )
 }
 

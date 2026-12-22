@@ -21,14 +21,77 @@
 //! [`memory_turn_into`] is the one derivation of the ephemeral fact,
 //! [`access_mode`] the one open-mode resolution ([`Flags::open_mode`] and
 //! serve's access build both delegate), [`parse_conflict`] the one
-//! parse-time conflict policy, [`resolve`] the one target/source
-//! resolution, and [`release_source_after_open`] the one post-open release
-//! rule. Each surface reports the errors through its own exit contract
-//! ([`LoadError::code`]).
-
-use std::fmt;
+//! parse-time conflict policy, [`source_uri`] the pre-open source axis,
+//! [`resolve`] the one open plan — the target refusal, `--snapshot-format` (a
+//! built-in codec, or a folder codec extension, ADR-0834) and the
+//! target/source resolution, in that order — [`CreatedTarget`] the rollback
+//! guard when a post-open startup step refuses a newly created durable target,
+//! and [`release_source_after_open`] the one post-open release rule. Each
+//! surface reports the errors through its own exit contract
+//! ([`ClassedError::code`]).
 
 use relate::{CloneOptions, Database, OpenMode};
+
+use crate::exit_class::ClassedError;
+
+/// The store URI whose committed configuration (`relate.yaml`) governs a run
+/// before open: the `--load` source when present, else `--database`.
+#[cfg(feature = "mcp")]
+pub(crate) fn source_uri<'a>(database: &'a str, load: Option<&'a str>) -> &'a str {
+    load.unwrap_or(database)
+}
+
+/// RAII rollback guard for a durable target store created by [`resolve`]:
+/// removes the target on [`Drop`] unless [`Self::disarm`]ed once startup
+/// succeeds, so no post-open refusal (such as `--tools` preview gating after
+/// an unpeekable `.rl` bundle or remote source, auth failure, or server config
+/// refusal) leaves behind a broken target that poisons the user's retry.
+/// Declare before the opened [`Database`] handle so the handle drops and
+/// releases file locks before rollback runs.
+#[cfg(feature = "serve")]
+pub(crate) struct CreatedTarget(Option<std::path::PathBuf>);
+
+#[cfg(feature = "serve")]
+impl CreatedTarget {
+    /// Arm rollback when `load_given` created a durable local target (no-op
+    /// when `--load` was absent or targeted `:memory:`).
+    pub(crate) fn arm(database: &str, load_given: bool) -> Self {
+        if !load_given || memory_turn_into(database, true) {
+            return Self(None);
+        }
+        let local = relate_storage::local_uri_path(database)
+            .expect("durable --load target already validated as a local URI")
+            .expect("durable --load target is not a memory URI");
+        Self(Some(std::path::PathBuf::from(local)))
+    }
+
+    /// Commit the created target once startup succeeds.
+    pub(crate) fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+#[cfg(feature = "serve")]
+impl Drop for CreatedTarget {
+    fn drop(&mut self) {
+        let Some(path) = self.0.take() else {
+            return;
+        };
+        let result = if path.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else if path.is_file() {
+            std::fs::remove_file(&path)
+        } else {
+            Ok(())
+        };
+        if let Err(err) = result {
+            crate::print_error(format_args!(
+                "Error: could not remove created target {}: {err}",
+                path.display()
+            ));
+        }
+    }
+}
 
 /// Whether a `--load` with this target is the memory turn-into — the one
 /// derivation of the ephemeral fact, consulted by [`access_mode`],
@@ -99,42 +162,6 @@ pub(crate) fn parse_conflict(
     None
 }
 
-/// One `--load` resolution's error: a usage error (exit 2, the query path's
-/// usage-error code — a refused value shape, safe mode, or a target that
-/// already exists) or a runtime failure (exit 1, like a `--fetch-params`
-/// source or a failed open — the fetch itself, or a failed clone). The
-/// usage(2)/runtime(1) split itself is
-/// [`crate::exit_class::ExitClass`]'s, stated once for the crate; this
-/// type carries only the class and the message.
-#[derive(Debug)]
-pub(crate) enum LoadError {
-    Usage(String),
-    Runtime(String),
-}
-
-impl LoadError {
-    /// The exit code the error class carries.
-    pub(crate) fn code(&self) -> i32 {
-        self.class().code()
-    }
-
-    /// The exit class — the projection onto [`crate::exit_class::ExitClass`].
-    fn class(&self) -> crate::exit_class::ExitClass {
-        match self {
-            LoadError::Usage(_) => crate::exit_class::ExitClass::Usage,
-            LoadError::Runtime(_) => crate::exit_class::ExitClass::Runtime,
-        }
-    }
-}
-
-impl fmt::Display for LoadError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            LoadError::Usage(m) | LoadError::Runtime(m) => f.write_str(m),
-        }
-    }
-}
-
 /// The local path or fetched scratch copy a `--load` source resolves to,
 /// with the disposition it arrived by — the classification
 /// [`remote_db::plan`] already produced, carried to the caller instead of
@@ -143,45 +170,59 @@ enum Materialized {
     /// A local source, passed through unchanged.
     Local(String),
     /// A remote source's fetched scratch copy.
-    Staged(String),
+    Staged(std::path::PathBuf),
 }
 
-/// The codec knobs a durable-target load creates the store with (round 4,
-/// R-M2): the run's resolved `--snapshot-format` and
-/// `--markdown-body-properties`, so the store the clone writes and the
-/// open that follows it agree — a differing codec must not create a store
-/// the open then refuses, leaving a broken target behind. `serve` carries
-/// neither flag and passes the defaults (its open never states a codec).
-#[derive(Default)]
-pub(crate) struct CreateCodecs {
-    /// The destination snapshot codec (`CloneOptions::to_snapshot_format`).
-    pub(crate) to_snapshot_format: Option<relate::SnapshotCodecKind>,
-    /// The markdown vault's body-property configuration.
-    pub(crate) markdown_body_properties: Option<relate::MarkdownBodyProperties>,
-}
-
-/// Resolve the store path to open from the two-axis grammar: `database` is
-/// the `--database` target, `load` the `--load` source, `create` the codec
-/// knobs a durable-target load creates the store with. The target axis is
-/// refused first, whatever `--load` says — a URL is a source, never a
-/// store to open, so `-d https://…` alone and `-d https://… --load x.rl`
-/// are the same exit-2 refusal, before any fetch. With no `--load`, the
-/// target is the store; with one, the memory turn-into or the
-/// durable-target load applies. Announcements print from here (through
-/// [`crate::print_error`], like the query path's other resolutions), so
-/// both surfaces report the load identically.
+/// The open plan, one owner for the query session and `serve`: refuse the
+/// target axis, apply `--snapshot-format` to `open`, then resolve the store
+/// path to open from the two-axis grammar. `database` is the `--database`
+/// target, `load` the `--load` source, `format` the `--snapshot-format`
+/// value; `open` is the run's finished open — its safe mode governs a
+/// remote source, its markdown body properties a created store — and the
+/// plan writes the two codec fields it owns, the snapshot codec and the
+/// folder codec.
+///
+/// The target axis is refused first, whatever `--load` or the format says
+/// — a URL is a source, never a store to open, so `-d https://…` alone and
+/// `-d https://… --load x.rl` are the same exit-2 refusal, before any
+/// registry read, codec child or fetch. The format applies next: a
+/// built-in codec sets the snapshot codec alone, in every build; any
+/// other value — or none — is the extension system's `apply_codec_format`
+/// (an installed codec's launch, or the codec a folder store records). A
+/// folder codec's child is the last thing it
+/// starts. With no `--load`, the target is the store; with one, the
+/// memory turn-into or the durable-target load applies, creating the store
+/// with the run's codec. Announcements print from here through
+/// [`crate::print_notice`] — the load's announcements are success lines,
+/// not diagnostics, so they use the notice sink — so both surfaces report
+/// the load identically.
 pub(crate) fn resolve(
     database: &str,
     load: Option<&str>,
-    safe_mode: bool,
-    create: CreateCodecs,
-) -> Result<String, LoadError> {
+    format: Option<crate::flags::SnapshotFormat>,
+    open: &mut relate::OpenOptions,
+) -> Result<String, ClassedError> {
     if crate::remote_db::is_remote_uri(database) {
-        return Err(LoadError::Usage(format!(
+        return Err(ClassedError::usage(format!(
             "--database names the store to open (a local path or :memory:); a remote store \
              is a --load source: --load {database}"
         )));
     }
+    #[cfg(feature = "extensions")]
+    use crate::extensions::codec::apply_codec_format;
+    match format {
+        Some(crate::flags::SnapshotFormat::Builtin(kind)) => open.snapshot_codec = Some(kind),
+        #[cfg(feature = "extensions")]
+        Some(crate::flags::SnapshotFormat::Codec(codec)) => {
+            apply_codec_format(database, load, Some(&codec), open)?
+        }
+        #[cfg(feature = "extensions")]
+        None => apply_codec_format(database, load, None, open)?,
+        #[cfg(not(feature = "extensions"))]
+        None => {}
+    }
+    let open: &relate::OpenOptions = open;
+    let safe_mode = open.safe_mode;
     let Some(source) = load else {
         return Ok(database.to_string());
     };
@@ -193,11 +234,12 @@ pub(crate) fn resolve(
         // — the machine shape the e2e announcement parse cuts at.
         return match materialize(source, safe_mode)? {
             Materialized::Staged(path) => {
-                crate::print_error(format!(
+                let path = staged_path(&path)?;
+                crate::print_notice(format!(
                     "--load {source}: downloaded to {path}, turning into the in-memory store \
                      (the copy is released after the load)"
                 ));
-                Ok(path)
+                Ok(path.to_string())
             }
             Materialized::Local(path) => Ok(path),
         };
@@ -210,7 +252,7 @@ pub(crate) fn resolve(
     // announcement at this one match — fetched-vs-local has no second
     // representation.
     if std::path::Path::new(database).exists() {
-        return Err(LoadError::Usage(format!(
+        return Err(ClassedError::usage(format!(
             "--load creates a store at a path that does not exist yet; {database} exists — open \
              it with --database alone"
         )));
@@ -219,17 +261,18 @@ pub(crate) fn resolve(
         // A local source: the clone is the whole story, and the
         // announcement names what it loaded into.
         Materialized::Local(source_path) => {
-            clone_into(&source_path, database, source, create)?;
-            crate::print_error(format!("--load {source}: loaded into {database}"));
+            clone_into(&source_path, database, source, open)?;
+            crate::print_notice(format!("--load {source}: loaded into {database}"));
         }
         // A fetched source: the scratch is unreferenced the moment the
         // clone returns — remove it now, never at exit — and the
         // announcement names the copy it removed, the same machine shape
         // the turn-into's does.
         Materialized::Staged(source_path) => {
-            clone_into(&source_path, database, source, create)?;
+            let source_path = staged_path(&source_path)?;
+            clone_into(source_path, database, source, open)?;
             crate::remote_db::cleanup_staged();
-            crate::print_error(format!(
+            crate::print_notice(format!(
                 "--load {source}: downloaded to {source_path}, loaded into {database} (the copy \
                  is removed after the clone)"
             ));
@@ -238,26 +281,40 @@ pub(crate) fn resolve(
     Ok(database.to_string())
 }
 
-/// The durable-target load's one clone step: the created store takes the
-/// run's codec knobs ([`CreateCodecs`]), so it and the open that follows
-/// agree. The source's WAL directory is the source's own (`--wal-dir` on
-/// the query path names the OPENED store's, applied by the open).
+/// The staged scratch copy's path as the engine takes it: a staged path
+/// that is not UTF-8 is refused loudly, never rendered lossily.
+fn staged_path(path: &std::path::Path) -> Result<&str, ClassedError> {
+    path.to_str().ok_or_else(|| {
+        ClassedError::runtime(format!(
+            "the staged --load copy {} is not a UTF-8 path",
+            path.display()
+        ))
+    })
+}
+
+/// The durable-target load's one clone step (round 4, R-M2): the created
+/// store takes the planned open's codec knobs — its snapshot codec and
+/// markdown body-property configuration — so it and the open that follows
+/// agree: a differing codec must not create a store the open then refuses,
+/// leaving a broken target behind. The source's WAL directory is the
+/// source's own (`--wal-dir` on the query path names the OPENED store's,
+/// applied by the open).
 fn clone_into(
     source_path: &str,
     database: &str,
     source: &str,
-    create: CreateCodecs,
-) -> Result<(), LoadError> {
+    open: &relate::OpenOptions,
+) -> Result<(), ClassedError> {
     Database::clone(
         source_path,
         database,
         CloneOptions {
             wal_dir: None,
-            to_snapshot_format: create.to_snapshot_format,
-            markdown_body_properties: create.markdown_body_properties,
+            to_snapshot_format: open.snapshot_codec,
+            markdown_body_properties: open.markdown_body_properties.clone(),
         },
     )
-    .map_err(|e| LoadError::Runtime(format!("--load {source}: {e}")))
+    .map_err(|e| ClassedError::runtime(format!("--load {source}: {e}")))
 }
 
 /// The post-open release rule, one statement (LABS-903, ADR-0500): an
@@ -280,11 +337,11 @@ pub(crate) fn release_source_after_open(mode: OpenMode) {
 /// mode — as usage errors, before any network I/O), the gated fetch stages
 /// the remote bytes as scratch (a runtime error), and a local source passes
 /// through unchanged.
-fn materialize(source: &str, safe_mode: bool) -> Result<Materialized, LoadError> {
-    match crate::remote_db::plan(source, safe_mode).map_err(LoadError::Usage)? {
+fn materialize(source: &str, safe_mode: bool) -> Result<Materialized, ClassedError> {
+    match crate::remote_db::plan(source, safe_mode).map_err(ClassedError::usage)? {
         Some(remote) => crate::remote_db::fetch_and_stage(&remote)
-            .map(|staged| Materialized::Staged(staged.display().to_string()))
-            .map_err(LoadError::Runtime),
+            .map(Materialized::Staged)
+            .map_err(ClassedError::runtime),
         None => Ok(Materialized::Local(source.to_string())),
     }
 }
@@ -292,6 +349,11 @@ fn materialize(source: &str, safe_mode: bool) -> Result<Materialized, LoadError>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fresh open for the plan to fill.
+    fn open() -> relate::OpenOptions {
+        relate::OpenOptions::default()
+    }
 
     /// The shared durable-load fixture: a seeded store directory cloned
     /// into a `.rl` bundle (the source both durable-target tests load).
@@ -384,7 +446,7 @@ mod tests {
         // the engine's clone error.
         for load in [None, Some("x.rl")] {
             for uri in ["https://example.com/s.rl", "HTTP://127.0.0.1:9/s.rl"] {
-                let err = resolve(uri, load, false, CreateCodecs::default()).unwrap_err();
+                let err = resolve(uri, load, None, &mut open()).unwrap_err();
                 assert_eq!(err.code(), 2, "{uri} / {load:?}");
                 assert!(
                     err.to_string()
@@ -395,10 +457,39 @@ mod tests {
         }
     }
 
+    /// The target refusal is the open plan's first step: a remote target is
+    /// the exit-2 refusal whatever `--snapshot-format` names — before any
+    /// registry read or codec child — and the open is left untouched.
+    #[test]
+    fn a_remote_database_value_is_refused_before_the_snapshot_format_applies() {
+        let formats = [
+            crate::flags::SnapshotFormat::Builtin(relate::SnapshotCodecKind::Json),
+            #[cfg(feature = "extensions")]
+            crate::flags::SnapshotFormat::Codec("not-installed".to_string()),
+        ];
+        for format in formats {
+            let mut open = open();
+            let err = resolve(
+                "https://example.com/s.rl",
+                None,
+                Some(format.clone()),
+                &mut open,
+            )
+            .unwrap_err();
+            assert_eq!(err.code(), 2, "{format:?}");
+            assert!(
+                err.to_string()
+                    .contains("a remote store is a --load source"),
+                "{format:?}: {err}"
+            );
+            assert_eq!(open.snapshot_codec, None, "{format:?}");
+        }
+    }
+
     #[test]
     fn a_local_database_value_passes_through_unchanged() {
         for database in [":memory:", "", "db.rl", "./dir"] {
-            let resolved = resolve(database, None, false, CreateCodecs::default()).unwrap();
+            let resolved = resolve(database, None, None, &mut open()).unwrap();
             assert_eq!(resolved, database);
         }
     }
@@ -415,8 +506,11 @@ mod tests {
         let err = resolve(
             target.to_str().unwrap(),
             Some("https://example.com/s.rl"),
-            true,
-            CreateCodecs::default(),
+            None,
+            &mut relate::OpenOptions {
+                safe_mode: true,
+                ..open()
+            },
         )
         .unwrap_err();
         assert_eq!(err.code(), 2);
@@ -433,8 +527,8 @@ mod tests {
         let resolved = resolve(
             target.to_str().unwrap(),
             Some(source.to_str().unwrap()),
-            false,
-            CreateCodecs::default(),
+            None,
+            &mut open(),
         )
         .expect("the clone loads");
         assert_eq!(resolved, target.to_str().unwrap());
@@ -461,11 +555,10 @@ mod tests {
         resolve(
             target.to_str().unwrap(),
             Some(source.to_str().unwrap()),
-            false,
-            CreateCodecs {
-                to_snapshot_format: Some(relate::SnapshotCodecKind::Json),
-                markdown_body_properties: None,
-            },
+            Some(crate::flags::SnapshotFormat::Builtin(
+                relate::SnapshotCodecKind::Json,
+            )),
+            &mut open(),
         )
         .expect("the clone loads");
         assert!(

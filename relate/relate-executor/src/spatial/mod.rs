@@ -12,14 +12,17 @@
 //! code: every in-map shape → `Neo.ClientError.Statement.ArgumentError`
 //! (GQLSTATUS 22N20/22N21/22N23 for values, 22N27 → 22G03 for types),
 //! `point(5)` / `point('foo')` → `Neo.ClientError.Statement.SyntaxError`.
+//! Each rejection site names its own [`ArgumentFault`], which the classifier
+//! maps to the site's GQLSTATUS (22N20 dimension, 22N21 unknown srid/crs,
+//! 22N23 latitude, 22N24 non-finite, 22G03 for the type rows); the sites
+//! with no recorded live code (missing keys, `crs`/`srid` conflict,
+//! geographic keys with a cartesian srid) keep the general code.
 //! The converted `SpatialFunctionsAcceptanceTest` corpus asserts the same
 //! classes. The `InvalidArgumentValue:` / `InvalidArgumentType:` detail
 //! tokens are kept verbatim — only the class changes (the ADR-0489
 //! vocabulary).
 
-use std::collections::BTreeMap;
-
-use relate_core::{Error, ErrorKind, Result, Value};
+use relate_core::{point_from_map, Error, Family, Result, Srid, Value};
 
 /// `point()` argument handling (ADR-0167, LABS-169). Nodes and relationships
 /// are resolved to their property maps by the caller (`bi_point`), so what
@@ -31,370 +34,26 @@ use relate_core::{Error, ErrorKind, Result, Value};
 /// literal or parameter — as the SyntaxError class this arm carries.
 pub(crate) fn point_construct(vals: &[Value]) -> Result<Value> {
     match vals.first() {
-        Some(Value::Map(map)) => point_from_map(map),
+        Some(Value::Map(map)) => point_from_map(map, None),
         Some(Value::Null) => Ok(Value::Null),
         // Live neo4j:2026.09 (Cypher 25) rejects a non-map `point()`
         // argument at compile time with `Neo.ClientError.Statement.
         // SyntaxError` ("Type mismatch: expected Map, Node or
         // Relationship but was <type>"); the class is the SyntaxError
         // family, unlike every in-map rejection below.
-        _ => Err(Error::syntax(
-            "InvalidArgumentType: point() requires a map, node, or relationship",
-        )),
+        _ => Err(Error::point_requires_a_map()),
     }
 }
 
-/// Coordinate family of a point: planar cartesian (`x`/`y`) or geographic
-/// WGS 84 (`latitude`/`longitude`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Family {
-    Cartesian,
-    Geographic,
+/// A Cartesian-2D point carrying a height: a stored point whose srid
+/// contradicts its dimension, which `point.distance` raises on
+/// (`InvalidPoint`). Only a verbatim-storing path can produce one.
+pub(crate) fn is_malformed_cartesian_2d(srid: i32, z: Option<f64>) -> bool {
+    srid == Srid::Cartesian2D.code() && z.is_some()
 }
 
-impl Family {
-    /// The family's three coordinate keys, from the model's one axis
-    /// table (both spellings of each of the three axes) — the family
-    /// selection probes the leading two, and the coordinate readers
-    /// below name their keys from the same source.
-    fn keys(self) -> [&'static str; 3] {
-        relate_model::point::point_axis_keys(self == Family::Geographic)
-    }
-}
-
-/// The one family selection: cartesian iff both leading cartesian keys
-/// are present, else geographic iff both leading geographic keys are,
-/// else the error — every key set and the error text derive from the two
-/// families' own key tables, so a renamed axis cannot leave the probe or
-/// the message spelling the old vocabulary.
-fn family_from_map(map: &BTreeMap<String, Value>) -> Result<Family> {
-    let cartesian = Family::Cartesian.keys();
-    let geographic = Family::Geographic.keys();
-    for (family, keys) in [
-        (Family::Cartesian, cartesian),
-        (Family::Geographic, geographic),
-    ] {
-        if map.contains_key(keys[0]) && map.contains_key(keys[1]) {
-            return Ok(family);
-        }
-    }
-    // The geographic pair is written latitude-first, matching Neo4j's own
-    // wording ("must contain 'latitude' and 'longitude'"), not the axis
-    // table's x/y order the probe above used.
-    Err(Error::argument_value_kind(
-        ErrorKind::InvalidArgumentValue,
-        format!(
-            "point() requires either '{}' and '{}', or '{}' and '{}'",
-            cartesian[0], cartesian[1], geographic[1], geographic[0]
-        ),
-    ))
-}
-
-/// The spatial reference identifier domain: exactly the four codes Neo4j's
-/// `point()` accepts (ADR-0167).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Srid {
-    Wgs84_2D,
-    Wgs84_3D,
-    Cartesian2D,
-    Cartesian3D,
-}
-
-impl Srid {
-    /// The whole four-code domain — the one table `from_code`, `from_name`
-    /// and the two expected-list messages below derive from, so a new or
-    /// renamed srid cannot leave a message advertising the old vocabulary.
-    const ALL: [Srid; 4] = [
-        Srid::Wgs84_2D,
-        Srid::Wgs84_3D,
-        Srid::Cartesian2D,
-        Srid::Cartesian3D,
-    ];
-
-    /// The srid for a raw code; codes outside `point()`'s four have none
-    /// (reachable only through the load surface's raw `SRID=`).
-    fn from_code(code: i32) -> Option<Srid> {
-        Self::ALL.into_iter().find(|srid| srid.code() == code)
-    }
-
-    /// Validate a raw code against the four-srid domain.
-    fn from_i64(i: i64) -> Result<Srid> {
-        i32::try_from(i)
-            .ok()
-            .and_then(Srid::from_code)
-            .ok_or_else(|| {
-                Error::argument_value_kind(
-                    ErrorKind::InvalidArgumentValue,
-                    format!(
-                        "point() unknown srid {i}: expected one of {}",
-                        Self::ALL
-                            .iter()
-                            .map(|srid| srid.code().to_string())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
-                )
-            })
-    }
-
-    fn code(self) -> i32 {
-        match self {
-            Srid::Wgs84_2D => 4326,
-            Srid::Wgs84_3D => 4979,
-            Srid::Cartesian2D => 7203,
-            Srid::Cartesian3D => 9157,
-        }
-    }
-
-    /// The CRS-name spelling of the same four-entry domain (`crs` is the
-    /// name form of `srid`); the two matches are the one vocabulary the
-    /// `ALL`-derived messages advertise.
-    fn name(self) -> &'static str {
-        match self {
-            Srid::Wgs84_2D => "wgs-84",
-            Srid::Wgs84_3D => "wgs-84-3d",
-            Srid::Cartesian2D => "cartesian",
-            Srid::Cartesian3D => "cartesian-3d",
-        }
-    }
-
-    fn family(self) -> Family {
-        match self {
-            Srid::Wgs84_2D | Srid::Wgs84_3D => Family::Geographic,
-            Srid::Cartesian2D | Srid::Cartesian3D => Family::Cartesian,
-        }
-    }
-
-    fn is_3d(self) -> bool {
-        matches!(self, Srid::Wgs84_3D | Srid::Cartesian3D)
-    }
-
-    /// The four CRS names Neo4j's `point()` accepts, case-insensitively:
-    /// `crs` is the name spelling of the same four-code domain.
-    fn from_name(name: &str) -> Result<Srid> {
-        Self::ALL
-            .into_iter()
-            .find(|srid| srid.name().eq_ignore_ascii_case(name))
-            .ok_or_else(|| {
-                Error::argument_value_kind(
-                    ErrorKind::InvalidArgumentValue,
-                    format!(
-                        "point() unknown crs '{name}': expected one of {}",
-                        Self::ALL
-                            .iter()
-                            .map(|srid| format!("'{}'", srid.name()))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
-                )
-            })
-    }
-
-    /// The srid Neo4j picks when the map has no `srid` key.
-    fn default(family: Family, has_z: bool) -> Srid {
-        match (family, has_z) {
-            (Family::Geographic, false) => Srid::Wgs84_2D,
-            (Family::Geographic, true) => Srid::Wgs84_3D,
-            (Family::Cartesian, false) => Srid::Cartesian2D,
-            (Family::Cartesian, true) => Srid::Cartesian3D,
-        }
-    }
-}
-
-/// The coordinate keys `point()` reads, derived from the shared axis
-/// vocabulary beside `PointValue` (both spellings of each of the three
-/// axes) — the one table the null short-circuit and the family selection
-/// consult (LABS-752's one-table remedy; the readers below take their keys
-/// from this set's members).
-const COORDINATE_KEYS: [&str; 6] = {
-    let axes = relate_model::point::POINT_AXES;
-    let mut keys = [""; 6];
-    let mut i = 0;
-    while i < axes.len() {
-        keys[i * 2] = axes[i].cartesian;
-        keys[i * 2 + 1] = axes[i].geographic;
-        i += 1;
-    }
-    keys
-};
-
-/// A null in any coordinate key makes the whole point null (Neo4j-verified:
-/// "If any argument … is null, null will be returned"). Checked before the
-/// family and type rules, so `point({x: 1, y: null})` is null, not a type
-/// error — the same rule the node predicates already apply to null points.
-fn null_coordinate(map: &BTreeMap<String, Value>) -> bool {
-    COORDINATE_KEYS
-        .iter()
-        .any(|key| matches!(map.get(*key), Some(Value::Null)))
-}
-
-/// Neo4j-verified construction rules: cartesian iff both `x` and `y` are
-/// present, else geographic iff both `latitude` and `longitude` are present,
-/// else an error. `crs` names the CRS (the name spelling of `srid`); other
-/// extra properties are ignored.
-fn point_from_map(map: &BTreeMap<String, Value>) -> Result<Value> {
-    if null_coordinate(map) {
-        return Ok(Value::Null);
-    }
-    let family = family_from_map(map)?;
-    let (cartesian, geographic) = (Family::Cartesian.keys(), Family::Geographic.keys());
-    let (mut x, y, z) = match family {
-        // `height` is ignored for cartesian points.
-        Family::Cartesian => (
-            required_coordinate(map, cartesian[0])?,
-            required_coordinate(map, cartesian[1])?,
-            coordinate(map, cartesian[2])?,
-        ),
-        // Geographic: longitude is x, latitude is y; `z` wins over `height`.
-        // `height` is still type-checked eagerly when a valid `z` wins —
-        // deliberate, Neo4j-verified (a non-numeric height errors, 22N27).
-        Family::Geographic => (
-            required_coordinate(map, geographic[0])?,
-            required_coordinate(map, geographic[1])?,
-            // The axis-2 cartesian spelling (`z`) is accepted for
-            // geographic maps too and wins over the geographic one
-            // (`height`) — both from the axis table, no third spelling.
-            coordinate(map, cartesian[2])?.or(coordinate(map, geographic[2])?),
-        ),
-    };
-    let srid = resolve_srid(map, family, z)?;
-    if family == Family::Geographic {
-        if !(-90.0..=90.0).contains(&y) {
-            return Err(Error::argument_value_kind(
-                ErrorKind::InvalidArgumentValue,
-                "point() latitude must be in the range [-90, 90]",
-            ));
-        }
-        x = wrap_longitude(x);
-    }
-    Ok(Value::Point(relate_core::PointValue {
-        srid: srid.code(),
-        x,
-        y,
-        z,
-    }))
-}
-
-/// Resolve the map's CRS specification: `srid` is the code spelling and
-/// `crs` the name spelling of the same four-code domain; both may be
-/// present when they agree. Absent picks the family/dimension default; a
-/// present value must match the coordinate dimension (3D srid iff `z` is
-/// present), and geographic coordinates reject cartesian srids.
-fn resolve_srid(map: &BTreeMap<String, Value>, family: Family, z: Option<f64>) -> Result<Srid> {
-    // The named srid carries its own spelling, so the conflict error below
-    // reads it from the pair instead of re-deriving it behind an invariant.
-    let named: Option<(Srid, &str)> = match map.get("crs") {
-        None => None,
-        Some(Value::String(name)) => Some((Srid::from_name(name)?, &**name)),
-        Some(_) => {
-            return Err(Error::argument_value_kind(
-                ErrorKind::InvalidArgumentType,
-                "point() 'crs' must be a string",
-            ))
-        }
-    };
-    let srid = match map.get("srid") {
-        None => match named {
-            None => return Ok(Srid::default(family, z.is_some())),
-            Some((srid, _)) => srid,
-        },
-        Some(Value::Int(i)) => {
-            let srid = Srid::from_i64(*i)?;
-            if let Some((named_srid, name)) = named {
-                if named_srid != srid {
-                    return Err(Error::argument_value_kind(
-                        ErrorKind::InvalidArgumentValue,
-                        format!("point() crs '{name}' conflicts with srid {}", srid.code()),
-                    ));
-                }
-            }
-            srid
-        }
-        Some(_) => {
-            return Err(Error::argument_value_kind(
-                ErrorKind::InvalidArgumentType,
-                "point() 'srid' must be an integer",
-            ))
-        }
-    };
-    if srid.is_3d() != z.is_some() {
-        return Err(Error::argument_value_kind(
-            ErrorKind::InvalidArgumentValue,
-            format!(
-                "point() srid {} does not match the coordinate dimension",
-                srid.code()
-            ),
-        ));
-    }
-    if family == Family::Geographic && srid.family() == Family::Cartesian {
-        return Err(Error::argument_value_kind(
-            ErrorKind::InvalidArgumentValue,
-            "point() geographic coordinates require srid 4326 or 4979",
-        ));
-    }
-    Ok(srid)
-}
-
-/// A coordinate key that may be absent; present values must be finite
-/// numbers. Neo4j-verified (22N24): NaN and ±Infinity are rejected for
-/// every coordinate key.
-fn coordinate(map: &BTreeMap<String, Value>, key: &str) -> Result<Option<f64>> {
-    let value = match map.get(key) {
-        None => return Ok(None),
-        Some(Value::Int(i)) => *i as f64,
-        Some(Value::Float(f)) => *f,
-        Some(_) => return Err(coordinate_type_error(key)),
-    };
-    if !value.is_finite() {
-        return Err(Error::argument_value_kind(
-            ErrorKind::InvalidArgumentValue,
-            format!("point() coordinate '{key}' must be finite"),
-        ));
-    }
-    Ok(Some(value))
-}
-
-/// The one construction of the pinned wrong-type wording for a `point()`
-/// coordinate key — the reader's wrong-typed case, and
-/// `required_coordinate`'s own fallback for a key the family selection
-/// proved present (unreachable there; see that function). ArgumentError
-/// like every other `point()` argument rejection (see the module doc).
-fn coordinate_type_error(key: &str) -> Error {
-    Error::argument_value_kind(
-        ErrorKind::InvalidArgumentType,
-        format!("point() coordinate '{key}' must be a float or integer"),
-    )
-}
-
-/// A coordinate key guaranteed present by the family selection
-/// (`family_from_map` returns a family only when both its leading keys
-/// are in the map, and `null_coordinate` has already run); a present
-/// value that is not a number is the one reachable error.
-fn required_coordinate(map: &BTreeMap<String, Value>, key: &str) -> Result<f64> {
-    coordinate(map, key)?.ok_or_else(|| coordinate_type_error(key))
-}
-
-/// Neo4j longitude wrap into [-180, 180], keeping both endpoints
-/// (180.0 → 180.0, -180.0 → -180.0, 180.5 → -179.5, -200.0 → 160.0,
-/// -540.0 → -180.0). Mirrors Neo4j's `PointValue` constructor: a
-/// truncating remainder lands in (-360, 360) and one subtraction folds it
-/// in, so exact negative multiples of 360 keep the negative endpoint.
-fn wrap_longitude(longitude: f64) -> f64 {
-    let mut x = longitude;
-    if !(-180.0..=180.0).contains(&x) {
-        x %= 360.0;
-        if x > 180.0 {
-            x -= 360.0;
-        } else if x < -180.0 {
-            x += 360.0;
-        }
-    }
-    // Normalize -0.0 (from -360 % 360) to +0.0.
-    if x == 0.0 {
-        0.0
-    } else {
-        x
-    }
+pub(crate) fn finite_cartesian_2d(p: &relate_core::PointValue) -> bool {
+    p.srid == Srid::Cartesian2D.code() && p.z.is_none() && p.x.is_finite() && p.y.is_finite()
 }
 
 /// A point's two horizontal coordinates, `[x, y]` (longitude, latitude).
@@ -466,7 +125,7 @@ fn inconsistent_dimension(srid: i32) -> Error {
 /// `Math.max` propagates it, so a NaN coordinate yields NaN distance rather
 /// than a fabricated zero. Hoisted out of the fold so the fold stays a plain
 /// per-axis maximum.
-fn pythagoras<const N: usize>(a: &[f64; N], b: &[f64; N]) -> f64 {
+pub(crate) fn pythagoras<const N: usize>(a: &[f64; N], b: &[f64; N]) -> f64 {
     if a.iter().zip(b).any(|(x, y)| (x - y).is_nan()) {
         return f64::NAN;
     }
@@ -487,7 +146,19 @@ fn pythagoras<const N: usize>(a: &[f64; N], b: &[f64; N]) -> f64 {
 pub(crate) const EARTH_RADIUS_METERS: f64 = 6_378_140.0;
 
 /// Great-circle central angle in radians over two `[longitude, latitude]`
-/// pairs in degrees, ignoring any height.
+/// pairs in degrees, ignoring any height. The operation order mirrors
+/// Neo4j's `GeographicCalculator.distance` one for one — per-coordinate
+/// `to_radians`, the coordinate differences in radians, `sin²(dlat/2) +
+/// cos(lat1)·cos(lat2)·sin²(dlon/2)`, then `2·atan2(√α, √(1−α))` — which
+/// is why the two answer bit-for-bit identically wherever the underlying
+/// trig libraries agree. That order is load-bearing, not stylistic: a
+/// near-antipodal pair turns a 1-ULP input difference into ~11 ULP of
+/// the answer (the angle's sensitivity to `alpha` is `1/√(α·(1−α))`,
+/// which blows up as `alpha` → 1), so an "equivalent" rearrangement of
+/// this arithmetic moves the last digits of the answer. The spatial tests
+/// pin both boundaries — the pair that is bit-exact against the
+/// reference and the near-antipodal band where only the trig library's
+/// ULP can differ.
 fn great_circle(a: &[f64; 2], b: &[f64; 2]) -> f64 {
     let lon1 = a[0].to_radians();
     let lat1 = a[1].to_radians();
@@ -502,13 +173,16 @@ fn great_circle(a: &[f64; 2], b: &[f64; 2]) -> f64 {
 /// Geodesic distance over the ellipsoid-free sphere, with the height axis
 /// treated as orthogonal to the surface distance (Neo4j's
 /// `GeographicCalculator.distance`). The average height is halved before
-/// adding so two extreme heights cannot overflow; `f64::hypot` is the
-/// overflow-safe, NaN-propagating primitive for the two legs.
+/// adding so two extreme heights cannot overflow; the two legs combine
+/// through [`pythagoras`], the scaled, NaN-propagating sum of squares the
+/// Cartesian distance uses — not `f64::hypot`, whose libm symbol is
+/// versioned `GLIBC_2.35` and alone raised the Linux artifacts' glibc floor
+/// above 2.34 (Amazon Linux 2023, RHEL 9).
 fn geographic_distance(a: &relate_core::PointValue, b: &relate_core::PointValue) -> f64 {
     let (a3, b3) = (xyz(a), xyz(b));
     let avg_height = a3[2] / 2.0 + b3[2] / 2.0;
     let surface = (EARTH_RADIUS_METERS + avg_height) * great_circle(&xy(a), &xy(b));
-    surface.hypot(a3[2] - b3[2])
+    pythagoras(&[surface, a3[2] - b3[2]], &[0.0, 0.0])
 }
 
 /// The one null policy of the point predicates: a null among the leading
@@ -522,7 +196,7 @@ fn has_null_argument(vals: &[Value], arity: usize) -> bool {
 /// CRS-family mismatch is null, not a number). The one distance core: the
 /// `point.distance` builtin and the `SpatialSeek::Distance` index seek over
 /// its comparison form both ride it.
-fn distance_between(
+pub(crate) fn distance_between(
     a: &relate_core::PointValue,
     b: &relate_core::PointValue,
 ) -> Result<Option<f64>> {
@@ -536,16 +210,32 @@ fn distance_between(
     Ok(Some(distance))
 }
 
+/// `point.distance(a, b)`: the distance between two points of one CRS,
+/// null when either argument is null, not a point, or of a different CRS
+/// family; a wrong argument count is the one typed refusal. The
+/// `point.withinBBox` entry point follows the same split; `point()` keeps
+/// its typed errors for a malformed map.
 pub(crate) fn point_distance(vals: &[Value]) -> Result<Value> {
     if has_null_argument(vals, 2) {
         return Ok(Value::Null);
     }
-    match (vals.first(), vals.get(1)) {
-        (Some(Value::Point(a)), Some(Value::Point(b))) => match distance_between(a, b)? {
+    // Matching the slice itself, so the count is part of the pattern: the
+    // registry owns it (`ARITY_EXACTLY_TWO`), and this arm is the refusal a
+    // future entry point meets for a wrong count, never a silent null.
+    match vals {
+        [Value::Point(a), Value::Point(b)] => match distance_between(a, b)? {
             Some(distance) => Ok(Value::Float(distance)),
             None => Ok(Value::Null),
         },
-        _ => Err(Error::ty("distance() requires two points")),
+        // Two arguments that are not both points: not a fault. Live answers
+        // null for it, exactly as it does for a null argument or a pair
+        // whose coordinate-reference families disagree (live 2026.10.1:
+        // `point.distance(point({x:0,y:0}), 5)`, `…, 'nope')`,
+        // `…, {x:1,y:1})` and a cartesian/geographic pair all return null).
+        [_, _] => Ok(Value::Null),
+        _ => Err(Error::invalid_number_of_arguments(
+            "point.distance() requires exactly two arguments",
+        )),
     }
 }
 
@@ -580,12 +270,20 @@ fn bbox_contains(p: &[f64; 3], lo: &[f64; 3], hi: &[f64; 3], srid: i32) -> bool 
     first && within(p[1], lo[1], hi[1]) && within(p[2], lo[2], hi[2])
 }
 
+/// `point.withinBBox(p, lowerLeft, upperRight)`: inclusive containment of
+/// `p` in the box the two corner points span. Null when any argument is
+/// null, when any argument is not a point (a string, a number, a list, a
+/// map — live Neo4j answers null for every such shape, so a row whose
+/// stored value cannot be a point simply fails the predicate), or when the
+/// CRSes differ. A malformed point (a 3D srid with no height) is still an
+/// `InvalidPoint` error, and a wrong argument count is the one typed
+/// refusal, exactly as `point.distance` splits it.
 pub(crate) fn point_within_bbox(vals: &[Value]) -> Result<Value> {
-    if has_null_argument(vals, 3) {
-        return Ok(Value::Null);
-    }
-    match (vals.first(), vals.get(1), vals.get(2)) {
-        (Some(Value::Point(p)), Some(Value::Point(lo)), Some(Value::Point(hi))) => {
+    // Matching the slice itself, so the count is part of the pattern: the
+    // registry owns it, and the last arm is the refusal a future entry
+    // point meets for a wrong count, never a silent null.
+    match vals {
+        [Value::Point(p), Value::Point(lo), Value::Point(hi)] => {
             match decode_family(p, &[lo, hi])? {
                 None => Ok(Value::Null),
                 // The family decode proves one CRS across the three
@@ -598,7 +296,12 @@ pub(crate) fn point_within_bbox(vals: &[Value]) -> Result<Value> {
                 ))),
             }
         }
-        _ => Err(Error::ty("point.withinBBox() requires three points")),
+        // Three arguments that are not all points — a null, a string, a
+        // number, a list, a map: not a fault (live 2026.05 answers null).
+        [_, _, _] => Ok(Value::Null),
+        _ => Err(Error::invalid_number_of_arguments(
+            "point.withinBBox() requires exactly three arguments",
+        )),
     }
 }
 

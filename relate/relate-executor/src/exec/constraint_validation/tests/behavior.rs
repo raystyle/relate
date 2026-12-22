@@ -8,7 +8,8 @@ use relate_core::Value;
 use super::super::{
     parse_constraint_type, take_constraint_inspects, validate_constraints, ConstraintCheck,
 };
-use super::harness::{inspections, seed_node, U};
+use super::harness::{inspections, seed_node, U, UC};
+use crate::exec::redo_slice::ValidationSlice;
 use crate::exec::test_support::{
     exec_autocommit, exec_write, exec_write_unvalidated, write_scratch,
 };
@@ -45,7 +46,7 @@ fn each_statement_of_a_transaction_validates_its_own_writes() {
         .expect("a duplicate of an earlier statement's value");
     assert_eq!(
         error.to_string(),
-        "semantic error: ConstraintValidationFailed: `p_id` uniqueness"
+        "semantic error: ConstraintValidationFailed: `p_id` uniqueness (label `P`, properties `id`)"
     );
 }
 
@@ -62,49 +63,10 @@ fn duplicates_stop_probing_once_the_first_conflict_is_settled() {
         .expect("a statement of duplicates fails");
     assert_eq!(
         error.to_string(),
-        "semantic error: ConstraintValidationFailed: `p_id` uniqueness"
+        "semantic error: ConstraintValidationFailed: `p_id` uniqueness (label `P`, properties `id`)"
     );
     let count = take_constraint_inspects();
     assert!(count < 5 * 1_000, "linear in the statement, got {count}");
-}
-
-/// ADR-0184: the composite probe selects the constrained property whose
-/// committed-plus-scratch bucket is smallest, ties to the lowest index; a
-/// single-property constraint selects 0 without consulting the lookup.
-#[test]
-fn property_selection_picks_the_smallest_bucket() {
-    let def = ConstraintDef {
-        name: "p_ab".into(),
-        relationship: false,
-        label: "P".into(),
-        properties: vec!["a".into(), "b".into()],
-        kind: "unique".into(),
-        property_type: None,
-        enforced_label: None,
-    };
-    let check = ConstraintCheck::new(&def).unwrap();
-    assert_eq!(check.select_property(|i| [5, 3][i]), 1);
-    assert_eq!(check.select_property(|i| [3, 5][i]), 0);
-    assert_eq!(
-        check.select_property(|i| [4, 4][i]),
-        0,
-        "ties go to the lowest index"
-    );
-
-    let single = ConstraintDef {
-        name: "p_a".into(),
-        relationship: false,
-        label: "P".into(),
-        properties: vec!["a".into()],
-        kind: "unique".into(),
-        property_type: None,
-        enforced_label: None,
-    };
-    let check = ConstraintCheck::new(&single).unwrap();
-    assert_eq!(
-        check.select_property(|_| panic!("a single-property constraint consults no lookup")),
-        0
-    );
 }
 
 /// ADR-0173: the cursor advances only after a slice validated `Ok`, so a
@@ -118,18 +80,25 @@ fn a_failed_validation_leaves_its_slice_unvalidated() {
     let scratch = write_scratch(&g);
     exec_write_unvalidated(&g, &scratch, "CREATE (:P {id: 1})").unwrap();
     let view = ExecGraph::write(&g, &scratch);
-    let uniqueness = "semantic error: ConstraintValidationFailed: `p_id` uniqueness";
+    let uniqueness = "semantic error: ConstraintValidationFailed: `p_id` uniqueness (label `P`, properties `id`)";
     for attempt in 1..=2 {
-        let error = validate_constraints(&view).unwrap_err();
+        let (slice, end) = view.unvalidated_redo(ValidationSlice::classify);
+        let error = validate_constraints(&view, &slice, end).unwrap_err();
         assert_eq!(error.to_string(), uniqueness, "attempt {attempt}");
     }
     // A passing slice is marked: the next validation has nothing to check.
     let scratch = write_scratch(&g);
     exec_write_unvalidated(&g, &scratch, "CREATE (:P {id: 2})").unwrap();
     let view = ExecGraph::write(&g, &scratch);
-    validate_constraints(&view).unwrap();
+    {
+        let (slice, end) = view.unvalidated_redo(ValidationSlice::classify);
+        validate_constraints(&view, &slice, end).unwrap();
+    }
     take_constraint_inspects();
-    validate_constraints(&view).unwrap();
+    {
+        let (slice, end) = view.unvalidated_redo(ValidationSlice::classify);
+        validate_constraints(&view, &slice, end).unwrap();
+    }
     assert_eq!(take_constraint_inspects(), 0);
 }
 
@@ -149,7 +118,7 @@ fn a_constraint_committed_mid_transaction_joins_the_recheck_set() {
         .expect("the next statement re-checks the new constraint");
     assert_eq!(
         error.to_string(),
-        "semantic error: ConstraintValidationFailed: `p_id` uniqueness"
+        "semantic error: ConstraintValidationFailed: `p_id` uniqueness (label `P`, properties `id`)"
     );
     // A constraint the earlier writes satisfy passes the same recheck.
     let g = Graph::default();
@@ -175,7 +144,7 @@ fn a_constraint_changed_mid_transaction_joins_the_recheck_set() {
         .expect("the next statement re-checks the changed constraint");
     assert_eq!(
         error.to_string(),
-        "semantic error: ConstraintValidationFailed: `p_x` uniqueness"
+        "semantic error: ConstraintValidationFailed: `p_x` uniqueness (label `P`, properties `id`)"
     );
 }
 
@@ -188,11 +157,12 @@ fn a_committed_catalog_change_is_rechecked_without_new_writes() {
     exec_write(&g, &scratch, "CREATE (:P {id: 1}), (:P {id: 1})").unwrap();
     exec_autocommit(&g, U).unwrap();
     let view = ExecGraph::write(&g, &scratch);
-    let error =
-        validate_constraints(&view).expect_err("an empty slice still re-checks a new constraint");
+    let (slice, end) = view.unvalidated_redo(ValidationSlice::classify);
+    let error = validate_constraints(&view, &slice, end)
+        .expect_err("an empty slice still re-checks a new constraint");
     assert_eq!(
         error.to_string(),
-        "semantic error: ConstraintValidationFailed: `p_id` uniqueness"
+        "semantic error: ConstraintValidationFailed: `p_id` uniqueness (label `P`, properties `id`)"
     );
 }
 
@@ -206,7 +176,10 @@ fn an_unchanged_catalog_rechecks_nothing() {
     exec_write(&g, &scratch, "CREATE (:P {id: 1})").unwrap();
     let view = ExecGraph::write(&g, &scratch);
     take_constraint_inspects();
-    validate_constraints(&view).unwrap();
+    {
+        let (slice, end) = view.unvalidated_redo(ValidationSlice::classify);
+        validate_constraints(&view, &slice, end).unwrap();
+    }
     assert_eq!(take_constraint_inspects(), 0);
 }
 
@@ -226,11 +199,38 @@ fn a_cancelled_recheck_surfaces_query_cancelled() {
     let token = relate_core::CancelToken::new();
     token.cancel();
     let view = ExecGraph::write(&g, &scratch).with_cancel(Some(&token));
-    let error = validate_constraints(&view).unwrap_err();
+    let (slice, end) = view.unvalidated_redo(ValidationSlice::classify);
+    let error = validate_constraints(&view, &slice, end).unwrap_err();
     assert!(
         error.to_string().contains("query cancelled"),
         "expected the cancellation error, got {error}"
     );
+}
+
+/// The creation condition renames a rule failure — the one typed shape
+/// a constraint scan reports, whatever its class. The scan's
+/// cancellation and resource classes never take that shape: they return
+/// through `Err` and keep their own class and retryability by
+/// construction (the cancellation test above pins the propagation).
+#[test]
+fn a_rule_failure_takes_the_creation_condition() {
+    use super::super::{node_label_error, requires_error, RuleFailure};
+    for failure in [
+        RuleFailure::Unique {
+            name: "c".into(),
+            label: "A".into(),
+            properties: vec!["x".into()],
+        },
+        requires_error("c"),
+        node_label_error("A", "B"),
+    ] {
+        let renamed = failure.creation_failure().to_string();
+        assert!(
+            renamed.starts_with("semantic error: ConstraintCreationFailed: "),
+            "{renamed}"
+        );
+        assert!(renamed.ends_with(&failure.detail()), "{renamed}");
+    }
 }
 
 /// A stored kind tag `ConstraintType` rejects fails the validation closed
@@ -303,4 +303,91 @@ fn unparseable_type_strings_fail_closed() {
     // silently accepts.
     assert!(parse_constraint_type("LIST<INTEGER | STRING>").is_none());
     assert!(parse_constraint_type("NOT A TYPE").is_none());
+}
+
+/// REL8-2046: the catalog's `relationship` flag and the kind's enforced-label
+/// site are one fact; a disagreement is a typed rejection at construction.
+#[test]
+fn an_entity_flag_disagreeing_with_the_enforced_label_site_is_rejected() {
+    for (kind, relationship) in [
+        ("labelExistence", true),
+        ("sourceLabel", false),
+        ("targetLabelExistence", false),
+    ] {
+        let def = ConstraintDef {
+            name: "c".into(),
+            relationship,
+            label: "L".into(),
+            properties: vec!["p".into()],
+            kind: kind.into(),
+            property_type: None,
+            enforced_label: Some("E".into()),
+        };
+        let Err(error) = ConstraintCheck::new(&def) else {
+            panic!("{kind} with relationship={relationship} must be rejected");
+        };
+        assert!(
+            error.to_string().contains("entity type mismatch"),
+            "{kind}: {error}"
+        );
+    }
+}
+
+/// An edit of a property no constraint names leaves the composite check
+/// untouched: the node is not re-validated, so nothing is inspected.
+#[test]
+fn an_unrelated_property_edit_does_not_reach_a_composite_constraint() {
+    let seed = |g: &Graph| {
+        for i in 0..100 {
+            seed_node(
+                g,
+                &["P"],
+                &[
+                    ("a", Value::Int(i % 10)),
+                    ("b", Value::Int(i / 10)),
+                    ("x", Value::Int(0)),
+                ],
+            );
+        }
+    };
+    assert_eq!(
+        inspections(seed, &[UC], &["MATCH (n:P) SET n.x = 1"]),
+        0,
+        "no constrained key changed"
+    );
+    assert!(
+        inspections(seed, &[UC], &["MATCH (n:P) SET n.b = n.b"]) > 0,
+        "a constrained key is still re-validated"
+    );
+    assert!(
+        inspections(seed, &[UC], &["MATCH (n:P) SET n.x = 1, n.a = n.a"]) > 0,
+        "an edit set containing a constrained key is still re-validated"
+    );
+}
+
+/// A real composite violation is still refused: a duplicate create, and a
+/// partial update that makes one component collide.
+#[test]
+fn composite_violations_are_still_refused() {
+    let g = Graph::default();
+    exec_autocommit(&g, UC).unwrap();
+    exec_autocommit(
+        &g,
+        "CREATE (:P {a: 1, b: 1}), (:P {a: 1, b: 2}), (:P {a: 2, b: 1})",
+    )
+    .unwrap();
+
+    for statement in [
+        "CREATE (:P {a: 1, b: 1})",
+        "MATCH (n:P {a: 1, b: 2}) SET n.b = 1",
+        "MATCH (n:P {a: 2, b: 1}) SET n.a = 1",
+    ] {
+        let error = exec_autocommit(&g, statement)
+            .err()
+            .unwrap_or_else(|| panic!("{statement} must be refused"));
+        assert!(error.to_string().contains("p_ab"), "{statement}: {error}");
+    }
+    // The same statements with no collision pass.
+    exec_autocommit(&g, "MATCH (n:P {a: 1, b: 2}) SET n.b = 3").unwrap();
+    exec_autocommit(&g, "MATCH (n:P) SET n.x = 1").unwrap();
 }

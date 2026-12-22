@@ -15,8 +15,8 @@ use crate::graph::Graph;
 use crate::pattern_engine::PatternEngine;
 
 use super::super::take_frontier_counters;
-use super::frontier_rider_tests::ring_graph;
 use super::take_kernel_engagements;
+use crate::exec::frontier::frontier_rider_tests::ring_graph;
 
 /// A directed `L` line of six nodes — the bounded acyclic recursion the
 /// cost gate declines (`paths ≈ endpoints`, the DFS already output-bound)

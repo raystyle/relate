@@ -1,0 +1,17 @@
+diff --git a/relate/relate-executor/src/exec/search_filters.rs b/relate/relate-executor/src/exec/search_filters.rs
+index 4ff24bca9..4da6398c3 100644
+--- a/relate/relate-executor/src/exec/search_filters.rs
++++ b/relate/relate-executor/src/exec/search_filters.rs
+@@ -191,7 +191,11 @@ fn entity_set_ids(value: &Value, kind: EntityKind) -> Result<HashSet<i64>> {
+ fn id_set_ids(value: &Value, kind: EntityKind) -> Result<HashSet<i64>> {
+     set_ids(value, |item| match item {
+         Value::Int(id) => Ok(Some(*id)),
+-        Value::Float(f) => Ok(relate_model::canonical_key::f64_exact_i64(*f)),
++        Value::Float(f)
++            if !(relate_core::corpus_trigger!("B604", true) && relate_core::corpus_on!("B604")) =>
++        {
++            Ok(relate_model::canonical_key::f64_exact_i64(*f))
++        }
+         item => entity_member_id(item, kind),
+     })
+ }

@@ -6,6 +6,7 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
+use super::mode::{ModeAction, PlayMode, TurnState};
 use super::style::{lerp, Glyphs, Style, WALL};
 use super::term::{self, fit, Flow, Game, Key};
 use crate::rng::Rng;
@@ -18,8 +19,6 @@ const H: i32 = 16;
 /// Two columns per cell, walls included; a status row, the walls.
 const MIN_SIZE: (u16, u16) = (((W + 2) * 2) as u16, (H + 3) as u16);
 const APPLE: Rgb = Rgb(0xdc, 0x3c, 0x3c);
-/// Ticks the demo shows a dead snake before starting over.
-const DEMO_RESTART_TICKS: u32 = 15;
 
 type Pos = (i32, i32);
 
@@ -54,11 +53,25 @@ impl Dir {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum State {
-    Playing,
-    Dead,
+pub(crate) enum BoardState {
+    Playing {
+        apple: Pos,
+        queued: Option<Dir>,
+    },
+    Dead {
+        apple: Pos,
+    },
     /// The snake fills the board.
     Won,
+}
+
+impl BoardState {
+    fn playing(apple: Pos) -> BoardState {
+        BoardState::Playing {
+            apple,
+            queued: None,
+        }
+    }
 }
 
 /// The rules: a snake on a walled `W` by `H` board.
@@ -66,133 +79,200 @@ pub(crate) struct Board {
     /// Head first.
     body: VecDeque<Pos>,
     dir: Dir,
-    queued: Option<Dir>,
-    apple: Option<Pos>,
     score: u32,
-    state: State,
+    state: BoardState,
     rng: Rng,
 }
 
-fn in_bounds((x, y): Pos) -> bool {
-    (0..W).contains(&x) && (0..H).contains(&y)
+const CELLS: usize = (W * H) as usize;
+
+fn board_index((x, y): Pos) -> Option<usize> {
+    if (0..W).contains(&x) && (0..H).contains(&y) {
+        Some((y * W + x) as usize)
+    } else {
+        None
+    }
+}
+
+fn blank_cells() -> Vec<bool> {
+    vec![false; CELLS]
+}
+
+fn step_pos(p: Pos, d: Dir) -> Pos {
+    let (dx, dy) = d.delta();
+    (p.0 + dx, p.1 + dy)
+}
+
+fn spawn_apple(body: &VecDeque<Pos>, rng: &mut Rng) -> Option<Pos> {
+    let free: Vec<Pos> = (0..H)
+        .flat_map(|y| (0..W).map(move |x| (x, y)))
+        .filter(|p| !body.contains(p))
+        .collect();
+    (!free.is_empty()).then(|| free[rng.below(free.len())])
 }
 
 impl Board {
-    pub fn new(rng: Rng) -> Board {
-        let mut b = Board {
-            body: VecDeque::from([(W / 2, H / 2), (W / 2 - 1, H / 2), (W / 2 - 2, H / 2)]),
+    pub(crate) fn new(mut rng: Rng) -> Board {
+        let body = VecDeque::from([(W / 2, H / 2), (W / 2 - 1, H / 2), (W / 2 - 2, H / 2)]);
+        let apple =
+            spawn_apple(&body, &mut rng).expect("a fresh three-cell snake leaves free cells");
+        Board {
+            body,
             dir: Dir::Right,
-            queued: None,
-            apple: None,
             score: 0,
-            state: State::Playing,
+            state: BoardState::playing(apple),
             rng,
-        };
-        b.place_apple();
-        b
-    }
-
-    fn place_apple(&mut self) {
-        let free: Vec<Pos> = (0..H)
-            .flat_map(|y| (0..W).map(move |x| (x, y)))
-            .filter(|p| !self.body.contains(p))
-            .collect();
-        if free.is_empty() {
-            self.apple = None;
-            self.state = State::Won;
-        } else {
-            self.apple = Some(free[self.rng.below(free.len())]);
         }
     }
 
+    fn apple(&self) -> Option<Pos> {
+        match self.state {
+            BoardState::Playing { apple, .. } | BoardState::Dead { apple } => Some(apple),
+            BoardState::Won => None,
+        }
+    }
+
+    fn turn_state(&self) -> TurnState {
+        match self.state {
+            BoardState::Playing { .. } => TurnState::Playing,
+            BoardState::Dead { .. } | BoardState::Won => TurnState::Over,
+        }
+    }
+
+    fn is_legal_turn(&self, dir: Dir) -> bool {
+        dir != self.dir.opposite()
+    }
+
+    fn legal_turns(&self) -> impl Iterator<Item = Dir> + '_ {
+        Dir::ALL.into_iter().filter(|&d| self.is_legal_turn(d))
+    }
+
     /// Turn at the next step. A reversal into the neck is ignored.
-    pub fn steer(&mut self, dir: Dir) {
-        if dir != self.dir.opposite() {
-            self.queued = Some(dir);
+    pub(crate) fn steer(&mut self, dir: Dir) {
+        if self.is_legal_turn(dir) {
+            if let BoardState::Playing { queued, .. } = &mut self.state {
+                *queued = Some(dir);
+            }
         }
     }
 
     /// Advance one cell: wall or self collision kills, an apple grows.
-    pub fn step(&mut self) {
-        if self.state != State::Playing {
+    pub(crate) fn step(&mut self) {
+        let BoardState::Playing { apple, queued } = self.state else {
+            return;
+        };
+        self.dir = queued.unwrap_or(self.dir);
+        let next = step_pos(self.body[0], self.dir);
+        let eating = next == apple;
+        let vacating_tail = !eating && self.body.back() == Some(&next);
+        if board_index(next).is_none() || (!vacating_tail && self.body.contains(&next)) {
+            self.state = BoardState::Dead { apple };
             return;
         }
-        self.dir = self.queued.take().unwrap_or(self.dir);
-        let (dx, dy) = self.dir.delta();
-        let head = self.body[0];
-        let next = (head.0 + dx, head.1 + dy);
-        let eating = self.apple == Some(next);
         if !eating {
             // The tail moves away this tick, so its cell is safe to enter.
             self.body.pop_back();
         }
-        if !in_bounds(next) || self.body.contains(&next) {
-            self.state = State::Dead;
-            return;
-        }
         self.body.push_front(next);
-        if eating {
+        let next_apple = if eating {
             self.score += 1;
-            self.place_apple();
-        }
+            spawn_apple(&self.body, &mut self.rng)
+        } else {
+            Some(apple)
+        };
+        self.state = next_apple.map_or(BoardState::Won, BoardState::playing);
     }
 
     /// The autopilot's move: the first step of a shortest path to the apple
     /// around walls and the body (the tail counts as free, it will have
     /// moved), else any safe neighbour, else straight on.
-    pub fn demo_dir(&self) -> Dir {
-        let start = self.body[0];
-        let idx = |(x, y): Pos| (y * W + x) as usize;
-        let mut blocked = vec![false; (W * H) as usize];
-        let keep = self.body.len() - 1;
-        for &p in self.body.iter().take(keep) {
-            blocked[idx(p)] = true;
+    pub(crate) fn demo_dir(&self) -> Dir {
+        let search = Search::new(self);
+        search
+            .first_step_to_apple()
+            .unwrap_or_else(|| search.any_safe_move())
+    }
+}
+
+struct Search<'a> {
+    board: &'a Board,
+    blocked: Vec<bool>,
+}
+
+impl<'a> Search<'a> {
+    fn new(board: &'a Board) -> Search<'a> {
+        let mut blocked = blank_cells();
+        let keep = board.body.len() - 1;
+        for &p in board.body.iter().take(keep) {
+            let idx = board_index(p).expect("snake body stays in bounds");
+            blocked[idx] = true;
         }
-        let safe = |p: Pos| in_bounds(p) && !blocked[idx(p)];
-        let step = |p: Pos, d: Dir| (p.0 + d.delta().0, p.1 + d.delta().1);
-        if let Some(apple) = self.apple {
-            // Each queued cell carries the first move that began its
-            // shortest path; the start has none yet.
-            let mut seen = vec![false; (W * H) as usize];
-            seen[idx(start)] = true;
-            let mut queue: VecDeque<(Pos, Option<Dir>)> = VecDeque::from([(start, None)]);
-            while let Some((p, first)) = queue.pop_front() {
-                for d in Dir::ALL {
-                    let n = step(p, d);
-                    if !safe(n) || seen[idx(n)] || (p == start && d == self.dir.opposite()) {
-                        continue;
-                    }
-                    seen[idx(n)] = true;
-                    let first = first.or(Some(d));
-                    if n == apple {
-                        return first.expect("a reached cell has a first move");
-                    }
-                    queue.push_back((n, first));
+        Search { board, blocked }
+    }
+
+    fn enterable(&self, p: Pos) -> Option<usize> {
+        let idx = board_index(p)?;
+        (!self.blocked[idx]).then_some(idx)
+    }
+
+    fn first_step_to_apple(&self) -> Option<Dir> {
+        let apple = self.board.apple()?;
+        let start = self.board.body[0];
+        let mut seen = blank_cells();
+        seen[board_index(start).expect("snake head stays in bounds")] = true;
+        let mut queue: VecDeque<(Pos, Dir)> = VecDeque::new();
+        for d in self.board.legal_turns() {
+            let n = step_pos(start, d);
+            let Some(idx) = self.enterable(n) else {
+                continue;
+            };
+            if n == apple {
+                return Some(d);
+            }
+            seen[idx] = true;
+            queue.push_back((n, d));
+        }
+        while let Some((p, first)) = queue.pop_front() {
+            for d in Dir::ALL {
+                let n = step_pos(p, d);
+                let Some(idx) = self.enterable(n) else {
+                    continue;
+                };
+                if seen[idx] {
+                    continue;
                 }
+                if n == apple {
+                    return Some(first);
+                }
+                seen[idx] = true;
+                queue.push_back((n, first));
             }
         }
-        Dir::ALL
-            .into_iter()
-            .find(|&d| d != self.dir.opposite() && safe(step(start, d)))
-            .unwrap_or(self.dir)
+        None
+    }
+
+    fn any_safe_move(&self) -> Dir {
+        let start = self.board.body[0];
+        self.board
+            .legal_turns()
+            .find(|&d| self.enterable(step_pos(start, d)).is_some())
+            .unwrap_or(self.board.dir)
     }
 }
 
 struct Snake {
     board: Board,
     best: u32,
-    demo: bool,
-    dead_ticks: u32,
+    mode: PlayMode,
     style: Style,
 }
 
 impl Snake {
-    fn new(demo: bool, style: Style, rng: Rng) -> Snake {
+    fn new(mode: PlayMode, style: Style, rng: Rng) -> Snake {
         Snake {
             board: Board::new(rng),
             best: 0,
-            demo,
-            dead_ticks: 0,
+            mode,
             style,
         }
     }
@@ -202,26 +282,34 @@ impl Snake {
         // A fresh game; the generator carries on.
         let seed = self.board.rng.next_u64();
         self.board = Board::new(Rng::seeded(seed));
-        self.dead_ticks = 0;
+    }
+
+    fn apply_action(&mut self, action: ModeAction) {
+        match action {
+            ModeAction::Autopilot => {
+                let d = self.board.demo_dir();
+                self.board.steer(d);
+            }
+            ModeAction::Restart => self.restart(),
+            ModeAction::Steer(Key::Up) => self.board.steer(Dir::Up),
+            ModeAction::Steer(Key::Down) => self.board.steer(Dir::Down),
+            ModeAction::Steer(Key::Left) => self.board.steer(Dir::Left),
+            ModeAction::Steer(Key::Right) => self.board.steer(Dir::Right),
+            ModeAction::Steer(_) => {}
+        }
     }
 
     fn cell_at(&self, p: Pos) -> String {
         let s = &self.style;
         let body = &self.board.body;
         if let Some(i) = body.iter().position(|&b| b == p) {
-            let rgb = if i == 0 {
-                BRAND_PALETTE.hl
-            } else {
-                lerp(
-                    BRAND_PALETTE.md,
-                    BRAND_PALETTE.sh,
-                    i - 1,
-                    body.len().max(2) - 1,
-                )
-            };
-            return s.cell(rgb, if i == 0 { "@@" } else { "oo" });
+            if i == 0 {
+                return s.cell(BRAND_PALETTE.hl, "@@");
+            }
+            let rgb = lerp(BRAND_PALETTE.md, BRAND_PALETTE.sh, i - 1, body.len() - 1);
+            return s.cell(rgb, "oo");
         }
-        if self.board.apple == Some(p) {
+        if self.board.apple() == Some(p) {
             return s.cell(APPLE, "()");
         }
         "  ".to_string()
@@ -235,45 +323,35 @@ impl Game for Snake {
 
     fn interval(&self) -> Duration {
         let faster = self.board.score.min(20) as u64 * 4;
-        Duration::from_millis(if self.demo { 60 } else { 140 - faster })
+        Duration::from_millis(if self.mode.is_demo() {
+            60
+        } else {
+            140 - faster
+        })
     }
 
     fn tick(&mut self) {
-        if self.demo {
-            if self.board.state == State::Playing {
-                let d = self.board.demo_dir();
-                self.board.steer(d);
-            } else {
-                self.dead_ticks += 1;
-                if self.dead_ticks >= DEMO_RESTART_TICKS {
-                    self.restart();
-                }
-            }
+        if let Some(action) = self.mode.tick(self.board.turn_state()) {
+            self.apply_action(action);
         }
         self.board.step();
     }
 
     fn key(&mut self, key: Key) -> Flow {
-        match key {
-            Key::Char('q') | Key::Esc => return Flow::Quit,
-            Key::Char('r') if self.board.state != State::Playing && !self.demo => self.restart(),
-            _ if self.demo => {}
-            Key::Up => self.board.steer(Dir::Up),
-            Key::Down => self.board.steer(Dir::Down),
-            Key::Left => self.board.steer(Dir::Left),
-            Key::Right => self.board.steer(Dir::Right),
-            _ => {}
-        }
-        Flow::Continue
+        self.mode
+            .route_key(key, self.board.turn_state(), |a| self.apply_action(a))
     }
 
     fn render(&self) -> Vec<String> {
         let b = &self.board;
-        let note = match (b.state, self.demo) {
-            (State::Dead, false) => "  GAME OVER - r restart, q quit",
-            (State::Won, false) => "  YOU WIN - r restart, q quit",
-            (_, true) => "  demo - q quit",
-            (State::Playing, false) => "  arrows/wasd steer, q quit",
+        let note = if self.mode.is_demo() {
+            "  demo - q quit"
+        } else {
+            match b.state {
+                BoardState::Dead { .. } => "  GAME OVER - r restart, q quit",
+                BoardState::Won => "  YOU WIN - r restart, q quit",
+                BoardState::Playing { .. } => "  arrows/wasd steer, q quit",
+            }
         };
         let status = format!(
             " ARCHIE  score {}  best {}{note}",
@@ -294,13 +372,9 @@ impl Game for Snake {
 
 /// The `.snake` handler.
 pub(crate) fn run(ctx: &mut Ctx<'_>, args: &[&str]) -> Result<(), Refusal> {
-    let demo = match args {
-        [] => false,
-        ["demo"] => true,
-        _ => return Err(Refusal::Usage(USAGE)),
-    };
+    let mode = PlayMode::from_args(args, USAGE)?;
     let mut game = Snake::new(
-        demo,
+        mode,
         Style::for_game(ctx.caps, Glyphs::Ascii)?,
         Rng::from_clock(),
     );
@@ -309,34 +383,35 @@ pub(crate) fn run(ctx: &mut Ctx<'_>, args: &[&str]) -> Result<(), Refusal> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::mode::DEMO_RESTART_TICKS;
     use super::*;
+    use crate::test_support::assert_usage_refusal;
 
-    fn board_with(body: &[Pos], dir: Dir, apple: Option<Pos>) -> Board {
+    fn board_with(body: &[Pos], dir: Dir, apple: Pos) -> Board {
         Board {
             body: body.iter().copied().collect(),
             dir,
-            queued: None,
-            apple,
             score: 0,
-            state: State::Playing,
+            state: BoardState::playing(apple),
             rng: Rng::seeded(5),
         }
     }
 
     #[test]
     fn it_moves_one_cell_per_step_keeping_its_length() {
-        let mut b = board_with(&[(5, 5), (4, 5), (3, 5)], Dir::Right, Some((0, 0)));
+        let mut b = board_with(&[(5, 5), (4, 5), (3, 5)], Dir::Right, (0, 0));
         b.step();
         assert_eq!(b.body, VecDeque::from([(6, 5), (5, 5), (4, 5)]));
+        assert_eq!(b.state, BoardState::playing((0, 0)));
     }
 
     #[test]
     fn eating_grows_scores_and_moves_the_apple() {
-        let mut b = board_with(&[(5, 5), (4, 5), (3, 5)], Dir::Right, Some((6, 5)));
+        let mut b = board_with(&[(5, 5), (4, 5), (3, 5)], Dir::Right, (6, 5));
         b.step();
         assert_eq!((b.body.len(), b.score), (4, 1));
-        assert_ne!(b.apple, Some((6, 5)));
-        assert!(!b.body.contains(&b.apple.expect("an apple")));
+        assert_ne!(b.apple(), Some((6, 5)));
+        assert!(!b.body.contains(&b.apple().expect("an apple")));
     }
 
     #[test]
@@ -348,33 +423,37 @@ mod tests {
             ((5, H - 1), Dir::Down),
         ] {
             let (dx, dy) = dir.opposite().delta();
-            let mut b = board_with(&[head, (head.0 + dx, head.1 + dy)], dir, None);
+            let mut b = board_with(&[head, (head.0 + dx, head.1 + dy)], dir, (0, 0));
             b.step();
-            assert_eq!(b.state, State::Dead, "{dir:?} at {head:?}");
+            assert_eq!(
+                b.state,
+                BoardState::Dead { apple: (0, 0) },
+                "{dir:?} at {head:?}"
+            );
         }
     }
 
     #[test]
     fn running_into_itself_kills() {
         let ring = [(5, 5), (5, 6), (4, 6), (4, 5), (4, 4), (5, 4)];
-        let mut b = board_with(&ring, Dir::Up, None);
+        let mut b = board_with(&ring, Dir::Up, (0, 0));
         b.steer(Dir::Left);
         b.step();
-        assert_eq!(b.state, State::Dead);
+        assert_eq!(b.state, BoardState::Dead { apple: (0, 0) });
     }
 
     #[test]
     fn the_tail_cell_is_safe_to_enter() {
         // A 2x2 loop: the head moves into the cell the tail leaves.
-        let mut b = board_with(&[(5, 5), (5, 6), (4, 6), (4, 5)], Dir::Left, None);
+        let mut b = board_with(&[(5, 5), (5, 6), (4, 6), (4, 5)], Dir::Left, (0, 0));
         b.steer(Dir::Left);
         b.step();
-        assert_eq!(b.state, State::Playing);
+        assert_eq!(b.turn_state(), TurnState::Playing);
     }
 
     #[test]
     fn reversing_into_the_neck_is_ignored() {
-        let mut b = board_with(&[(5, 5), (4, 5), (3, 5)], Dir::Right, None);
+        let mut b = board_with(&[(5, 5), (4, 5), (3, 5)], Dir::Right, (0, 0));
         b.steer(Dir::Left);
         b.step();
         assert_eq!(b.body[0], (6, 5));
@@ -382,44 +461,77 @@ mod tests {
         b.steer(Dir::Up);
         b.steer(Dir::Left);
         b.step();
-        assert_eq!(b.state, State::Playing);
+        assert_eq!(b.turn_state(), TurnState::Playing);
     }
 
     #[test]
     fn a_full_board_is_a_win() {
-        let mut b = board_with(&[(0, 0), (1, 0)], Dir::Right, None);
-        b.body = (0..H).flat_map(|y| (0..W).map(move |x| (x, y))).collect();
-        b.place_apple();
-        assert_eq!((b.state, b.apple), (State::Won, None));
+        let apple = (W - 1, H - 1);
+        let mut body: Vec<Pos> = (0..H)
+            .flat_map(|y| (0..W).map(move |x| (x, y)))
+            .filter(|&p| p != apple)
+            .collect();
+        body.reverse();
+        let mut b = board_with(&body, Dir::Right, apple);
+        b.step();
+        assert_eq!((b.state, b.apple(), b.score), (BoardState::Won, None, 1));
+    }
+
+    #[test]
+    fn dead_and_won_boards_ignore_steer_and_step() {
+        let mut dead = board_with(&[(0, 5), (1, 5)], Dir::Left, (10, 10));
+        let body_before = dead.body.clone();
+        dead.step();
+        assert_eq!(dead.state, BoardState::Dead { apple: (10, 10) });
+        assert_eq!(dead.body, body_before);
+        dead.steer(Dir::Down);
+        dead.step();
+        assert_eq!(dead.state, BoardState::Dead { apple: (10, 10) });
+        assert_eq!(dead.body, body_before);
+
+        let mut won = board_with(&[(5, 5), (4, 5)], Dir::Right, (0, 0));
+        won.state = BoardState::Won;
+        let won_body = won.body.clone();
+        won.steer(Dir::Up);
+        won.step();
+        assert_eq!((won.state, won.apple()), (BoardState::Won, None));
+        assert_eq!(won.body, won_body);
     }
 
     #[test]
     fn the_autopilot_heads_for_the_apple() {
-        let b = board_with(&[(5, 5), (4, 5), (3, 5)], Dir::Right, Some((5, 9)));
+        let b = board_with(&[(5, 5), (4, 5), (3, 5)], Dir::Right, (5, 9));
         assert_eq!(b.demo_dir(), Dir::Down);
-        let b = board_with(&[(5, 5), (4, 5), (3, 5)], Dir::Right, Some((9, 5)));
+        let b = board_with(&[(5, 5), (4, 5), (3, 5)], Dir::Right, (9, 5));
         assert_eq!(b.demo_dir(), Dir::Right);
     }
 
     #[test]
     fn the_autopilot_routes_around_its_own_body() {
         // The apple is behind the neck: the way there goes over or under.
-        let b = board_with(&[(5, 5), (4, 5), (3, 5)], Dir::Right, Some((2, 5)));
+        let b = board_with(&[(5, 5), (4, 5), (3, 5)], Dir::Right, (2, 5));
         assert!(matches!(b.demo_dir(), Dir::Up | Dir::Down));
     }
 
     #[test]
-    fn without_an_apple_the_autopilot_takes_any_safe_move() {
-        let b = board_with(&[(5, 0), (6, 0), (7, 0)], Dir::Left, None);
-        // Up is the wall and Right is the neck: Down is the first safe move.
+    fn with_unreachable_or_absent_apple_the_autopilot_takes_any_safe_move() {
+        let b = board_with(
+            &[(2, 0), (1, 0), (1, 1), (0, 1), (0, 2)],
+            Dir::Right,
+            (0, 0),
+        );
         assert_eq!(b.demo_dir(), Dir::Down);
+
+        let mut won = board_with(&[(5, 0), (6, 0), (7, 0)], Dir::Left, (0, 0));
+        won.state = BoardState::Won;
+        assert_eq!(won.demo_dir(), Dir::Down);
     }
 
     #[test]
     fn the_autopilot_plays_a_long_game_without_dying_early() {
         let mut b = Board::new(Rng::seeded(11));
         for _ in 0..400 {
-            if b.state != State::Playing {
+            if b.turn_state() != TurnState::Playing {
                 break;
             }
             let d = b.demo_dir();
@@ -432,10 +544,14 @@ mod tests {
     #[test]
     fn the_frame_fits_the_declared_size() {
         let style = Style { color: true };
-        let g = Snake::new(false, style, Rng::seeded(1));
+        let g = Snake::new(PlayMode::Interactive, style, Rng::seeded(1));
         let lines = g.render();
         assert_eq!(lines.len(), MIN_SIZE.1 as usize);
-        let plain = Snake::new(false, Style { color: false }, Rng::seeded(1));
+        let plain = Snake::new(
+            PlayMode::Interactive,
+            Style { color: false },
+            Rng::seeded(1),
+        );
         let lines = plain.render();
         assert!(lines
             .iter()
@@ -446,26 +562,49 @@ mod tests {
     #[test]
     fn keys_steer_restart_and_quit() {
         let style = Style { color: false };
-        let mut g = Snake::new(false, style, Rng::seeded(1));
+        let mut g = Snake::new(PlayMode::Interactive, style, Rng::seeded(1));
         assert_eq!(g.key(Key::Up), Flow::Continue);
         g.tick();
         assert_eq!(g.board.body[0].1, H / 2 - 1);
-        g.board.state = State::Dead;
+        g.board.score = 7;
         g.key(Key::Char('r'));
-        assert_eq!(g.board.state, State::Playing);
+        assert_eq!(g.board.score, 7);
+        g.board.state = BoardState::Dead { apple: (0, 0) };
+        g.key(Key::Char('r'));
+        assert_eq!(g.board.turn_state(), TurnState::Playing);
+        assert_eq!(g.best, 7);
+        g.board.state = BoardState::Won;
+        g.key(Key::Char('r'));
+        assert_eq!(g.board.turn_state(), TurnState::Playing);
         assert_eq!(g.key(Key::Char('q')), Flow::Quit);
     }
 
     #[test]
-    fn the_demo_ignores_steering_and_restarts_after_dying() {
+    fn the_demo_ignores_steering_and_restarts_after_dying_or_winning() {
         let style = Style { color: false };
-        let mut g = Snake::new(true, style, Rng::seeded(1));
+        let mut g = Snake::new(PlayMode::demo(), style, Rng::seeded(1));
         g.key(Key::Left);
-        assert!(g.board.queued.is_none());
-        g.board.state = State::Dead;
-        for _ in 0..DEMO_RESTART_TICKS {
+        assert!(matches!(
+            g.board.state,
+            BoardState::Playing { queued: None, .. }
+        ));
+        g.board.state = BoardState::Dead { apple: (0, 0) };
+        for _ in 0..DEMO_RESTART_TICKS.get() - 1 {
+            g.tick();
+            assert_eq!(g.board.turn_state(), TurnState::Over);
+        }
+        g.tick();
+        assert_eq!(g.board.turn_state(), TurnState::Playing);
+
+        g.board.state = BoardState::Won;
+        for _ in 0..DEMO_RESTART_TICKS.get() {
             g.tick();
         }
-        assert_eq!(g.board.state, State::Playing);
+        assert_eq!(g.board.turn_state(), TurnState::Playing);
+    }
+
+    #[test]
+    fn handler_refuses_unexpected_arguments() {
+        assert_usage_refusal(run, " extra", USAGE);
     }
 }

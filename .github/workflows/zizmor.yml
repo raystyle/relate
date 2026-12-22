@@ -1,0 +1,58 @@
+name: zizmor
+
+# A ratchet over zizmor's offline findings for .github/ (ADR-0980). It runs on
+# a pull request that touches workflow or action files, in about a second
+# (zizmor is a static scan, no build), and fails on any finding the committed
+# baseline (.github/zizmor-baseline.json) does not already accept. The online
+# audits are left out on purpose: they depend on the network and on upstream
+# branches that move without a change here.
+#
+# The second step is the recall test: the pinned zizmor must still report each
+# defect seeded in scripts/tests/fixtures/zizmor-seeded/seeded.yml (a fixture,
+# never run, outside .github/ and so outside the ratchet's scan).
+
+on:
+  pull_request:
+    paths:
+      - ".github/**"
+      - "scripts/zizmor_ratchet.py"
+      - "scripts/check_cache_save_main_only.py"
+      - "scripts/tests/test_check_cache_save_main_only.py"
+      - "scripts/tests/test_zizmor_ratchet.py"
+      - "scripts/tests/fixtures/zizmor-seeded/**"
+
+# Read-only: the scan reads the checkout and reports.
+permissions:
+  contents: read
+
+concurrency:
+  group: zizmor-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  zizmor:
+    name: zizmor ratchet
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the ratchet
+        env:
+          # The pin the baseline was written with: a new zizmor version can
+          # add audits, so it is bumped with a regenerated baseline.
+          ZIZMOR: pipx run zizmor==1.33.1
+        run: python3 scripts/zizmor_ratchet.py check
+      # Every cache step saves from the default branch only ("PRs read, main
+      # writes", docs/testing/build-caches.md): a PR-scoped entry is readable
+      # by that PR alone and evicts main's entries from the 10 GB pool.
+      - name: Cache steps save from the default branch only
+        run: |
+          python3 scripts/check_cache_save_main_only.py
+          python3 scripts/tests/test_check_cache_save_main_only.py
+      - name: The pinned zizmor still reports every seeded defect
+        env:
+          ZIZMOR: pipx run zizmor==1.33.1
+          ZIZMOR_REQUIRED: "1"
+        run: python3 scripts/tests/test_zizmor_ratchet.py Recall

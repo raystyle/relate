@@ -348,7 +348,10 @@ fn test_keyword_alias_control_row_parses_with_skip_as_an_alias() {
                 r.items[0].alias.as_ref(),
                 Some(&SmallName::from_name("SKIP"))
             );
-            assert_eq!(r.items[0].expr, Expr::Literal(LiteralValue::Integer(1)));
+            assert_eq!(
+                r.items[0].expr,
+                Expr::unspanned(ExprKind::Literal(LiteralValue::Integer(1)))
+            );
         }
         other => panic!("expected RETURN, got {other:?}"),
     }
@@ -433,8 +436,8 @@ fn test_parameter_names_follow_the_identifier_rule() {
     for (query, name) in [("RETURN $名前 AS v", "名前"), ("RETURN $café AS v", "café")] {
         let stmt = parse(query).unwrap_or_else(|e| panic!("{query:?} must parse: {e}"));
         match &stmt.clauses[0] {
-            Clause::Return(r) => match &r.items[0].expr {
-                Expr::Parameter(n) => assert_eq!(n, name, "{query:?}"),
+            Clause::Return(r) => match &r.items[0].expr.kind {
+                ExprKind::Parameter(n) => assert_eq!(n, name, "{query:?}"),
                 other => panic!("{query:?}: expected a parameter, got {other:?}"),
             },
             other => panic!("{query:?}: expected RETURN, got {other:?}"),

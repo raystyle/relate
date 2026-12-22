@@ -4,10 +4,18 @@
 //! crate's own unit tests keep their paths via testutil re-exports).
 //! Client sockets should arm a read timeout so a wedged server fails the
 //! test instead of hanging the suite.
+//!
+//! [`client`] is the one real Bolt session client (handshake, auth, RUN/PULL
+//! pipelining) every harness that needs a live session shares.
+
+pub mod client;
 
 use std::io::{Read, Write};
 
-use relate_bolt::packstream::Pack;
+// The client's parameter and message vocabulary, re-exported so a harness
+// that pipelines parameterized statements does not need its own relate-bolt
+// dependency for the one type.
+pub use relate_bolt::packstream::Pack;
 
 /// Write one struct message to the client; panics on failure.
 pub fn send_struct<S: Write>(client: &mut S, tag: u8, fields: Vec<Pack>) {
@@ -17,15 +25,43 @@ pub fn send_struct<S: Write>(client: &mut S, tag: u8, fields: Vec<Pack>) {
     client.flush().unwrap();
 }
 
+/// Return the signature byte of a Pack struct; panics otherwise.
+#[cfg(test)]
+pub(crate) fn struct_tag(msg: &Pack) -> u8 {
+    match msg {
+        Pack::Struct { tag, .. } => *tag,
+        other => panic!("expected struct, got {other:?}"),
+    }
+}
+
+/// Extract the fields of a Pack struct with signature `expect`; panics otherwise.
+pub(crate) fn expect_struct(msg: Pack, expect: u8) -> Vec<Pack> {
+    match msg {
+        Pack::Struct { tag, fields } if tag == expect => fields,
+        other => panic!("expected struct 0x{expect:02X}, got {other:?}"),
+    }
+}
+
+/// Extract the single metadata map entries carried by a struct with signature
+/// `expect`; panics otherwise.
+fn expect_tagged_entries(msg: Pack, expect: u8) -> Vec<(Pack, Pack)> {
+    let fields = expect_struct(msg, expect);
+    match <[Pack; 1]>::try_from(fields) {
+        Ok([Pack::Map(entries)]) => entries,
+        Ok([other]) => panic!("expected map field in struct 0x{expect:02X}, got {other:?}"),
+        Err(fields) => panic!("expected one-map struct 0x{expect:02X}, got {fields:?}"),
+    }
+}
+
+/// Extract the single metadata map carried by a struct with signature `expect`;
+/// panics otherwise.
+pub(crate) fn expect_tagged_map(msg: Pack, expect: u8) -> Pack {
+    Pack::Map(expect_tagged_entries(msg, expect))
+}
+
 /// Extract the metadata map of a FAILURE message; panics otherwise.
 pub fn failure_map(msg: Pack) -> Pack {
-    let Pack::Struct { tag: 0x7F, fields } = msg else {
-        panic!("expected FAILURE, got {msg:?}");
-    };
-    let Some(m @ Pack::Map(_)) = fields.into_iter().next() else {
-        panic!("expected FAILURE map");
-    };
-    m
+    expect_tagged_map(msg, client::tag::FAILURE)
 }
 
 /// Extract a string field from a Pack map; panics when absent or not a
@@ -53,13 +89,7 @@ pub fn read_msg<S: Read>(client: &mut S) -> Pack {
 
 /// Extract the metadata map of a SUCCESS message; panics otherwise.
 pub fn success_map(msg: Pack) -> Vec<(Pack, Pack)> {
-    let Pack::Struct { tag: 0x70, fields } = msg else {
-        panic!("expected SUCCESS, got {msg:?}");
-    };
-    let Some(Pack::Map(m)) = fields.into_iter().next() else {
-        panic!("expected SUCCESS map");
-    };
-    m
+    expect_tagged_entries(msg, client::tag::SUCCESS)
 }
 
 /// Negotiate a spoken Bolt `version` with three empty fallback version

@@ -15,7 +15,6 @@ use super::SnapshotMarker;
 /// sole constructor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Subsystem {
-    #[cfg(manifest_codec)]
     Manifest,
     ValueEncoding,
 }
@@ -23,10 +22,20 @@ pub(crate) enum Subsystem {
 impl std::fmt::Display for Subsystem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            #[cfg(manifest_codec)]
             Subsystem::Manifest => "manifest",
             Subsystem::ValueEncoding => "value_encoding",
         })
+    }
+}
+
+impl Subsystem {
+    /// The marker label this subsystem's legacy-error context names —
+    /// the one per-variant wording, beside the vocabulary it labels.
+    pub(crate) fn marker_label(self) -> &'static str {
+        match self {
+            Self::Manifest => "manifest version",
+            Self::ValueEncoding => "value_encoding",
+        }
     }
 }
 
@@ -84,18 +93,15 @@ pub(crate) fn with_version_context(error: Error, context: std::fmt::Arguments<'_
 /// context wording is per subsystem and lives here alone, so every legacy
 /// gate phrases it identically.
 pub(crate) fn annotate_legacy_failure(error: Error, marker: SnapshotMarker) -> Error {
-    let SnapshotMarker::Legacy(subsystem, version) = marker else {
+    let SnapshotMarker::Legacy(legacy) = marker else {
         return error;
     };
-    match subsystem {
-        #[cfg(manifest_codec)]
-        Subsystem::Manifest => with_version_context(
-            error,
-            format_args!("store snapshot is at manifest version {version}"),
+    with_version_context(
+        error,
+        format_args!(
+            "store snapshot is at {} {}",
+            legacy.subsystem.marker_label(),
+            legacy.from
         ),
-        Subsystem::ValueEncoding => with_version_context(
-            error,
-            format_args!("store snapshot is at value_encoding {version}"),
-        ),
-    }
+    )
 }

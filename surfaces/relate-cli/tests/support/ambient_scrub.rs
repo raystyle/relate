@@ -21,11 +21,19 @@ mod agent_vars;
 /// (`support::AGENT_ENV_VARS`).
 pub const AGENT_ENV_VARS: &[&str] = agent_vars::PRESENCE_VARS;
 
-/// The non-agent variables no CLI suite may inherit: the row cap and the
+/// The non-agent variables no CLI suite may inherit: the row cap, the
 /// preview opt-in (ADR-0371; `ontology` gates `db.ontology.*` under
-/// ADR-0378).
-const AMBIENT_NON_AGENT_VARS: [&str; 3] =
-    ["RELATE_MAX_ROWS", "RELATE_PREVIEW", "RELATE_AGENT_MODE"];
+/// ADR-0378), the agent-mode override, and the two LOAD CSV opt-ins
+/// (ADR-0081 — a host shell's export would otherwise answer a denial
+/// or re-cap a boundary assertion).
+const AMBIENT_NON_AGENT_VARS: [&str; 6] = [
+    "RELATE_MAX_ROWS",
+    "RELATE_MAX_OUTPUT_BYTES",
+    "RELATE_PREVIEW",
+    "RELATE_AGENT_MODE",
+    "RELATE_LOAD_CSV_DIR",
+    "RELATE_LOAD_CSV_MAX_BYTES",
+];
 
 /// One neutralization rule over the one ambient vocabulary: a variable
 /// is removed outright, or — for the one variable a spawned child may
@@ -210,15 +218,24 @@ fn ambient_scrub_vocabulary_pins_the_non_agent_names() {
     let mut expected = AGENT_ENV_VARS.to_vec();
     expected.extend([
         "RELATE_MAX_ROWS",
+        "RELATE_MAX_OUTPUT_BYTES",
         "RELATE_PREVIEW",
         "RELATE_AGENT_MODE",
+        "RELATE_LOAD_CSV_DIR",
+        "RELATE_LOAD_CSV_MAX_BYTES",
         "EDITOR",
         "TERM_PROGRAM",
     ]);
+    // Order-insensitive: the removal list inherits the vocabulary's
+    // iteration order, which no consumer of the scrub depends on — the
+    // pin is the membership, not the sequence.
+    let mut actual = ambient_scrub_names();
+    expected.sort_unstable();
+    actual.sort_unstable();
     assert_eq!(
-        ambient_scrub_names(),
-        expected,
+        actual, expected,
         "the ambient scrub vocabulary must keep the row cap, the preview opt-in, \
-         the agent-mode override, and the substring rules' removable names"
+         the agent-mode override, both LOAD CSV opt-ins, and the substring \
+         rules' removable names"
     );
 }

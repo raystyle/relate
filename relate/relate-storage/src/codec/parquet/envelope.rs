@@ -9,10 +9,6 @@ use parquet::file::reader::{ChunkReader, Length};
 
 use crate::vfs::{Vfs, VfsFile, VfsOpen};
 
-pub(super) fn invalid(what: &str) -> Error {
-    Error::storage(format!("invalid or out-of-bounds {what}"))
-}
-
 pub(super) struct Compact<'a> {
     data: &'a [u8],
     pub(super) pos: usize,
@@ -571,6 +567,33 @@ where
     // batches at it, and `DECODE_BATCH_ROWS` is asserted against the
     // row-group cap so the two cannot drift apart.
     Ok(builder.with_batch_size(DECODE_BATCH_ROWS))
+}
+
+/// Check that `rows` at `per_row_bytes` fit within `budget` (ADR-0086).
+pub(super) fn check_budget(rows: u64, per_row_bytes: u64, budget: u64) -> Result<()> {
+    if rows.checked_mul(per_row_bytes).is_some_and(|n| n <= budget) {
+        Ok(())
+    } else {
+        Err(invalid("actual decoded bytes"))
+    }
+}
+
+/// Check that `builder`'s row count times `per_row_bytes` does not exceed the
+/// decoded bytes envelope (ADR-0086), before any reader or decode batch is initialized.
+pub(super) fn bound_decoded_rows<T: ChunkReader>(
+    builder: &ParquetRecordBatchReaderBuilder<T>,
+    per_row_bytes: u64,
+) -> Result<()> {
+    let file_rows = u64::try_from(builder.metadata().file_metadata().num_rows())
+        .map_err(|_| invalid("parquet row count"))?;
+    check_budget(file_rows, per_row_bytes, envelope().decoded)
+}
+
+/// Check that one decode batch at `per_row_bytes` does not exceed the
+/// decoded row envelope (ADR-0086), and return the scaled decode batch rows.
+pub(super) fn bound_decoded_batch(per_row_bytes: u64) -> Result<usize> {
+    super::check_row(per_row_bytes, envelope())?;
+    Ok(decode_batch_rows(per_row_bytes))
 }
 
 #[cfg(test)]
