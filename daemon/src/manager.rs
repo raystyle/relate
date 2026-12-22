@@ -4,19 +4,40 @@
 //! is one `relate::Database` with its own write lock, so two databases
 //! proceed together and two writers of one database queue. Other OS
 //! processes never open the store themselves.
+//!
+//! Every open store is opened [`OpenMode::Writable`](relate::OpenMode) —
+//! this process is the designated writer, holding the store's
+//! `.cypherlite.writer` lease for as long as the entry lives (a `close`
+//! drops the handle: final checkpoint, then the lease releases). The
+//! first touch decides creation: a read-named request opens with
+//! [`CreateMode::MustExist`] so a typo'd path cannot silently create a
+//! store; a write-named one adopts or creates
+//! ([`CreateMode::IfMissing`]).
 
 use crate::engine::{QueryResult, Store};
 use crate::error::RelateError;
 use crate::parse;
+use relate::{CreateMode, TimeoutPolicy};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
+/// The per-store configuration one registry entry carries: the statement
+/// deadline policy every surface serving this store resolves through —
+/// the same [`TimeoutPolicy`] the network surfaces use, never a second
+/// timeout vocabulary. The daemon default is unbounded (a local tool),
+/// overridable at `open`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StoreConfig {
+    pub timeout: TimeoutPolicy,
+}
+
 struct OpenStore {
     store: RwLock<Store>,
     reads: AtomicU64,
     writes: AtomicU64,
+    config: StoreConfig,
 }
 
 #[derive(Clone, Default)]
@@ -29,11 +50,46 @@ pub struct StoreInfo {
     pub database: String,
     pub reads: u64,
     pub writes: u64,
+    /// The handle's open mode: always `writable` — presence in the
+    /// registry is the lease being held; `close` removes the entry and
+    /// the lease goes with it.
+    pub mode: &'static str,
+    pub config: StoreConfig,
 }
 
 impl StoreManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn open(
+        &self,
+        database: &str,
+        create: bool,
+        config: StoreConfig,
+    ) -> Result<StoreInfo, RelateError> {
+        let database = normalize(database)?;
+        let mut guard = self
+            .stores
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(store) = guard.get(&database) {
+            return Ok(info_of(&database, store));
+        }
+        let mode = if create {
+            CreateMode::IfMissing
+        } else {
+            CreateMode::MustExist
+        };
+        let opened = Arc::new(OpenStore {
+            store: RwLock::new(Store::open(&database, mode)?),
+            reads: AtomicU64::new(0),
+            writes: AtomicU64::new(0),
+            config,
+        });
+        let info = info_of(&database, &opened);
+        guard.insert(database.clone(), opened);
+        Ok(info)
     }
 
     pub fn execute(
@@ -51,29 +107,87 @@ impl StoreManager {
                 "read-only transaction cannot write; the store was not opened",
             ));
         }
+        // The first touch decides creation: a read-only request must not
+        // conjure a store out of a typo'd path.
+        let create = !read_only;
         if parse::is_write(cypher) {
-            return self.with_write_lock(&database, |store| store.execute(cypher))?;
+            return self.with_lock(&database, create, true, |store| {
+                store.execute(cypher, store_config_of(self, &database).timeout)
+            })?;
         }
-        self.with_read_lock(&database, |store| store.execute(cypher))?
+        self.with_lock(&database, create, false, |store| {
+            store.execute(cypher, store_config_of(self, &database).timeout)
+        })?
     }
 
     pub fn schema(&self, database: &str) -> Result<Value, RelateError> {
-        self.with_read_lock(database, |store| store.schema())?
+        self.with_lock(database, false, false, |store| {
+            store.schema(store_config_of(self, database).timeout)
+        })?
     }
 
+    /// One entry path for every store touch: find-or-open under the
+    /// registry write lock (no reader/writer double-check — the registry
+    /// is cold on every hit and the write lock is uncontended), then the
+    /// store's own lock decides read or write admission. `create` is the
+    /// [`CreateMode`] choice for a cold open; `write` only counts the
+    /// touch and takes the store write lock.
+    fn with_lock<T>(
+        &self,
+        database: &str,
+        create: bool,
+        write: bool,
+        body: impl FnOnce(&Store) -> T,
+    ) -> Result<T, RelateError> {
+        let database = normalize(database)?;
+        let store = {
+            let mut guard = self
+                .stores
+                .write()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(store) = guard.get(&database) {
+                Arc::clone(store)
+            } else {
+                let mode = if create {
+                    CreateMode::IfMissing
+                } else {
+                    CreateMode::MustExist
+                };
+                let opened = Arc::new(OpenStore {
+                    store: RwLock::new(Store::open(&database, mode)?),
+                    reads: AtomicU64::new(0),
+                    writes: AtomicU64::new(0),
+                    config: StoreConfig::default(),
+                });
+                guard.insert(database.clone(), Arc::clone(&opened));
+                opened
+            }
+        };
+        if write {
+            let guard = store
+                .store
+                .write()
+                .unwrap_or_else(|error| error.into_inner());
+            store.writes.fetch_add(1, Ordering::Relaxed);
+            Ok(body(&guard))
+        } else {
+            let guard = store
+                .store
+                .read()
+                .unwrap_or_else(|error| error.into_inner());
+            store.reads.fetch_add(1, Ordering::Relaxed);
+            Ok(body(&guard))
+        }
+    }
+
+    /// The old read/write helper shapes stay for the tests that exercise
+    /// locking directly.
     pub fn with_read_lock<T>(
         &self,
         database: &str,
         body: impl FnOnce(&Store) -> T,
     ) -> Result<T, RelateError> {
-        let database = normalize(database)?;
-        let store = self.open(&database)?;
-        let guard = store
-            .store
-            .read()
-            .unwrap_or_else(|error| error.into_inner());
-        store.reads.fetch_add(1, Ordering::Relaxed);
-        Ok(body(&guard))
+        self.with_lock(database, false, false, body)
     }
 
     pub fn with_write_lock<T>(
@@ -81,8 +195,33 @@ impl StoreManager {
         database: &str,
         body: impl FnOnce(&mut Store) -> T,
     ) -> Result<T, RelateError> {
+        self.with_write_entry(database, body)
+    }
+
+    fn with_write_entry<T>(
+        &self,
+        database: &str,
+        body: impl FnOnce(&mut Store) -> T,
+    ) -> Result<T, RelateError> {
         let database = normalize(database)?;
-        let store = self.open(&database)?;
+        let store = {
+            let mut guard = self
+                .stores
+                .write()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(store) = guard.get(&database) {
+                Arc::clone(store)
+            } else {
+                let opened = Arc::new(OpenStore {
+                    store: RwLock::new(Store::open(&database, CreateMode::IfMissing)?),
+                    reads: AtomicU64::new(0),
+                    writes: AtomicU64::new(0),
+                    config: StoreConfig::default(),
+                });
+                guard.insert(database.clone(), Arc::clone(&opened));
+                opened
+            }
+        };
         let mut guard = store
             .store
             .write()
@@ -107,38 +246,34 @@ impl StoreManager {
             .unwrap_or_else(|error| error.into_inner());
         guard
             .iter()
-            .map(|(database, store)| StoreInfo {
-                database: database.clone(),
-                reads: store.reads.load(Ordering::Relaxed),
-                writes: store.writes.load(Ordering::Relaxed),
-            })
+            .map(|(database, store)| info_of(database, store))
             .collect()
     }
+}
 
-    fn open(&self, database: &str) -> Result<Arc<OpenStore>, RelateError> {
-        let guard = self
-            .stores
-            .read()
-            .unwrap_or_else(|error| error.into_inner());
-        if let Some(store) = guard.get(database) {
-            return Ok(Arc::clone(store));
-        }
-        drop(guard);
-        let mut guard = self
-            .stores
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
-        if let Some(store) = guard.get(database) {
-            return Ok(Arc::clone(store));
-        }
-        let created = Arc::new(OpenStore {
-            store: RwLock::new(Store::open(database)?),
-            reads: AtomicU64::new(0),
-            writes: AtomicU64::new(0),
-        });
-        guard.insert(database.to_string(), Arc::clone(&created));
-        Ok(created)
+fn info_of(database: &str, store: &OpenStore) -> StoreInfo {
+    StoreInfo {
+        database: database.to_string(),
+        reads: store.reads.load(Ordering::Relaxed),
+        writes: store.writes.load(Ordering::Relaxed),
+        mode: "writable",
+        config: store.config,
     }
+}
+
+/// The store's config at call time, read from the registry so a `close`
+/// plus `open` with a new config takes effect without a store handle
+/// re-read. The entry is already present (the caller holds its lock
+/// order), so a miss is impossible; the default is the fallback shape.
+fn store_config_of(manager: &StoreManager, database: &str) -> StoreConfig {
+    let guard = manager
+        .stores
+        .read()
+        .unwrap_or_else(|error| error.into_inner());
+    guard
+        .get(database)
+        .map(|store| store.config)
+        .unwrap_or_default()
 }
 
 pub fn normalize(database: &str) -> Result<String, RelateError> {

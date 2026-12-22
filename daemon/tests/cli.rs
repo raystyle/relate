@@ -68,13 +68,15 @@ fn start_then_two_databases_then_stop() {
         "--read-only",
         "MATCH (n) RETURN count(n)",
     ]);
+    // read-only against a missing store is refused (MustExist): a typo'd
+    // path cannot conjure an empty store.
     assert!(
-        other.status.success(),
-        "{}",
+        !other.status.success(),
+        "a read of a missing store must fail: {}",
         String::from_utf8_lossy(&other.stderr)
     );
-    let body = String::from_utf8_lossy(&other.stdout);
-    assert!(body.contains('0'), "{body}");
+    let err = String::from_utf8_lossy(&other.stderr);
+    assert!(err.contains("store not found"), "{err}");
     let again = run(&[
         "--runtime",
         runtime,

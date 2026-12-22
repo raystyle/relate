@@ -5,7 +5,7 @@
 //! never created.
 
 use crate::error::RelateError;
-use relate::Database;
+use relate::{CreateMode, Database, OpenOptions};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -27,18 +27,27 @@ pub struct Store {
 }
 
 impl Store {
-    pub fn open(path: &str) -> Result<Self, RelateError> {
-        Database::open(path)
+    pub fn open(path: &str, create: CreateMode) -> Result<Self, RelateError> {
+        let options = OpenOptions {
+            create,
+            ..OpenOptions::default()
+        };
+        Database::open_with(path, options)
             .map(|db| Self { db })
             .map_err(engine_error)
     }
 
-    pub fn execute(&self, cypher: &str) -> Result<QueryResult, RelateError> {
+    pub fn execute(
+        &self,
+        cypher: &str,
+        timeout: relate::TimeoutPolicy,
+    ) -> Result<QueryResult, RelateError> {
         let statements = relate_splitter::split_executable_statements(cypher);
         if statements.is_empty() {
             return Err(RelateError::new("empty query"));
         }
         let mut connection = self.db.connect().map_err(engine_error)?;
+        connection.set_statement_limit(timeout.resolve(None));
         let mut stats = Stats::default();
         let mut last = QueryResult {
             columns: Vec::new(),
@@ -60,8 +69,9 @@ impl Store {
         Ok(last)
     }
 
-    pub fn schema(&self) -> Result<Value, RelateError> {
+    pub fn schema(&self, timeout: relate::TimeoutPolicy) -> Result<Value, RelateError> {
         let mut connection = self.db.connect().map_err(engine_error)?;
+        connection.set_statement_limit(timeout.resolve(None));
         let labels = connection
             .query("CALL db.labels() YIELD label RETURN label")
             .map_err(engine_error)?;

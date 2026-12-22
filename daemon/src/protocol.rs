@@ -38,11 +38,39 @@ pub fn dispatch(manager: &StoreManager, line: &str) -> (Value, bool) {
                         "database": store.database,
                         "reads": store.reads,
                         "writes": store.writes,
+                        "mode": store.mode,
+                        "timeout_secs": store.config.timeout.default.map(|d| d.as_secs()),
                     })
                 })
                 .collect();
             (rpc_ok(id, json!({"stores": stores})), false)
         }
+        "open" => {
+            let create = params
+                .get("create")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            match required_database(&params).and_then(|database| {
+                manager.open(database, create, crate::manager::StoreConfig::default())
+            }) {
+                Ok(info) => (
+                    rpc_ok(
+                        id,
+                        json!({
+                            "database": info.database,
+                            "mode": info.mode,
+                            "timeout_secs": info.config.timeout.default.map(|d| d.as_secs()),
+                        }),
+                    ),
+                    false,
+                ),
+                Err(error) => (rpc_error(id, -32000, error.message()), false),
+            }
+        }
+        "close" => match required_database(&params).and_then(|database| manager.close(database)) {
+            Ok(closed) => (rpc_ok(id, json!({"closed": closed})), false),
+            Err(error) => (rpc_error(id, -32000, error.message()), false),
+        },
         "execute" => match execute(manager, &params) {
             Ok(result) => (
                 rpc_ok(id, serde_json::to_value(result).unwrap_or(Value::Null)),
@@ -56,10 +84,6 @@ pub fn dispatch(manager: &StoreManager, line: &str) -> (Value, bool) {
                 Err(error) => (rpc_error(id, -32000, error.message()), false),
             }
         }
-        "close" => match required_database(&params).and_then(|database| manager.close(database)) {
-            Ok(closed) => (rpc_ok(id, json!({"closed": closed})), false),
-            Err(error) => (rpc_error(id, -32000, error.message()), false),
-        },
         "shutdown" => (rpc_ok(id, json!({"stopping": true})), true),
         "" => (rpc_error(id, -32600, "missing method"), false),
         _ => (rpc_error(id, -32601, "method not found"), false),
@@ -183,7 +207,51 @@ mod tests {
                 }),
             ),
         );
-        assert_eq!(response["result"]["rows"][0][0], 0);
+        // read_only + missing store is refused (MustExist): a typo'd path
+        // cannot conjure an empty store out of a read.
+        assert!(!response.get("error").is_none(), "{response}");
+        assert_eq!(manager.list().len(), 1);
+        drop(manager);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn open_controls_creation_and_reports_the_lease() {
+        let dir = scratch();
+        let manager = StoreManager::new();
+        // open with create=false on a missing store fails (MustExist).
+        let (response, _) = dispatch(
+            &manager,
+            &request(
+                1,
+                "open",
+                json!({"database": db(&dir, "missing.rl"), "create": false}),
+            ),
+        );
+        assert!(response.get("error").is_some(), "{response}");
+        assert!(manager.list().is_empty());
+        // open with create=true adopts or creates, and reports mode.
+        let (response, _) = dispatch(
+            &manager,
+            &request(
+                2,
+                "open",
+                json!({"database": db(&dir, "fresh.rl"), "create": true}),
+            ),
+        );
+        assert!(response.get("error").is_none(), "{response}");
+        assert_eq!(response["result"]["mode"], "writable");
+        // The registry entry carries the lease: list names it.
+        let (response, _) = dispatch(&manager, &request(3, "list_stores", json!({})));
+        assert_eq!(
+            response["result"]["stores"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|s| s["database"].as_str().unwrap_or("").ends_with("fresh.rl"))
+                .count(),
+            1
+        );
         drop(manager);
         let _ = std::fs::remove_dir_all(dir);
     }
