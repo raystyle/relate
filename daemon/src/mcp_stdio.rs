@@ -67,12 +67,14 @@ fn relay_loop(
         if line.trim().is_empty() {
             continue;
         }
-        // Intercept tool calls only; every other method (initialize,
-        // ping, tools/list, notifications) is answered by the upstream
-        // protocol machine over the placeholder.
+        // Intercept tool calls and the tools/list advertisement: the db
+        // family is this fork's addition, so the upstream three-tool list
+        // is extended with its specs. Every other method (initialize,
+        // ping, notifications) is answered by the upstream protocol
+        // machine over the placeholder.
         let response = match tool_call_parts(&line) {
             Some((id, name, arguments)) => relay_tool_call(runtime, database, id, name, arguments),
-            None => server.handle_message(&line),
+            None => tools_list_response(server, &line),
         };
         if let Some(response) = response {
             writeln!(writer, "{response}").map_err(|e| RelateError::new(e.to_string()))?;
@@ -82,6 +84,51 @@ fn relay_loop(
         }
     }
     Ok(())
+}
+
+/// The db family's tool specs, advertised beside the upstream three —
+/// the one table the `tools/call` interception serves, so the
+/// advertisement and the dispatch cannot drift apart.
+const DB_TOOLS: &[(&str, &str, &str)] = &[
+    (
+        "db_list",
+        "List every store in the registry: database path, mode, read/write counts, and the network face ports that are up.",
+        "{\"type\":\"object\",\"properties\":{},\"required\":[]}",
+    ),
+    (
+        "db_open",
+        "Attach a store to the registry (creating it when `create` is true, the default). Optionally start its network faces (`bolt`, `http`, `mcp`).",
+        "{\"type\":\"object\",\"properties\":{\"database\":{\"type\":\"string\",\"description\":\"The store path.\"},\"create\":{\"type\":\"boolean\",\"default\":true},\"bolt\":{\"type\":\"boolean\"},\"http\":{\"type\":\"boolean\"},\"mcp\":{\"type\":\"boolean\"}},\"required\":[\"database\"]}",
+    ),
+    (
+        "db_close",
+        "Detach a store from the registry; its leases and network faces stop with it.",
+        "{\"type\":\"object\",\"properties\":{\"database\":{\"type\":\"string\",\"description\":\"The store path.\"}},\"required\":[\"database\"]}",
+    ),
+];
+
+/// `tools/list` answered by the upstream machine, extended with the db
+/// family; every other method passes through unchanged.
+fn tools_list_response(server: &relate_mcp::McpServer, line: &str) -> Option<String> {
+    let upstream = server.handle_message(line)?;
+    let body: Value = serde_json::from_str(line).ok()?;
+    if body.get("method").and_then(Value::as_str) != Some("tools/list") {
+        return Some(upstream);
+    }
+    let mut response: Value = serde_json::from_str(&upstream).ok()?;
+    let tools = response
+        .get_mut("result")
+        .and_then(|result| result.get_mut("tools"))
+        .and_then(Value::as_array_mut)?;
+    for (name, description, schema) in DB_TOOLS {
+        tools.push(json!({
+            "name": name,
+            "description": description,
+            "inputSchema": serde_json::from_str::<Value>(schema)
+                .expect("the db tool schemas are valid JSON"),
+        }));
+    }
+    Some(response.to_string())
 }
 
 /// `Some((id, name, arguments))` when the line is a `tools/call` request
@@ -233,12 +280,12 @@ fn local_session(database: &str) -> Result<(), RelateError> {
         if line.trim().is_empty() {
             continue;
         }
-        // The db-management family acts on this process's registry; the
-        // upstream tools run on the real store; everything else the
-        // upstream machine answers.
+        // The db-management family acts on this process's registry and is
+        // advertised beside the upstream tools; the upstream tools run on
+        // the real store; everything else the upstream machine answers.
         let response = match local_tool_call_parts(&line) {
             Some((id, name, arguments)) => local_db_tool(&manager, id, name, arguments),
-            None => server.handle_message(&line),
+            None => tools_list_response(&server, &line),
         };
         if let Some(response) = response {
             writeln!(std::io::stdout(), "{response}")
