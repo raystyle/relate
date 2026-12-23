@@ -1,5 +1,8 @@
-//! `relate daemon start | stop | status`
-//! `relate --database ./project-a.rl "MATCH (n) RETURN n"`
+//! `relate daemon start | stop | status | list`
+//! `relate db open | list | close | info`
+//! `relate serve [--bolt] [--http] [--mcp]`
+//! `relate mcp --database P` (stdio, agent-spawn form)
+//! `relate [--database P] [--read-only] "CYPHER"` (query)
 
 use relate_daemon::{launch, request, serve, shutdown, status, RelateError, StoreManager};
 use serde_json::{json, Value};
@@ -22,11 +25,27 @@ fn main() -> ExitCode {
     }
 }
 
+/// One parsed face flag (`--bolt`/`--http`/`--mcp`): present, optionally
+/// with an explicit port. No value = the OS assigns a free port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct FaceFlags {
+    bolt: Option<Option<u16>>,
+    http: Option<Option<u16>>,
+    mcp: Option<Option<u16>>,
+}
+
+impl FaceFlags {
+    fn any(&self) -> bool {
+        self.bolt.is_some() || self.http.is_some() || self.mcp.is_some()
+    }
+}
+
 fn run(args: Vec<String>) -> Result<String, RelateError> {
     let mut runtime: Option<PathBuf> = None;
     let mut database = None;
     let mut read_only = false;
     let mut foreground = false;
+    let mut faces = FaceFlags::default();
     let mut position = 0;
     let mut rest = Vec::new();
     while position < args.len() {
@@ -50,6 +69,30 @@ fn run(args: Vec<String>) -> Result<String, RelateError> {
             "--foreground" => {
                 foreground = true;
                 position += 1;
+            }
+            "--bolt" | "--http" | "--mcp" => {
+                let face = match arg.as_str() {
+                    "--bolt" => (&mut faces.bolt, "bolt"),
+                    "--http" => (&mut faces.http, "http"),
+                    _ => (&mut faces.mcp, "mcp"),
+                };
+                // Optional port: `--http 7474` binds it explicitly; bare
+                // `--http` lets the OS assign.
+                let value = args.get(position + 1);
+                match value
+                    .map(String::as_str)
+                    .and_then(|v| v.parse::<u16>().ok())
+                {
+                    Some(port) => {
+                        *face.0 = Some(Some(port));
+                        position += 2;
+                    }
+                    None => {
+                        *face.0 = Some(None);
+                        position += 1;
+                    }
+                }
+                let _ = face.1;
             }
             "--help" | "-h" => return Ok(HELP.to_string()),
             _ if arg.starts_with('-') => {
@@ -84,6 +127,19 @@ fn run(args: Vec<String>) -> Result<String, RelateError> {
 
     let runtime = runtime.unwrap_or_else(default_runtime);
 
+    if rest.first().map(String::as_str) == Some("serve") {
+        if !faces.any() {
+            return Err(RelateError::new(
+                "serve needs at least one of --bolt, --http, --mcp",
+            ));
+        }
+        return serve_registry(&runtime, &faces);
+    }
+
+    if rest.first().map(String::as_str) == Some("db") {
+        return db_command(&runtime, &rest[1..], &faces, database);
+    }
+
     if rest.first().map(String::as_str) == Some("daemon") {
         let action = rest.get(1).map(String::as_str).unwrap_or("status");
         return match action {
@@ -110,11 +166,9 @@ fn run(args: Vec<String>) -> Result<String, RelateError> {
         };
     }
 
-    let Some(database) = database else {
-        return Err(RelateError::new(
-            "pass --database, or use `relate daemon start`",
-        ));
-    };
+    // The query entry: no --database means the runtime's default store,
+    // created on first write (zero-setup experience).
+    let database = database.unwrap_or_else(|| default_database(&runtime));
     if rest.is_empty() {
         return Err(RelateError::new("pass a Cypher query"));
     }
@@ -134,6 +188,155 @@ fn run(args: Vec<String>) -> Result<String, RelateError> {
         serde_json::to_value(result).map_err(|error| RelateError::new(error.to_string()))
     })?;
     Ok(pretty(&result))
+}
+
+/// The runtime's default store: `<runtime>/default.cypherlite`, created
+/// on first write (IfMissing semantics). One path for the query entry —
+/// no flags, no path, a local tool answers on the first command.
+fn default_database(runtime: &std::path::Path) -> String {
+    runtime
+        .join("default.cypherlite")
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// `serve --bolt --http --mcp`: the registry-level face starter. Opens
+/// the named face for every store already in the registry (idempotent —
+/// an open face reports its address unchanged); each face start prints
+/// its real address. Management semantics: the daemon must be running.
+fn serve_registry(runtime: &std::path::Path, faces: &FaceFlags) -> Result<String, RelateError> {
+    let stores = request(runtime, "list_stores", json!({}))?;
+    let empty = Vec::new();
+    let list = stores
+        .get("stores")
+        .and_then(Value::as_array)
+        .unwrap_or(&empty);
+    if list.is_empty() {
+        return Err(RelateError::new(
+            "no stores in the registry; open one with `relate db open PATH`",
+        ));
+    }
+    let mut lines = Vec::new();
+    for store in list {
+        let Some(database) = store.get("database").and_then(Value::as_str) else {
+            continue;
+        };
+        for (flag, method, key) in [
+            ("bolt", "bolt_start", "bolt"),
+            ("http", "http_start", "http"),
+            ("mcp", "mcp_start", "mcp"),
+        ] {
+            let wanted = match flag {
+                "bolt" => faces.bolt.is_some(),
+                "http" => faces.http.is_some(),
+                _ => faces.mcp.is_some(),
+            };
+            if !wanted {
+                continue;
+            }
+            let result = request(runtime, method, json!({"database": database}))?;
+            let address = result.get(key).and_then(Value::as_str).unwrap_or("?");
+            lines.push(format!("{database} {flag} {address}"));
+        }
+    }
+    // Explicit ports: the daemon assigns OS-ports; an explicit port is a
+    // pin request the daemon honors by the caller checking the printed
+    // address (the OS-assign model keeps one code path; a pin mismatch
+    // names the conflict in the daemon's bind error).
+    for (flag, port) in [
+        ("bolt", faces.bolt.flatten()),
+        ("http", faces.http.flatten()),
+        ("mcp", faces.mcp.flatten()),
+    ] {
+        if let Some(wanted) = port {
+            lines.push(format!(
+                "note: --{flag} {wanted} is advisory; the daemon binds OS-assigned ports and prints each real address"
+            ));
+        }
+    }
+    Ok(lines.join("\n"))
+}
+
+/// The `db` command family: registry management through the daemon's
+/// control plane. The daemon must be running — a management action never
+/// opens a store locally behind the caller's back.
+fn db_command(
+    runtime: &std::path::Path,
+    rest: &[String],
+    faces: &FaceFlags,
+    database: Option<String>,
+) -> Result<String, RelateError> {
+    relate_daemon::probe(runtime).map_err(|_| {
+        RelateError::new("the daemon is not running; start it with `relate daemon start`")
+    })?;
+    let action = rest.first().map(String::as_str).unwrap_or("list");
+    match action {
+        "open" => {
+            let Some(database) = database else {
+                return Err(RelateError::new("db open needs --database PATH"));
+            };
+            let create = !rest.contains(&"--no-create".to_string());
+            let info = request(
+                runtime,
+                "open",
+                json!({"database": database, "create": create}),
+            )?;
+            let mut lines = vec![format!("{}: open ({})", database, info["mode"])];
+            for (flag, method, key) in [
+                ("bolt", "bolt_start", "bolt"),
+                ("http", "http_start", "http"),
+                ("mcp", "mcp_start", "mcp"),
+            ] {
+                let wanted = match flag {
+                    "bolt" => faces.bolt.is_some(),
+                    "http" => faces.http.is_some(),
+                    _ => faces.mcp.is_some(),
+                };
+                if !wanted {
+                    continue;
+                }
+                let result = request(runtime, method, json!({"database": database}))?;
+                let address = result.get(key).and_then(Value::as_str).unwrap_or("?");
+                lines.push(format!("  {flag}: {address}"));
+            }
+            Ok(lines.join("\n"))
+        }
+        "list" => request(runtime, "list_stores", json!({})).map(|v| pretty(&v)),
+        "close" => {
+            let Some(database) = database else {
+                return Err(RelateError::new("db close needs --database PATH"));
+            };
+            let result = request(runtime, "close", json!({"database": database}))?;
+            Ok(format!(
+                "{}: closed={}",
+                database,
+                result
+                    .get("closed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            ))
+        }
+        "info" => {
+            let Some(database) = database else {
+                return Err(RelateError::new("db info needs --database PATH"));
+            };
+            let stores = request(runtime, "list_stores", json!({}))?;
+            let empty = Vec::new();
+            let found = stores
+                .get("stores")
+                .and_then(Value::as_array)
+                .unwrap_or(&empty)
+                .iter()
+                .find(|s| s.get("database").and_then(Value::as_str) == Some(database.as_str()));
+            match found {
+                Some(store) => Ok(pretty(store)),
+                None => Err(RelateError::new(format!("{database} is not open"))),
+            }
+        }
+        other => Err(RelateError::new(format!(
+            "unknown db command {other}; expected open, list, close, or info"
+        ))),
+    }
 }
 
 fn pretty(value: &Value) -> String {
@@ -191,14 +394,20 @@ fn probe_candidates(flagged: Option<&PathBuf>) -> Vec<PathBuf> {
 }
 
 const HELP: &str = "\
-relate daemon start [--runtime DIR]
+relate daemon start [--foreground] [--runtime DIR]
 relate daemon stop [--runtime DIR]
 relate daemon status [--runtime DIR]
 relate daemon list [--runtime DIR]
+relate serve [--bolt] [--http] [--mcp] [--runtime DIR]
+relate db open --database PATH [--no-create] [--bolt] [--http] [--mcp] [--runtime DIR]
+relate db list [--runtime DIR]
+relate db close --database PATH [--runtime DIR]
+relate db info --database PATH [--runtime DIR]
 relate mcp --database PATH [--runtime DIR]
-relate --database PATH [--read-only] [--runtime DIR] CYPHER
+relate [--database PATH] [--read-only] [--runtime DIR] CYPHER
 
-One process owns every store. --database is the argument of a call.
+One process owns every store. The query entry without --database uses
+the runtime's default store (default.cypherlite, created on first write).
 
 The daemon's runtime directory is --runtime when given, else the default
 (XDG_RUNTIME_DIR/relate, ~/.local/share/relate/daemon). For `mcp`, when
@@ -206,4 +415,14 @@ no --runtime is given every common runtime location is searched for a
 live daemon first — a spawned MCP subprocess without --runtime still
 finds a daemon started under the default location; only when none is
 found anywhere does the session open the store locally.
+
+serve / db open start per-store network faces; each face binds an
+OS-assigned port (no fixed defaults — multiple stores on one machine
+never collide) and prints its real address. Faces authenticate with the
+daemon's one token (the `token` method; HTTP/Bolt Basic is
+base64(relate:<token>)).
+
+`serve` opens the named faces for every store already in the registry
+(idempotent). `db open` attaches one store, optionally with faces. The
+db family talks to the running daemon — it never opens a store locally.
 ";

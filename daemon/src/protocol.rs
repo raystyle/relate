@@ -42,6 +42,7 @@ pub fn dispatch(manager: &StoreManager, line: &str) -> (Value, bool) {
                         "timeout_secs": store.config.timeout.default.map(|d| d.as_secs()),
                         "bolt": manager.bolt_address(&store.database),
                         "http": manager.http_address(&store.database),
+                        "mcp": manager.mcp_address(&store.database),
                     })
                 })
                 .collect();
@@ -63,6 +64,12 @@ pub fn dispatch(manager: &StoreManager, line: &str) -> (Value, bool) {
         "http_start" => {
             match required_database(&params).and_then(|database| manager.http_start(database)) {
                 Ok(address) => (rpc_ok(id, json!({"http": address})), false),
+                Err(error) => (rpc_error(id, -32000, error.message()), false),
+            }
+        }
+        "mcp_start" => {
+            match required_database(&params).and_then(|database| manager.mcp_start(database)) {
+                Ok(address) => (rpc_ok(id, json!({"mcp": address})), false),
                 Err(error) => (rpc_error(id, -32000, error.message()), false),
             }
         }

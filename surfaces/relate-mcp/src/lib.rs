@@ -81,7 +81,7 @@ pub use exposure::{
     resolve_ontology_tools_mode, OntologyToolsMode, OntologyToolsPreviewError,
     ParseOntologyToolsModeError,
 };
-pub use http::{handle_http, serve_http_on, HttpResponse};
+pub use http::{handle_http, serve_http_on, serve_mcp_conn, HttpResponse};
 pub use result_cap::{ResultCap, DEFAULT_MAX_BYTES, DEFAULT_MAX_ROWS};
 pub use server::{
     sample_size_at_edge, serve, serve_shared, McpServer, McpServerConfig, ServeError, Transport,

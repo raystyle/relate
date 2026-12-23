@@ -56,7 +56,7 @@ pub fn serve_bolt(
         .database_handle(database)
         .ok_or_else(|| RelateError::new(format!("store {database} is not open")))?;
     let auth = Arc::new(manager.serve_auth());
-    let stop = spawn_accept_loop("bolt", database, listener, db, move |stream, db| {
+    let stop = spawn_accept_loop("bolt", database, listener, move |stream| {
         // Plain-text loopback transport, no TLS, no WebSocket: the
         // daemon's Bolt is a local tool surface.
         let transport = relate_bolt::transport::Transport {
@@ -66,7 +66,8 @@ pub fn serve_bolt(
         };
         let mut config: relate_bolt::protocol::ConnConfig = Default::default();
         config.auth = Arc::clone(&auth);
-        relate_bolt::transport::serve_conn(stream, &transport, db, config)
+        let conn_db = Arc::clone(&db);
+        relate_bolt::transport::serve_conn(stream, &transport, conn_db, config)
             .map_err(|e| RelateError::new(e.to_string()))
     })?;
     Ok(Endpoint { address, stop })
@@ -83,12 +84,46 @@ pub fn serve_http(
         .database_handle(database)
         .ok_or_else(|| RelateError::new(format!("store {database} is not open")))?;
     let auth = Arc::new(manager.serve_auth());
-    let stop = spawn_accept_loop("http", database, listener, db, move |stream, db| {
+    let stop = spawn_accept_loop("http", database, listener, move |stream| {
         // The loopback config: the daemon's shared generated token,
         // default admission limits. One request per connection is the
         // upstream contract (`serve_handler` closes after the reply).
         let config = relate_http::HttpConfig::new((*auth).clone());
-        relate_http::serve_handler(&db, stream, &config)
+        let conn_db = Arc::clone(&db);
+        relate_http::serve_handler(&conn_db, stream, &config)
+            .map_err(|e| RelateError::new(e.to_string()))
+    })?;
+    Ok(Endpoint { address, stop })
+}
+
+/// Serve one store's streamable HTTP MCP surface on `listener`. The
+/// upstream `McpServer` over the real store, one JSON-RPC response per
+/// POST (stateless), Basic auth with the daemon's shared token.
+pub fn serve_mcp(
+    manager: &StoreManager,
+    database: &str,
+    listener: TcpListener,
+) -> Result<Endpoint, RelateError> {
+    let address = read_address(&listener)?;
+    let db = manager
+        .database_handle(database)
+        .ok_or_else(|| RelateError::new(format!("store {database} is not open")))?;
+    let auth = manager.serve_auth();
+    let config = relate_mcp::McpServerConfig {
+        transport: relate_mcp::Transport::Stdio,
+        auth,
+        ..relate_mcp::McpServerConfig::default()
+    };
+    let server = Arc::new(
+        relate_mcp::McpServer::new_shared(Arc::clone(&db), config)
+            .map_err(|error| RelateError::new(error.to_string()))?,
+    );
+    // The transport field says Stdio (no listener of its own is spun up
+    // inside McpServer); the daemon's stop-flag accept loop delegates
+    // each connection to the upstream per-connection HTTP handler.
+    let server_for_conn = Arc::clone(&server);
+    let stop = spawn_accept_loop("mcp", database, listener, move |stream| {
+        relate_mcp::serve_mcp_conn(&server_for_conn, stream)
             .map_err(|e| RelateError::new(e.to_string()))
     })?;
     Ok(Endpoint { address, stop })
@@ -101,19 +136,17 @@ fn read_address(listener: &TcpListener) -> Result<String, RelateError> {
         .map_err(|error| RelateError::new(format!("reading the bound address: {error}")))
 }
 
-/// The daemon's cooperative accept loop, shared by both TCP faces: stop
+/// The daemon's cooperative accept loop, shared by the TCP faces: stop
 /// flag + nonblocking poll, per-connection thread with the engine
 /// worker's stack budget, admission through the upstream cap. The
-/// per-connection handler is the face's own.
+/// per-connection handler is the face's own; the `serve_one` it runs
+/// receives the accepted stream (the `Arc<Database>` rides in its
+/// capture, so the loop's copy stays generic).
 fn spawn_accept_loop(
     surface: &'static str,
     database: &str,
     listener: TcpListener,
-    db: Arc<relate::Database>,
-    serve_one: impl Fn(TcpStream, Arc<relate::Database>) -> Result<(), RelateError>
-        + Send
-        + Sync
-        + 'static,
+    serve_one: impl Fn(TcpStream) -> Result<(), RelateError> + Send + Sync + 'static,
 ) -> Result<Arc<AtomicBool>, RelateError> {
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&stop);
@@ -133,12 +166,11 @@ fn spawn_accept_loop(
                             // policy.
                             continue;
                         };
-                        let db = Arc::clone(&db);
                         let serve_one = Arc::clone(&serve_one);
                         let spawn = std::thread::Builder::new()
                             .stack_size(relate::QUERY_WORKER_STACK_BYTES)
                             .spawn(move || {
-                                if let Err(error) = serve_one(stream, db) {
+                                if let Err(error) = serve_one(stream) {
                                     eprintln!("{surface}: connection failed: {error}");
                                 }
                             });

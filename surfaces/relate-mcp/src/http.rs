@@ -118,6 +118,21 @@ pub fn handle_http(
     answer(server, method, body)
 }
 
+/// Handle one streamable-HTTP MCP connection with the default admission
+/// limits — the per-connection half of [`serve_http_on`] for a host that
+/// owns its own accept loop (the daemon's per-store, stop-flag loop).
+/// Public for the same contract embedded hosts reuse.
+pub fn serve_mcp_conn(server: &McpServer, stream: std::net::TcpStream) -> Result<(), ServeError> {
+    let limits = ReadLimits::new(
+        server.header_deadline(),
+        server.body_deadline(),
+        DEFAULT_MAX_BODY_BYTES,
+        server.read_timeout(),
+    )
+    .map_err(ServeError::invalid_config)?;
+    handle_connection(stream, server, &limits)
+}
+
 /// Serve the streamable-HTTP transport on an already-bound listener: the
 /// embedding CLI (`relate serve`) binds every surface's socket itself so
 /// a taken port is a loud startup error before the startup banner prints,

@@ -7,7 +7,7 @@
 use crate::error::RelateError;
 use relate::{CreateMode, Database, OpenOptions};
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::sync::Arc;
 
 /// A script's canonical wire output: one ADR-0224/0491 envelope per

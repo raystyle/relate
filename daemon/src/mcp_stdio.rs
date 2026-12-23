@@ -147,8 +147,38 @@ fn relay_tool_call(
         }
         "get_schema" => daemon::request(runtime, "get_schema", json!({"database": database}))
             .map_err(|error| error.message().to_string()),
+        // The db-management family: the agent manages the registry
+        // without leaving the session. The daemon's control-plane
+        // methods are already there — the relay just maps the tool
+        // vocabulary onto them.
+        "db_list" => daemon::request(runtime, "list_stores", json!({}))
+            .map_err(|error| error.message().to_string()),
+        "db_open" => {
+            let target = arguments
+                .get("database")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let create = arguments
+                .get("create")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            daemon::request(
+                runtime,
+                "open",
+                json!({"database": target, "create": create}),
+            )
+            .map_err(|error| error.message().to_string())
+        }
+        "db_close" => {
+            let target = arguments
+                .get("database")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            daemon::request(runtime, "close", json!({"database": target}))
+                .map_err(|error| error.message().to_string())
+        }
         other => Err(format!(
-            "unknown tool {other}; the daemon relay serves read_cypher, write_cypher and get_schema"
+            "unknown tool {other}; the daemon relay serves read_cypher, write_cypher, get_schema, db_list, db_open and db_close"
         )),
     };
     Some(match outcome {
@@ -196,13 +226,21 @@ fn local_session(database: &str) -> Result<(), RelateError> {
     };
     let server = relate_mcp::McpServer::new_shared(db, config)
         .map_err(|error| RelateError::new(error.to_string()))?;
+    let manager = std::sync::Arc::new(manager);
     let stdin = std::io::stdin();
     for line in stdin.lock().lines() {
         let line = line.map_err(|error| RelateError::new(error.to_string()))?;
         if line.trim().is_empty() {
             continue;
         }
-        if let Some(response) = server.handle_message(&line) {
+        // The db-management family acts on this process's registry; the
+        // upstream tools run on the real store; everything else the
+        // upstream machine answers.
+        let response = match local_tool_call_parts(&line) {
+            Some((id, name, arguments)) => local_db_tool(&manager, id, name, arguments),
+            None => server.handle_message(&line),
+        };
+        if let Some(response) = response {
             writeln!(std::io::stdout(), "{response}")
                 .map_err(|e| RelateError::new(e.to_string()))?;
             std::io::stdout()
@@ -211,4 +249,71 @@ fn local_session(database: &str) -> Result<(), RelateError> {
         }
     }
     Ok(())
+}
+
+/// The local form's db-family tool calls (same interception rule as the
+/// relay's `tool_call_parts`, restricted to the db vocabulary).
+fn local_tool_call_parts(line: &str) -> Option<(Value, String, Value)> {
+    let parts = tool_call_parts(line)?;
+    match parts.1.as_str() {
+        "db_list" | "db_open" | "db_close" => Some(parts),
+        _ => None,
+    }
+}
+
+fn local_db_tool(
+    manager: &std::sync::Arc<StoreManager>,
+    id: Value,
+    name: String,
+    arguments: Value,
+) -> Option<String> {
+    let outcome: Result<Value, RelateError> = match name.as_str() {
+        "db_list" => {
+            let stores: Vec<Value> = manager
+                .list()
+                .into_iter()
+                .map(|store| {
+                    json!({
+                        "database": store.database,
+                        "reads": store.reads,
+                        "writes": store.writes,
+                        "mode": store.mode,
+                    })
+                })
+                .collect();
+            Ok(json!({"stores": stores}))
+        }
+        "db_open" => {
+            let target = arguments
+                .get("database")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let create = arguments
+                .get("create")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            manager
+                .open(target, create, crate::manager::StoreConfig::default())
+                .map(|info| {
+                    json!({
+                        "database": info.database,
+                        "mode": info.mode,
+                    })
+                })
+        }
+        "db_close" => {
+            let target = arguments
+                .get("database")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            manager
+                .close(target)
+                .map(|closed| json!({"closed": closed}))
+        }
+        _ => return None,
+    };
+    Some(match outcome {
+        Ok(result) => success_line(id, &result),
+        Err(error) => error_line(id, error.message()),
+    })
 }

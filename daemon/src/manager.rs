@@ -38,6 +38,7 @@ pub struct StoreConfig {
 enum FaceSlot {
     Bolt,
     Http,
+    Mcp,
 }
 
 struct OpenStore {
@@ -50,6 +51,7 @@ struct OpenStore {
     /// accept loop within one POLL tick.
     bolt: RwLock<Option<crate::surface::Endpoint>>,
     http: RwLock<Option<crate::surface::Endpoint>>,
+    mcp: RwLock<Option<crate::surface::Endpoint>>,
 }
 
 impl OpenStore {
@@ -148,6 +150,7 @@ impl StoreManager {
             config,
             bolt: RwLock::new(None),
             http: RwLock::new(None),
+            mcp: RwLock::new(None),
         });
         let info = info_of(&database, &opened);
         guard.insert(database.clone(), opened);
@@ -180,6 +183,7 @@ impl StoreManager {
                 .http
                 .write()
                 .unwrap_or_else(|error| error.into_inner()),
+            FaceSlot::Mcp => store.mcp.write().unwrap_or_else(|error| error.into_inner()),
         };
         if let Some(endpoint) = guard.as_ref() {
             return Ok(endpoint.address.clone());
@@ -204,6 +208,12 @@ impl StoreManager {
         self.face_start(database, FaceSlot::Http, crate::surface::serve_http)
     }
 
+    /// The store's streamable HTTP MCP listener (OS-assigned port), started
+    /// if needed.
+    pub fn mcp_start(&self, database: &str) -> Result<String, RelateError> {
+        self.face_start(database, FaceSlot::Mcp, crate::surface::serve_mcp)
+    }
+
     /// The store's Bolt address, if its listener is up.
     pub fn bolt_address(&self, database: &str) -> Option<String> {
         self.face_address(database, FaceSlot::Bolt)
@@ -212,6 +222,11 @@ impl StoreManager {
     /// The store's HTTP address, if its listener is up.
     pub fn http_address(&self, database: &str) -> Option<String> {
         self.face_address(database, FaceSlot::Http)
+    }
+
+    /// The store's streamable HTTP MCP address, if its listener is up.
+    pub fn mcp_address(&self, database: &str) -> Option<String> {
+        self.face_address(database, FaceSlot::Mcp)
     }
 
     fn face_address(&self, database: &str, slot: FaceSlot) -> Option<String> {
@@ -224,6 +239,7 @@ impl StoreManager {
         let face = match slot {
             FaceSlot::Bolt => store.bolt.read().unwrap_or_else(|e| e.into_inner()),
             FaceSlot::Http => store.http.read().unwrap_or_else(|e| e.into_inner()),
+            FaceSlot::Mcp => store.mcp.read().unwrap_or_else(|e| e.into_inner()),
         };
         face.as_ref().map(|endpoint| endpoint.address.clone())
     }
@@ -296,6 +312,7 @@ impl StoreManager {
                     config: StoreConfig::default(),
                     bolt: RwLock::new(None),
                     http: RwLock::new(None),
+                    mcp: RwLock::new(None),
                 });
                 guard.insert(database.clone(), Arc::clone(&opened));
                 opened
@@ -357,6 +374,7 @@ impl StoreManager {
                     config: StoreConfig::default(),
                     bolt: RwLock::new(None),
                     http: RwLock::new(None),
+                    mcp: RwLock::new(None),
                 });
                 guard.insert(database.clone(), Arc::clone(&opened));
                 opened
@@ -405,6 +423,7 @@ impl StoreManager {
             config: StoreConfig::default(),
             bolt: RwLock::new(None),
             http: RwLock::new(None),
+            mcp: RwLock::new(None),
         });
         guard.insert(database.to_string(), Arc::clone(&opened));
         Ok(Some(opened))

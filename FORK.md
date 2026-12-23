@@ -39,6 +39,16 @@ relate-daemon(机器上唯一可写进程,一 daemon 一 token 三面共用)
 - 输出形状单源:execute 产上游 canonical envelope 流(ADR-0224/0491);
   get_schema 产上游 reference-server 形状(`relate-mcp` 的 `collect_schema`)。
   两形态(cloud/relay)逐字节同形
+- **与上游的命令面/工具面差异**(多库 registry 的直接后果):
+  - `db open|list|close|info` 子命令族——registry 的动态多库管理,
+    走 daemon 控制面(daemon 未跑则报错,不本地开)
+  - MCP 工具族 `db_list`/`db_open`/`db_close`——上游三工具
+    (read/write_cypher/get_schema)的超集,agent 经会话自主管理库
+    集合不退 shell;转发形态走 IPC,本地形态作用本进程 registry
+  - 裸 query 缺省 = `<runtime>/default.cypherlite`(IfMissing),
+    上游 query 的 `:memory:` 缺省不沿用——daemon 语境要持久家
+  - serve 的端口策略:每库 OS 分配+打印(上游固定默认口 7687/7474/7475
+    的差异是多库防冲突)
 - 平台实绩:Windows 命名管道句柄继承泄漏(kernel32 SetHandleInformation 剥
   stdio INHERIT,审计过的单 unsafe 块)、JSON 路径转义、bin 重名全修;
   Unix 分支零改动即绿
