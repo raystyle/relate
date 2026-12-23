@@ -72,7 +72,10 @@ relate-daemon(机器上唯一可写进程,一 daemon 一 token 三面共用)
 - `git remote add upstream https://github.com/relatedb/relate`,**定期 merge(不 rebase)**
 - 自有改动只在 `daemon/` 内;上游文件侵入仅两处窄门(relate-mcp 的
   `product`/`schema` 模块可见性,daemon 复用 collect_schema),随战役收官回 PR
-- 版本线自有(daemon 0.x),与上游 tag 不混;CHANGELOG 记 `synced upstream@<sha>`
+- 版本线 = 上游基线 + 后缀:版本直接声明基线(upstream merge 到
+  哪个上游版本就跟随,merge 到 1.7.2 → v1.7.2-daemon);同一上游
+  版本上的多次自家迭代用 -daemon.N(v1.7.1-daemon.2)。上游 merge
+  进来的 tag 原样保留不改名;CHANGELOG 记 `synced upstream@<sha>`
 
 ## 布局
 
