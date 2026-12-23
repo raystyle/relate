@@ -95,3 +95,6 @@ docs/.relate*
 docs/index.md
 docs/*/index.md
 docs/log.md
+
+# 本机 MCP 实测配置(绝对路径,不入库;see .mcp.json)
+.mcp.json
