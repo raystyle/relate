@@ -115,6 +115,26 @@ fn write_line(file: &mut std::fs::File, span: &Value) {
 fn post_otlp(endpoint: &str, headers: &[(String, String)], span: &Value) {
     // OTLP/HTTP+JSON: one resourceSpans per POST, best effort — a
     // dropped event is telemetry loss, never a business failure.
+    // O2/OTLP: span attributes must be [{"key","value":{typed}}] — a flat
+    // map is a 400 the best-effort lane swallows whole (verified A/B).
+    // L1 keeps the reader-friendly flat map; only the wire converts.
+    let mut wire_span = span.clone();
+    if let Some(map) = span.get("attributes").and_then(|a| a.as_object()) {
+        let attrs: Vec<Value> = map
+            .iter()
+            .filter_map(|(k, v)| {
+                let value = match v {
+                    Value::String(s) => json!({"stringValue": s}),
+                    Value::Bool(b) => json!({"boolValue": b}),
+                    Value::Number(n) => json!({"intValue": n.to_string()}),
+                    Value::Null => return None,
+                    other => json!({"stringValue": other.to_string()}),
+                };
+                Some(json!({"key": k, "value": value}))
+            })
+            .collect();
+        wire_span["attributes"] = Value::Array(attrs);
+    }
     let body = json!({
         "resourceSpans": [{
             "resource": {
@@ -124,7 +144,7 @@ fn post_otlp(endpoint: &str, headers: &[(String, String)], span: &Value) {
             },
             "scopeSpans": [{
                 "scope": {"name": "relate-daemon"},
-                "spans": [span],
+                "spans": [wire_span],
             }]
         }]
     });
