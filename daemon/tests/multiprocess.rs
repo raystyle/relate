@@ -103,7 +103,11 @@ fn many_stores_write_in_parallel_without_cross_blocking() {
     // leases mean both proceed at once — the second does not wait for
     // the first.
     let stores: Vec<String> = (0..2)
-        .map(|i| dir.join(format!("s{i}.cypherlite")).to_string_lossy().replace('\\', "/"))
+        .map(|i| {
+            dir.join(format!("s{i}.cypherlite"))
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
         .collect();
     let start = Instant::now();
     let mut writers = Vec::new();
@@ -120,10 +124,7 @@ fn many_stores_write_in_parallel_without_cross_blocking() {
                     // A batch of writes per store: enough work that a
                     // serialized run would measurably outlast a parallel
                     // one.
-                    &format!(
-                        "UNWIND range(1, 400) AS i CREATE (n:P{s} {{i: i}})",
-                        s = i
-                    ),
+                    &format!("UNWIND range(1, 400) AS i CREATE (n:P{s} {{i: i}})", s = i),
                 ])
                 .output()
                 .unwrap()
