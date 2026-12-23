@@ -28,7 +28,11 @@ relate-mcp = { path = "../surfaces/relate-mcp" }
 relate-http = { path = "../surfaces/relate-http" }
 relate-auth = { path = "../surfaces/relate-auth" }
 rand = "0.9"
-ureq = { workspace = true }
+# The L2 OTLP lane talks to a private OpenObserve whose root CA sits in
+# the OS trust chain; ureq's default webpki-roots bundle would silently
+# drop every POST (best-effort lane, nothing surfaces). platform-verifier
+# reads the system store instead.
+ureq = { workspace = true, features = ["platform-verifier"] }
 
 [target.'cfg(windows)'.dependencies]
 interprocess = "2.4.11"
