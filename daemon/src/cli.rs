@@ -157,8 +157,13 @@ fn run(args: Vec<String>, upstream_words: &[&str]) -> Handled {
     }
 
     if rest.first().map(String::as_str) == Some("mcp") {
-        let Some(database) = database.clone() else {
-            return Err(RelateError::new("mcp needs --database PATH"));
+        // --database is optional: absent = the runtime's default store,
+        // the same derivation as the bare query. The db_* tools let the
+        // agent manage the store set from there (db_open / db_close)
+        // without the entry pinning one.
+        let database = match database.clone() {
+            Some(database) => database,
+            None => default_database(&probe_candidates(runtime.as_ref())[0]),
         };
         // The runtime candidates are searched in order: a daemon started
         // under any of the common locations is found even when the
@@ -452,7 +457,7 @@ relate db open --database PATH [--no-create] [--bolt] [--http] [--mcp] [--runtim
 relate db list [--runtime DIR]
 relate db close --database PATH [--runtime DIR]
 relate db info --database PATH [--runtime DIR]
-relate mcp --database PATH [--runtime DIR]
+relate mcp [--database PATH] [--runtime DIR]
 relate [--database PATH] [--read-only] [--runtime DIR] CYPHER
 
 One process owns every store. The query entry without --database uses
