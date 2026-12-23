@@ -31,13 +31,15 @@ runtime 迁标准应用数据目录(`%APPDATA%\relate\daemon`)。真环境六连
 
 **遥测**(1.7.2-daemon 发版窗口收编):OTLP 语义两级出口——L1
 文件遥测默认(telemetry.log,span 形 JSONL,零外发),L2 直发
-opt-in(`OTEL_EXPORTER_OTLP_ENDPOINT` + `_HEADERS`)。TLS 判例
-(两段):① ureq 默认 webpki-roots 编译内置根,私有 CA 的 POST
-静默丢(best-effort 吞掉;curl 走系统钥匙串所以好,极难察觉);
-② 半修教训——platform-verifier 是"特性 + agent"双条件,只开特性
-时裸 `ureq::post` 的默认 agent 恒走编译根,POST 照旧静默丢
-(本地 python 收包铁证:PATH/AUTH/body 全对、唯 https 哑)。
-正形 = agent 显式配 `TlsConfig root_certs = PlatformVerifier`。特性入树≠默认启用。
+opt-in(`OTEL_EXPORTER_OTLP_ENDPOINT` + `_HEADERS`)。L2 线上
+判例:**真凶 = span attributes 扁平 map**——OTLP 出线要
+`[{"key","value":{typed}}]`,扁平(含 null)被 O2 回 400 且
+best-effort 吞掉;修 = post_otlp 出线前转正形,L1 本地保扁平
+(80bea5cd)。TLS 一节为误诊(翻案:ACME 真证书 webpki 本就认,
+401 探针没带 auth 头造成假象);platform-verifier agent 显式配
+(70d8ab76)保留为无害加固,真私有 CA 场景才需要。排障法记档:
+A/B 双 span 对照(带/不带疑点字段)+ GetLatestTraces 回查,比
+猜协议快十倍。
 
 **mac 安装位**(owner 裁定归位):手工装 CLI = `/usr/local/bin`
 (舰队惯例位,kubectl/talosctl/tailscale 同列,root 属主一次性
