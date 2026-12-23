@@ -65,11 +65,11 @@ tar xzf relate-<版本>-<平台>.tar.gz && install relate*/relate ~/.local/bin/
 **Windows(PowerShell):**
 
 ```powershell
-# release 页取 relate-<版本>-windows-amd64.tar.gz,解压后
-Copy-Item relate-daemon-windows-amd64\relate-daemon.exe ~\.local\bin\relate.exe
+# release 页取 relate-<版本>-windows-amd64.tar.gz,解压后(内层目录同名)
+Copy-Item relate-<版本>-windows-amd64\relate.exe ~\.local\bin\relate.exe
 ```
 
-v0.1.0 起提供 mac-arm64 / win-x64 双平台二进制。
+版本线 = 上游基线 + \`-daemon\` 后缀(如 v1.7.1-daemon);mac-arm64 / win-x64 双平台二进制。
 
 ## 快速开始:零参数即用
 
