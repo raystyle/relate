@@ -31,10 +31,12 @@ read-only 并存可行。
 写并发从"进程级互斥"变成"daemon 内的语句级排队"。
 
 这是 [raystyle/relate](https://github.com/raystyle/relate),上游
-[relatedb/relate](https://github.com/relatedb/relate) 的 fork。在完整的
-上游引擎之上(Cypher、`.rl` 单文件 / markdown 目录 / 纯内存三种
-存储、fsync WAL + Parquet 快照、Python/Node/WASM/Rust 多端),fork
-长出**一个本地守护进程持有 N 个库**的形态:
+[relatedb/relate](https://github.com/relatedb/relate) 的 fork。fork 的定位
+收窄:**不做多语言绑定**(Python/Node/WASM/Rust 多端不是本 fork 的方向),
+专注于 **MCP 与 CLI 两个接口面**,把多库守护给 agent 和终端用户用。
+底层仍是完整的上游引擎(Cypher、`.rl` 单文件 / markdown 目录 / 纯内存
+三种存储、fsync WAL + Parquet 快照),fork 长出**一个本地守护进程持有
+N 个库**的形态:
 
 ```text
 relate(单一入口 = 上游全子命令 + fork 家族)
@@ -180,6 +182,7 @@ telemetry 等全部可用,详见上游文档。
 | 裸查询缺省 | `:memory:` | `<runtime>/default.cypherlite`(持久家) |
 | MCP 工具 | 3 个 | 6 个(+ db 族) |
 | 入口 | `relate`(上游族) | `relate`(上游族 + fork 族,自动跟随) |
+| 接口面 | 多语言绑定 + 协议面 | 专注 MCP 与 CLI,不做多语言绑定 |
 
 同步策略、上游窄门(共 3 处,收官回 PR)、平台实绩与验收记录:
 全部在 [`FORK.md`](FORK.md)。
