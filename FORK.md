@@ -29,10 +29,12 @@ agent 可见)/mcp --database 可选(默认库+agent 自主附加)/默认
 runtime 迁标准应用数据目录(`%APPDATA%\relate\daemon`)。真环境六连
 实测全过(零参数 .mcp.json)。
 
-**mac 安装位警示**(实弹判例):CC sandbox 对 `~/.local/bin` 的
-exec 直接 SIGKILL(MCP stdio spawn 同杀,日志误标 rmcp-class
-pre-init hard close)。mac 装机落点迁 `/opt/homebrew/bin`(沙箱
-许可 + ray 属主);win 不受影响。
+**mac 安装位**(owner 裁定归位):手工装 CLI = `/usr/local/bin`
+(舰队惯例位,kubectl/talosctl/tailscale 同列,root 属主一次性
+sudo cp)。实弹判例:CC sandbox 对 `~/.local/bin` 的 exec 直接
+SIGKILL(MCP stdio spawn 同杀,日志误标 rmcp-class pre-init hard
+close),且无 exec 白名单可救——该位禁用于 MCP spawn。win 不受
+影响。
 
 ## 战役状态(2026-12-24,v1.7.1-daemon:CLI 入口统一)
 
