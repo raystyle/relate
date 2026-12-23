@@ -14,7 +14,15 @@
 
 定位:**全平台本地 CLI 工具**,不做远程服务。
 
-## 战役状态(2026-12-24,v0.2.0:CLI 入口统一)
+## 首发记录(2026-12-24)
+
+**v1.7.1-daemon 已 publish**:
+<https://github.com/raystyle/relate/releases/tag/v1.7.1-daemon>
+双资产:relate-1.7.1-daemon-aarch64-apple-darwin.tar.gz(17.3MB)/
+relate-1.7.1-daemon-windows-amd64.tar.gz(18.6MB)。发布前双平台
+验收全绿(H-K 十一条实弹清单);版本号即上游基线声明(engine 1.7.1)。
+
+## 战役状态(2026-12-24,v1.7.1-daemon:CLI 入口统一)
 
 五面架构落地完毕,双平台验收全绿(Windows x64 开发机 + Mac aarch64 验收机):
 
