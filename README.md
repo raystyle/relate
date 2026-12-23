@@ -150,6 +150,11 @@ Claude Code 的 `.mcp.json` 直接 spawn:
 失败显式报错不降级);不在场 → 本进程开库,租约随会话(stdin EOF)释放。
 `mcp` 无 `--runtime` 时自动搜索常见 runtime 位置找 daemon。
 
+多会话部署建议:同机多个 Claude Code 会话时,直连(本地开库)形态的
+第二会话会撞租约(`storage locked`)硬退;daemon 在场走 IPC 转发即
+共存。mac 推荐 LaunchAgent 常驻(`RunAtLoad` + `KeepAlive`,
+`relate daemon start --foreground`)。转发形态实测 27-89ms 连通。
+
 工具表是上游三工具的超集:
 
 | 工具 | 说明 |
