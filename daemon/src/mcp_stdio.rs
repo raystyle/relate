@@ -57,7 +57,7 @@ fn relay_session(runtime: &Path, database: &str) -> Result<(), RelateError> {
 
 fn relay_loop(
     server: &relate_mcp::McpServer,
-    runtime: &PathBuf,
+    runtime: &std::path::Path,
     database: &str,
     reader: impl BufRead,
     mut writer: impl Write,

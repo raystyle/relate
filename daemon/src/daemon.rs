@@ -27,6 +27,8 @@ fn serve_inner(
     ready: Option<mpsc::Sender<Result<(), String>>>,
 ) -> Result<(), RelateError> {
     fs::create_dir_all(runtime)?;
+    crate::telemetry::init(runtime);
+    crate::telemetry::event("daemon.start", serde_json::json!({}), 0);
     let path = socket_path(runtime);
     let listener = match endpoint::bind_listener(&path) {
         Ok(listener) => listener,

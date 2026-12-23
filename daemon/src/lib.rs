@@ -29,6 +29,7 @@ pub use daemon::{launch, probe, probe_within, request, serve, shutdown, status, 
 pub use error::RelateError;
 pub use manager::StoreManager;
 pub use route::{route, QueryCall};
+pub mod telemetry;
 
 /// The MCP stdio entry (the `.mcp.json` spawn shape).
 pub use mcp_stdio::serve as serve_mcp_stdio;

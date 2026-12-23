@@ -28,6 +28,7 @@ relate-mcp = { path = "../surfaces/relate-mcp" }
 relate-http = { path = "../surfaces/relate-http" }
 relate-auth = { path = "../surfaces/relate-auth" }
 rand = "0.9"
+ureq = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 interprocess = "2.4.11"

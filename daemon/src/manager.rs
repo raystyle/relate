@@ -130,6 +130,25 @@ impl StoreManager {
         create: bool,
         config: StoreConfig,
     ) -> Result<StoreInfo, RelateError> {
+        let outcome = self.open_inner(database, create, config);
+        crate::telemetry::event(
+            "db.open",
+            serde_json::json!({
+                "database": database,
+                "create": create,
+                "ok": outcome.is_ok(),
+            }),
+            0,
+        );
+        outcome
+    }
+
+    fn open_inner(
+        &self,
+        database: &str,
+        create: bool,
+        config: StoreConfig,
+    ) -> Result<StoreInfo, RelateError> {
         let database = normalize(database)?;
         let mut guard = self
             .stores
@@ -245,6 +264,32 @@ impl StoreManager {
     }
 
     pub fn execute(
+        &self,
+        database: &str,
+        cypher: &str,
+        read_only: bool,
+    ) -> Result<ScriptWire, RelateError> {
+        let started = std::time::Instant::now();
+        let outcome = self.execute_inner(database, cypher, read_only);
+        // One span per statement batch: duration, statement class, error
+        // class — the slow-path and error-hotspot signal the analysis
+        // queries read.
+        crate::telemetry::event(
+            "db.execute",
+            serde_json::json!({
+                "database": normalize(database).unwrap_or_default(),
+                "read_only": read_only,
+                "is_write": parse::is_write(cypher),
+                "ok": outcome.is_ok(),
+                "locked": outcome.as_ref().is_err_and(|e| e.is_locked()),
+                "error": outcome.as_ref().err().map(|e| e.message().to_string()),
+            }),
+            started.elapsed().as_nanos(),
+        );
+        outcome
+    }
+
+    fn execute_inner(
         &self,
         database: &str,
         cypher: &str,
@@ -389,6 +434,16 @@ impl StoreManager {
     }
 
     pub fn close(&self, database: &str) -> Result<bool, RelateError> {
+        let outcome = self.close_inner(database);
+        crate::telemetry::event(
+            "db.close",
+            serde_json::json!({"database": database, "closed": outcome.as_ref().copied().unwrap_or(false)}),
+            0,
+        );
+        outcome
+    }
+
+    fn close_inner(&self, database: &str) -> Result<bool, RelateError> {
         let database = normalize(database)?;
         let mut guard = self
             .stores

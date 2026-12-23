@@ -1,0 +1,172 @@
+//! 遥测:OTLP 语义的两级出口(tlm skill L1/L2 形)。
+//!
+//! - **L1 文件遥测**(默认):结构化 JSONL 事件写
+//!   `~/.config/relate/telemetry.log`——span 名/属性对齐 OTLP 语义,
+//!   用户侧采集器(OpenObserve agent/fluent)可拉取;零外发。
+//! - **L2 OTLP 直发**(opt-in):`OTEL_EXPORTER_OTLP_ENDPOINT` 存在才
+//!   启用,OTLP/HTTP+JSON 协议(自拼薄 exporter:ureq + serde,零
+//!   tokio/tonic 树——fork 定位本地工具,不上异步 runtime)。
+//!
+//! 埋点面(fork 的核心问题面):每语句耗时与错误分类(envelope 的
+//! `elapsed_ms` 天然在)、daemon 生命周期、库开合、面启停、同库
+//! 写排队。遥测失败永不影响业务路径(采集器丢就丢了)。
+
+use serde_json::{json, Value};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// The one process-wide sink: L1 file, L2 OTLP, both, or none (a
+/// failure to initialize telemetry disables it for the run, never
+/// the run).
+static SINK: Mutex<Option<Sink>> = Mutex::new(None);
+
+enum Sink {
+    File(std::fs::File),
+    Otlp {
+        endpoint: String,
+        headers: Vec<(String, String)>,
+    },
+    Both(Box<std::fs::File>, String, Vec<(String, String)>),
+}
+
+/// Initialize from the environment: `OTEL_EXPORTER_OTLP_ENDPOINT`
+/// turns on L2 (with `OTEL_EXPORTER_OTLP_HEADERS` as
+/// `key1=value1,key2=value2`), the default runtime directory carries
+/// the L1 file beside it. Called once per process; errors disable the
+/// failing lane, never the process.
+pub fn init(default_runtime: &std::path::Path) {
+    let mut guard = SINK.lock().unwrap_or_else(|e| e.into_inner());
+    let file = open_log_file(default_runtime);
+    let otlp = read_otlp_config();
+    *guard = match (file, otlp) {
+        (Some(file), Some((endpoint, headers))) => {
+            Some(Sink::Both(Box::new(file), endpoint, headers))
+        }
+        (Some(file), None) => Some(Sink::File(file)),
+        (None, Some((endpoint, headers))) => Some(Sink::Otlp { endpoint, headers }),
+        (None, None) => None,
+    };
+}
+
+/// Re-initialize for a fresh log path (tests): the same init with a
+/// guaranteed-clean sink.
+pub fn init_for_tests(default_runtime: &std::path::Path) {
+    init(default_runtime)
+}
+
+/// One event, OTLP span-shaped: name + attributes + duration. The
+/// emitter never blocks the caller longer than one write/POST.
+pub fn event(name: &str, attributes: Value, elapsed_ns: u128) {
+    let mut guard = SINK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(sink) = guard.as_mut() else {
+        return;
+    };
+    let span = span_json(name, attributes, elapsed_ns);
+    match sink {
+        Sink::File(file) => write_line(file, &span),
+        Sink::Otlp { endpoint, headers } => post_otlp(endpoint, headers, &span),
+        Sink::Both(file, endpoint, headers) => {
+            write_line(file, &span);
+            post_otlp(endpoint, headers, &span);
+        }
+    }
+}
+
+fn span_json(name: &str, attributes: Value, elapsed_ns: u128) -> Value {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    json!({
+        "name": name,
+        "traceId": trace_id(now),
+        "spanId": span_id(now),
+        "kind": 1, // INTERNAL
+        "startTimeUnixNano": now.as_nanos().saturating_sub(elapsed_ns).to_string(),
+        "endTimeUnixNano": now.as_nanos().to_string(),
+        "attributes": attributes,
+    })
+}
+
+/// One trace per process run, one span per event: the local tool's
+/// shape — correlated, not distributed.
+fn trace_id(now: std::time::Duration) -> String {
+    format!(
+        "{:032x}",
+        (now.as_nanos() as u64 as u128) ^ (std::process::id() as u128) << 64
+    )
+}
+
+fn span_id(now: std::time::Duration) -> String {
+    format!(
+        "{:016x}",
+        (now.subsec_nanos() as u64) ^ (std::process::id() as u64) << 32
+    )
+}
+
+fn write_line(file: &mut std::fs::File, span: &Value) {
+    let mut line = span.to_string();
+    line.push('\n');
+    let _ = file.write_all(line.as_bytes());
+    let _ = file.flush();
+}
+
+fn post_otlp(endpoint: &str, headers: &[(String, String)], span: &Value) {
+    // OTLP/HTTP+JSON: one resourceSpans per POST, best effort — a
+    // dropped event is telemetry loss, never a business failure.
+    let body = json!({
+        "resourceSpans": [{
+            "resource": {
+                "attributes": [
+                    {"key": "service.name", "value": {"stringValue": "relate-daemon"}},
+                ]
+            },
+            "scopeSpans": [{
+                "scope": {"name": "relate-daemon"},
+                "spans": [span],
+            }]
+        }]
+    });
+    let Ok(bytes) = serde_json::to_vec(&body) else {
+        return;
+    };
+    let mut request = ureq::post(&format!("{endpoint}/v1/traces"));
+    for (key, value) in headers {
+        request = request.header(key, value);
+    }
+    let _ = request
+        .header("Content-Type", "application/json")
+        .send(bytes.as_slice());
+}
+
+fn open_log_file(default_runtime: &std::path::Path) -> Option<std::fs::File> {
+    let path: PathBuf = match std::env::var("RELATE_TELEMETRY_LOG") {
+        Ok(flagged) => PathBuf::from(flagged),
+        Err(_) => default_runtime.join("telemetry.log"),
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()
+}
+
+/// `OTEL_EXPORTER_OTLP_HEADERS` = `key1=value1,key2=value2`, the OTel
+/// standard spelling; also accepts the OpenObserve pairing
+/// (`Authorization=Basic …,stream-name=…`).
+fn read_otlp_config() -> Option<(String, Vec<(String, String)>)> {
+    let endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok()?;
+    let headers = std::env::var("OTEL_EXPORTER_OTLP_HEADERS")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            Some((key.trim().to_string(), value.trim().to_string()))
+        })
+        .collect();
+    Some((endpoint, headers))
+}
