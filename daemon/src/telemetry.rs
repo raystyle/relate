@@ -131,7 +131,18 @@ fn post_otlp(endpoint: &str, headers: &[(String, String)], span: &Value) {
     let Ok(bytes) = serde_json::to_vec(&body) else {
         return;
     };
-    let mut request = ureq::post(&format!("{endpoint}/v1/traces"));
+    // platform-verifier must be BOTH the feature flag and the agent's
+    // root_certs — the bare `ureq::post` default stays webpki-roots and
+    // silently drops every POST against a private CA.
+    let agent = ureq::Agent::config_builder()
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .build()
+        .new_agent();
+    let mut request = agent.post(&format!("{endpoint}/v1/traces"));
     for (key, value) in headers {
         request = request.header(key, value);
     }
