@@ -29,6 +29,12 @@ agent 可见)/mcp --database 可选(默认库+agent 自主附加)/默认
 runtime 迁标准应用数据目录(`%APPDATA%\relate\daemon`)。真环境六连
 实测全过(零参数 .mcp.json)。
 
+**遥测**(1.7.2-daemon 发版窗口收编):OTLP 语义两级出口——L1
+文件遥测默认(telemetry.log,span 形 JSONL,零外发),L2 直发
+opt-in(`OTEL_EXPORTER_OTLP_ENDPOINT` + `_HEADERS`)。TLS 判例:
+ureq 默认 webpki-roots 编译内置根,私有 CA 的 POST 静默丢(curl 走
+钥匙串所以好)——已切 platform-verifier 读系统信任链。
+
 **mac 安装位**(owner 裁定归位):手工装 CLI = `/usr/local/bin`
 (舰队惯例位,kubectl/talosctl/tailscale 同列,root 属主一次性
 sudo cp)。实弹判例:CC sandbox 对 `~/.local/bin` 的 exec 直接
