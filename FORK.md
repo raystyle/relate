@@ -22,6 +22,12 @@
 relate-1.7.1-daemon-windows-amd64.tar.gz(18.6MB)。发布前双平台
 验收全绿(H-K 十一条实弹清单);版本号即上游基线声明(engine 1.7.1)。
 
+**v1.7.2-daemon 已 publish**:
+<https://github.com/raystyle/relate/releases/tag/v1.7.2-daemon>
+(mac 17.4MB / win 18.6MB)。收编遥测主线+三修+判例集(.2 后十笔):
+OTLP 两级出口落地、attributes typed 真凶修、platform-verifier 加固、
+TLS 误诊翻案链、多会话部署判例、mac 安装位归位。
+
 **v1.7.1-daemon.2 已 publish**(同上游版本第二次自家迭代):
 <https://github.com/raystyle/relate/releases/tag/v1.7.1-daemon.2>
 收编真环境(Claude Code 挂载)三笔:tools/list 通告 db 族(六工具
