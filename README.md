@@ -1,10 +1,23 @@
 # Relate(fork:多库本地守护版)
 
-**一个二进制里的图数据库 —— 用 Cypher 查询,随处嵌入,零部署;本 fork 加上多库守护。**
+**一个二进制里的图数据库 —— 用 Cypher 查询,随处嵌入,零部署。**
 
 <p align="center">
   <img src="img/relate-header.png" alt="Relate" width="800" />
 </p>
+
+## 为什么 fork:多进程读写问题
+
+上游 Relate 是**嵌入式**引擎:图在内存里,一个进程一个 store,
+`.cypherlite.writer` 租约保证同一时刻只有一个写者。这对单进程嵌入
+是正确模型 —— 但多个工具、多个 agent、多个终端同时用同一个库时,
+第二个写者进程直接被拒(`storage locked`),只有 read-only 并存可行。
+
+本 fork 解决它:**一个本地守护进程持有 N 个库**(每库独立租约,daemon
+是唯一可写进程),所有客户端 —— CLI、MCP agent、Bolt/HTTP 网络面 ——
+经 IPC/协议访问同一份内存中的图。多个进程想写同一个库?排队,不再
+互斥失败;两个库?并行,互不阻塞。写并发从"进程级互斥"变成"daemon
+内的语句级排队"。
 
 这是 [raystyle/relate](https://github.com/raystyle/relate) —— 上游
 [relatedb/relate](https://github.com/relatedb/relate) 的 fork。在完整的
