@@ -12,6 +12,7 @@
 // its SAFETY note; everything else in the crate stays unsafe-free.
 #![deny(unsafe_code)]
 
+mod cli;
 mod daemon;
 mod endpoint;
 mod engine;
@@ -23,6 +24,7 @@ mod protocol;
 mod route;
 mod surface;
 
+pub use cli::{handle as cli_handle, handle_with as cli_handle_with};
 pub use daemon::{launch, probe, probe_within, request, serve, shutdown, status, Running};
 pub use error::RelateError;
 pub use manager::StoreManager;

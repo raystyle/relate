@@ -14,12 +14,17 @@
 
 定位:**全平台本地 CLI 工具**,不做远程服务。
 
-## 战役状态(2026-12-23,v0.1.0)
+## 战役状态(2026-12-24,v0.2.0:CLI 入口统一)
 
 五面架构落地完毕,双平台验收全绿(Windows x64 开发机 + Mac aarch64 验收机):
 
 ```text
-relate-daemon CLI(命令面:daemon start/stop/status/list · mcp · 查询)
+relate CLI(单一入口 = 上游全子命令族 + fork 家族)
+  钩子:上游 main 顶部 ~6 行——fork 词先截,非 fork 非裸语句透传上游
+  (上游子命令自动跟随:upstream merge 后新命令零改动出现)
+  fork 家族:daemon start/stop/status/list · db open/list/close/info ·
+  serve --bolt/--http/--mcp(registry 级,语义覆盖上游单库 serve)·
+  mcp(stdio)· 裸 query(默认库路由)
   probe 心跳:ping 带 nonce 回显 + 调用侧 deadline(命名管道无超时的两层形)
   CLI 探测路由五步(probe→协议 / 本地开库 / Locked 盖窗 /
     陈旧 socket / read-only 并存)
@@ -39,6 +44,11 @@ relate-daemon(机器上唯一可写进程,一 daemon 一 token 三面共用)
 - 输出形状单源:execute 产上游 canonical envelope 流(ADR-0224/0491);
   get_schema 产上游 reference-server 形状(`relate-mcp` 的 `collect_schema`)。
   两形态(cloud/relay)逐字节同形
+- **入口合并(v0.2.0)**:发行面一个 `relate` bin。daemon crate 转
+  纯 lib(`cli_handle_with`),上游 `surfaces/relate-cli` 顶部加 ~6 行
+  钩子(`main.rs` 1 处 + `Cargo.toml` 1 依赖 + workspace 接线)——
+  上游窄门第三处。转发形:上游命令词表经参数传入(`COMMAND_WORDS`),
+  非 fork 词非裸语句走原 dispatch,上游新子命令零改动跟随
 - **与上游的命令面/工具面差异**(多库 registry 的直接后果):
   - `db open|list|close|info` 子命令族——registry 的动态多库管理,
     走 daemon 控制面(daemon 未跑则报错,不本地开)

@@ -117,6 +117,9 @@ multiple_unsafe_ops_per_block = "deny"
 
 [workspace.dependencies]
 # Relate crates
+# Path-only on purpose (the fork's own crate, never published): the
+# merged CLI hooks it ahead of its own dispatch.
+relate-daemon = { path = "daemon" }
 relate-model = { path = "relate/relate-model", version = "1.7.1" }
 relate-names = { path = "relate/relate-names", version = "1.7.1" }
 relate-markdown = { path = "relate/relate-markdown", version = "1.7.1" }

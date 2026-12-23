@@ -1,14 +1,18 @@
 ﻿[package]
 name = "relate-daemon"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "One local daemon process owns many Relate stores. Clients pass --database per call."
 publish = false
 
+[lib]
+name = "relate_daemon"
+path = "src/lib.rs"
+
 [[bin]]
-name = "relate-daemon"
-path = "src/main.rs"
+name = "relate-test"
+path = "src/bin/relate-test.rs"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

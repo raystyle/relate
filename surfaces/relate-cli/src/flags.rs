@@ -13,6 +13,7 @@ use crate::print_error;
 pub(crate) mod env;
 mod knob;
 mod lifecycle;
+pub(crate) use lifecycle::COMMAND_WORDS;
 pub(crate) use lifecycle::LifecycleCommand;
 mod history;
 mod load_csv;

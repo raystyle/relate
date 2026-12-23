@@ -181,6 +181,15 @@ const LICENSE: &str = "Apache 2.0 (binary)";
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
+    // The fork's dispatch (FORK.md): daemon/db/serve/mcp and the
+    // default-store rewrite are handled here; everything else — every
+    // upstream subcommand, present and future — falls through to the
+    // original dispatch below, so an upstream merge needs no edits to
+    // appear in this binary.
+    if let Some(code) = relate_daemon::cli_handle_with(&args[1..], flags::COMMAND_WORDS) {
+        std::process::exit(code);
+    }
+
     let flags::ParsedCli { agent, invocation } = flags::parse(&args);
 
     if let Err(e) = relate::reject_cypherlite_env() {

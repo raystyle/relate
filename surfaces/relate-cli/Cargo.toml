@@ -34,6 +34,9 @@ indexmap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 relate = { workspace = true }
+# The fork's daemon family, dispatched ahead of this crate's own table
+# (FORK.md): daemon/db/serve/mcp words and the default-store rewrite.
+relate-daemon = { workspace = true }
 # The extension mount's shared kit (ADR-0447): the bounded reads
 # `--fetch-params` and the extension wire's reader run through, and
 # the MCP wire facts (the handshake revision, the JSON-RPC vocabulary,

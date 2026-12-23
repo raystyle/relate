@@ -1,26 +1,41 @@
-//! `relate daemon start | stop | status | list`
-//! `relate db open | list | close | info`
-//! `relate serve [--bolt] [--http] [--mcp]`
-//! `relate mcp --database P` (stdio, agent-spawn form)
-//! `relate [--database P] [--read-only] "CYPHER"` (query)
+//! The fork's subcommand family, hooked ahead of the upstream CLI:
+//! `daemon start|stop|status|list` · `db open|list|close|info` ·
+//! `serve [--bolt] [--http] [--mcp]` · `mcp --database P` (stdio) ·
+//! the bare query (routed; default store). `handle` returns
+//! `Ok(None)` when the argv does not name a fork word — the caller
+//! (the upstream `main`) continues with its own dispatch, so every
+//! upstream subcommand and its future additions ride along untouched.
 
-use relate_daemon::{launch, request, serve, shutdown, status, RelateError, StoreManager};
+use crate::daemon::{launch, request, serve, shutdown, status};
+use crate::error::RelateError;
+use crate::manager::StoreManager;
 use serde_json::{json, Value};
 use std::env;
 use std::path::PathBuf;
-use std::process::ExitCode;
 
-fn main() -> ExitCode {
-    match run(env::args().skip(1).collect()) {
-        Ok(output) => {
+/// The fork's command words: matched before the upstream table. A word
+/// here never collides with an upstream one — `serve` is the deliberate
+/// override (registry-level faces, FORK.md records the semantic delta).
+pub(crate) const FORK_WORDS: &[&str] = &["daemon", "db", "mcp", "serve"];
+
+/// Handle argv (without argv[0]). `upstream_words` is the merged
+/// binary's upstream command table, passed in by the caller so this
+/// crate stays decoupled from it: a first positional that is neither
+/// a fork word nor an upstream word is a bare Cypher statement — the
+/// fork's query entry. `None`: continue upstream.
+pub fn handle_with(args: &[String], upstream_words: &[&str]) -> Option<i32> {
+    match run(args.to_vec(), upstream_words) {
+        Ok(Some(output)) => {
             if !output.is_empty() {
                 println!("{output}");
             }
-            ExitCode::SUCCESS
+            Some(0)
         }
+        // Not a fork word: let the upstream CLI dispatch it.
+        Ok(None) => None,
         Err(error) => {
             eprintln!("relate: {error}");
-            ExitCode::from(1)
+            Some(1)
         }
     }
 }
@@ -40,7 +55,9 @@ impl FaceFlags {
     }
 }
 
-fn run(args: Vec<String>) -> Result<String, RelateError> {
+type Handled = Result<Option<String>, RelateError>;
+
+fn run(args: Vec<String>, upstream_words: &[&str]) -> Handled {
     let mut runtime: Option<PathBuf> = None;
     let mut database = None;
     let mut read_only = false;
@@ -94,14 +111,48 @@ fn run(args: Vec<String>) -> Result<String, RelateError> {
                 }
                 let _ = face.1;
             }
-            "--help" | "-h" => return Ok(HELP.to_string()),
+            "--help" | "-h" => {
+                // A fork word pending: this is a fork subcommand's help —
+                // our family's page and done. An upstream word pending:
+                // its own help page, entirely upstream. Bare `--help`:
+                // our section first, then fall through so the upstream
+                // command list prints right after it.
+                if rest
+                    .iter()
+                    .any(|word: &String| FORK_WORDS.contains(&word.as_str()))
+                {
+                    return Ok(Some(HELP.to_string()));
+                }
+                if rest.is_empty() {
+                    print!("{HELP}\n--- upstream commands (also in this binary) ---\n\n");
+                }
+                return Ok(None);
+            }
             _ if arg.starts_with('-') => {
+                // A flag we do not know, before any positional: the
+                // upstream session may own it (`--output`, `--param`,
+                // …). Defer the whole argv upstream unless a fork word
+                // is already pending.
+                if rest.is_empty() {
+                    return Ok(None);
+                }
                 return Err(RelateError::new(format!("unknown argument {arg}")));
             }
             _ => {
                 rest.push(arg.clone());
                 position += 1;
             }
+        }
+    }
+
+    // The fork/upstream boundary: a first positional that is neither a
+    // fork word nor a known upstream word is a bare Cypher statement —
+    // the fork's query entry (the default-store form). Upstream words
+    // ride upstream, so every upstream subcommand, present and future,
+    // is reachable unchanged.
+    if let Some(first) = rest.first() {
+        if !FORK_WORDS.contains(&first.as_str()) && upstream_words.contains(&first.as_str()) {
+            return Ok(None);
         }
     }
 
@@ -115,13 +166,11 @@ fn run(args: Vec<String>) -> Result<String, RelateError> {
         let candidates = probe_candidates(runtime.as_ref());
         return match candidates
             .iter()
-            .find(|candidate| relate_daemon::probe(candidate).is_ok())
+            .find(|candidate| crate::daemon::probe(candidate).is_ok())
         {
-            Some(found) => relate_daemon::serve_mcp_stdio(found, &database).map(|_| String::new()),
+            Some(found) => crate::mcp_stdio::serve(found, &database).map(|_| Some(String::new())),
             // No daemon anywhere: the local form on the primary default.
-            None => {
-                relate_daemon::serve_mcp_stdio(&candidates[0], &database).map(|_| String::new())
-            }
+            None => crate::mcp_stdio::serve(&candidates[0], &database).map(|_| Some(String::new())),
         };
     }
 
@@ -133,11 +182,11 @@ fn run(args: Vec<String>) -> Result<String, RelateError> {
                 "serve needs at least one of --bolt, --http, --mcp",
             ));
         }
-        return serve_registry(&runtime, &faces);
+        return serve_registry(&runtime, &faces).map(Some);
     }
 
     if rest.first().map(String::as_str) == Some("db") {
-        return db_command(&runtime, &rest[1..], &faces, database);
+        return db_command(&runtime, &rest[1..], &faces, database).map(Some);
     }
 
     if rest.first().map(String::as_str) == Some("daemon") {
@@ -145,20 +194,20 @@ fn run(args: Vec<String>) -> Result<String, RelateError> {
         return match action {
             "start" if foreground => {
                 serve(&runtime)?;
-                Ok(String::new())
+                Ok(Some(String::new()))
             }
             "start" => {
                 launch(&runtime)?;
-                Ok(status(&runtime).to_string())
+                Ok(Some(status(&runtime).to_string()))
             }
             "stop" => {
                 shutdown(&runtime)?;
-                Ok(status(&runtime).to_string())
+                Ok(Some(status(&runtime).to_string()))
             }
-            "status" => Ok(status(&runtime).to_string()),
+            "status" => Ok(Some(status(&runtime).to_string())),
             "list" => {
                 let stores = request(&runtime, "list_stores", json!({}))?;
-                Ok(stores.to_string())
+                Ok(Some(stores.to_string()))
             }
             other => Err(RelateError::new(format!(
                 "unknown daemon command {other}; expected start, stop, status, or list"
@@ -173,13 +222,13 @@ fn run(args: Vec<String>) -> Result<String, RelateError> {
         return Err(RelateError::new("pass a Cypher query"));
     }
     let cypher = rest.join(" ");
-    let call = relate_daemon::QueryCall {
+    let call = crate::route::QueryCall {
         runtime: &runtime,
         database: &database,
         cypher: &cypher,
         read_only,
     };
-    let result = relate_daemon::route(&call, |call| {
+    let result = crate::route::route(&call, |call| {
         // The local fallback: one in-process StoreManager touch. It takes
         // the store's writer lease (a write query) or opens beside any
         // writer (read-only), and drops with the process.
@@ -187,7 +236,7 @@ fn run(args: Vec<String>) -> Result<String, RelateError> {
         let result = manager.execute(call.database, call.cypher, call.read_only)?;
         serde_json::to_value(result).map_err(|error| RelateError::new(error.to_string()))
     })?;
-    Ok(pretty(&result))
+    Ok(Some(pretty(&result)))
 }
 
 /// The runtime's default store: `<runtime>/default.cypherlite`, created
@@ -266,7 +315,7 @@ fn db_command(
     faces: &FaceFlags,
     database: Option<String>,
 ) -> Result<String, RelateError> {
-    relate_daemon::probe(runtime).map_err(|_| {
+    crate::daemon::probe(runtime).map_err(|_| {
         RelateError::new("the daemon is not running; start it with `relate daemon start`")
     })?;
     let action = rest.first().map(String::as_str).unwrap_or("list");
@@ -426,3 +475,8 @@ base64(relate:<token>)).
 (idempotent). `db open` attaches one store, optionally with faces. The
 db family talks to the running daemon — it never opens a store locally.
 ";
+
+/// The standalone entry (no upstream table): only fork words are ours.
+pub fn handle(args: &[String]) -> Option<i32> {
+    handle_with(args, &[])
+}

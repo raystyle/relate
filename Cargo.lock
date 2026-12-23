@@ -3646,6 +3646,7 @@ dependencies = [
  "relate-catalog",
  "relate-codec-host",
  "relate-core",
+ "relate-daemon",
  "relate-eggs",
  "relate-engine-api",
  "relate-feedback",
@@ -3755,7 +3756,7 @@ dependencies = [
 
 [[package]]
 name = "relate-daemon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "interprocess",
  "rand 0.9.5",
