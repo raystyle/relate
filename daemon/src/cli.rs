@@ -397,32 +397,48 @@ fn pretty(value: &Value) -> String {
     serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
 }
 
+/// The default runtime = the relate app-data dir (the same derivation the
+/// upstream CLI's config-dir rule uses, `relate-codec-host::config_dir`)
+/// plus a `daemon` segment: a persistent, user-scoped home on every
+/// platform (`XDG_CONFIG_HOME/relate/daemon`, `~/.config/relate/daemon`,
+/// `%APPDATA%\relate\daemon`), not the ephemeral runtime dir or temp.
 fn default_runtime() -> PathBuf {
-    if let Ok(dir) = env::var("XDG_RUNTIME_DIR") {
+    if let Ok(dir) = env::var("XDG_CONFIG_HOME") {
         if !dir.is_empty() {
-            return PathBuf::from(dir).join("relate");
+            return PathBuf::from(dir).join("relate").join("daemon");
         }
     }
     if let Ok(home) = env::var("HOME") {
         if !home.is_empty() {
-            return PathBuf::from(home).join(".local/share/relate/daemon");
+            return PathBuf::from(home)
+                .join(".config")
+                .join("relate")
+                .join("daemon");
+        }
+    }
+    if let Ok(appdata) = env::var("APPDATA") {
+        if !appdata.is_empty() {
+            return PathBuf::from(appdata).join("relate").join("daemon");
         }
     }
     if let Ok(home) = env::var("USERPROFILE") {
         if !home.is_empty() {
-            return PathBuf::from(home).join(".local/share/relate/daemon");
+            return PathBuf::from(home)
+                .join(".config")
+                .join("relate")
+                .join("daemon");
         }
     }
     env::temp_dir().join("relate-daemon")
 }
 
 /// The runtime this call should probe: the `--runtime` flag when given;
-/// otherwise every candidate a daemon may have been started under — the
-/// default derivation plus the common alternates (Windows HOME-less
-/// USERPROFILE form, the legacy temp location). Without this search an
-/// MCP subprocess spawned without `--runtime` probes one path, misses a
-/// daemon started under another, and silently falls to the local form —
-/// the exact footgun the Mac acceptance round surfaced.
+/// otherwise the default derivation plus the alternates an earlier
+/// daemon release used (the old runtime-dir/share/state forms and the
+/// legacy temp location). Without this search an MCP subprocess spawned
+/// without `--runtime` probes one path, misses a daemon started under
+/// another, and silently falls to the local form — the exact footgun
+/// the Mac acceptance round surfaced.
 fn probe_candidates(flagged: Option<&PathBuf>) -> Vec<PathBuf> {
     if let Some(flagged) = flagged {
         return vec![flagged.clone()];
@@ -433,14 +449,24 @@ fn probe_candidates(flagged: Option<&PathBuf>) -> Vec<PathBuf> {
             candidates.push(path);
         }
     };
-    if let Ok(home) = env::var("HOME") {
-        if !home.is_empty() {
-            push_new(PathBuf::from(&home).join(".local/state/relate/daemon"));
+    if let Ok(dir) = env::var("XDG_RUNTIME_DIR") {
+        if !dir.is_empty() {
+            push_new(PathBuf::from(dir).join("relate"));
         }
     }
-    if let Ok(profile) = env::var("USERPROFILE") {
-        if !profile.is_empty() {
-            push_new(PathBuf::from(&profile).join(".local/share/relate/daemon"));
+    for (var, segments) in [
+        ("HOME", vec![".local", "share", "relate", "daemon"]),
+        ("HOME", vec![".local", "state", "relate", "daemon"]),
+        ("USERPROFILE", vec![".local", "share", "relate", "daemon"]),
+    ] {
+        if let Ok(home) = env::var(var) {
+            if !home.is_empty() {
+                push_new(
+                    segments
+                        .iter()
+                        .fold(PathBuf::from(home), |acc, seg| acc.join(seg)),
+                );
+            }
         }
     }
     push_new(env::temp_dir().join("relate-daemon"));
@@ -464,7 +490,7 @@ One process owns every store. The query entry without --database uses
 the runtime's default store (default.cypherlite, created on first write).
 
 The daemon's runtime directory is --runtime when given, else the default
-(XDG_RUNTIME_DIR/relate, ~/.local/share/relate/daemon). For `mcp`, when
+(XDG_CONFIG_HOME/relate, ~/.config/relate, %APPDATA%\relate, + /daemon). For `mcp`, when
 no --runtime is given every common runtime location is searched for a
 live daemon first — a spawned MCP subprocess without --runtime still
 finds a daemon started under the default location; only when none is
