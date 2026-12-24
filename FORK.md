@@ -22,6 +22,12 @@
 relate-1.7.1-daemon-windows-amd64.tar.gz(18.6MB)。发布前双平台
 验收全绿(H-K 十一条实弹清单);版本号即上游基线声明(engine 1.7.1)。
 
+**v1.7.2-daemon.2 已 publish**(6e5bc80,同上游版本第二次自家迭代):
+遥测默认关闭——`RELATE_TELEMETRY=file|otlp|both` 显式开启,
+unset = 全关零文件零外发;含 wart 修(默认关不留 0B telemetry.log)
+与 re-init 真 bug 修(init = 完全再配置,清空旧 sink)。
+breaking:1.7.2-daemon 的"L1 file 默认开"收回。
+
 **v1.7.2-daemon 已 publish**:
 <https://github.com/raystyle/relate/releases/tag/v1.7.2-daemon>
 (mac 17.4MB / win 18.6MB)。收编遥测主线+三修+判例集(.2 后十笔):
