@@ -346,18 +346,28 @@ mod tests {
             json!({"database": dir.join("project-a.rl"), "cypher": "CREATE (n:Person {name: 'Ada'})"}),
         )
         .unwrap();
-        assert_eq!(first["stats"]["nodes_created"], 1);
+        // The execute result is the canonical envelope stream
+        // (ScriptWire): one ADR-0224/0491 envelope per statement.
+        assert_eq!(first["envelopes"][0]["stats"]["nodes_created"], 1);
+        // A read of a store that was never created is refused
+        // (MustExist): seed a node first, then read it back.
+        request(
+            &dir,
+            "execute",
+            json!({"database": dir.join("project-b.rl"), "cypher": "CREATE (n:Person {name: 'Bo'})"}),
+        )
+        .unwrap();
         let second = request(
             &dir,
             "execute",
             json!({
                 "database": dir.join("project-b.rl"),
-                "cypher": "MATCH (n) RETURN count(n)",
+                "cypher": "MATCH (n) RETURN count(n) AS n",
                 "read_only": true
             }),
         )
         .unwrap();
-        assert_eq!(second["rows"][0][0], 0);
+        assert_eq!(second["envelopes"][0]["rows"][0]["n"], 1);
         let listed = request(&dir, "list_stores", json!({})).unwrap();
         assert_eq!(listed["stores"].as_array().unwrap().len(), 2);
         let state = status(&dir);

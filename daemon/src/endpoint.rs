@@ -207,6 +207,12 @@ impl BoundListener {
         #[cfg(unix)]
         {
             let (inner, _) = self.inner.accept()?;
+            // macOS inherits the listener's non-blocking flag into the
+            // accepted stream (Linux does not) — a blocking read on the
+            // stream then fails EAGAIN instead of waiting. The accept
+            // loop keeps the listener non-blocking; the stream it hands
+            // out is blocking with the I/O timeouts below.
+            inner.set_nonblocking(false)?;
             let stream = Accepted { inner };
             stream.set_timeouts()?;
             Ok(stream)
