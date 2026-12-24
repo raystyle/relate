@@ -57,19 +57,28 @@ fn lanes() -> Option<Lanes> {
 /// never the process.
 pub fn init(default_runtime: &std::path::Path) {
     let mut guard = SINK.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = match (lanes(), read_otlp_config(), open_log_file(default_runtime)) {
-        (Some(Lanes::File), _, file) => file.map(Sink::File),
-        (Some(Lanes::Otlp), Some((endpoint, headers)), _) => Some(Sink::Otlp { endpoint, headers }),
-        (Some(Lanes::Both), Some((endpoint, headers)), Some(file)) => {
+    // Re-configuration, not augmentation: a later init with no lane
+    // named clears any sink the earlier init built.
+    let Some(lane) = lanes() else {
+        *guard = None;
+        return;
+    };
+    // The file opens only when a lane actually wants it — a closed
+    // default must leave no telemetry.log behind, not even 0 bytes.
+    let needs_file = matches!(lane, Lanes::File | Lanes::Both);
+    let file = needs_file.then(|| open_log_file(default_runtime)).flatten();
+    let otlp = (matches!(lane, Lanes::Otlp | Lanes::Both))
+        .then(read_otlp_config)
+        .flatten();
+    *guard = match (file, otlp) {
+        (Some(file), Some((endpoint, headers))) => {
             Some(Sink::Both(Box::new(file), endpoint, headers))
         }
-        (Some(Lanes::Both), None, Some(file)) => Some(Sink::File(file)),
-        (Some(Lanes::Both), Some((endpoint, headers)), None) => {
-            Some(Sink::Otlp { endpoint, headers })
-        }
+        (Some(file), None) => Some(Sink::File(file)),
+        (None, Some((endpoint, headers))) => Some(Sink::Otlp { endpoint, headers }),
         // `otlp` without an endpoint, or `file` without a writable
         // path: the lane cannot run, and no other lane was asked for.
-        _ => None,
+        (None, None) => None,
     };
 }
 
