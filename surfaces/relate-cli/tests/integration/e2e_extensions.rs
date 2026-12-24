@@ -29,8 +29,12 @@ use crate::support;
 use std::path::Path;
 
 use relate_test_support::loopback::{
-    spawn_capture_server, spawn_scripted_responses_capturing, spawn_single_response_bytes_capturing,
+    spawn_scripted_responses_capturing, spawn_single_response_bytes_capturing,
 };
+// The GitHub-pin tests that read the capture sink ride unix hosts (the
+// channel-platform gate).
+#[cfg(unix)]
+use relate_test_support::loopback::spawn_capture_server;
 use support::extensions::{
     extensions_dir, install_package, install_sh_child, pack_extension_tarball,
 };
@@ -273,7 +277,10 @@ fn test_install_from_dir_list_remove_lifecycle() {
 /// characters can never forge a second line or ANSI into the verb's
 /// output (the `print_error` doctrine, ADR-0430 §5, applied to the
 /// lifecycle verbs' own lines).
-#[cfg(feature = "extension-install")]
+// The landing directory's name carries the manifest's control
+// characters as-is — NTFS refuses them as path syntax, so the sanitized
+// render this pins runs where such a directory can exist.
+#[cfg(all(feature = "extension-install", unix))]
 #[test]
 fn test_hostile_manifest_fragments_render_sanitized() {
     let world = World::new();
@@ -784,7 +791,10 @@ fn test_github_install_grammar_refusals() {
     }
 }
 
-#[cfg(feature = "extension-install")]
+// The GitHub pin tier needs the host to be a channel platform (the
+// installer picks the host platform's asset; Windows carries none — its
+// install story is the PowerShell installer, so the channel refuses).
+#[cfg(all(feature = "extension-install", unix))]
 #[test]
 fn test_github_install_records_lists_and_forgets_the_pin() {
     let world = World::new();
@@ -870,7 +880,7 @@ fn test_github_install_records_lists_and_forgets_the_pin() {
     assert!(stdout.is_empty(), "{stdout}");
 }
 
-#[cfg(feature = "extension-install")]
+#[cfg(all(feature = "extension-install", unix))]
 #[test]
 fn test_github_reinstall_refuses_a_moved_tag_before_the_fetch() {
     let world = World::new();

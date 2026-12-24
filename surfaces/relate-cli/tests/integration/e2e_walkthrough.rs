@@ -43,7 +43,7 @@ use relate_test_support::git::history_fixture;
 use relate_test_support::loopback::spawn_scripted_responses_capturing;
 
 use support::extensions::{
-    extensions_dir, install_child_file, run_in_xdg, xdg_root, RUN_HINT, RUN_USAGE,
+    child_file_name, extensions_dir, package_from_built, run_in_xdg, xdg_root, RUN_HINT, RUN_USAGE,
 };
 use support::importers::{importer_bin, GIT_MANIFEST};
 // Only the `full`-bundle help-golden test lists the compiled codecs.
@@ -98,8 +98,11 @@ fn first_party_package_dir() -> (tempfile::TempDir, String) {
     let stage = tempdir();
     let package = stage.path().join("git-to-graph");
     std::fs::create_dir_all(&package).unwrap();
-    std::fs::write(package.join("extension.json"), GIT_MANIFEST).unwrap();
-    install_child_file(&package, &importer_bin("git-to-graph"));
+    // package_from_built patches the manifest's `executable` to the
+    // child's platform file name — on Windows the built child carries
+    // `.exe`, and the install reads the executable by the manifest's
+    // spelling.
+    package_from_built(&package, GIT_MANIFEST, &importer_bin("git-to-graph"));
     (stage, package.display().to_string())
 }
 
@@ -155,13 +158,16 @@ fn the_labs_552_walkthrough_runs_on_a_fresh_install() {
     );
     // The installed dir holds exactly the accounted set plus the marker
     // (§4 step 5), and the source directory is left untouched (§5).
+    // The executable lands under the manifest's spelling — the child's
+    // platform file name (`.exe` on Windows).
+    let executable = child_file_name(&importer_bin("git-to-graph"));
     let installed = extensions.join("git-to-graph");
     assert!(installed.join("extension.json").is_file());
-    assert!(installed.join("git-to-graph").is_file());
+    assert!(installed.join(&executable).is_file());
     assert!(installed.join(".relate-provenance.json").is_file());
     let source_dir = std::path::Path::new(&source);
     assert!(source_dir.join("extension.json").is_file());
-    assert!(source_dir.join("git-to-graph").is_file());
+    assert!(source_dir.join(&executable).is_file());
 
     // The list reads the provenance back: name, version, tier, source.
     let (status, stdout, stderr) = run_in_xdg(&["extension", "list"], &xdg);

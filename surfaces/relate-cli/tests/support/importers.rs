@@ -265,7 +265,9 @@ pub fn assert_joined_import(home: &Path, root: &Path, db: &Path, actions: &[&str
         "exactly one :File node per tracked, deleted and untracked path: {files:?}"
     );
     for relative in TRACKED {
-        let path = root.join(relative).to_string_lossy().into_owned();
+        // The importer stores :File.path with forward separators; the
+        // assertion key joins the same segments with the platform's.
+        let path = root.join(relative).to_string_lossy().replace('\\', "/");
         let content = files
             .get(&path)
             .unwrap_or_else(|| panic!("tracked file {path} has no :File node: {files:?}"));
@@ -279,7 +281,7 @@ pub fn assert_joined_import(home: &Path, root: &Path, db: &Path, actions: &[&str
         );
     }
 
-    let deleted = root.join(DELETED).to_string_lossy().into_owned();
+    let deleted = root.join(DELETED).to_string_lossy().replace('\\', "/");
     assert_eq!(
         files.get(&deleted),
         Some(&None),
@@ -290,7 +292,7 @@ pub fn assert_joined_import(home: &Path, root: &Path, db: &Path, actions: &[&str
         "the deleted-in-history file has no incoming TOUCHED edge: {touched:?}"
     );
 
-    let untracked = root.join(UNTRACKED).to_string_lossy().into_owned();
+    let untracked = root.join(UNTRACKED).to_string_lossy().replace('\\', "/");
     assert!(
         files.get(&untracked).is_some_and(Option::is_some),
         "the untracked file must be an fs-only node with content: {files:?}"
@@ -301,8 +303,11 @@ pub fn assert_joined_import(home: &Path, root: &Path, db: &Path, actions: &[&str
     );
 }
 
-/// Every `:File` node as `path -> content`. A path seen twice fails while the
-/// map is built, so "one node per path" is asserted, not assumed.
+/// Every `:File` node as `path -> content`, the path separators
+/// normalized to `/` on both sides of the lookups (the importer stores
+/// forward separators; the assertion keys join platform separators on
+/// Windows). A path seen twice fails while the map is built, so "one
+/// node per path" is asserted, not assumed.
 fn file_graph(home: &Path, db: &Path) -> BTreeMap<String, Option<String>> {
     let mut files = BTreeMap::new();
     for row in query_rows(
@@ -314,7 +319,7 @@ fn file_graph(home: &Path, db: &Path) -> BTreeMap<String, Option<String>> {
         let path = row["path"]
             .as_str()
             .unwrap_or_else(|| panic!("File.path is not a string: {row}"))
-            .to_string();
+            .replace('\\', "/");
         let content = match &row["content"] {
             serde_json::Value::Null => None,
             serde_json::Value::String(content) => Some(content.clone()),
@@ -340,7 +345,7 @@ fn touched_counts(home: &Path, db: &Path) -> BTreeMap<String, u64> {
         let path = row["path"]
             .as_str()
             .unwrap_or_else(|| panic!("File.path is not a string: {row}"))
-            .to_string();
+            .replace('\\', "/");
         let n = row["n"]
             .as_u64()
             .unwrap_or_else(|| panic!("TOUCHED count is not an integer: {row}"));
