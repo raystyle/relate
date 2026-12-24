@@ -21,7 +21,7 @@ use crate::error::RelateError;
 use crate::manager::StoreManager;
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// The MCP stdio entry: one store, one MCP session, stdin-to-EOF.
 /// With a live daemon every tool call rides the IPC protocol; without

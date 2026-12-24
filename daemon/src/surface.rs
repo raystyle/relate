@@ -64,8 +64,10 @@ pub fn serve_bolt(
             websocket: None,
             tls: None,
         };
-        let mut config: relate_bolt::protocol::ConnConfig = Default::default();
-        config.auth = Arc::clone(&auth);
+        let config = relate_bolt::protocol::ConnConfig {
+            auth: Arc::clone(&auth),
+            ..Default::default()
+        };
         let conn_db = Arc::clone(&db);
         relate_bolt::transport::serve_conn(stream, &transport, conn_db, config)
             .map_err(|e| RelateError::new(e.to_string()))
