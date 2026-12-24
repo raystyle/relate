@@ -10,6 +10,9 @@
 // `deny` (not `forbid`) so the one audited kernel32 FFI block in
 // endpoint.rs (`clear_stdio_inherit`) can carry a scoped `unsafe` with
 // its SAFETY note; everything else in the crate stays unsafe-free.
+// (Crate-local, not in Cargo [lints]: the workspace lints table is
+// shared wholesale via `lints.workspace = true`, which 1.99 cannot
+// merge with local overrides.)
 #![deny(unsafe_code)]
 
 mod cli;

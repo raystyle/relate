@@ -37,11 +37,5 @@ ureq = { workspace = true, features = ["platform-verifier"] }
 [target.'cfg(windows)'.dependencies]
 interprocess = "2.4.11"
 
-[lints.rust]
-# `deny` so the single audited kernel32 block in endpoint.rs can be
-# locally allowed; see lib.rs.
-unsafe_code = "deny"
-
-[lints.clippy]
-all = { level = "warn", priority = -1 }
-
+[lints]
+workspace = true
