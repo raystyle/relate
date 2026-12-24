@@ -51,6 +51,12 @@ enum Group {
     /// the one group member a surface links on the product path
     /// (`Role::WireKit` in `ROLE_DIRS`).
     Extensions,
+    /// The fork's own crate (FORK.md): the multi-store local daemon. It
+    /// links engine crates and surfaces as a host (the CLI embeds it via
+    /// the relate-cli hook, so a surface linking a daemon would be a
+    /// cycle), and its deps are never reachable from the engine — the
+    /// fork's zero-intrusion discipline, checked as its own group.
+    Daemon,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,12 +178,21 @@ pub struct Report {
 /// Where the package at `dir` sits, or `None` when it is not directly
 /// under one of the four groups (the group is `Placement::group`).
 fn classify(dir: &str) -> Option<Placement> {
+    // The fork's daemon crate sits at depth 1 (`daemon/`), its group being
+    // its directory (FORK.md's layout: one crate, no sub-group).
+    if dir == "daemon" {
+        return Some(Placement {
+            group: Group::Daemon,
+            role: Role::DaemonHost,
+        });
+    }
     let mut parts = dir.split('/');
     let group = match parts.next()? {
         "relate" => Group::Engine,
         "surfaces" => Group::Surfaces,
         "testing" => Group::Testing,
         "extensions" => Group::Extensions,
+        "daemon" => Group::Daemon,
         _ => return None,
     };
     match (parts.next(), parts.next()) {
@@ -192,6 +207,8 @@ fn classify(dir: &str) -> Option<Placement> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
     Plain,
+    /// The fork's daemon crate (FORK.md): the host the merged CLI embeds.
+    DaemonHost,
     CodecDepLeaf,
     LeafEngine,
     WriteEngine,
@@ -246,8 +263,12 @@ fn rule_for(from: Placement, kind: DepKind, to: Placement) -> Option<Rule> {
         // extraction retired. Dev deps are test ties — the e2e suites'
         // pins against the importer crates' own constants — and may
         // reach any member, because a dev edge never ships in a binary.
+        // The fork's merged CLI (relate-cli) embeds relate-daemon's
+        // dispatch ahead of its own (FORK.md) — the daemon is a sanctioned
+        // product-path target for surfaces, the WireKit precedent's shape.
         (Group::Surfaces, true) => (!(matches!(to.group, Group::Engine | Group::Surfaces)
-            || to.role == Role::WireKit))
+            || to.role == Role::WireKit
+            || to.role == Role::DaemonHost))
             .then_some(Rule::R3),
         (Group::Surfaces, false) => (!matches!(
             to.group,
@@ -261,6 +282,16 @@ fn rule_for(from: Placement, kind: DepKind, to: Placement) -> Option<Rule> {
             (!(to.role.is_leaf_engine() || to.group == Group::Extensions)).then_some(Rule::R7)
         }
         (Group::Testing, _) => None,
+        // The fork's daemon is the host every surface embed into; it may
+        // reach engine, surfaces, and the linkable extensions kit on its
+        // product path (FORK.md's shape: relate-cli links it, and it
+        // links relate-bolt/http/mcp/auth). Dev edges are test ties.
+        (Group::Daemon, true) => (!matches!(
+            to.group,
+            Group::Engine | Group::Surfaces | Group::Extensions
+        ))
+        .then_some(Rule::R3),
+        (Group::Daemon, false) => None,
     }
 }
 
@@ -321,6 +352,7 @@ mod tests {
                 | Role::Codec => Group::Engine,
                 Role::TestSupport => Group::Testing,
                 Role::WireKit => Group::Extensions,
+                Role::DaemonHost => Group::Daemon,
                 Role::Plain => panic!("Role::Plain does not belong in ROLE_DIRS"),
             };
             for &dir in dirs {
