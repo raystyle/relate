@@ -1,15 +1,20 @@
-//! 遥测:OTLP 语义的两级出口(tlm skill L1/L2 形)。
+//! 遥测:OTLP 语义的两级出口,**默认关闭,显式开启**(owner 裁定:
+//! 本地工具不默认写任何东西)。
 //!
-//! - **L1 文件遥测**(默认):结构化 JSONL 事件写
-//!   `~/.config/relate/telemetry.log`——span 名/属性对齐 OTLP 语义,
-//!   用户侧采集器(OpenObserve agent/fluent)可拉取;零外发。
-//! - **L2 OTLP 直发**(opt-in):`OTEL_EXPORTER_OTLP_ENDPOINT` 存在才
-//!   启用,OTLP/HTTP+JSON 协议(自拼薄 exporter:ureq + serde,零
-//!   tokio/tonic 树——fork 定位本地工具,不上异步 runtime)。
+//! 开启 = `RELATE_TELEMETRY=file|otlp|both`(file 是 L1 本地
+//! JSONL,otlp 是 L2 OTLP 直发,both 双开);unset/其他值 = 全关,
+//! 零文件零外发零开销。
 //!
-//! 埋点面(fork 的核心问题面):每语句耗时与错误分类(envelope 的
-//! `elapsed_ms` 天然在)、daemon 生命周期、库开合、面启停、同库
-//! 写排队。遥测失败永不影响业务路径(采集器丢就丢了)。
+//! - **L1 文件**:结构化 JSONL 事件写默认 runtime 的
+//!   `telemetry.log`(`RELATE_TELEMETRY_LOG` 可改路径)——span
+//!   名/属性对齐 OTLP 语义,用户侧采集器可拉取;零外发。
+//! - **L2 OTLP 直发**:`OTEL_EXPORTER_OTLP_ENDPOINT` +
+//!   `OTEL_EXPORTER_OTLP_HEADERS`,OTLP/HTTP+JSON 协议(自拼薄
+//!   exporter:ureq + serde,零 tokio/tonic 树)。
+//!
+//! 埋点面(fork 的核心问题面):每语句耗时与错误分类、daemon
+//! 生命周期、库开合、面启停、同库写排队。遥测失败永不影响业务
+//! 路径(采集器丢就丢了)。
 
 use serde_json::{json, Value};
 use std::io::Write;
@@ -17,9 +22,8 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// The one process-wide sink: L1 file, L2 OTLP, both, or none (a
-/// failure to initialize telemetry disables it for the run, never
-/// the run).
+/// The one process-wide sink: L1 file, L2 OTLP, both, or none (unset
+/// or a failure to initialize disables it for the run, never the run).
 static SINK: Mutex<Option<Sink>> = Mutex::new(None);
 
 enum Sink {
@@ -31,22 +35,41 @@ enum Sink {
     Both(Box<std::fs::File>, String, Vec<(String, String)>),
 }
 
-/// Initialize from the environment: `OTEL_EXPORTER_OTLP_ENDPOINT`
-/// turns on L2 (with `OTEL_EXPORTER_OTLP_HEADERS` as
-/// `key1=value1,key2=value2`), the default runtime directory carries
-/// the L1 file beside it. Called once per process; errors disable the
-/// failing lane, never the process.
+/// Which lanes `RELATE_TELEMETRY` asked for: absent (or unrecognized)
+/// means fully off — the local tool writes nothing by default.
+enum Lanes {
+    File,
+    Otlp,
+    Both,
+}
+
+fn lanes() -> Option<Lanes> {
+    match std::env::var("RELATE_TELEMETRY").as_deref() {
+        Ok("file") => Some(Lanes::File),
+        Ok("otlp") => Some(Lanes::Otlp),
+        Ok("both") => Some(Lanes::Both),
+        _ => None,
+    }
+}
+
+/// Initialize from the environment. Opt-in: nothing runs unless
+/// `RELATE_TELEMETRY` names a lane; errors disable the failing lane,
+/// never the process.
 pub fn init(default_runtime: &std::path::Path) {
     let mut guard = SINK.lock().unwrap_or_else(|e| e.into_inner());
-    let file = open_log_file(default_runtime);
-    let otlp = read_otlp_config();
-    *guard = match (file, otlp) {
-        (Some(file), Some((endpoint, headers))) => {
+    *guard = match (lanes(), read_otlp_config(), open_log_file(default_runtime)) {
+        (Some(Lanes::File), _, file) => file.map(Sink::File),
+        (Some(Lanes::Otlp), Some((endpoint, headers)), _) => Some(Sink::Otlp { endpoint, headers }),
+        (Some(Lanes::Both), Some((endpoint, headers)), Some(file)) => {
             Some(Sink::Both(Box::new(file), endpoint, headers))
         }
-        (Some(file), None) => Some(Sink::File(file)),
-        (None, Some((endpoint, headers))) => Some(Sink::Otlp { endpoint, headers }),
-        (None, None) => None,
+        (Some(Lanes::Both), None, Some(file)) => Some(Sink::File(file)),
+        (Some(Lanes::Both), Some((endpoint, headers)), None) => {
+            Some(Sink::Otlp { endpoint, headers })
+        }
+        // `otlp` without an endpoint, or `file` without a writable
+        // path: the lane cannot run, and no other lane was asked for.
+        _ => None,
     };
 }
 

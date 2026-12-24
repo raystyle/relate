@@ -1,7 +1,7 @@
-//! Telemetry coverage: the L1 file lane emits OTLP-span-shaped JSONL
-//! events for the burial points (statement, open, close), and a
-//! missing endpoint/flag degrades to no-op (the L2 lane stays off
-//! without `OTEL_EXPORTER_OTLP_ENDPOINT`).
+//! Telemetry coverage: opt-in via `RELATE_TELEMETRY`, the L1 file
+//! lane emits OTLP-span-shaped JSONL events for the burial points
+//! (statement, open, close); the default (unset) is fully off, and a
+//! missing endpoint degrades the L2 lane to no-op.
 
 use std::fs;
 use std::path::PathBuf;
@@ -26,9 +26,10 @@ fn events_land_in_the_log_file_span_shaped() {
     let dir = scratch();
     let runtime = dir.join("rt");
     fs::create_dir_all(&runtime).unwrap();
-    // L1 only: no OTEL_EXPORTER_OTLP_ENDPOINT in the test env (the
-    // daemon init reads it at init time; a set value would be the L2
-    // lane and posts — tests never set it).
+    // Opt in to the L1 lane explicitly; the L2 lane stays off (no
+    // OTEL_EXPORTER_OTLP_ENDPOINT in the test env, and tests never set
+    // it — a set value would post).
+    std::env::set_var("RELATE_TELEMETRY", "file");
     std::env::remove_var("OTEL_EXPORTER_OTLP_ENDPOINT");
 
     relate_daemon::telemetry::init_for_tests(&runtime);
@@ -99,5 +100,24 @@ fn events_land_in_the_log_file_span_shaped() {
         .collect();
     assert!(!failed.is_empty(), "the refusal is an event with ok=false");
     assert!(failed[0]["attributes"]["error"].as_str().is_some());
+
+    // The default-off phase rides the same process (env is
+    // process-global): unset the opt-in, re-init, act — nothing lands.
+    std::env::remove_var("RELATE_TELEMETRY");
+    relate_daemon::telemetry::init_for_tests(&runtime);
+    let before = fs::read_to_string(runtime.join("telemetry.log"))
+        .map(|log| log.lines().count())
+        .unwrap_or(0);
+    manager.open(&store, true, Default::default()).unwrap();
+    manager
+        .execute(&store, "CREATE (n:Off {v: 1})", false)
+        .unwrap();
+    let after = fs::read_to_string(runtime.join("telemetry.log"))
+        .map(|log| log.lines().count())
+        .unwrap_or(0);
+    assert_eq!(
+        before, after,
+        "the default (no RELATE_TELEMETRY) must write nothing"
+    );
     let _ = fs::remove_dir_all(dir);
 }
