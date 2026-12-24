@@ -146,12 +146,19 @@ fn run(args: Vec<String>, upstream_words: &[&str]) -> Handled {
     }
 
     // The fork/upstream boundary: a first positional that is neither a
-    // fork word nor a known upstream word is a bare Cypher statement —
-    // the fork's query entry (the default-store form). Upstream words
-    // ride upstream, so every upstream subcommand, present and future,
-    // is reachable unchanged.
+    // fork word nor a known upstream word is a bare Cypher statement.
+    // With `--database` (or `--runtime`, which a statement) the fork's
+    // default-store query entry owns it — the zero-setup form. A pure
+    // bare statement with no fork flag rides the upstream session verb
+    // (`query`): upstream's mode/row-cap/toon rendering and its e2e
+    // contract stay intact, so the fork adds a form without changing the
+    // upstream one.
     if let Some(first) = rest.first() {
-        if !FORK_WORDS.contains(&first.as_str()) && upstream_words.contains(&first.as_str()) {
+        let fork_flagged = database.is_some() || runtime.is_some();
+        if !FORK_WORDS.contains(&first.as_str())
+            && !upstream_words.contains(&first.as_str())
+            && !fork_flagged
+        {
             return Ok(None);
         }
     }

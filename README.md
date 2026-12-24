@@ -71,16 +71,18 @@ Copy-Item relate-<版本>-windows-amd64\relate.exe ~\.local\bin\relate.exe
 
 版本线 = 上游基线 + \`-daemon\` 后缀(如 v1.7.1-daemon);mac-arm64 / win-x64 双平台二进制。
 
-## 快速开始:零参数即用
+## 快速开始
 
 复制整块进终端,`#` 开头的是输出。
 
 ```bash
-# 一条命令,第一次就建库(默认库 <runtime>/default.cypherlite)
-relate "CREATE (n:人 {名字: '小明'})"
+# 一条命令即查(:memory: 会话,upstream 形)
+relate "MATCH (n) RETURN 1"
+# rows[1]{...}
 
-# 再查
-relate "MATCH (n:人) RETURN n.名字"
+# 零参数即用(fork 默认库,--runtime 触发,<runtime>/default.cypherlite)
+relate --runtime ~/.config/relate/daemon "CREATE (n:人 {名字: '小明'})"
+relate --runtime ~/.config/relate/daemon "MATCH (n:人) RETURN n.名字"
 # +--------+
 # | n.名字 |
 # +--------+

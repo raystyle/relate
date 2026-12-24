@@ -256,8 +256,10 @@ fn db_family_requires_the_daemon_and_manages_the_registry() {
 
 #[test]
 fn bare_query_uses_the_default_store() {
-    // Zero-setup: no --database names the runtime's default store; the
-    // first write creates it.
+    // Zero-setup: --runtime with no --database names the runtime's
+    // default store; the first write creates it. (Without --runtime a
+    // pure bare statement rides the upstream :memory: session — the
+    // fork/upstream boundary, e2e_agent_mode's contract.)
     let dir = scratch();
     let runtime = dir.join("rt");
     let created = run(&[
