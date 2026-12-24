@@ -131,9 +131,11 @@ fn run(args: Vec<String>, upstream_words: &[&str]) -> Handled {
             _ if arg.starts_with('-') => {
                 // A flag we do not know, before any positional: the
                 // upstream session may own it (`--output`, `--param`,
-                // …). Defer the whole argv upstream unless a fork word
-                // is already pending.
-                if rest.is_empty() {
+                // …). After an upstream command word it is that word's
+                // own grammar (`serve --host`, `query --format`) —
+                // defer the whole argv upstream. Only a fork word
+                // rejects unknown flags.
+                if rest.is_empty() || upstream_words.contains(&rest[0].as_str()) {
                     return Ok(None);
                 }
                 return Err(RelateError::new(format!("unknown argument {arg}")));
@@ -145,20 +147,17 @@ fn run(args: Vec<String>, upstream_words: &[&str]) -> Handled {
         }
     }
 
-    // The fork/upstream boundary: a first positional that is neither a
-    // fork word nor a known upstream word is a bare Cypher statement.
-    // With `--database` (or `--runtime`, which a statement) the fork's
-    // default-store query entry owns it — the zero-setup form. A pure
-    // bare statement with no fork flag rides the upstream session verb
-    // (`query`): upstream's mode/row-cap/toon rendering and its e2e
-    // contract stay intact, so the fork adds a form without changing the
-    // upstream one.
+    // The fork/upstream boundary: the fork owns its words and a
+    // fork-flagged statement (`--runtime`/`--database` + a bare
+    // statement, the zero-setup query entry). Every other first
+    // positional — an upstream command word, or a pure bare statement —
+    // rides the upstream CLI, so upstream's rendering and e2e contracts
+    // stay intact and future upstream commands ride along untouched.
     if let Some(first) = rest.first() {
         let fork_flagged = database.is_some() || runtime.is_some();
-        if !FORK_WORDS.contains(&first.as_str())
-            && !upstream_words.contains(&first.as_str())
-            && !fork_flagged
-        {
+        let fork_owns = FORK_WORDS.contains(&first.as_str())
+            || (fork_flagged && !upstream_words.contains(&first.as_str()));
+        if !fork_owns {
             return Ok(None);
         }
     }
@@ -189,6 +188,13 @@ fn run(args: Vec<String>, upstream_words: &[&str]) -> Handled {
     let runtime = runtime.unwrap_or_else(default_runtime);
 
     if rest.first().map(String::as_str) == Some("serve") {
+        // `serve` is dual-ownership: the fork's registry form never
+        // takes `--database` — an argv that names a database is
+        // upstream's single-store form (`serve --database PATH --host H
+        // --bolt PORT --auth none`), and rides upstream whole.
+        if database.is_some() {
+            return Ok(None);
+        }
         if !faces.any() {
             return Err(RelateError::new(
                 "serve needs at least one of --bolt, --http, --mcp",
