@@ -292,40 +292,39 @@ fn open_pipe(path: &Path) -> io::Result<interprocess::local_socket::Stream> {
 /// parent (`Command::output()`, `subprocess.PIPE`) waits on for EOF
 /// while the daemon outlives this CLI.
 #[cfg(windows)]
+#[allow(unsafe_code)]
+// The one audited FFI site in the crate (see lib.rs): each block below
+// carries its own SAFETY note.
 pub(crate) fn clear_stdio_inherit() -> io::Result<()> {
-    #[allow(unsafe_code)]
-    // SAFETY: GetStdHandle/GetHandleInformation/SetHandleInformation are
-    // read-only or flag-masking operations on kernel handles owned by the
-    // process; the handles stay valid for the lifetime of the process.
-    unsafe {
-        const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn GetStdHandle(nStdHandle: u32) -> *mut std::ffi::c_void;
-            fn GetHandleInformation(hObject: *mut std::ffi::c_void, lpdwFlags: *mut u32) -> i32;
-            fn SetHandleInformation(
-                hObject: *mut std::ffi::c_void,
-                dwMask: u32,
-                dwFlags: u32,
-            ) -> i32;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(nStdHandle: u32) -> *mut std::ffi::c_void;
+        fn GetHandleInformation(hObject: *mut std::ffi::c_void, lpdwFlags: *mut u32) -> i32;
+        fn SetHandleInformation(hObject: *mut std::ffi::c_void, dwMask: u32, dwFlags: u32) -> i32;
+    }
+    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+    // SAFETY: GetStdHandle is a read-only lookup of a process-owned
+    // standard handle; the id is one of the three documented constants.
+    let handles = [-10i32, -11, -12]
+        .into_iter()
+        .map(|id| unsafe { GetStdHandle(id as u32) });
+    for handle in handles {
+        if handle.is_null() {
+            continue;
         }
-        // STD_INPUT/OUTPUT/ERROR_HANDLE
-        for handle in [-10i32, -11, -12]
-            .into_iter()
-            .map(|id| GetStdHandle(id as u32))
-        {
-            if handle.is_null() {
-                continue;
-            }
-            let mut flags = 0u32;
-            if GetHandleInformation(handle, &mut flags) == 0 {
-                continue;
-            }
-            if flags & HANDLE_FLAG_INHERIT != 0
-                && SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
+        let mut flags = 0u32;
+        // SAFETY: read-only query on a process-owned handle; the flags
+        // pointer is a live local.
+        if unsafe { GetHandleInformation(handle, &mut flags) } == 0 {
+            continue;
+        }
+        if flags & HANDLE_FLAG_INHERIT == 0 {
+            continue;
+        }
+        // SAFETY: flag-masking on the same process-owned handle; clearing
+        // the inherit bit the caller just checked is set.
+        if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0 {
+            return Err(io::Error::last_os_error());
         }
     }
     Ok(())

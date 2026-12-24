@@ -188,16 +188,8 @@ fn db_family_requires_the_daemon_and_manages_the_registry() {
     assert!(String::from_utf8_lossy(&denied.stderr).contains("not running"));
     // Start the daemon, open two stores — one with faces, one bare.
     run(&["daemon", "start", "--runtime", runtime]);
-    let a = dir
-        .join("a.rl")
-        .to_string_lossy()
-        .replace('\\', "/")
-        .to_string();
-    let b = dir
-        .join("b.rl")
-        .to_string_lossy()
-        .replace('\\', "/")
-        .to_string();
+    let a = dir.join("a.rl").to_string_lossy().replace('\\', "/");
+    let b = dir.join("b.rl").to_string_lossy().replace('\\', "/");
     let opened = run(&[
         "db",
         "open",
