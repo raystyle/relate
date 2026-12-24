@@ -106,7 +106,8 @@ relate db open --database ~/work.rl --bolt --mcp
 #   bolt: 127.0.0.1:54008
 #   mcp:  127.0.0.1:54009
 relate db list               # 库 + mode + 租约 + 各面端口
-relate --database ~/work.rl "MATCH (n) RETURN count(n)"   # 走 daemon
+relate --runtime ~/.config/relate/daemon --database ~/work.rl \
+  "MATCH (n) RETURN count(n)"   # 走 daemon(--runtime 进 fork 入口)
 relate db close --database ~/work.rl   # 面随库停
 relate daemon stop
 ```

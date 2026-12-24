@@ -35,8 +35,13 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 relate = { workspace = true }
 # The fork's daemon family, dispatched ahead of this crate's own table
-# (FORK.md): daemon/db/serve/mcp words and the default-store rewrite.
-relate-daemon = { workspace = true }
+# (FORK.md): daemon/db/mcp words, the registry-level serve override and
+# the default-store rewrite. Optional: its `daemon` feature rides
+# `full` + `agent` (ADR-0104) — a minimal or bare-serve build keeps
+# upstream's argv, help pages and not-included refusals untouched, and
+# the engine's parquet feature the network faces imply never leaks
+# into a lean bundle.
+relate-daemon = { workspace = true, optional = true }
 # The extension mount's shared kit (ADR-0447): the bounded reads
 # `--fetch-params` and the extension wire's reader run through, and
 # the MCP wire facts (the handshake revision, the JSON-RPC vocabulary,
@@ -85,8 +90,8 @@ relate-eggs = { workspace = true, optional = true }
 # `full` bundle is the default and matches the release binary.
 [features]
 default = ["full"]
-full = ["repl", "pull", "push", "import", "skill", "upgrade", "telemetry", "fetch-params", "load-csv-remote", "remote-database", "parquet", "info", "http", "mcp", "bolt", "agent-context", "extensions", "extension-install", "eggs"]
-agent = ["skill", "pull", "push", "import", "fetch-params", "load-csv-remote", "remote-database", "info", "agent-context", "extensions", "extension-install"]
+full = ["repl", "pull", "push", "import", "skill", "upgrade", "telemetry", "fetch-params", "load-csv-remote", "remote-database", "parquet", "info", "http", "mcp", "bolt", "agent-context", "extensions", "extension-install", "eggs", "daemon"]
+agent = ["skill", "pull", "push", "import", "fetch-params", "load-csv-remote", "remote-database", "info", "agent-context", "extensions", "extension-install", "daemon"]
 minimal = []
 # EXPERIMENTAL, default off (ADR-0703): the `--vortex-store` flag and the
 # open wiring it sets — forwards to the engine's vortex-store feature. A
@@ -133,6 +138,13 @@ load-csv-remote = ["http-fetch"]
 # without the feature.
 remote-database = ["http-fetch", "staging"]
 parquet = ["relate/parquet"]
+# The fork's daemon family (FORK.md): `daemon`/`db`/`mcp` words, the
+# registry-level `serve` override and the `--runtime` default-store
+# rewrite, dispatched ahead of this crate's own table. `full` +
+# `agent`, never `minimal` or bare `serve` (ADR-0104). Without it the
+# fork words are not commands: `daemon`/`db`/`mcp` stay bare
+# statements, `serve --help` is upstream's own page.
+daemon = ["dep:relate-daemon"]
 # `relate info` cold store-metadata read (ADR-0165). `full` + `agent`.
 info = []
 # `relate serve` itself: no code of its own beyond the command; every

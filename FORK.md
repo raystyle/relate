@@ -94,7 +94,14 @@ relate-daemon(机器上唯一可写进程,一 daemon 一 token 三面共用)
   纯 lib(`cli_handle_with`),上游 `surfaces/relate-cli` 顶部加 ~6 行
   钩子(`main.rs` 1 处 + `Cargo.toml` 1 依赖 + workspace 接线)——
   上游窄门第三处。转发形:上游命令词表经参数传入(`COMMAND_WORDS`),
-  非 fork 词非裸语句走原 dispatch,上游新子命令零改动跟随
+  非 fork 词非裸语句走原 dispatch,上游新子命令零改动跟随。
+  钩子挂上游 ADR-0104 的 `daemon` feature(`full`+`agent`,不进
+  `minimal`/裸 `serve`):fork 家族缺席的 bundle 里引擎 parquet
+  特性不泄漏、上游 argv/help 页/not-included 拒绝逐字节原样。
+  边界三判:纯 fork 词(daemon/db/mcp)独占语法拒未知旗标;`serve`
+  双重身份(带 `--database`=上游单库形让路,无=registry 形);
+  语句入口只认 `--runtime`(裸语句/`--database PATH`+语句归上游
+  session,上游渲染契约 e2e 全保)
 - **与上游的命令面/工具面差异**(多库 registry 的直接后果):
   - `db open|list|close|info` 子命令族——registry 的动态多库管理,
     走 daemon 控制面(daemon 未跑则报错,不本地开)

@@ -16,15 +16,18 @@ use std::path::PathBuf;
 /// The fork's command words: matched before the upstream table. A word
 /// here never collides with an upstream one — `serve` is the deliberate
 /// override (registry-level faces, FORK.md records the semantic delta).
-pub(crate) const FORK_WORDS: &[&str] = &["daemon", "db", "mcp", "serve"];
+/// `serve` is passed in by the caller, not baked here: the merged CLI
+/// owns it only when its `serve` feature is compiled in, so a
+/// serve-less build keeps upstream's not-included refusal.
+pub(crate) const FORK_WORDS_WITH_SERVE: &[&str] = &["daemon", "db", "mcp", "serve"];
 
 /// Handle argv (without argv[0]). `upstream_words` is the merged
 /// binary's upstream command table, passed in by the caller so this
 /// crate stays decoupled from it: a first positional that is neither
 /// a fork word nor an upstream word is a bare Cypher statement — the
 /// fork's query entry. `None`: continue upstream.
-pub fn handle_with(args: &[String], upstream_words: &[&str]) -> Option<i32> {
-    match run(args.to_vec(), upstream_words) {
+pub fn handle_with(args: &[String], upstream_words: &[&str], fork_words: &[&str]) -> Option<i32> {
+    match run(args.to_vec(), upstream_words, fork_words) {
         Ok(Some(output)) => {
             if !output.is_empty() {
                 println!("{output}");
@@ -57,25 +60,36 @@ impl FaceFlags {
 
 type Handled = Result<Option<String>, RelateError>;
 
-fn run(args: Vec<String>, upstream_words: &[&str]) -> Handled {
+fn run(args: Vec<String>, upstream_words: &[&str], fork_words: &[&str]) -> Handled {
     let mut runtime: Option<PathBuf> = None;
     let mut database = None;
     let mut read_only = false;
     let mut foreground = false;
     let mut faces = FaceFlags::default();
     let mut position = 0;
-    let mut rest = Vec::new();
+    let mut rest: Vec<String> = Vec::new();
+    // A word the fork alone owns — `daemon`, `db`, `mcp`: only these
+    // reject unknown flags and missing flag values, because only their
+    // grammar is entirely ours (`serve` is dual-ownership; everything
+    // else belongs to upstream).
+    let pure_fork_word = |word: &str| fork_words.contains(&word) && !upstream_words.contains(&word);
     while position < args.len() {
         let arg = &args[position];
         match arg.as_str() {
             "--runtime" | "--database" => {
-                let value = args
-                    .get(position + 1)
-                    .ok_or_else(|| RelateError::new(format!("{arg} needs a value")))?;
+                let Some(value) = args.get(position + 1).cloned() else {
+                    // A missing value with no pure fork word pending is
+                    // upstream's own error to report (`query --database`
+                    // prints the query synopsis, exit 2).
+                    if !rest.first().is_some_and(|word| pure_fork_word(word)) {
+                        return Ok(None);
+                    }
+                    return Err(RelateError::new(format!("{arg} needs a value")));
+                };
                 if arg == "--runtime" {
-                    runtime = Some(PathBuf::from(value));
+                    runtime = Some(PathBuf::from(&value));
                 } else {
-                    database = Some(value.clone());
+                    database = Some(value);
                 }
                 position += 2;
             }
@@ -113,32 +127,35 @@ fn run(args: Vec<String>, upstream_words: &[&str]) -> Handled {
             }
             "--help" | "-h" => {
                 // A fork word pending: this is a fork subcommand's help —
-                // our family's page and done. An upstream word pending:
-                // its own help page, entirely upstream. Bare `--help`:
-                // our section first, then fall through so the upstream
-                // command list prints right after it.
-                if rest
-                    .iter()
-                    .any(|word: &String| FORK_WORDS.contains(&word.as_str()))
-                {
-                    return Ok(Some(HELP.to_string()));
-                }
-                if rest.is_empty() {
-                    print!("{HELP}\n--- upstream commands (also in this binary) ---\n\n");
+                // our family's page and done. Anything else — bare
+                // `--help`, `--help <upstream word>`, a flag before any
+                // positional — is upstream's page entirely: the fork
+                // section rides its own pages (`relate daemon --help`),
+                // never the top-level help (the upstream e2e contract:
+                // top-level help is byte-stable and every flag it
+                // documents must parse).
+                if let Some(word) = rest.first() {
+                    if fork_words.contains(&word.as_str()) {
+                        return Ok(Some(word_help(word)));
+                    }
                 }
                 return Ok(None);
             }
             _ if arg.starts_with('-') => {
-                // A flag we do not know, before any positional: the
-                // upstream session may own it (`--output`, `--param`,
-                // …). After an upstream command word it is that word's
-                // own grammar (`serve --host`, `query --format`) —
-                // defer the whole argv upstream. Only a fork word
-                // rejects unknown flags.
-                if rest.is_empty() || upstream_words.contains(&rest[0].as_str()) {
-                    return Ok(None);
+                // A flag we do not know: only a pure fork word (in the
+                // fork table, absent from the upstream one) rejects it —
+                // `daemon`, `db`, `mcp` own their whole grammar. Any
+                // other pending positional defers the argv upstream:
+                // before a word the session may own it (`--output`,
+                // `--param`), an upstream word's own grammar applies
+                // (`query --format`), `serve` is dual-ownership — its
+                // single-store form carries upstream's flag family —
+                // and a near-miss or bare statement keeps upstream's
+                // suggestions (`did you mean "query"?`).
+                if rest.first().is_some_and(|word| pure_fork_word(word)) {
+                    return Err(RelateError::new(format!("unknown argument {arg}")));
                 }
-                return Err(RelateError::new(format!("unknown argument {arg}")));
+                return Ok(None);
             }
             _ => {
                 rest.push(arg.clone());
@@ -148,18 +165,25 @@ fn run(args: Vec<String>, upstream_words: &[&str]) -> Handled {
     }
 
     // The fork/upstream boundary: the fork owns its words and a
-    // fork-flagged statement (`--runtime`/`--database` + a bare
-    // statement, the zero-setup query entry). Every other first
+    // runtime-flagged statement (`--runtime` + a bare statement, the
+    // zero-setup query entry — the fork's `--database` is the daemon
+    // family's selector, while upstream's own `--database PATH +
+    // statement` session shape renders upstream). Every other first
     // positional — an upstream command word, or a pure bare statement —
     // rides the upstream CLI, so upstream's rendering and e2e contracts
     // stay intact and future upstream commands ride along untouched.
+    let fork_flagged = runtime.is_some();
     if let Some(first) = rest.first() {
-        let fork_flagged = database.is_some() || runtime.is_some();
-        let fork_owns = FORK_WORDS.contains(&first.as_str())
+        let fork_owns = fork_words.contains(&first.as_str())
             || (fork_flagged && !upstream_words.contains(&first.as_str()));
         if !fork_owns {
             return Ok(None);
         }
+    } else if !fork_flagged {
+        // Bare `relate` with no fork flag: upstream prints the
+        // top-level help on a non-TTY (its no-statement contract); the
+        // fork's query entry always names its statement.
+        return Ok(None);
     }
 
     if rest.first().map(String::as_str) == Some("mcp") {
@@ -497,10 +521,11 @@ relate db list [--runtime DIR]
 relate db close --database PATH [--runtime DIR]
 relate db info --database PATH [--runtime DIR]
 relate mcp [--database PATH] [--runtime DIR]
-relate [--database PATH] [--read-only] [--runtime DIR] CYPHER
+relate --runtime DIR [--database PATH] [--read-only] CYPHER
 
-One process owns every store. The query entry without --database uses
-the runtime's default store (default.cypherlite, created on first write).
+One process owns every store. The query entry is flagged into by
+--runtime; without --database it uses the runtime's default store
+(default.cypherlite, created on first write).
 
 The daemon's runtime directory is --runtime when given, else the default
 (XDG_CONFIG_HOME/relate, ~/.config/relate, %APPDATA%\relate, + /daemon). For `mcp`, when
@@ -520,7 +545,34 @@ base64(relate:<token>)).
 db family talks to the running daemon — it never opens a store locally.
 ";
 
+/// The `serve` word's own help page (the e2e help-pages contract wants
+/// each command's page to start with its own synopsis): the registry
+/// form, replacing upstream's single-store page in this build.
+const SERVE_HELP: &str = "\
+Usage: relate serve [--bolt] [--http] [--mcp] [--runtime DIR]
+
+Starts the named faces for every store in the daemon's registry
+(idempotent — an open face reports its address unchanged). Each face
+binds an OS-assigned port and the command prints each real address.
+The daemon must be running (`relate daemon start`).
+
+The single-store form `relate serve --database PATH --host H --bolt PORT`
+is upstream's own command and runs unchanged.
+";
+
+/// A fork word's own `--help` page: `serve` gets its synopsis page,
+/// the rest share the family page.
+fn word_help(word: &str) -> String {
+    if word == "serve" {
+        SERVE_HELP.to_string()
+    } else {
+        HELP.to_string()
+    }
+}
+
 /// The standalone entry (no upstream table): only fork words are ours.
+/// The standalone binary carries its own serve capability, so the full
+/// word set applies.
 pub fn handle(args: &[String]) -> Option<i32> {
-    handle_with(args, &[])
+    handle_with(args, &[], FORK_WORDS_WITH_SERVE)
 }

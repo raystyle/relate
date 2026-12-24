@@ -115,10 +115,18 @@ fn test_command_help_pages_follow_the_build() {
             // The dynamic installed-actions section: present in the
             // zero-installed state too (ADR-0429 §1).
             "run" => "Installed actions",
-            // The fork's serve (FORK.md): registry-level faces with
-            // OS-assigned ports — the fork help page replaces upstream's
-            // single-store page.
-            "serve" => "relate serve [--bolt] [--http] [--mcp]",
+            // The fork's serve (FORK.md, `daemon` feature): registry-level
+            // faces with OS-assigned ports — the fork help page replaces
+            // upstream's single-store page. Without the feature the word is
+            // entirely upstream's (its own page in `serve` builds, the
+            // not-included refusal otherwise).
+            "serve" => {
+                if cfg!(feature = "daemon") {
+                    "relate serve [--bolt] [--http] [--mcp]"
+                } else {
+                    "--auth USER:PASSWORD"
+                }
+            }
             "agent-context" => "cannot drift",
             "extension" => "Trust tiers",
             other => panic!("no help-page needle for new command {other:?}"),

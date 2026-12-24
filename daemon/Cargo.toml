@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "relate-daemon"
 version = "0.2.0"
 edition = "2021"

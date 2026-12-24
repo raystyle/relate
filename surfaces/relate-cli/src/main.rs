@@ -181,13 +181,25 @@ const LICENSE: &str = "Apache 2.0 (binary)";
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
-    // The fork's dispatch (FORK.md): daemon/db/serve/mcp and the
-    // default-store rewrite are handled here; everything else — every
-    // upstream subcommand, present and future — falls through to the
-    // original dispatch below, so an upstream merge needs no edits to
-    // appear in this binary.
-    if let Some(code) = relate_daemon::cli_handle_with(&args[1..], flags::COMMAND_WORDS) {
-        std::process::exit(code);
+    // The fork's dispatch (FORK.md), compiled in with the `daemon`
+    // feature (`full` + `agent`): daemon/db/mcp words and the
+    // default-store rewrite are handled here, plus the registry-level
+    // `serve` when this build's `serve` feature is on; everything
+    // else — every upstream subcommand, present and future — falls
+    // through to the original dispatch below, so an upstream merge
+    // needs no edits to appear in this binary. A build without the
+    // daemon feature keeps upstream's argv dispatch entirely.
+    #[cfg(feature = "daemon")]
+    {
+        #[cfg(feature = "serve")]
+        const FORK_WORDS: &[&str] = &["daemon", "db", "mcp", "serve"];
+        #[cfg(not(feature = "serve"))]
+        const FORK_WORDS: &[&str] = &["daemon", "db", "mcp"];
+        if let Some(code) =
+            relate_daemon::cli_handle_with(&args[1..], flags::COMMAND_WORDS, FORK_WORDS)
+        {
+            std::process::exit(code);
+        }
     }
 
     let flags::ParsedCli { agent, invocation } = flags::parse(&args);

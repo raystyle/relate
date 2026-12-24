@@ -14,6 +14,9 @@ pub(crate) mod env;
 mod knob;
 mod lifecycle;
 pub(crate) use lifecycle::LifecycleCommand;
+// The fork's dispatch hook (main.rs) is the one reader; it compiles in
+// only with the `daemon` feature.
+#[cfg(feature = "daemon")]
 pub(crate) use lifecycle::COMMAND_WORDS;
 mod history;
 mod load_csv;

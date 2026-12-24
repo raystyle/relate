@@ -41,8 +41,19 @@ fn test_serve_requires_database() {
     let home = tempdir();
     let (status, _stdout, stderr) =
         run_cli(CliRunOptions::new(&["serve", "--http", "7474"]).in_home(home.path()));
-    assert_eq!(status.code(), Some(2));
-    assert!(stderr.contains("serve requires --database"), "{stderr}");
+    // With the fork's `daemon` feature (FORK.md) a serve without
+    // `--database` is the registry form — the daemon must be running;
+    // upstream's requires-database usage error only survives without it.
+    #[cfg(feature = "daemon")]
+    {
+        assert_eq!(status.code(), Some(1));
+        assert!(stderr.contains("daemon is not running"), "{stderr}");
+    }
+    #[cfg(not(feature = "daemon"))]
+    {
+        assert_eq!(status.code(), Some(2));
+        assert!(stderr.contains("serve requires --database"), "{stderr}");
+    }
 }
 
 /// Drive one statement through each surface and assert the shared

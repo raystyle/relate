@@ -258,12 +258,17 @@ fn test_each_compiled_in_command_has_its_own_help() {
             aliases: &[],
         },
         HelpCase {
+            // With the fork's `daemon` feature (FORK.md) the registry-level
+            // serve replaces upstream's single-store command and its page;
+            // without it the page is upstream's own (ADR-0470, LABS-903).
             word: "serve",
+            #[cfg(feature = "daemon")]
+            synopsis: "Usage: relate serve [--bolt] [--http] [--mcp] [--runtime DIR]",
+            #[cfg(not(feature = "daemon"))]
             synopsis: "Usage: relate serve",
-            // ADR-0470: serve carries --durability-mode as its own storage
-            // flag, so its page lists it rather than omitting the
-            // query-run option. LABS-903: serve accepts `--load`, so its
-            // page documents the flag like the query path's does.
+            #[cfg(feature = "daemon")]
+            needles: &["registry", "--runtime DIR"],
+            #[cfg(not(feature = "daemon"))]
             needles: &[
                 "--database PATH",
                 "--load SOURCE",
