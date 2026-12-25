@@ -1842,7 +1842,7 @@ jobs:
   relate-bolt:
     name: Bolt + official driver smoke (${{ matrix.leg }}${{ matrix.shard && format(' {0}/4', matrix.shard) || '' }})
     needs: [changes, sonic-init]
-    if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true' && (github.repository == 'relatedb/relate' || matrix.leg != 'e2e')
+    if: github.repository == 'relatedb/relate' && needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
     # The e2e leg compiles four integration binaries on a cold fingerprint;
     # the free-tier runner runs out of disk during the link and kills the
     # runner agent (diag log: "No space left on device"), losing the step
