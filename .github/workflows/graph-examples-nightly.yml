@@ -176,6 +176,7 @@ jobs:
 
       - name: Materialize the Stack Overflow store
         run: |
+          rm -rf target/expand-workload
           mkdir -p target/expand-workload
           python3 testing/expand-workload/skill/scripts/build_so_store.py \
             target/expand-workload/so.db
