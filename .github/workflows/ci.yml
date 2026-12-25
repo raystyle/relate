@@ -515,7 +515,7 @@ jobs:
     # .sonic/ci.yml; this matrix only selects the shard. Gated on
     # ready-for-review: draft-smoke covers the light crates.
     needs: [changes, sonic-init]
-    if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
+    if: github.repository == 'relatedb/relate' && needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
     # Checkout, the gosonic artifact download, and the Sonic stage's
     # token-authenticated release downloads.
@@ -593,7 +593,7 @@ jobs:
     # cli, relate) wait for ready-for-review; local suites cover a
     # draft's behavior on those.
     needs: [changes]
-    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.full_ci == 'false'
+    if: github.repository == 'relatedb/relate' && needs.changes.outputs.code == 'true' && needs.changes.outputs.full_ci == 'false'
     runs-on: linux-4-core-x86
     # Checkout plus the sccache and nextest release downloads through the
     # API with the job token.
@@ -665,7 +665,7 @@ jobs:
   isa-baseline:
     name: ISA execution (x86-64 baseline, aarch64 NEON)
     needs: [changes]
-    if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.isa == 'true'
+    if: github.repository == 'relatedb/relate' && needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.isa == 'true'
     runs-on: linux-4-core-x86
     # The release build image, digest-pinned in scripts/baseline-env.sh
     # (--print-image build). Keep the digest in step with that file.
@@ -738,7 +738,7 @@ jobs:
     # rode in on a docs-only merge, whose path filter skips every code lane
     # (#129 skipped them, so nothing was red while main did not compile).
     # A gate that inherits that filter would skip the very case it is for.
-    if: github.event_name == 'pull_request' && needs.changes.outputs.full_ci == 'true'
+    if: github.repository == 'relatedb/relate' && github.event_name == 'pull_request' && needs.changes.outputs.full_ci == 'true'
     runs-on: linux-4-core-x86
     # Checkout with full history plus the sccache release download; the
     # premerge fetch uses the checkout's own persisted credentials.
@@ -783,7 +783,7 @@ jobs:
   main-compiles:
     name: Main compiles
     needs: [changes]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.repository == 'relatedb/relate' && github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: linux-4-core-x86
     # Checkout plus the sccache release download through the API.
     permissions:
@@ -813,7 +813,7 @@ jobs:
   main-guards:
     name: Main guards
     needs: [changes]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.repository == 'relatedb/relate' && github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: linux-4-core-x86
     permissions:
       contents: read
@@ -851,7 +851,7 @@ jobs:
   os-smoke:
     name: OS smoke (${{ matrix.os }})
     needs: changes
-    if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
+    if: github.repository == 'relatedb/relate' && needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
     # Checkout is the only token use — the language toolchains and the
     # client package registries are public downloads.
@@ -1008,7 +1008,7 @@ jobs:
   swift:
     name: Swift (iOS / macOS)
     needs: changes
-    if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
+    if: github.repository == 'relatedb/relate' && needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
     runs-on: macos-5-core-arm64
     # Checkout plus the sccache release download; the cache-service step
     # reads runner environment variables, not the API.
@@ -1120,7 +1120,7 @@ jobs:
   os-filesystem:
     name: OS filesystem (windows-16-core)
     needs: changes
-    if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
+    if: github.repository == 'relatedb/relate' && needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
     runs-on: windows-16-core
     # Checkout is the only token use.
     permissions:
@@ -1179,7 +1179,7 @@ jobs:
   os-surface:
     name: OS surface (windows-16-core)
     needs: changes
-    if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
+    if: github.repository == 'relatedb/relate' && needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
     runs-on: windows-16-core
     # Checkout is the only token use.
     permissions:
@@ -1359,7 +1359,7 @@ jobs:
   stack-release:
     name: Stack-depth engine tests (release)
     needs: [changes, sonic-init]
-    if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
+    if: github.repository == 'relatedb/relate' && needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
     # LABS-310 runner pilot (docs/testing/runtime.md): the release-profile
     # lanes move to the 4-core runner group — they build binaries and need
     # disk headroom, and the 150 GB-SSD group skips the free-disk clean via
@@ -1397,7 +1397,7 @@ jobs:
   python:
     name: Python package (${{ matrix.os }})
     needs: [changes, sonic-init]
-    if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
+    if: github.repository == 'relatedb/relate' && needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
     # The debug-info trim the `dev` shared-key (ADR-0251 §5) jobs must
     # agree on is workflow-level env now (top of file, ADR-0255).
     runs-on: ${{ matrix.os }}
@@ -1543,7 +1543,7 @@ jobs:
   api-semver:
     name: Public API semver (cargo-semver-checks)
     needs: [changes]
-    if: github.event_name == 'pull_request' && needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.engine == 'true'
+    if: github.repository == 'relatedb/relate' && github.event_name == 'pull_request' && needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.engine == 'true'
     runs-on: linux-4-core-x86
     timeout-minutes: 30
     env:
@@ -1635,7 +1635,7 @@ jobs:
   # dispatch, so an ordinary main push costs a few seconds.
   api-semver-warm:
     name: Public API semver cache warm-up
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    if: github.repository == 'relatedb/relate' && (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
     runs-on: linux-4-core-x86
     timeout-minutes: 30
     permissions:
@@ -1743,7 +1743,7 @@ jobs:
   doc-examples:
     name: Documented function examples
     needs: [changes, sonic-init]
-    if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
+    if: github.repository == 'relatedb/relate' && needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
     # LABS-310 runner pilot: release-profile lane on the 4-core group
     # (see stack-release).
     runs-on: linux-4-core-x86
@@ -1775,7 +1775,7 @@ jobs:
   notebook:
     name: Notebook execution (getting started)
     needs: [changes, sonic-init]
-    if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
+    if: github.repository == 'relatedb/relate' && needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
     # LABS-310 runner pilot: release-profile lane on the 4-core group
     # (see stack-release).
     runs-on: linux-4-core-x86
@@ -1809,7 +1809,7 @@ jobs:
   corpus:
     name: Corpus (LDBC SF0.1 answers)
     needs: [changes, sonic-init]
-    if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
+    if: github.repository == 'relatedb/relate' && needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
     # LABS-310 runner pilot (docs/testing/runtime.md): the compile-dominated
     # corpus job is the one lane piloted on the 4-core runner; every other
     # free-tier lane is unchanged. Success bar is a 2x wall drop.
@@ -1842,7 +1842,7 @@ jobs:
   relate-bolt:
     name: Bolt + official driver smoke (${{ matrix.leg }}${{ matrix.shard && format(' {0}/4', matrix.shard) || '' }})
     needs: [changes, sonic-init]
-    if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true' && (github.repository == 'relatedb/relate' || matrix.leg != 'e2e')
     # The e2e leg compiles four integration binaries on a cold fingerprint;
     # the free-tier runner runs out of disk during the link and kills the
     # runner agent (diag log: "No space left on device"), losing the step
@@ -1944,7 +1944,7 @@ jobs:
   query-latency:
     name: Query latency (ADR-0245 ratchet)
     needs: [changes, sonic-init]
-    if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
+    if: github.repository == 'relatedb/relate' && needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
     # The 4-core class (the LABS-310 compile-bound rationale): the suite's
     # in-container compile is the job's dominant wall time, and a quieter
     # host steadies the p50s inside the same 2-vCPU CFS-capped recipe.
@@ -2120,7 +2120,7 @@ jobs:
   loadtest-baselines:
     name: Loadtest baselines gate
     needs: [changes, sonic-init]
-    if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
+    if: github.repository == 'relatedb/relate' && needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
     # The same `vars.LOADTEST_RUNNER` class as the freeze's default and the
     # query-latency sibling — one variable behind every `runs-on` and every
     # ADR-0071 stamp, so the per-PR report and the committed envelopes can
@@ -2212,7 +2212,7 @@ jobs:
   memory-controls:
     name: Memory controls
     needs: [changes, sonic-init]
-    if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
+    if: github.repository == 'relatedb/relate' && needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
     runs-on: ${{ vars.LOADTEST_RUNNER }}
     permissions:
       actions: read
@@ -2284,7 +2284,7 @@ jobs:
   memory-shape:
     name: Memory shape
     needs: [changes, sonic-init]
-    if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
+    if: github.repository == 'relatedb/relate' && needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
     runs-on: ${{ vars.LOADTEST_RUNNER }}
     permissions:
       actions: read
@@ -2409,7 +2409,7 @@ jobs:
   test-8core-ab:
     name: "A/B: Test (linux-8-core-x86 / ${{ matrix.shard.name }})"
     needs: [changes, sonic-init]
-    if: github.event_name == 'workflow_dispatch' && needs.changes.outputs.code == 'true'
+    if: github.repository == 'relatedb/relate' && github.event_name == 'workflow_dispatch' && needs.changes.outputs.code == 'true'
     runs-on: linux-8-core-x86
     # Checkout, the gosonic artifact download, and the Sonic stage's
     # token-authenticated release downloads.
@@ -2445,7 +2445,7 @@ jobs:
   python-8core-ab:
     name: "A/B: Python package (linux-8-core-x86)"
     needs: [changes, sonic-init]
-    if: github.event_name == 'workflow_dispatch' && needs.changes.outputs.code == 'true'
+    if: github.repository == 'relatedb/relate' && github.event_name == 'workflow_dispatch' && needs.changes.outputs.code == 'true'
     runs-on: linux-8-core-x86
     # Checkout, the gosonic artifact download, and the Sonic stage's
     # token-authenticated release downloads.
