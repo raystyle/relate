@@ -33,6 +33,7 @@
 !surfaces
 !testing
 !extensions
+!daemon
 surfaces/*/python
 **/.venv
 **/node_modules
