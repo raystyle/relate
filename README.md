@@ -59,15 +59,24 @@ fork 的差异全部记录在 [`FORK.md`](FORK.md)。
 
 ```bash
 # 从本 fork 的 release 页取对应平台 tar
-tar xzf relate-<版本>-<平台>.tar.gz && install relate*/relate ~/.local/bin/
+# 装进 /usr/local/bin(舰队惯例位):~/.local/bin 的 exec 会被
+# Claude Code sandbox SIGKILL(MCP stdio spawn 同杀),该位禁用
+tar xzf relate-<版本>-<平台>.tar.gz && sudo install relate*/relate /usr/local/bin/
 ```
 
 **Windows(PowerShell):**
 
 ```powershell
 # release 页取 relate-<版本>-windows-amd64.tar.gz,解压后(内层目录同名)
+# 装进固定 PATH 位(如 ~\.local\bin 并入 PATH);Windows 不受
+# macOS 的 ~/.local/bin sandbox SIGKILL 问题影响
 Copy-Item relate-<版本>-windows-amd64\relate.exe ~\.local\bin\relate.exe
 ```
+
+runtime 目录缺省:macOS/Linux 为 `~/.config/relate/daemon`
+(`XDG_CONFIG_HOME` 优先),Windows 为 `%APPDATA%\relate\daemon`;
+`--runtime DIR` 显式指定。不带 `--runtime` 的 `mcp` 等入口会按
+此序自动搜索旧位置(`~/.local/share` 等历史形态)找已在跑的 daemon。
 
 版本线 = 上游基线 + \`-daemon\` 后缀(如 v1.7.1-daemon);mac-arm64 / win-x64 双平台二进制。
 
@@ -90,14 +99,15 @@ relate --runtime ~/.config/relate/daemon "MATCH (n:人) RETURN n.名字"
 # +--------+
 ```
 
-runtime 目录缺省推导:`XDG_RUNTIME_DIR/relate`,否则
-`~/.local/share/relate/daemon`;`--runtime DIR` 显式指定。
-
 ## 多库守护
 
 守护进程是机器上**每库唯一可写进程**(持 `.cypherlite.writer` 租约);
 CLI 探测路由:daemon 在则走 IPC 协议,不在则本地开库,`--read-only`
 可与 daemon 并存。
+
+单例语义:`daemon start` 幂等(已在跑则直接返回);同一 runtime 目录
+只允许一个实例,第二个实例报 `relate daemon already listening`;
+不同 `--runtime` 目录的 daemon 互不干扰,可并存。
 
 ```bash
 relate daemon start          # 起守护(detached),status/list 随时看
@@ -132,7 +142,14 @@ relate serve --http          # 补开:registry 里每个库都得到 http 面
 
 - **Bolt 4.4**:Neo4j 驱动直连
 - **HTTP Query API v2**:`POST /db/neo4j/query/v2`,Neo4j v2 响应形状
-- **MCP streamable HTTP**:MCP 主机的网络形态
+- **MCP streamable HTTP**:MCP 主机的网络形态(POST JSON-RPC,
+  无状态每请求,Basic auth 同 token;上游不实现旧版 SSE)
+
+边界:所有网络面只绑 `127.0.0.1`,明文无 TLS——本地工具面定位,
+不做远程服务;跨机访问需自担反代或 SSH 隧道。
+
+注意:面旗上的端口是 advisory——daemon 永远绑 OS 分配端口并打印
+实际地址,显式 `--bolt 7687` 这类值不做绑定。
 
 ## MCP:agent 接入
 
